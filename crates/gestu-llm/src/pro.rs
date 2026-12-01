@@ -1,0 +1,1645 @@
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use gestu_storage::models::ServiceInstance;
+use gestu_storage::settings::{
+    AppSettings, KEY_FREE_MANAGED_BASE_URL, KEY_FREE_MANAGED_INSTANCE_ID, KEY_FREE_MANAGED_QUOTA,
+    KEY_FREE_MANAGED_VIRTUAL_KEY, KEY_PRO_ENTITLEMENT, KEY_PRO_LICENCE_KEY,
+    KEY_PRO_LIFETIME_UNLOCKED, KEY_PRO_LOCAL_LICENCE_ISSUED_AT, KEY_PRO_LOCAL_LICENCE_KEY,
+    KEY_PRO_PROXY_BASE_URL, KEY_PRO_QUOTA, KEY_PRO_VIRTUAL_KEY,
+};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
+use url::Url;
+
+use crate::catalog::{ServiceDef, service_by_id};
+use crate::stream::{FREE_MONTHLY_OUTPUT_TOKENS, QuotaStatus};
+
+pub const FREE_MANAGED_INSTANCE_ID: &str = "gestu-free-managed-cloud";
+pub const FREE_MANAGED_MIN_PROVISION_INTERVAL_MS: i64 = 60_000;
+pub const FREE_MANAGED_MIN_REPAIR_INTERVAL_MS: i64 = 60_000;
+
+const KEY_TOTAL_PRIVACY_MODE: &str = "total_privacy_mode";
+const KEY_FREE_MANAGED_PROVISIONED_AT: &str = "free_managed_provisioned_at";
+const KEY_FREE_MANAGED_EXPIRES_AT: &str = "free_managed_expires_at";
+const KEY_FREE_MANAGED_LAST_ATTEMPT_AT: &str = "free_managed_last_attempt_at";
+const KEY_FREE_MANAGED_LAST_ERROR: &str = "free_managed_last_error";
+
+pub const WINDOWS_PACKAGE_NAME: &str = "app.gestu.assistant.windows";
+pub const MANAGED_PROXY_BASE_URL: &str = "https://api.gestu.ca/v1";
+pub const MANAGED_CHAT_COMPLETIONS_URL: &str = "https://api.gestu.ca/v1/chat/completions";
+pub const ACCOUNT_BASE_URL: &str = "https://api.gestu.ca";
+pub const ENTITLEMENT_BASE_URL: &str = "https://entitlements.gestu.ca";
+
+pub const PROVISION_FREE_PATH: &str = "/api/provision-free-token";
+pub const PROVISION_LICENCE_PATH: &str = "/api/provision-licence";
+pub const REVOKE_KEY_PATH: &str = "/api/revoke-key";
+pub const CLAIM_LICENCE_PATH: &str = "/licences/claim";
+pub const REFRESH_LICENCE_PATH: &str = "/licences/refresh";
+pub const RELEASE_LICENCE_PATH: &str = "/licences/release";
+
+pub const FREE_MANAGED_MODEL_ALIAS: &str = "gestu-free-flash";
+pub const LITE_MANAGED_MODEL_ALIAS: &str = "gestu-lite-flash";
+pub const MANAGED_MODEL_ALIAS: &str = "gestu-pro-flash";
+pub const MANAGED_DISPLAY_NAME: &str = "Gestu Managed AI";
+pub const MANAGED_SERVICE_ID: &str = "meta";
+
+pub const SOVEREIGN_MODEL_ID: &str = "deepseek-flash";
+pub const LICENCE_TERM_DAYS: i64 = 365;
+pub const MILLIS_PER_DAY: i64 = 86_400_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProPlan {
+    #[default]
+    Free,
+    Lite,
+    Pro,
+}
+
+impl ProPlan {
+    pub fn model_alias(self) -> &'static str {
+        match self {
+            Self::Free => FREE_MANAGED_MODEL_ALIAS,
+            Self::Lite => LITE_MANAGED_MODEL_ALIAS,
+            Self::Pro => MANAGED_MODEL_ALIAS,
+        }
+    }
+
+    pub fn from_product_or_plan(plan: &str, product_id: &str) -> Self {
+        let lp = plan.trim().to_ascii_lowercase();
+        let lprod = product_id.trim().to_ascii_lowercase();
+        if lp == "lite" || lprod.contains("lite") {
+            Self::Lite
+        } else if lp == "pro"
+            || lp == "business"
+            || lprod.contains("pro")
+            || lprod == "gestu_business"
+            || lprod == "gestu_pro_licence"
+        {
+            Self::Pro
+        } else {
+            Self::Free
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProEntitlement {
+    #[serde(default)]
+    pub allowed: bool,
+    #[serde(default)]
+    pub plan: ProPlan,
+    #[serde(default)]
+    pub product_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub expires_at_epoch_ms: Option<i64>,
+    #[serde(default)]
+    pub licence_id: String,
+    #[serde(default)]
+    pub devices_used: i32,
+    #[serde(default)]
+    pub device_limit: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LicenceStatus {
+    None,
+    Active,
+    Expired,
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalLicenceState {
+    pub key: String,
+    pub issued_at_epoch_ms: Option<i64>,
+    pub expires_at_epoch_ms: Option<i64>,
+    pub status: LicenceStatus,
+}
+
+impl LocalLicenceState {
+    pub fn is_active(&self) -> bool {
+        self.status == LicenceStatus::Active
+    }
+
+    pub fn days_remaining(&self, now_epoch_ms: i64) -> i64 {
+        let Some(exp) = self.expires_at_epoch_ms else {
+            return 0;
+        };
+        let rem = exp - now_epoch_ms;
+        if rem <= 0 {
+            0
+        } else {
+            (rem + MILLIS_PER_DAY - 1) / MILLIS_PER_DAY
+        }
+    }
+}
+
+pub fn looks_like_deepseek_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    trimmed.starts_with("sk-") && trimmed.len() >= 20 && !trimmed.contains(char::is_whitespace)
+}
+
+pub fn is_gestu_activation_code(raw: &str) -> bool {
+    let up = raw.trim().to_ascii_uppercase();
+    if up.starts_with("GESTU-MIX-") && up.contains('.') {
+        return true;
+    }
+    let parts: Vec<&str> = up.split('-').collect();
+    parts.len() == 5
+        && parts[0] == "GESTU"
+        && parts[1..].iter().all(|p| p.len() == 5 && p.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+pub fn is_managed_gateway_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    matches!(url.host_str(), Some("api.gestu.ca"))
+}
+
+pub fn sanitize_proxy_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if is_managed_gateway_url(trimmed) {
+        trimmed.to_string()
+    } else {
+        MANAGED_PROXY_BASE_URL.to_string()
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LicenceRequest<'a> {
+    licence: &'a str,
+    package_name: &'a str,
+    device_id: &'a str,
+    app_version: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FreeTokenRequest<'a> {
+    device_id: &'a str,
+    package_name: &'a str,
+    app_version: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LicenceRefreshRequest<'a> {
+    licence_token: &'a str,
+    device_id: &'a str,
+    package_name: &'a str,
+    app_version: &'a str,
+    need_key: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LicenceReleaseRequest<'a> {
+    licence_token: &'a str,
+    device_id: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub virtual_key: String,
+    #[serde(default)]
+    pub proxy_base_url: String,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub licence_token: String,
+    #[serde(default)]
+    pub licence_id: String,
+    #[serde(default)]
+    pub plan: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub period_end: i64,
+    #[serde(default)]
+    pub quota_period: String,
+    #[serde(default)]
+    pub quota_used: i64,
+    #[serde(default)]
+    pub quota_limit: i64,
+    #[serde(default)]
+    pub quota_renews_at: i64,
+    #[serde(default)]
+    pub quota_mode: String,
+    #[serde(default)]
+    pub devices_used: i32,
+    #[serde(default)]
+    pub device_limit: i32,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProvisionOutcome {
+    Provisioned(Box<ProvisionedPayload>),
+    Denied { reason: String, message: String },
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ProvisionedPayload {
+    pub virtual_key: String,
+    pub proxy_base_url: String,
+    pub expires_at_epoch_ms: Option<i64>,
+    pub licence_token: String,
+    pub licence_id: String,
+    pub plan: String,
+    pub status: String,
+    pub quota_period: String,
+    pub quota_used: Option<i64>,
+    pub quota_limit: Option<i64>,
+    pub quota_renews_at_epoch_ms: Option<i64>,
+    pub quota_mode: String,
+    pub devices_used: i32,
+    pub device_limit: i32,
+}
+
+impl From<ProvisionResponse> for ProvisionedPayload {
+    fn from(r: ProvisionResponse) -> Self {
+        Self {
+            virtual_key: r.virtual_key,
+            proxy_base_url: sanitize_proxy_base_url(&r.proxy_base_url),
+            expires_at_epoch_ms: (r.expires_at > 0).then_some(r.expires_at),
+            licence_token: r.licence_token,
+            licence_id: r.licence_id,
+            plan: r.plan,
+            status: r.status,
+            quota_period: r.quota_period,
+            quota_used: (r.quota_used >= 0).then_some(r.quota_used),
+            quota_limit: (r.quota_limit > 0).then_some(r.quota_limit),
+            quota_renews_at_epoch_ms: (r.quota_renews_at > 0).then_some(r.quota_renews_at),
+            quota_mode: r.quota_mode,
+            devices_used: r.devices_used,
+            device_limit: r.device_limit,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ProKeyProvisioner {
+    client: Client,
+    account_base_url: String,
+    entitlement_base_url: String,
+    app_version: String,
+    total_privacy: Arc<AtomicBool>,
+}
+
+impl ProKeyProvisioner {
+    pub fn new(client: Client) -> Self {
+        Self {
+            client,
+            account_base_url: ACCOUNT_BASE_URL.to_string(),
+            entitlement_base_url: ENTITLEMENT_BASE_URL.to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            total_privacy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn with_endpoints(
+        client: Client,
+        account_base_url: impl Into<String>,
+        entitlement_base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            client,
+            account_base_url: account_base_url.into().trim_end_matches('/').to_string(),
+            entitlement_base_url: entitlement_base_url.into().trim_end_matches('/').to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            total_privacy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn with_total_privacy(self, enabled: bool) -> Self {
+        self.total_privacy.store(enabled, Ordering::SeqCst);
+        self
+    }
+
+    pub fn set_total_privacy(&self, enabled: bool) {
+        self.total_privacy.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn is_total_privacy(&self) -> bool {
+        self.total_privacy.load(Ordering::SeqCst)
+    }
+
+    fn privacy_denied() -> ProvisionOutcome {
+        ProvisionOutcome::Denied {
+            reason: "blocked_privacy".to_string(),
+            message: "Total Privacy Mode is enabled; outbound cloud provisioning is blocked."
+                .to_string(),
+        }
+    }
+
+    pub async fn claim_licence(&self, code: &str, device_id: &str) -> ProvisionOutcome {
+        if self.is_total_privacy() {
+            return Self::privacy_denied();
+        }
+        if code.trim().is_empty() {
+            return ProvisionOutcome::Denied {
+                reason: "invalid_token".to_string(),
+                message: "Activation code is empty".to_string(),
+            };
+        }
+        let body = LicenceRequest {
+            licence: code.trim(),
+            package_name: WINDOWS_PACKAGE_NAME,
+            device_id,
+            app_version: &self.app_version,
+        };
+        self.post_provision(
+            &format!("{}{CLAIM_LICENCE_PATH}", self.entitlement_base_url),
+            &body,
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn provision_b2b_licence(&self, licence: &str, device_id: &str) -> ProvisionOutcome {
+        if self.is_total_privacy() {
+            return Self::privacy_denied();
+        }
+        if licence.trim().is_empty() {
+            return ProvisionOutcome::Denied {
+                reason: "not_verified".to_string(),
+                message: "Licence key is empty".to_string(),
+            };
+        }
+        let body = LicenceRequest {
+            licence: licence.trim(),
+            package_name: WINDOWS_PACKAGE_NAME,
+            device_id,
+            app_version: &self.app_version,
+        };
+        self.post_provision(
+            &format!("{}{PROVISION_LICENCE_PATH}", self.account_base_url),
+            &body,
+            true,
+            false,
+        )
+        .await
+    }
+
+    pub async fn provision_free_token(&self, device_id: &str) -> ProvisionOutcome {
+        if self.is_total_privacy() {
+            return Self::privacy_denied();
+        }
+        if device_id.trim().is_empty() {
+            return ProvisionOutcome::Denied {
+                reason: "invalid_token".to_string(),
+                message: "Device id missing".to_string(),
+            };
+        }
+        let body = FreeTokenRequest {
+            device_id: device_id.trim(),
+            package_name: WINDOWS_PACKAGE_NAME,
+            app_version: &self.app_version,
+        };
+        self.post_provision(
+            &format!("{}{PROVISION_FREE_PATH}", self.account_base_url),
+            &body,
+            true,
+            false,
+        )
+        .await
+    }
+
+    pub async fn refresh_licence(
+        &self,
+        licence_token: &str,
+        device_id: &str,
+        need_key: bool,
+    ) -> ProvisionOutcome {
+        if self.is_total_privacy() {
+            return Self::privacy_denied();
+        }
+        if licence_token.trim().is_empty() {
+            return ProvisionOutcome::Denied {
+                reason: "invalid_token".to_string(),
+                message: "Missing seat token".to_string(),
+            };
+        }
+        let body = LicenceRefreshRequest {
+            licence_token: licence_token.trim(),
+            device_id,
+            package_name: WINDOWS_PACKAGE_NAME,
+            app_version: &self.app_version,
+            need_key,
+        };
+        self.post_provision(
+            &format!("{}{REFRESH_LICENCE_PATH}", self.entitlement_base_url),
+            &body,
+            need_key,
+            false,
+        )
+        .await
+    }
+
+    pub async fn release_licence(&self, licence_token: &str, device_id: &str) {
+        if self.is_total_privacy() || licence_token.trim().is_empty() {
+            return;
+        }
+        let body = LicenceReleaseRequest {
+            licence_token: licence_token.trim(),
+            device_id,
+        };
+        let _ = self
+            .client
+            .post(format!(
+                "{}{RELEASE_LICENCE_PATH}",
+                self.entitlement_base_url
+            ))
+            .json(&body)
+            .send()
+            .await;
+    }
+
+    pub async fn revoke_virtual_key(&self, virtual_key: &str) {
+        if self.is_total_privacy() || virtual_key.trim().is_empty() {
+            return;
+        }
+        let _ = self
+            .client
+            .post(format!("{}{REVOKE_KEY_PATH}", self.account_base_url))
+            .header("X-Gestu-Subscription", virtual_key.trim())
+            .send()
+            .await;
+    }
+
+    async fn post_provision<T: Serialize>(
+        &self,
+        url: &str,
+        body: &T,
+        require_virtual_key: bool,
+        require_licence_token: bool,
+    ) -> ProvisionOutcome {
+        let resp = match self.client.post(url).json(body).send().await {
+            Ok(r) => r,
+            Err(err) => return ProvisionOutcome::Failed(err.to_string()),
+        };
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            if let Ok(decoded) = serde_json::from_str::<ProvisionResponse>(&text) {
+                let detail = if decoded.message.trim().is_empty() {
+                    decoded.reason
+                } else {
+                    decoded.message
+                };
+                if !detail.is_empty() {
+                    return ProvisionOutcome::Failed(detail);
+                }
+            }
+            return ProvisionOutcome::Failed(format!("Provision failed: HTTP {}", status.as_u16()));
+        }
+        let Ok(decoded) = serde_json::from_str::<ProvisionResponse>(&text) else {
+            return ProvisionOutcome::Failed("Malformed provisioning response".to_string());
+        };
+        let has_key = !require_virtual_key || !decoded.virtual_key.trim().is_empty();
+        let has_token = !require_licence_token || !decoded.licence_token.trim().is_empty();
+        if decoded.ok && has_key && has_token {
+            ProvisionOutcome::Provisioned(Box::new(decoded.into()))
+        } else {
+            ProvisionOutcome::Denied {
+                reason: if decoded.reason.is_empty() {
+                    "not_verified".to_string()
+                } else {
+                    decoded.reason
+                },
+                message: decoded.message,
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ProManager {
+    settings: AppSettings,
+    provisioner: ProKeyProvisioner,
+    total_privacy: Arc<AtomicBool>,
+}
+
+impl ProManager {
+    pub fn new(settings: AppSettings, provisioner: ProKeyProvisioner) -> Self {
+        Self {
+            settings,
+            provisioner,
+            total_privacy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn with_total_privacy(self, enabled: bool) -> Self {
+        self.total_privacy.store(enabled, Ordering::SeqCst);
+        self.provisioner.set_total_privacy(enabled);
+        self
+    }
+
+    pub fn set_total_privacy(&self, enabled: bool) {
+        self.total_privacy.store(enabled, Ordering::SeqCst);
+        self.provisioner.set_total_privacy(enabled);
+    }
+
+    pub fn is_total_privacy(&self) -> bool {
+        self.total_privacy.load(Ordering::SeqCst)
+            || self.provisioner.is_total_privacy()
+            || self
+                .settings
+                .raw()
+                .get_bool(KEY_TOTAL_PRIVACY_MODE)
+                .unwrap_or(false)
+    }
+
+    pub fn entitlement(&self) -> ProEntitlement {
+        self.settings
+            .get_string(KEY_PRO_ENTITLEMENT)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn quota(&self) -> QuotaStatus {
+        self.settings
+            .get_string(KEY_PRO_QUOTA)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn free_quota(&self) -> QuotaStatus {
+        self.settings
+            .get_string(KEY_FREE_MANAGED_QUOTA)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| QuotaStatus {
+                limit_tokens: FREE_MONTHLY_OUTPUT_TOKENS,
+                ..Default::default()
+            })
+    }
+
+    pub fn virtual_key(&self) -> String {
+        self.settings
+            .get_string(KEY_PRO_VIRTUAL_KEY)
+            .unwrap_or_default()
+    }
+
+    pub fn free_virtual_key(&self) -> String {
+        self.settings
+            .get_string(KEY_FREE_MANAGED_VIRTUAL_KEY)
+            .unwrap_or_default()
+    }
+
+    pub fn local_licence_state(&self, now_epoch_ms: i64) -> LocalLicenceState {
+        let key = self
+            .settings
+            .get_string(KEY_PRO_LOCAL_LICENCE_KEY)
+            .unwrap_or_default();
+        if key.trim().is_empty() {
+            return LocalLicenceState {
+                key: String::new(),
+                issued_at_epoch_ms: None,
+                expires_at_epoch_ms: None,
+                status: LicenceStatus::None,
+            };
+        }
+        if !looks_like_deepseek_key(&key) {
+            return LocalLicenceState {
+                key,
+                issued_at_epoch_ms: None,
+                expires_at_epoch_ms: None,
+                status: LicenceStatus::Invalid,
+            };
+        }
+        let issued = self
+            .settings
+            .raw()
+            .get_long(KEY_PRO_LOCAL_LICENCE_ISSUED_AT)
+            .unwrap_or(now_epoch_ms);
+        let expires = issued + LICENCE_TERM_DAYS * MILLIS_PER_DAY;
+        let status = if now_epoch_ms >= expires {
+            LicenceStatus::Expired
+        } else {
+            LicenceStatus::Active
+        };
+        LocalLicenceState {
+            key,
+            issued_at_epoch_ms: Some(issued),
+            expires_at_epoch_ms: Some(expires),
+            status,
+        }
+    }
+
+    pub fn is_pro_features_unlocked(&self, now_epoch_ms: i64) -> bool {
+        let ent = self.entitlement();
+        let lifetime = self
+            .settings
+            .raw()
+            .get_bool(KEY_PRO_LIFETIME_UNLOCKED)
+            .unwrap_or(false);
+        ent.allowed || lifetime || self.local_licence_state(now_epoch_ms).is_active()
+    }
+
+    /// Redeems an activation code (`GESTU-XXXXX-...`), B2B `GESTU1.` licence, or offline `sk-...` key.
+    pub async fn redeem(&self, raw_input: &str, now_epoch_ms: i64) -> Result<String, String> {
+        let trimmed = raw_input.trim();
+        if trimmed.is_empty() {
+            return Err("Enter an activation code or key".to_string());
+        }
+        let device_id = self.settings.pro_device_id();
+
+        if is_gestu_activation_code(trimmed) {
+            if self.is_total_privacy() {
+                return Err(
+                    "Total Privacy Mode is enabled; outbound cloud activation is blocked."
+                        .to_string(),
+                );
+            }
+            match self.provisioner.claim_licence(trimmed, &device_id).await {
+                ProvisionOutcome::Provisioned(p) => {
+                    self.persist_provisioned(&p, now_epoch_ms);
+                    Ok(format!("Activated {} plan", p.plan.to_uppercase()))
+                }
+                ProvisionOutcome::Denied { reason, message } => Err(if message.is_empty() {
+                    format!("Activation denied: {reason}")
+                } else {
+                    message
+                }),
+                ProvisionOutcome::Failed(err) => Err(err),
+            }
+        } else if trimmed.starts_with("GESTU1.") || trimmed.len() > 40 && !trimmed.starts_with("sk-")
+        {
+            if self.is_total_privacy() {
+                return Err(
+                    "Total Privacy Mode is enabled; outbound cloud provisioning is blocked."
+                        .to_string(),
+                );
+            }
+            match self
+                .provisioner
+                .provision_b2b_licence(trimmed, &device_id)
+                .await
+            {
+                ProvisionOutcome::Provisioned(p) => {
+                    self.persist_provisioned(&p, now_epoch_ms);
+                    Ok("Activated business licence".to_string())
+                }
+                ProvisionOutcome::Denied { reason, message } => Err(if message.is_empty() {
+                    format!("Licence denied: {reason}")
+                } else {
+                    message
+                }),
+                ProvisionOutcome::Failed(err) => Err(err),
+            }
+        } else if looks_like_deepseek_key(trimmed) {
+            self.settings.put_string(KEY_PRO_LOCAL_LICENCE_KEY, trimmed);
+            self.settings
+                .raw()
+                .put_long(KEY_PRO_LOCAL_LICENCE_ISSUED_AT, now_epoch_ms);
+            Ok("Activated 365-day Sovereign DeepSeek key".to_string())
+        } else {
+            Err("Unrecognized key format (expected GESTU-XXXXX-..., GESTU1...., or sk-...)".to_string())
+        }
+    }
+
+    pub async fn refresh(&self, need_key: bool, now_epoch_ms: i64) -> Result<(), String> {
+        if self.is_total_privacy() {
+            return Err(
+                "Total Privacy Mode is enabled; outbound licence refresh is blocked.".to_string(),
+            );
+        }
+        let token = self
+            .settings
+            .get_string(KEY_PRO_LICENCE_KEY)
+            .unwrap_or_default();
+        if token.trim().is_empty() {
+            return Ok(());
+        }
+        let device_id = self.settings.pro_device_id();
+        match self
+            .provisioner
+            .refresh_licence(&token, &device_id, need_key)
+            .await
+        {
+            ProvisionOutcome::Provisioned(p) => {
+                self.persist_provisioned(&p, now_epoch_ms);
+                Ok(())
+            }
+            ProvisionOutcome::Denied { reason, message } => {
+                // Fail-closed: revoke local active entitlement on hard denial.
+                if matches!(
+                    reason.as_str(),
+                    "revoked" | "expired" | "invalid_token" | "device_limit"
+                ) {
+                    self.clear_pro_entitlement();
+                }
+                Err(if message.is_empty() { reason } else { message })
+            }
+            ProvisionOutcome::Failed(e) => Err(e),
+        }
+    }
+
+    pub async fn release_seat(&self) {
+        let token = self
+            .settings
+            .get_string(KEY_PRO_LICENCE_KEY)
+            .unwrap_or_default();
+        let vkey = self.virtual_key();
+        let device_id = self.settings.pro_device_id();
+        if !self.is_total_privacy() {
+            if !token.is_empty() {
+                self.provisioner.release_licence(&token, &device_id).await;
+            }
+            if !vkey.is_empty() {
+                self.provisioner.revoke_virtual_key(&vkey).await;
+            }
+        }
+        self.clear_pro_entitlement();
+        self.settings.remove(KEY_PRO_LICENCE_KEY);
+    }
+
+    pub async fn ensure_free_token(&self) -> Result<String, String> {
+        if self.is_total_privacy() {
+            return Err(
+                "Total Privacy Mode is enabled; Free Managed Cloud provisioning is blocked."
+                    .to_string(),
+            );
+        }
+        let existing = self.free_virtual_key();
+        if !existing.trim().is_empty() {
+            return Ok(existing);
+        }
+        let device_id = self.settings.pro_device_id();
+        match self.provisioner.provision_free_token(&device_id).await {
+            ProvisionOutcome::Provisioned(p) => {
+                self.settings
+                    .put_string(KEY_FREE_MANAGED_VIRTUAL_KEY, &p.virtual_key);
+                self.settings
+                    .put_string(KEY_FREE_MANAGED_BASE_URL, &p.proxy_base_url);
+                let quota = QuotaStatus {
+                    period_id: p.quota_period,
+                    used_tokens: p.quota_used.unwrap_or(0),
+                    limit_tokens: p.quota_limit.unwrap_or(FREE_MONTHLY_OUTPUT_TOKENS),
+                    renews_at_epoch_ms: p.quota_renews_at_epoch_ms,
+                    quota_mode: p.quota_mode,
+                    ..Default::default()
+                };
+                if let Ok(qjson) = serde_json::to_string(&quota) {
+                    self.settings.put_string(KEY_FREE_MANAGED_QUOTA, &qjson);
+                }
+                Ok(p.virtual_key)
+            }
+            ProvisionOutcome::Denied { reason, message } => Err(if message.is_empty() {
+                reason
+            } else {
+                message
+            }),
+            ProvisionOutcome::Failed(e) => Err(e),
+        }
+    }
+
+    pub fn update_quota_from_response(&self, is_free_route: bool, quota: &QuotaStatus) {
+        if let Ok(json) = serde_json::to_string(quota) {
+            if is_free_route {
+                self.settings.put_string(KEY_FREE_MANAGED_QUOTA, &json);
+            } else {
+                self.settings.put_string(KEY_PRO_QUOTA, &json);
+            }
+        }
+    }
+
+    pub fn managed_base_url_for_service(&self, service: &ServiceDef) -> Option<String> {
+        if service.id != MANAGED_SERVICE_ID {
+            return None;
+        }
+        let ent = self.entitlement();
+        let quota = self.quota();
+        let vkey = self.virtual_key();
+        if !ent.allowed || vkey.trim().is_empty() {
+            return None;
+        }
+        if !quota.is_ppm() && quota.is_exhausted() {
+            return None;
+        }
+        let stored = self
+            .settings
+            .get_string(KEY_PRO_PROXY_BASE_URL)
+            .unwrap_or_default();
+        Some(if stored.is_empty() {
+            MANAGED_PROXY_BASE_URL.to_string()
+        } else {
+            sanitize_proxy_base_url(&stored)
+        })
+    }
+
+    pub fn display_name_for_instance(&self, instance: &ServiceInstance) -> String {
+        let svc = service_by_id(&instance.service_id);
+        let base_url = self.settings.instance_base_url(&instance.instance_id);
+        let free_id = self
+            .settings
+            .get_string(KEY_FREE_MANAGED_INSTANCE_ID)
+            .unwrap_or_default();
+        if (!free_id.is_empty() && instance.instance_id == free_id)
+            || is_managed_gateway_url(&base_url)
+            || self.managed_base_url_for_service(&svc).is_some()
+        {
+            MANAGED_DISPLAY_NAME.to_string()
+        } else {
+            svc.display_name.to_string()
+        }
+    }
+
+    pub fn managed_prompt_alias(&self, instance: &ServiceInstance) -> Option<String> {
+        let svc = service_by_id(&instance.service_id);
+        let base_url = self.settings.instance_base_url(&instance.instance_id);
+        if is_managed_gateway_url(&base_url) && svc.id == "openai-compatible" {
+            return Some(FREE_MANAGED_MODEL_ALIAS.to_string());
+        }
+        if self.managed_base_url_for_service(&svc).is_some() {
+            return Some(self.entitlement().plan.model_alias().to_string());
+        }
+        None
+    }
+
+    fn persist_provisioned(&self, p: &ProvisionedPayload, _now_epoch_ms: i64) {
+        if !p.virtual_key.trim().is_empty() {
+            self.settings.put_string(KEY_PRO_VIRTUAL_KEY, &p.virtual_key);
+        }
+        if !p.licence_token.trim().is_empty() {
+            self.settings.put_string(KEY_PRO_LICENCE_KEY, &p.licence_token);
+        }
+        self.settings
+            .put_string(KEY_PRO_PROXY_BASE_URL, &p.proxy_base_url);
+
+        let plan = ProPlan::from_product_or_plan(&p.plan, "");
+        let ent = ProEntitlement {
+            allowed: true,
+            plan,
+            product_id: if p.licence_id.is_empty() {
+                "gestu_pro_licence".to_string()
+            } else {
+                p.licence_id.clone()
+            },
+            status: if p.status.is_empty() {
+                "active".to_string()
+            } else {
+                p.status.clone()
+            },
+            expires_at_epoch_ms: p.expires_at_epoch_ms,
+            licence_id: p.licence_id.clone(),
+            devices_used: p.devices_used,
+            device_limit: p.device_limit,
+        };
+        if let Ok(json) = serde_json::to_string(&ent) {
+            self.settings.put_string(KEY_PRO_ENTITLEMENT, &json);
+        }
+
+        if p.quota_used.is_some() || p.quota_limit.is_some() {
+            let q = QuotaStatus {
+                period_id: p.quota_period.clone(),
+                used_tokens: p.quota_used.unwrap_or(0),
+                limit_tokens: p.quota_limit.unwrap_or(crate::stream::PRO_MONTHLY_INCLUDED_TOKENS),
+                renews_at_epoch_ms: p.quota_renews_at_epoch_ms,
+                quota_mode: p.quota_mode.clone(),
+                ..Default::default()
+            };
+            if let Ok(qjson) = serde_json::to_string(&q) {
+                self.settings.put_string(KEY_PRO_QUOTA, &qjson);
+            }
+        }
+    }
+
+    fn clear_pro_entitlement(&self) {
+        self.settings.remove(KEY_PRO_ENTITLEMENT);
+        self.settings.remove(KEY_PRO_VIRTUAL_KEY);
+    }
+}
+
+
+// -----------------------------------------------------------------------------
+// Free Managed Cloud (`FreeManagedCloud.kt` & `FreeManagedCloudManager.kt`)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FreeManagedCloudPhase {
+    #[default]
+    Unavailable,
+    Idle,
+    BlockedPrivacy,
+    Provisioning,
+    Ready,
+    Repairing,
+    Denied,
+    Failed,
+    QuotaExhausted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeManagedCloudState {
+    pub phase: FreeManagedCloudPhase,
+    pub has_credential: bool,
+    pub provisioned_at_epoch_ms: i64,
+    pub expires_at_epoch_ms: Option<i64>,
+    pub quota: QuotaStatus,
+    pub last_error: Option<String>,
+    pub last_attempt_at_epoch_ms: i64,
+}
+
+impl Default for FreeManagedCloudState {
+    fn default() -> Self {
+        Self {
+            phase: FreeManagedCloudPhase::Unavailable,
+            has_credential: false,
+            provisioned_at_epoch_ms: 0,
+            expires_at_epoch_ms: None,
+            quota: QuotaStatus {
+                limit_tokens: FREE_MONTHLY_OUTPUT_TOKENS,
+                ..Default::default()
+            },
+            last_error: None,
+            last_attempt_at_epoch_ms: 0,
+        }
+    }
+}
+
+impl FreeManagedCloudState {
+    pub fn can_route(&self) -> bool {
+        self.has_credential
+            && self.phase != FreeManagedCloudPhase::Denied
+            && self.phase != FreeManagedCloudPhase::BlockedPrivacy
+            && !self.quota.is_exhausted()
+    }
+}
+
+/// Normalizes the Free managed gateway base URL so it always targets `https://api.gestu.ca/.../v1`.
+pub fn normalize_free_managed_base_url(raw_url: &str) -> String {
+    let sanitized = sanitize_proxy_base_url(raw_url);
+    let trimmed = sanitized.trim_end_matches('/');
+    if trimmed.ends_with("/v1") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
+/// Computes the UTC billing period (`YYYY-MM`) for `epoch_ms` using Howard Hinnant's civil-from-days.
+pub fn billing_period_id_for(epoch_ms: i64) -> String {
+    let days = epoch_ms.div_euclid(MILLIS_PER_DAY);
+    let mut z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    z -= era * 146_097;
+    let doe = z - z / 1460 + z / 36_524 - z / 146_096;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}")
+}
+
+/// Rolls a stored Free managed quota forward when the UTC billing month advances.
+pub fn roll_free_managed_quota_if_needed(status: &QuotaStatus, now_epoch_ms: i64) -> QuotaStatus {
+    let current = billing_period_id_for(now_epoch_ms);
+    if status.period_id == current {
+        return status.clone();
+    }
+    if !status.period_id.is_empty() && status.period_id >= current {
+        return status.clone();
+    }
+    let mut next = status.clone();
+    next.period_id = current;
+    next.used_tokens = 0;
+    next.output_tokens_used = 0;
+    next.input_tokens_used = 0;
+    if next.limit_tokens <= 0 {
+        next.limit_tokens = FREE_MONTHLY_OUTPUT_TOKENS;
+    }
+    next
+}
+
+/// Manages the Gestu Free managed-cloud credential, service row, backoff, and monthly quota mirror.
+#[derive(Clone)]
+pub struct FreeManagedCloudManager {
+    inner: Arc<FreeManagedCloudInner>,
+}
+
+struct FreeManagedCloudInner {
+    settings: AppSettings,
+    provisioner: ProKeyProvisioner,
+    is_available: AtomicBool,
+    total_privacy: AtomicBool,
+    provision_lock: AsyncMutex<()>,
+    last_repair_at_ms: AtomicI64,
+    state: RwLock<FreeManagedCloudState>,
+}
+
+impl FreeManagedCloudManager {
+    pub fn new(settings: AppSettings, provisioner: ProKeyProvisioner) -> Self {
+        let initial_quota = settings
+            .get_string(KEY_FREE_MANAGED_QUOTA)
+            .and_then(|raw| serde_json::from_str::<QuotaStatus>(&raw).ok())
+            .map(|mut q| {
+                if q.limit_tokens <= 0 {
+                    q.limit_tokens = FREE_MONTHLY_OUTPUT_TOKENS;
+                }
+                q
+            })
+            .unwrap_or_else(|| QuotaStatus {
+                limit_tokens: FREE_MONTHLY_OUTPUT_TOKENS,
+                ..Default::default()
+            });
+
+        let inner = Arc::new(FreeManagedCloudInner {
+            settings,
+            provisioner,
+            is_available: AtomicBool::new(true),
+            total_privacy: AtomicBool::new(false),
+            provision_lock: AsyncMutex::new(()),
+            last_repair_at_ms: AtomicI64::new(0),
+            state: RwLock::new(FreeManagedCloudState {
+                phase: FreeManagedCloudPhase::Idle,
+                quota: initial_quota,
+                ..Default::default()
+            }),
+        });
+        let mgr = Self { inner };
+        let phase = mgr.derive_default_phase(chrono::Utc::now().timestamp_millis());
+        mgr.publish_phase(phase);
+        mgr
+    }
+
+    pub fn with_available(self, available: bool) -> Self {
+        self.inner.is_available.store(available, Ordering::SeqCst);
+        let phase = self.derive_default_phase(chrono::Utc::now().timestamp_millis());
+        self.publish_phase(phase);
+        self
+    }
+
+    pub fn with_total_privacy(self, enabled: bool) -> Self {
+        self.set_total_privacy(enabled);
+        self
+    }
+
+    pub fn set_total_privacy(&self, enabled: bool) {
+        self.inner.total_privacy.store(enabled, Ordering::SeqCst);
+        self.inner.provisioner.set_total_privacy(enabled);
+        let phase = self.derive_default_phase(chrono::Utc::now().timestamp_millis());
+        self.publish_phase(phase);
+    }
+
+    pub fn is_total_privacy(&self) -> bool {
+        self.inner.total_privacy.load(Ordering::SeqCst)
+            || self.inner.provisioner.is_total_privacy()
+            || self
+                .inner
+                .settings
+                .raw()
+                .get_bool(KEY_TOTAL_PRIVACY_MODE)
+                .unwrap_or(false)
+    }
+
+    pub fn state(&self) -> FreeManagedCloudState {
+        self.inner.state.read().expect("free cloud state").clone()
+    }
+
+    pub fn is_managed_instance(&self, instance_id: &str) -> bool {
+        if instance_id == FREE_MANAGED_INSTANCE_ID {
+            return true;
+        }
+        let stored = self
+            .inner
+            .settings
+            .get_string(KEY_FREE_MANAGED_INSTANCE_ID)
+            .unwrap_or_default();
+        !stored.is_empty() && stored == instance_id
+    }
+
+    /// True when `(instance_id, service_id, base_url)` targets the Gestu Free managed route.
+    pub fn is_free_managed_route(
+        &self,
+        instance_id: &str,
+        service_id: &str,
+        base_url: &str,
+    ) -> bool {
+        self.is_managed_instance(instance_id)
+            || (service_id == "openai-compatible" && is_managed_gateway_url(base_url))
+    }
+
+    pub fn virtual_key(&self, now_epoch_ms: i64) -> String {
+        if self.has_usable_credential(now_epoch_ms) {
+            self.stored_key()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        let raw = self
+            .inner
+            .settings
+            .get_string(KEY_FREE_MANAGED_BASE_URL)
+            .unwrap_or_default();
+        normalize_free_managed_base_url(&raw)
+    }
+
+    pub fn model_alias(&self) -> &'static str {
+        FREE_MANAGED_MODEL_ALIAS
+    }
+
+    pub fn can_route(&self, now_epoch_ms: i64) -> bool {
+        !self.is_total_privacy()
+            && self.state().can_route()
+            && self.has_usable_credential(now_epoch_ms)
+    }
+
+    /// Ensures this device holds a usable Free managed-cloud token, registering `pro_device_id`
+    /// with `/api/provision-free-token`, wiring the `gestu-free-managed-cloud` instance row, and
+    /// honoring Total Privacy Mode and provision backoff.
+    pub async fn ensure_free_token(
+        &self,
+        force: bool,
+        now_epoch_ms: i64,
+    ) -> Result<String, String> {
+        if !self.inner.is_available.load(Ordering::SeqCst) {
+            self.publish_phase(FreeManagedCloudPhase::Unavailable);
+            return Err("Free Managed Cloud is unavailable in this build.".to_string());
+        }
+        if self.is_total_privacy() {
+            self.publish_phase(FreeManagedCloudPhase::BlockedPrivacy);
+            return Err(
+                "Total Privacy Mode is enabled; Free Managed Cloud provisioning is blocked."
+                    .to_string(),
+            );
+        }
+
+        self.discard_expired_credential(now_epoch_ms);
+        self.reconcile_quota_period(now_epoch_ms);
+
+        if self.has_usable_credential(now_epoch_ms) {
+            let quota = self.state().quota;
+            if quota.is_exhausted() {
+                self.disable_free_managed_row();
+                self.publish_phase(FreeManagedCloudPhase::QuotaExhausted);
+                return Err("Monthly Gestu Free cloud quota is exhausted.".to_string());
+            }
+            self.ensure_service_configured(false);
+            self.publish_phase(FreeManagedCloudPhase::Ready);
+            return Ok(self.stored_key());
+        }
+
+        let _guard = self.inner.provision_lock.lock().await;
+        if self.has_usable_credential(now_epoch_ms) {
+            self.publish_phase(FreeManagedCloudPhase::Ready);
+            return Ok(self.stored_key());
+        }
+
+        let last_attempt = self
+            .inner
+            .settings
+            .raw()
+            .get_long(KEY_FREE_MANAGED_LAST_ATTEMPT_AT)
+            .unwrap_or(0);
+        if !force
+            && last_attempt > 0
+            && now_epoch_ms.saturating_sub(last_attempt) < FREE_MANAGED_MIN_PROVISION_INTERVAL_MS
+        {
+            return Err("Free token provisioning is rate-limited; retry shortly.".to_string());
+        }
+
+        self.inner
+            .settings
+            .raw()
+            .put_long(KEY_FREE_MANAGED_LAST_ATTEMPT_AT, now_epoch_ms);
+        self.publish_phase(FreeManagedCloudPhase::Provisioning);
+
+        let device_id = self.inner.settings.pro_device_id();
+        let outcome = self.inner.provisioner.provision_free_token(&device_id).await;
+        self.apply_provision_outcome(outcome, now_epoch_ms)
+    }
+
+    /// Re-mints the device credential after a gateway 401 (rate-limited).
+    pub async fn note_unauthorized(&self, now_epoch_ms: i64) -> Result<String, String> {
+        if !self.inner.is_available.load(Ordering::SeqCst) || self.is_total_privacy() {
+            return Err("Free Managed Cloud repair blocked.".to_string());
+        }
+        let prev = self.inner.last_repair_at_ms.load(Ordering::SeqCst);
+        if prev > 0 && now_epoch_ms.saturating_sub(prev) < FREE_MANAGED_MIN_REPAIR_INTERVAL_MS {
+            return Err("Free Managed Cloud repair rate-limited.".to_string());
+        }
+        let _guard = self.inner.provision_lock.lock().await;
+        self.inner
+            .last_repair_at_ms
+            .store(now_epoch_ms, Ordering::SeqCst);
+        self.inner.settings.put_string(KEY_FREE_MANAGED_VIRTUAL_KEY, "");
+        self.inner
+            .settings
+            .raw()
+            .put_long(KEY_FREE_MANAGED_EXPIRES_AT, 0);
+        self.disable_free_managed_row();
+        self.publish_phase(FreeManagedCloudPhase::Repairing);
+
+        let device_id = self.inner.settings.pro_device_id();
+        let outcome = self.inner.provisioner.provision_free_token(&device_id).await;
+        self.apply_provision_outcome(outcome, now_epoch_ms)
+    }
+
+    /// Adopts quota headers reported on a successful Free managed response.
+    pub fn adopt_quota(
+        &self,
+        status: Option<&QuotaStatus>,
+        turn_output_tokens: i64,
+        now_epoch_ms: i64,
+    ) {
+        let extra = turn_output_tokens.max(0);
+        let current = self.state().quota;
+        let next = match status {
+            None => {
+                let mut rolled = roll_free_managed_quota_if_needed(&current, now_epoch_ms);
+                if !rolled.is_ppm() {
+                    rolled.used_tokens = rolled.used_tokens.saturating_add(extra);
+                }
+                rolled.output_tokens_used = rolled.output_tokens_used.saturating_add(extra);
+                if rolled.limit_tokens <= 0 {
+                    rolled.limit_tokens = FREE_MONTHLY_OUTPUT_TOKENS;
+                }
+                rolled
+            }
+            Some(s) => {
+                let mut next = s.clone();
+                if next.period_id.is_empty() {
+                    next.period_id = if current.period_id.is_empty() {
+                        billing_period_id_for(now_epoch_ms)
+                    } else {
+                        current.period_id.clone()
+                    };
+                }
+                if !next.is_ppm() {
+                    next.used_tokens = next.used_tokens.max(0).saturating_add(extra);
+                }
+                if next.limit_tokens <= 0 {
+                    next.limit_tokens = if current.limit_tokens > 0 {
+                        current.limit_tokens
+                    } else {
+                        FREE_MONTHLY_OUTPUT_TOKENS
+                    };
+                }
+                next.output_tokens_used = next.output_tokens_used.max(0).saturating_add(extra);
+                next
+            }
+        };
+        self.persist_quota(&next);
+        if next.is_exhausted() {
+            self.disable_free_managed_row();
+            self.publish_phase(FreeManagedCloudPhase::QuotaExhausted);
+        } else {
+            self.ensure_service_configured(false);
+            self.publish_phase(FreeManagedCloudPhase::Ready);
+        }
+    }
+
+    /// Marks the Free managed quota exhausted on HTTP 402/429 and disables the managed row.
+    pub fn note_quota_exhausted(
+        &self,
+        status: Option<&QuotaStatus>,
+        detail: Option<&str>,
+        now_epoch_ms: i64,
+    ) {
+        let current = self.state().quota;
+        let limit = status
+            .map(|s| s.limit_tokens)
+            .filter(|&l| l > 0)
+            .or_else(|| (current.limit_tokens > 0).then_some(current.limit_tokens))
+            .unwrap_or(FREE_MONTHLY_OUTPUT_TOKENS);
+        let period_id = status
+            .map(|s| s.period_id.clone())
+            .filter(|p| !p.is_empty())
+            .or_else(|| (!current.period_id.is_empty()).then(|| current.period_id.clone()))
+            .unwrap_or_else(|| billing_period_id_for(now_epoch_ms));
+        let next = QuotaStatus {
+            period_id,
+            used_tokens: status
+                .map(|s| s.used_tokens)
+                .unwrap_or(0)
+                .max(limit)
+                .max(current.used_tokens),
+            limit_tokens: limit,
+            renews_at_epoch_ms: status
+                .and_then(|s| s.renews_at_epoch_ms)
+                .or(current.renews_at_epoch_ms),
+            quota_mode: status
+                .map(|s| s.quota_mode.clone())
+                .filter(|m| !m.is_empty())
+                .unwrap_or(current.quota_mode),
+            quota_unit: status
+                .map(|s| s.quota_unit.clone())
+                .filter(|u| !u.is_empty())
+                .unwrap_or(current.quota_unit),
+            input_tokens_used: status
+                .map(|s| s.input_tokens_used)
+                .unwrap_or(current.input_tokens_used),
+            input_tokens_limit: status
+                .map(|s| s.input_tokens_limit)
+                .filter(|&l| l > 0)
+                .unwrap_or(current.input_tokens_limit),
+            output_tokens_used: status
+                .map(|s| s.output_tokens_used)
+                .unwrap_or(current.output_tokens_used)
+                .max(limit),
+            output_tokens_limit: status
+                .map(|s| s.output_tokens_limit)
+                .filter(|&l| l > 0)
+                .unwrap_or(limit),
+        };
+        self.persist_quota(&next);
+        if let Some(d) = detail
+            && !d.trim().is_empty()
+        {
+            self.inner
+                .settings
+                .put_string(KEY_FREE_MANAGED_LAST_ERROR, d.trim());
+        }
+        self.disable_free_managed_row();
+        self.publish_phase(FreeManagedCloudPhase::QuotaExhausted);
+    }
+
+    /// Reconciles the Free managed instance row against current Pro status and credential state.
+    pub fn reconcile_route(&self, is_pro_active: bool, now_epoch_ms: i64) {
+        if !self.inner.is_available.load(Ordering::SeqCst) {
+            return;
+        }
+        if is_pro_active || self.is_total_privacy() {
+            self.disable_free_managed_row();
+            if self.is_total_privacy() {
+                self.publish_phase(FreeManagedCloudPhase::BlockedPrivacy);
+            }
+            return;
+        }
+        self.reconcile_quota_period(now_epoch_ms);
+        if self.has_usable_credential(now_epoch_ms) && !self.state().quota.is_exhausted() {
+            self.ensure_service_configured(false);
+            self.publish_phase(FreeManagedCloudPhase::Ready);
+        } else {
+            self.disable_free_managed_row();
+        }
+    }
+
+    fn apply_provision_outcome(
+        &self,
+        outcome: ProvisionOutcome,
+        now_epoch_ms: i64,
+    ) -> Result<String, String> {
+        match outcome {
+            ProvisionOutcome::Provisioned(p) => {
+                let key = p.virtual_key.trim().to_string();
+                if key.is_empty() {
+                    let msg = "The Free managed cloud returned an empty credential.".to_string();
+                    self.inner
+                        .settings
+                        .put_string(KEY_FREE_MANAGED_LAST_ERROR, &msg);
+                    self.publish_phase(FreeManagedCloudPhase::Failed);
+                    return Err(msg);
+                }
+                let normalized_base = normalize_free_managed_base_url(&p.proxy_base_url);
+                self.inner
+                    .settings
+                    .put_string(KEY_FREE_MANAGED_VIRTUAL_KEY, &key);
+                self.inner
+                    .settings
+                    .put_string(KEY_FREE_MANAGED_BASE_URL, &normalized_base);
+                self.inner
+                    .settings
+                    .raw()
+                    .put_long(KEY_FREE_MANAGED_PROVISIONED_AT, now_epoch_ms);
+                self.inner
+                    .settings
+                    .raw()
+                    .put_long(KEY_FREE_MANAGED_EXPIRES_AT, p.expires_at_epoch_ms.unwrap_or(0));
+                self.inner
+                    .settings
+                    .put_string(KEY_FREE_MANAGED_LAST_ERROR, "");
+
+                let quota = QuotaStatus {
+                    period_id: if p.quota_period.is_empty() {
+                        billing_period_id_for(now_epoch_ms)
+                    } else {
+                        p.quota_period
+                    },
+                    used_tokens: p.quota_used.unwrap_or(0).max(0),
+                    limit_tokens: p.quota_limit.unwrap_or(FREE_MONTHLY_OUTPUT_TOKENS),
+                    renews_at_epoch_ms: p.quota_renews_at_epoch_ms,
+                    quota_mode: p.quota_mode,
+                    ..Default::default()
+                };
+                self.persist_quota(&quota);
+                if quota.is_exhausted() {
+                    self.disable_free_managed_row();
+                    self.publish_phase(FreeManagedCloudPhase::QuotaExhausted);
+                } else {
+                    self.ensure_service_configured(false);
+                    self.publish_phase(FreeManagedCloudPhase::Ready);
+                }
+                Ok(key)
+            }
+            ProvisionOutcome::Denied { reason, message } => {
+                let detail = if message.trim().is_empty() {
+                    reason.clone()
+                } else {
+                    message
+                };
+                if reason == "blocked_privacy" {
+                    self.publish_phase(FreeManagedCloudPhase::BlockedPrivacy);
+                    return Err(detail);
+                }
+                if reason == "rate_limited" {
+                    self.inner
+                        .settings
+                        .put_string(KEY_FREE_MANAGED_LAST_ERROR, &detail);
+                    self.publish_phase(FreeManagedCloudPhase::Failed);
+                    return Err(detail);
+                }
+                self.inner
+                    .settings
+                    .put_string(KEY_FREE_MANAGED_VIRTUAL_KEY, "");
+                self.inner
+                    .settings
+                    .put_string(KEY_FREE_MANAGED_LAST_ERROR, &detail);
+                self.disable_free_managed_row();
+                self.publish_phase(FreeManagedCloudPhase::Denied);
+                Err(detail)
+            }
+            ProvisionOutcome::Failed(err) => {
+                self.inner
+                    .settings
+                    .put_string(KEY_FREE_MANAGED_LAST_ERROR, &err);
+                self.publish_phase(FreeManagedCloudPhase::Failed);
+                Err(err)
+            }
+        }
+    }
+
+    fn ensure_service_configured(&self, is_pro_active: bool) {
+        if is_pro_active || !self.inner.is_available.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut instances = self.inner.settings.configured_service_instances();
+        let existing_id = instances
+            .iter()
+            .find(|i| self.is_managed_instance(&i.instance_id))
+            .map(|i| i.instance_id.clone());
+        let instance_id = existing_id.unwrap_or_else(|| {
+            instances.push(ServiceInstance {
+                instance_id: FREE_MANAGED_INSTANCE_ID.to_string(),
+                service_id: "openai-compatible".to_string(),
+            });
+            self.inner
+                .settings
+                .set_configured_service_instances(&instances);
+            FREE_MANAGED_INSTANCE_ID.to_string()
+        });
+        self.inner
+            .settings
+            .put_string(KEY_FREE_MANAGED_INSTANCE_ID, &instance_id);
+        self.inner
+            .settings
+            .set_instance_base_url(&instance_id, &self.base_url());
+        self.inner
+            .settings
+            .set_instance_model_id(&instance_id, FREE_MANAGED_MODEL_ALIAS);
+        self.inner
+            .settings
+            .set_service_instance_enabled(&instance_id, true);
+    }
+
+    fn disable_free_managed_row(&self) {
+        let id = self
+            .inner
+            .settings
+            .get_string(KEY_FREE_MANAGED_INSTANCE_ID)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| FREE_MANAGED_INSTANCE_ID.to_string());
+        self.inner.settings.set_service_instance_enabled(&id, false);
+    }
+
+    fn stored_key(&self) -> String {
+        self.inner
+            .settings
+            .get_string(KEY_FREE_MANAGED_VIRTUAL_KEY)
+            .unwrap_or_default()
+    }
+
+    fn is_credential_expired(&self, now_epoch_ms: i64) -> bool {
+        let exp = self
+            .inner
+            .settings
+            .raw()
+            .get_long(KEY_FREE_MANAGED_EXPIRES_AT)
+            .unwrap_or(0);
+        exp > 0 && exp <= now_epoch_ms
+    }
+
+    fn has_usable_credential(&self, now_epoch_ms: i64) -> bool {
+        !self.stored_key().trim().is_empty() && !self.is_credential_expired(now_epoch_ms)
+    }
+
+    fn discard_expired_credential(&self, now_epoch_ms: i64) {
+        if !self.stored_key().trim().is_empty() && self.is_credential_expired(now_epoch_ms) {
+            self.inner
+                .settings
+                .put_string(KEY_FREE_MANAGED_VIRTUAL_KEY, "");
+            self.inner
+                .settings
+                .raw()
+                .put_long(KEY_FREE_MANAGED_EXPIRES_AT, 0);
+        }
+    }
+
+    fn reconcile_quota_period(&self, now_epoch_ms: i64) {
+        let current = self.state().quota;
+        let rolled = roll_free_managed_quota_if_needed(&current, now_epoch_ms);
+        if rolled != current {
+            self.persist_quota(&rolled);
+        }
+    }
+
+    fn persist_quota(&self, next: &QuotaStatus) {
+        if let Ok(json) = serde_json::to_string(next) {
+            self.inner.settings.put_string(KEY_FREE_MANAGED_QUOTA, &json);
+        }
+        self.inner.state.write().expect("free cloud state").quota = next.clone();
+    }
+
+    fn derive_default_phase(&self, now_epoch_ms: i64) -> FreeManagedCloudPhase {
+        if !self.inner.is_available.load(Ordering::SeqCst) {
+            return FreeManagedCloudPhase::Unavailable;
+        }
+        if self.is_total_privacy() {
+            return FreeManagedCloudPhase::BlockedPrivacy;
+        }
+        if self.has_usable_credential(now_epoch_ms) {
+            if self.state().quota.is_exhausted() {
+                FreeManagedCloudPhase::QuotaExhausted
+            } else {
+                FreeManagedCloudPhase::Ready
+            }
+        } else if self
+            .inner
+            .settings
+            .get_string(KEY_FREE_MANAGED_LAST_ERROR)
+            .is_some_and(|e| !e.trim().is_empty())
+        {
+            FreeManagedCloudPhase::Failed
+        } else {
+            FreeManagedCloudPhase::Idle
+        }
+    }
+
+    fn publish_phase(&self, phase: FreeManagedCloudPhase) {
+        let now = chrono::Utc::now().timestamp_millis();
+        let exp = self
+            .inner
+            .settings
+            .raw()
+            .get_long(KEY_FREE_MANAGED_EXPIRES_AT)
+            .unwrap_or(0);
+        let last_err = self
+            .inner
+            .settings
+            .get_string(KEY_FREE_MANAGED_LAST_ERROR)
+            .filter(|s| !s.trim().is_empty());
+        let mut st = self.inner.state.write().expect("free cloud state");
+        st.phase = phase;
+        st.has_credential = self.has_usable_credential(now);
+        st.provisioned_at_epoch_ms = self
+            .inner
+            .settings
+            .raw()
+            .get_long(KEY_FREE_MANAGED_PROVISIONED_AT)
+            .unwrap_or(0);
+        st.expires_at_epoch_ms = (exp > 0).then_some(exp);
+        st.last_error = last_err;
+        st.last_attempt_at_epoch_ms = self
+            .inner
+            .settings
+            .raw()
+            .get_long(KEY_FREE_MANAGED_LAST_ATTEMPT_AT)
+            .unwrap_or(0);
+    }
+}

@@ -1,0 +1,120 @@
+pub mod anthropic;
+pub mod chat_completions;
+pub mod gemini;
+pub mod responses;
+
+use std::time::Duration;
+
+use gestu_storage::models::ChatMessage;
+use reqwest::Client;
+use tokio::sync::watch;
+
+use crate::catalog::{ApiProtocol, ServiceDef, should_use_responses};
+use crate::local_llama::{
+    LlamaLaunchConfig, LocalLlamaEngine, stream_llama_chat_completions,
+};
+use crate::stream::{
+    FREE_MONTHLY_OUTPUT_TOKENS, LlmError, PRO_MONTHLY_INCLUDED_TOKENS, QuotaStatus,
+    ServiceCredentials, StreamEvent, StreamingChatResponse, ToolSchema,
+};
+
+pub struct StreamRequest<'a> {
+    pub service: &'a ServiceDef,
+    pub credentials: &'a ServiceCredentials,
+    pub messages: &'a [ChatMessage],
+    pub system_prompt: Option<&'a str>,
+    pub tools: &'a [ToolSchema],
+    pub previous_response_id: Option<&'a str>,
+    pub request_timeout: Option<Duration>,
+}
+
+pub async fn stream_chat<F>(
+    client: &Client,
+    req: StreamRequest<'_>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    on_event: F,
+) -> Result<StreamingChatResponse, LlmError>
+where
+    F: FnMut(StreamEvent) + Send,
+{
+    stream_chat_with_local_llama(client, None, req, cancel_rx, on_event).await
+}
+
+pub async fn stream_chat_with_local_llama<F>(
+    client: &Client,
+    local_llama: Option<&LocalLlamaEngine>,
+    req: StreamRequest<'_>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    on_event: F,
+) -> Result<StreamingChatResponse, LlmError>
+where
+    F: FnMut(StreamEvent) + Send,
+{
+    if cancel_rx.is_some_and(|c| *c.borrow()) {
+        return Err(LlmError::Cancelled);
+    }
+
+    match req.service.protocol {
+        ApiProtocol::AnthropicMessages => anthropic::stream_anthropic(client, req, on_event).await,
+        ApiProtocol::GeminiGenerateContent => gemini::stream_gemini(client, req, on_event).await,
+        ApiProtocol::Responses | ApiProtocol::ChatCompletions => {
+            if should_use_responses(req.service, req.credentials) {
+                responses::stream_responses(client, req, on_event).await
+            } else {
+                chat_completions::stream_chat_completions(client, req, on_event).await
+            }
+        }
+        ApiProtocol::OnDevice => {
+            if let Some(engine) = local_llama {
+                return engine.stream_chat(req, cancel_rx, on_event).await;
+            }
+            let base_url = req.credentials.base_url.trim();
+            if !base_url.is_empty() {
+                let api_key = (!req.credentials.api_key.trim().is_empty())
+                    .then_some(req.credentials.api_key.trim());
+                let cfg = LlamaLaunchConfig::default();
+                return stream_llama_chat_completions(
+                    client,
+                    base_url,
+                    api_key,
+                    &cfg,
+                    false,
+                    cfg.context_tokens,
+                    req.messages,
+                    req.system_prompt,
+                    req.tools,
+                    req.request_timeout,
+                    cancel_rx,
+                    on_event,
+                )
+                .await;
+            }
+            Err(LlmError::Generic(
+                "Local GGUF inference requires a LocalLlamaEngine handle (ChatTurnEngine::with_local_llama) or an external llama-server base_url.".to_string(),
+            ))
+        }
+    }
+}
+
+pub(crate) fn extract_quota_from_response(
+    headers: &reqwest::header::HeaderMap,
+    credentials: &ServiceCredentials,
+) -> Option<QuotaStatus> {
+    if !credentials.is_managed_route && !credentials.is_free_managed_route {
+        return None;
+    }
+    let default_limit = if credentials.is_free_managed_route {
+        FREE_MONTHLY_OUTPUT_TOKENS
+    } else {
+        PRO_MONTHLY_INCLUDED_TOKENS
+    };
+    QuotaStatus::parse_headers(
+        |name| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        },
+        default_limit,
+    )
+}

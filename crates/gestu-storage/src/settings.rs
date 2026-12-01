@@ -1,0 +1,747 @@
+use gestu_crypto::SettingsStore;
+use serde_json::Value;
+use std::sync::Arc;
+
+use crate::models::{
+    CanvasBackground, ConversationFolder, LocalEngineLaunchConfig, McpServerConfig,
+    ServiceInstance, SharedFolderConfig, ThemeMode,
+};
+
+// Exact storage contract keys from `AppSettings.kt`
+pub const KEY_CURRENT_SERVICE_ID: &str = "current_service_id";
+pub const KEY_CONFIGURED_SERVICES: &str = "configured_services";
+pub const KEY_CURRENT_CONVERSATION_ID: &str = "current_conversation_id";
+pub const KEY_CONVERSATION_FOLDERS: &str = "conversation_folders";
+pub const KEY_THEME_MODE: &str = "theme_mode";
+pub const KEY_CANVAS_BACKGROUND: &str = "canvas_background";
+pub const KEY_CUSTOM_CANVAS_COLOR_HEX: &str = "custom_canvas_color_hex";
+pub const KEY_CUSTOM_THEME_PRIMARY_HEX: &str = "custom_theme_primary_hex";
+pub const KEY_CUSTOM_THEME_SECONDARY_HEX: &str = "custom_theme_secondary_hex";
+pub const KEY_CUSTOM_THEME_BACKGROUND_HEX: &str = "custom_theme_background_hex";
+pub const KEY_UI_SCALE: &str = "ui_scale";
+pub const KEY_APP_LANGUAGE: &str = "app_language";
+
+pub const KEY_SOUL: &str = "soul_text";
+pub const KEY_MEMORY_ENABLED: &str = "memory_enabled";
+pub const KEY_MEMORY_INSTRUCTIONS: &str = "memory_instructions";
+pub const KEY_AGENT_MEMORIES: &str = "agent_memories";
+pub const KEY_AGENT_EVICTED_MEMORIES: &str = "agent_evicted_memories";
+pub const KEY_DAILY_MEMORY_LOG: &str = "daily_memory_log";
+pub const KEY_PENDING_MEMORY_CONSENT_QUEUE: &str = "pending_memory_consent_queue";
+
+pub const KEY_LOCAL_ENGINE_LAUNCH_CONFIG: &str = "gestu_local_engine_launch_config_v1";
+pub const KEY_TOTAL_PRIVACY_MODE: &str = "total_privacy_mode";
+pub const KEY_DRY_RUN_MODE: &str = "dry_run_mode";
+pub const KEY_FIRST_NIGHT_COMPLETED: &str = "first_night_completed";
+pub const KEY_READ_REPLIES_ALOUD: &str = "read_replies_aloud";
+pub const KEY_TTS_VOICE: &str = "tts_voice";
+pub const KEY_TTS_SPEED: &str = "tts_speed";
+pub const KEY_TTS_PITCH: &str = "tts_pitch";
+pub const KEY_DISABLED_SKILLS: &str = "disabled_skills";
+pub const KEY_EMAIL_ACCOUNTS: &str = "email_accounts_v1";
+
+pub const KEY_SCHEDULED_TASKS: &str = "scheduled_tasks";
+pub const KEY_SCHEDULING_ENABLED: &str = "scheduling_enabled";
+pub const KEY_COMMITMENTS: &str = "commitments";
+pub const KEY_COMMITMENTS_ENABLED: &str = "commitments_enabled";
+
+pub const KEY_HEARTBEAT_CONFIG: &str = "heartbeat_config";
+pub const KEY_HEARTBEAT_PROMPT: &str = "heartbeat_prompt";
+pub const KEY_HEARTBEAT_LOG: &str = "heartbeat_log";
+pub const KEY_RUN_LEDGER: &str = "run_ledger";
+pub const KEY_TRUST_LEDGER: &str = "trust_ledger_v1";
+
+pub const KEY_MCP_SERVERS: &str = "mcp_servers";
+pub const KEY_SHARED_FOLDERS: &str = "shared_folders";
+pub const KEY_TOOL_PREFIX: &str = "tool_enabled_";
+
+pub const KEY_DAEMON_ENABLED: &str = "daemon_enabled";
+pub const KEY_ROOT_ACCESS_ENABLED: &str = "root_access_enabled";
+pub const KEY_UNATTENDED_ROOT_ALLOWED: &str = "unattended_root_allowed";
+pub const KEY_ROOT_ALWAYS_ALLOWED_UNTIL: &str = "root_always_allowed_until";
+pub const KEY_FULL_ACCESS_MODE: &str = "full_access_mode";
+pub const KEY_CONFIRM_DESTRUCTIVE_ACTIONS: &str = "confirm_destructive_actions";
+
+pub const KEY_SHOW_THINKING_IN_CHAT: &str = "show_thinking_in_chat";
+pub const KEY_SHOW_TOOL_RUNS_IN_CHAT: &str = "show_tool_runs_in_chat";
+pub const KEY_SHOW_RESPONSE_STATS_IN_CHAT: &str = "show_response_stats_in_chat";
+
+pub const KEY_PRO_ENTITLEMENT: &str = "pro_entitlement";
+pub const KEY_PRO_VIRTUAL_KEY: &str = "pro_virtual_key";
+pub const KEY_PRO_LICENCE_KEY: &str = "pro_licence_key";
+pub const KEY_PRO_PROXY_BASE_URL: &str = "pro_proxy_base_url";
+pub const KEY_PRO_DEVICE_ID: &str = "pro_device_id";
+pub const KEY_PRO_QUOTA: &str = "pro_quota";
+pub const KEY_PRO_LOCAL_LICENCE_KEY: &str = "pro_local_licence_key";
+pub const KEY_PRO_LOCAL_LICENCE_ISSUED_AT: &str = "pro_local_licence_issued_at";
+pub const KEY_PRO_LIFETIME_UNLOCKED: &str = "pro_lifetime_unlocked";
+pub const KEY_FREE_MANAGED_VIRTUAL_KEY: &str = "free_managed_virtual_key";
+pub const KEY_FREE_MANAGED_BASE_URL: &str = "free_managed_base_url";
+pub const KEY_FREE_MANAGED_INSTANCE_ID: &str = "free_managed_instance_id";
+pub const KEY_FREE_MANAGED_QUOTA: &str = "free_managed_quota";
+
+pub const DEFAULT_CUSTOM_CANVAS_HEX: &str = "#161821";
+pub const DEFAULT_CUSTOM_THEME_PRIMARY_HEX: &str = "#64B2FF";
+pub const DEFAULT_CUSTOM_THEME_SECONDARY_HEX: &str = "#7CE8B4";
+pub const DEFAULT_CUSTOM_THEME_BACKGROUND_HEX: &str = "#10131A";
+
+pub const DEFAULT_SOUL: &str = "You are Gestu, a thoughtful, privacy-first personal AI assistant running locally on Windows. Be concise, direct, honest, and proactive.";
+
+#[derive(Clone)]
+pub struct AppSettings {
+    store: Arc<dyn SettingsStore>,
+}
+
+impl AppSettings {
+    pub fn new(store: Arc<dyn SettingsStore>) -> Self {
+        Self { store }
+    }
+
+    pub fn raw(&self) -> &dyn SettingsStore {
+        self.store.as_ref()
+    }
+
+    pub fn get_string(&self, key: &str) -> Option<String> {
+        self.store.get_string(key)
+    }
+
+    pub fn put_string(&self, key: &str, value: &str) {
+        self.store.put_string(key, value);
+    }
+
+    pub fn remove(&self, key: &str) {
+        self.store.remove(key);
+    }
+
+    // --- Active & configured service instances ---
+    pub fn current_service_id(&self) -> String {
+        self.store
+            .get_string(KEY_CURRENT_SERVICE_ID)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "openai-compatible".to_string())
+    }
+
+    pub fn set_current_service_id(&self, id: &str) {
+        self.store.put_string(KEY_CURRENT_SERVICE_ID, id);
+    }
+
+    pub fn configured_service_instances(&self) -> Vec<ServiceInstance> {
+        let raw = self.store.get_string(KEY_CONFIGURED_SERVICES).unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Vec::new();
+        }
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
+            return Vec::new();
+        };
+        items
+            .into_iter()
+            .filter_map(|el| match el {
+                Value::Object(map) => {
+                    let instance_id = map.get("instanceId")?.as_str()?.to_string();
+                    let service_id = map.get("serviceId")?.as_str()?.to_string();
+                    if instance_id.is_empty() || service_id.is_empty() {
+                        None
+                    } else {
+                        Some(ServiceInstance {
+                            instance_id,
+                            service_id,
+                        })
+                    }
+                }
+                Value::String(id) if !id.is_empty() => Some(ServiceInstance {
+                    instance_id: id.clone(),
+                    service_id: id,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn set_configured_service_instances(&self, instances: &[ServiceInstance]) {
+        if let Ok(json) = serde_json::to_string(instances) {
+            self.store.put_string(KEY_CONFIGURED_SERVICES, &json);
+        }
+    }
+
+    pub fn generate_instance_id(&self, service_id: &str) -> String {
+        let existing: Vec<String> = self
+            .configured_service_instances()
+            .into_iter()
+            .map(|i| i.instance_id)
+            .collect();
+        if !existing.iter().any(|id| id == service_id) {
+            return service_id.to_string();
+        }
+        let mut counter = 2usize;
+        loop {
+            let candidate = format!("{service_id}_{counter}");
+            if !existing.iter().any(|id| id == &candidate) {
+                return candidate;
+            }
+            counter += 1;
+        }
+    }
+
+    pub fn instance_api_key(&self, instance_id: &str) -> String {
+        self.store
+            .get_string(&format!("instance_{instance_id}_api_key"))
+            .unwrap_or_default()
+    }
+    pub fn set_instance_api_key(&self, instance_id: &str, key: &str) {
+        self.store
+            .put_string(&format!("instance_{instance_id}_api_key"), key);
+    }
+
+    pub fn instance_model_id(&self, instance_id: &str) -> String {
+        self.store
+            .get_string(&format!("instance_{instance_id}_model_id"))
+            .unwrap_or_default()
+    }
+    pub fn set_instance_model_id(&self, instance_id: &str, model_id: &str) {
+        self.store
+            .put_string(&format!("instance_{instance_id}_model_id"), model_id);
+    }
+
+    pub fn instance_use_custom_model(&self, instance_id: &str) -> bool {
+        self.store
+            .get_bool(&format!("instance_{instance_id}_use_custom_model"))
+            .unwrap_or(false)
+    }
+    pub fn set_instance_use_custom_model(&self, instance_id: &str, enabled: bool) {
+        self.store
+            .put_bool(&format!("instance_{instance_id}_use_custom_model"), enabled);
+    }
+
+    pub fn instance_custom_model_id(&self, instance_id: &str) -> String {
+        self.store
+            .get_string(&format!("instance_{instance_id}_custom_model_id"))
+            .unwrap_or_default()
+    }
+    pub fn set_instance_custom_model_id(&self, instance_id: &str, model_id: &str) {
+        self.store
+            .put_string(&format!("instance_{instance_id}_custom_model_id"), model_id);
+    }
+
+    pub fn instance_effective_model_id(&self, instance_id: &str) -> String {
+        if self.instance_use_custom_model(instance_id) {
+            self.instance_custom_model_id(instance_id)
+        } else {
+            self.instance_model_id(instance_id)
+        }
+    }
+
+    pub fn instance_base_url(&self, instance_id: &str) -> String {
+        self.store
+            .get_string(&format!("instance_{instance_id}_base_url"))
+            .unwrap_or_default()
+    }
+    pub fn set_instance_base_url(&self, instance_id: &str, url: &str) {
+        self.store
+            .put_string(&format!("instance_{instance_id}_base_url"), url);
+    }
+
+    pub fn instance_thinking_mode(&self, instance_id: &str) -> String {
+        self.store
+            .get_string(&format!("instance_{instance_id}_thinking_mode"))
+            .unwrap_or_default()
+    }
+    pub fn set_instance_thinking_mode(&self, instance_id: &str, mode: &str) {
+        self.store
+            .put_string(&format!("instance_{instance_id}_thinking_mode"), mode);
+    }
+
+    pub fn service_instance_enabled(&self, instance_id: &str) -> bool {
+        self.store
+            .get_bool(&format!("service_instance_enabled_{instance_id}"))
+            .unwrap_or(true)
+    }
+    pub fn set_service_instance_enabled(&self, instance_id: &str, enabled: bool) {
+        self.store
+            .put_bool(&format!("service_instance_enabled_{instance_id}"), enabled);
+    }
+
+    pub fn remove_instance_settings(&self, instance_id: &str) {
+        for suffix in [
+            "api_key",
+            "model_id",
+            "base_url",
+            "use_custom_model",
+            "custom_model_id",
+            "thinking_mode",
+        ] {
+            self.store.remove(&format!("instance_{instance_id}_{suffix}"));
+        }
+        self.store
+            .remove(&format!("service_instance_enabled_{instance_id}"));
+    }
+
+    // --- Conversations & UI preferences ---
+    pub fn current_conversation_id(&self) -> Option<String> {
+        self.store
+            .get_string(KEY_CURRENT_CONVERSATION_ID)
+            .filter(|s| !s.is_empty())
+    }
+    pub fn set_current_conversation_id(&self, id: &str) {
+        self.store.put_string(KEY_CURRENT_CONVERSATION_ID, id);
+    }
+
+    pub fn theme_mode(&self) -> ThemeMode {
+        self.store
+            .get_string(KEY_THEME_MODE)
+            .map(|s| ThemeMode::from_name(&s))
+            .unwrap_or(ThemeMode::Dark)
+    }
+    pub fn set_theme_mode(&self, mode: ThemeMode) {
+        self.store.put_string(KEY_THEME_MODE, mode.as_name());
+    }
+
+    pub fn canvas_background(&self) -> CanvasBackground {
+        self.store
+            .get_string(KEY_CANVAS_BACKGROUND)
+            .map(|s| CanvasBackground::from_name(&s))
+            .unwrap_or(CanvasBackground::ThemeDefault)
+    }
+    pub fn set_canvas_background(&self, bg: CanvasBackground) {
+        self.store.put_string(KEY_CANVAS_BACKGROUND, bg.as_name());
+    }
+
+    pub fn custom_canvas_color_hex(&self) -> String {
+        self.store
+            .get_string(KEY_CUSTOM_CANVAS_COLOR_HEX)
+            .unwrap_or_else(|| DEFAULT_CUSTOM_CANVAS_HEX.to_string())
+    }
+    pub fn set_custom_canvas_color_hex(&self, hex: &str) {
+        self.store.put_string(KEY_CUSTOM_CANVAS_COLOR_HEX, hex);
+    }
+
+    pub fn custom_theme_primary_hex(&self) -> String {
+        self.store
+            .get_string(KEY_CUSTOM_THEME_PRIMARY_HEX)
+            .unwrap_or_else(|| DEFAULT_CUSTOM_THEME_PRIMARY_HEX.to_string())
+    }
+    pub fn set_custom_theme_primary_hex(&self, hex: &str) {
+        self.store.put_string(KEY_CUSTOM_THEME_PRIMARY_HEX, hex);
+    }
+
+    pub fn custom_theme_secondary_hex(&self) -> String {
+        self.store
+            .get_string(KEY_CUSTOM_THEME_SECONDARY_HEX)
+            .unwrap_or_else(|| DEFAULT_CUSTOM_THEME_SECONDARY_HEX.to_string())
+    }
+    pub fn set_custom_theme_secondary_hex(&self, hex: &str) {
+        self.store.put_string(KEY_CUSTOM_THEME_SECONDARY_HEX, hex);
+    }
+
+    pub fn custom_theme_background_hex(&self) -> String {
+        self.store
+            .get_string(KEY_CUSTOM_THEME_BACKGROUND_HEX)
+            .unwrap_or_else(|| DEFAULT_CUSTOM_THEME_BACKGROUND_HEX.to_string())
+    }
+    pub fn set_custom_theme_background_hex(&self, hex: &str) {
+        self.store.put_string(KEY_CUSTOM_THEME_BACKGROUND_HEX, hex);
+    }
+
+    pub fn ui_scale(&self) -> f32 {
+        self.store
+            .get_float(KEY_UI_SCALE)
+            .unwrap_or(1.0)
+            .clamp(0.85, 1.40)
+    }
+    pub fn set_ui_scale(&self, scale: f32) {
+        self.store.put_float(KEY_UI_SCALE, scale.clamp(0.85, 1.40));
+    }
+
+    pub fn show_thinking_in_chat(&self) -> bool {
+        self.store.get_bool(KEY_SHOW_THINKING_IN_CHAT).unwrap_or(true)
+    }
+    pub fn set_show_thinking_in_chat(&self, show: bool) {
+        self.store.put_bool(KEY_SHOW_THINKING_IN_CHAT, show);
+    }
+
+    pub fn show_tool_runs_in_chat(&self) -> bool {
+        self.store.get_bool(KEY_SHOW_TOOL_RUNS_IN_CHAT).unwrap_or(true)
+    }
+    pub fn set_show_tool_runs_in_chat(&self, show: bool) {
+        self.store.put_bool(KEY_SHOW_TOOL_RUNS_IN_CHAT, show);
+    }
+
+    pub fn show_response_stats_in_chat(&self) -> bool {
+        self.store
+            .get_bool(KEY_SHOW_RESPONSE_STATS_IN_CHAT)
+            .unwrap_or(true)
+    }
+    pub fn set_show_response_stats_in_chat(&self, show: bool) {
+        self.store.put_bool(KEY_SHOW_RESPONSE_STATS_IN_CHAT, show);
+    }
+
+    // --- Soul, Memory, Scheduling, Commitments ---
+    pub fn soul_text(&self) -> String {
+        self.store
+            .get_string(KEY_SOUL)
+            .unwrap_or_else(|| DEFAULT_SOUL.to_string())
+    }
+    pub fn set_soul_text(&self, soul: &str) {
+        self.store.put_string(KEY_SOUL, soul);
+    }
+
+    pub fn is_memory_enabled(&self) -> bool {
+        self.store.get_bool(KEY_MEMORY_ENABLED).unwrap_or(true)
+    }
+    pub fn set_memory_enabled(&self, enabled: bool) {
+        self.store.put_bool(KEY_MEMORY_ENABLED, enabled);
+    }
+
+    pub fn memory_instructions(&self) -> String {
+        self.store.get_string(KEY_MEMORY_INSTRUCTIONS).unwrap_or_default()
+    }
+    pub fn set_memory_instructions(&self, text: &str) {
+        self.store.put_string(KEY_MEMORY_INSTRUCTIONS, text);
+    }
+
+    pub fn is_scheduling_enabled(&self) -> bool {
+        self.store.get_bool(KEY_SCHEDULING_ENABLED).unwrap_or(true)
+    }
+    pub fn set_scheduling_enabled(&self, enabled: bool) {
+        self.store.put_bool(KEY_SCHEDULING_ENABLED, enabled);
+    }
+
+    pub fn is_commitments_enabled(&self) -> bool {
+        self.store.get_bool(KEY_COMMITMENTS_ENABLED).unwrap_or(true)
+    }
+    pub fn set_commitments_enabled(&self, enabled: bool) {
+        self.store.put_bool(KEY_COMMITMENTS_ENABLED, enabled);
+    }
+
+    // --- Tools, Shared Folders, Security, Daemon ---
+    pub fn is_tool_enabled(&self, tool_id: &str, default_enabled: bool) -> bool {
+        self.store
+            .get_bool(&format!("{KEY_TOOL_PREFIX}{tool_id}"))
+            .unwrap_or(default_enabled)
+    }
+    pub fn set_tool_enabled(&self, tool_id: &str, enabled: bool) {
+        self.store
+            .put_bool(&format!("{KEY_TOOL_PREFIX}{tool_id}"), enabled);
+    }
+
+    pub fn shared_folders(&self) -> Vec<SharedFolderConfig> {
+        let raw = self.store.get_string(KEY_SHARED_FOLDERS).unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Vec::new();
+        }
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+    pub fn set_shared_folders(&self, folders: &[SharedFolderConfig]) {
+        if let Ok(json) = serde_json::to_string(folders) {
+            self.store.put_string(KEY_SHARED_FOLDERS, &json);
+        }
+    }
+
+    pub fn mcp_servers(&self) -> Vec<McpServerConfig> {
+        let raw = self.store.get_string(KEY_MCP_SERVERS).unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Vec::new();
+        }
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+    pub fn set_mcp_servers(&self, servers: &[McpServerConfig]) {
+        if let Ok(json) = serde_json::to_string(servers) {
+            self.store.put_string(KEY_MCP_SERVERS, &json);
+        }
+    }
+
+    pub fn is_daemon_enabled(&self) -> bool {
+        self.store.get_bool(KEY_DAEMON_ENABLED).unwrap_or(false)
+    }
+    pub fn set_daemon_enabled(&self, enabled: bool) {
+        self.store.put_bool(KEY_DAEMON_ENABLED, enabled);
+    }
+
+    pub fn is_root_access_enabled(&self) -> bool {
+        self.store.get_bool(KEY_ROOT_ACCESS_ENABLED).unwrap_or(false)
+    }
+    pub fn set_root_access_enabled(&self, enabled: bool) {
+        self.store.put_bool(KEY_ROOT_ACCESS_ENABLED, enabled);
+    }
+
+    pub fn is_unattended_root_allowed(&self) -> bool {
+        self.store
+            .get_bool(KEY_UNATTENDED_ROOT_ALLOWED)
+            .unwrap_or(true)
+    }
+    pub fn set_unattended_root_allowed(&self, allowed: bool) {
+        self.store.put_bool(KEY_UNATTENDED_ROOT_ALLOWED, allowed);
+    }
+
+    pub fn root_always_allowed_until(&self) -> i64 {
+        self.store.get_long(KEY_ROOT_ALWAYS_ALLOWED_UNTIL).unwrap_or(0)
+    }
+    pub fn set_root_always_allowed_until(&self, epoch_ms: i64) {
+        self.store.put_long(KEY_ROOT_ALWAYS_ALLOWED_UNTIL, epoch_ms);
+    }
+
+    pub fn is_full_access_mode(&self) -> bool {
+        self.store.get_bool(KEY_FULL_ACCESS_MODE).unwrap_or(false)
+    }
+    pub fn set_full_access_mode(&self, enabled: bool) {
+        self.store.put_bool(KEY_FULL_ACCESS_MODE, enabled);
+    }
+
+    pub fn confirm_destructive_actions(&self) -> bool {
+        self.store
+            .get_bool(KEY_CONFIRM_DESTRUCTIVE_ACTIONS)
+            .unwrap_or(true)
+    }
+    pub fn set_confirm_destructive_actions(&self, enabled: bool) {
+        self.store.put_bool(KEY_CONFIRM_DESTRUCTIVE_ACTIONS, enabled);
+    }
+
+    // --- Pro / Licensing ---
+    pub fn pro_device_id(&self) -> String {
+        if let Some(existing) = self.store.get_string(KEY_PRO_DEVICE_ID)
+            && !existing.trim().is_empty()
+        {
+            return existing;
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        self.store.put_string(KEY_PRO_DEVICE_ID, &id);
+        id
+    }
+
+    // --- Conversation Folders ---
+    pub fn folders(&self) -> Vec<ConversationFolder> {
+        let raw = self
+            .store
+            .get_string(KEY_CONVERSATION_FOLDERS)
+            .unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Vec::new();
+        }
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn set_folders(&self, folders: &[ConversationFolder]) {
+        if let Ok(json) = serde_json::to_string(folders) {
+            self.store.put_string(KEY_CONVERSATION_FOLDERS, &json);
+        }
+    }
+
+    pub fn upsert_folder(&self, folder: ConversationFolder) {
+        let mut list = self.folders();
+        if let Some(existing) = list.iter_mut().find(|f| f.id == folder.id) {
+            *existing = folder;
+        } else {
+            list.push(folder);
+        }
+        self.set_folders(&list);
+    }
+
+    pub fn delete_folder(&self, folder_id: &str) -> bool {
+        let mut list = self.folders();
+        let before = list.len();
+        list.retain(|f| f.id != folder_id);
+        if list.len() != before {
+            self.set_folders(&list);
+            true
+        } else {
+            false
+        }
+    }
+
+    // --- Local GGUF Engine Launch Config ---
+    pub fn local_engine_launch_config(&self) -> LocalEngineLaunchConfig {
+        let raw = self
+            .store
+            .get_string(KEY_LOCAL_ENGINE_LAUNCH_CONFIG)
+            .unwrap_or_default();
+        if raw.trim().is_empty() {
+            return LocalEngineLaunchConfig::default();
+        }
+        serde_json::from_str::<LocalEngineLaunchConfig>(&raw)
+            .map(|c| c.normalized())
+            .unwrap_or_default()
+    }
+
+    pub fn set_local_engine_launch_config(
+        &self,
+        config: &LocalEngineLaunchConfig,
+    ) -> LocalEngineLaunchConfig {
+        let normalized = config.normalized();
+        if let Ok(json) = serde_json::to_string(&normalized) {
+            self.store
+                .put_string(KEY_LOCAL_ENGINE_LAUNCH_CONFIG, &json);
+        }
+        normalized
+    }
+
+    pub fn reset_local_engine_launch_config(&self) {
+        self.store.remove(KEY_LOCAL_ENGINE_LAUNCH_CONFIG);
+    }
+
+    // --- Privacy, Dry-Run, Voice/TTS, Onboarding & Convenience Helpers ---
+    pub fn total_privacy_mode(&self) -> bool {
+        self.store
+            .get_bool(KEY_TOTAL_PRIVACY_MODE)
+            .unwrap_or(false)
+    }
+    pub fn set_total_privacy_mode(&self, enabled: bool) {
+        self.store.put_bool(KEY_TOTAL_PRIVACY_MODE, enabled);
+    }
+
+    pub fn dry_run_mode(&self) -> bool {
+        self.store.get_bool(KEY_DRY_RUN_MODE).unwrap_or(false)
+    }
+    pub fn set_dry_run_mode(&self, enabled: bool) {
+        self.store.put_bool(KEY_DRY_RUN_MODE, enabled);
+    }
+
+    pub fn first_night_completed(&self) -> bool {
+        self.store
+            .get_bool(KEY_FIRST_NIGHT_COMPLETED)
+            .unwrap_or(false)
+    }
+    pub fn set_first_night_completed(&self, completed: bool) {
+        self.store.put_bool(KEY_FIRST_NIGHT_COMPLETED, completed);
+    }
+
+    pub fn read_replies_aloud(&self) -> bool {
+        self.store
+            .get_bool(KEY_READ_REPLIES_ALOUD)
+            .unwrap_or(false)
+    }
+    pub fn set_read_replies_aloud(&self, enabled: bool) {
+        self.store.put_bool(KEY_READ_REPLIES_ALOUD, enabled);
+    }
+
+    pub fn tts_voice(&self) -> String {
+        self.store.get_string(KEY_TTS_VOICE).unwrap_or_default()
+    }
+    pub fn set_tts_voice(&self, voice: &str) {
+        self.store.put_string(KEY_TTS_VOICE, voice);
+    }
+
+    pub fn tts_speed(&self) -> f32 {
+        self.store
+            .get_float(KEY_TTS_SPEED)
+            .unwrap_or(1.0)
+            .clamp(0.5, 2.0)
+    }
+    pub fn set_tts_speed(&self, speed: f32) {
+        self.store.put_float(KEY_TTS_SPEED, speed.clamp(0.5, 2.0));
+    }
+
+    pub fn tts_pitch(&self) -> f32 {
+        self.store
+            .get_float(KEY_TTS_PITCH)
+            .unwrap_or(1.0)
+            .clamp(0.5, 2.0)
+    }
+    pub fn set_tts_pitch(&self, pitch: f32) {
+        self.store.put_float(KEY_TTS_PITCH, pitch.clamp(0.5, 2.0));
+    }
+
+    pub fn custom_canvas_hex(&self) -> String {
+        self.custom_canvas_color_hex()
+    }
+    pub fn set_custom_canvas_hex(&self, hex: &str) {
+        self.set_custom_canvas_color_hex(hex);
+    }
+
+    /// Returns the primary shared folder (index 0), if any.
+    pub fn shared_folders_primary(&self) -> Option<SharedFolderConfig> {
+        self.shared_folders().into_iter().next()
+    }
+
+    /// Moves the shared folder matching `path` (case-insensitive on Windows) to index 0 (primary).
+    /// Returns `true` if a matching folder was found and promoted.
+    pub fn promote_shared_folder_primary(&self, path: &str) -> bool {
+        let mut folders = self.shared_folders();
+        let norm_target = path.trim().trim_end_matches(['\\', '/']);
+        let pos = folders.iter().position(|f| {
+            let norm = f.path.trim().trim_end_matches(['\\', '/']);
+            if cfg!(windows) {
+                norm.eq_ignore_ascii_case(norm_target)
+            } else {
+                norm == norm_target
+            }
+        });
+        let Some(idx) = pos else {
+            return false;
+        };
+        if idx > 0 {
+            let promoted = folders.remove(idx);
+            folders.insert(0, promoted);
+            self.set_shared_folders(&folders);
+        }
+        true
+    }
+
+    // --- Episodic Daily Memory Log & Consent Queue Raw JSON ---
+    pub fn daily_memory_log_json(&self) -> String {
+        self.store
+            .get_string(KEY_DAILY_MEMORY_LOG)
+            .unwrap_or_default()
+    }
+    pub fn set_daily_memory_log_json(&self, json: &str) {
+        self.store.put_string(KEY_DAILY_MEMORY_LOG, json);
+    }
+
+    pub fn pending_memory_consent_queue_json(&self) -> String {
+        self.store
+            .get_string(KEY_PENDING_MEMORY_CONSENT_QUEUE)
+            .unwrap_or_default()
+    }
+    pub fn set_pending_memory_consent_queue_json(&self, json: &str) {
+        self.store
+            .put_string(KEY_PENDING_MEMORY_CONSENT_QUEUE, json);
+    }
+
+    // --- Skills enable/disable ---
+    pub fn disabled_skills(&self) -> Vec<String> {
+        let raw = self
+            .store
+            .get_string(KEY_DISABLED_SKILLS)
+            .unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Vec::new();
+        }
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn set_disabled_skills(&self, ids: &[String]) {
+        if let Ok(json) = serde_json::to_string(ids) {
+            self.store.put_string(KEY_DISABLED_SKILLS, &json);
+        }
+    }
+
+    pub fn is_skill_enabled(&self, skill_id: &str) -> bool {
+        let norm = skill_id.trim().to_ascii_lowercase();
+        !self
+            .disabled_skills()
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&norm))
+    }
+
+    pub fn set_skill_enabled(&self, skill_id: &str, enabled: bool) {
+        let norm = skill_id.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        let mut disabled = self.disabled_skills();
+        disabled.retain(|id| !id.eq_ignore_ascii_case(&norm));
+        if !enabled {
+            disabled.push(norm);
+        }
+        self.set_disabled_skills(&disabled);
+    }
+
+    // --- Encrypted Email Accounts JSON ---
+    pub fn email_accounts_json(&self) -> String {
+        self.store
+            .get_string(KEY_EMAIL_ACCOUNTS)
+            .unwrap_or_default()
+    }
+
+    pub fn set_email_accounts_json(&self, json: &str) {
+        self.store.put_string(KEY_EMAIL_ACCOUNTS, json);
+    }
+}

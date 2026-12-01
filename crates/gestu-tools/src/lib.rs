@@ -1,0 +1,1563 @@
+pub mod common;
+pub mod desktop_control;
+pub mod email;
+pub mod gates;
+pub mod harness;
+pub mod mcp;
+pub mod powershell;
+pub mod registry;
+pub mod scoped_fs;
+pub mod skills;
+pub mod tool_results;
+pub mod windows_device;
+
+use std::sync::Arc;
+
+use registry::Tool;
+
+pub fn all_builtin_tools() -> Vec<Arc<dyn Tool>> {
+    let mut tools = Vec::new();
+    tools.extend(common::common_tools());
+    tools.extend(scoped_fs::scoped_fs_tools());
+    tools.extend(powershell::powershell_tools());
+    tools.extend(windows_device::windows_device_tools());
+    tools.extend(desktop_control::desktop_control_tools());
+    tools.extend(skills::skill_tools());
+    tools.extend(email::email_tools());
+    tools
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use gestu_crypto::InMemorySettings;
+    use gestu_storage::models::{McpServerConfig, McpTransportType, SharedFolderConfig};
+    use gestu_storage::settings::AppSettings;
+    use gestu_storage::{CommitmentStore, MemoryStore, TaskStore, TrustLedgerStore};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::common::{
+        encode_url_query_component, fetch_with_validated_redirects, interpret_ddg_response,
+        validate_and_resolve_public_url, validate_public_http_url,
+    };
+    use crate::gates::{ActionConfirmationGate, DestructiveActionType};
+    use crate::mcp::manager::{McpServerManager, McpServerStatus};
+    use crate::mcp::presets::{import_claude_desktop_config, popular_mcp_servers};
+    use crate::mcp::stdio::{MAX_STDERR_LINES, StdioMcpSession};
+    use crate::powershell::{encode_powershell_utf16le, read_capped_stream};
+    use crate::registry::{AttachToJobFn, ToolContext, ToolRegistry};
+    use crate::scoped_fs::ScopedHostFileResolver;
+
+    #[cfg(windows)]
+    fn is_process_alive(pid: u32) -> bool {
+        use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+            let _ = CloseHandle(handle);
+            ok && code == STILL_ACTIVE.0 as u32
+        }
+    }
+
+    fn test_context(settings: AppSettings, ws: PathBuf) -> Arc<ToolContext> {
+        Arc::new(ToolContext {
+            settings: settings.clone(),
+            data_dir: ws.clone(),
+            workspace_dir: ws,
+            conversation_id: Some("conv-1".into()),
+            unattended: true,
+            pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(MemoryStore::new(settings.clone())),
+            task_store: Arc::new(TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
+            gates: None,
+            attach_child_pid: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn confirmation_gate_clears_pending_on_cancel_and_timeout() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let gate = Arc::new(
+            ActionConfirmationGate::new(settings, None).with_timeout(Duration::from_millis(80)),
+        );
+
+        // Timeout clears pending slot automatically (fail-closed)
+        let approved = gate
+            .confirm_action(
+                DestructiveActionType::ShellCommand,
+                "Run cmd",
+                "whoami",
+                vec![],
+                "",
+                None,
+            )
+            .await;
+        assert!(!approved);
+        assert!(gate.current_pending().is_none());
+
+        // Dropped/cancelled future also clears pending slot via RAII ClearOnDrop
+        let gate2 = gate.clone();
+        let fut = tokio::spawn(async move {
+            gate2
+                .confirm_action(
+                    DestructiveActionType::HostFileDelete,
+                    "Delete",
+                    "a.txt",
+                    vec![],
+                    "",
+                    None,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(gate.current_pending().is_some());
+        fut.abort();
+        let _ = fut.await;
+        assert!(gate.current_pending().is_none());
+    }
+
+    #[test]
+    fn ssrf_blocks_private_loopback_and_metadata_urls() {
+        assert!(validate_public_http_url("http://127.0.0.1:8080/a").is_err());
+        assert!(validate_public_http_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_public_http_url("http://192.168.1.1").is_err());
+        assert!(validate_public_http_url("http://localhost:3000").is_err());
+        assert!(validate_public_http_url("file:///C:/Windows/System32").is_err());
+        assert!(validate_public_http_url("https://example.com/docs").is_ok());
+    }
+
+    #[tokio::test]
+    async fn scoped_fs_blocks_escapes_and_performs_crud() {
+        let tmp = tempfile_dir("scoped_fs");
+        let shared_dir = tmp.join("shared");
+        let outside_dir = tmp.join("outside");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.set_shared_folders(&[SharedFolderConfig {
+            path: shared_dir.display().to_string(),
+            read_only: false,
+        }]);
+
+        let resolver = ScopedHostFileResolver::new(settings.clone());
+        assert!(resolver.resolve(Some("..\\outside\\secret.txt"), false).is_err());
+        assert!(resolver.resolve(Some(r"\\?\C:\Windows\win.ini"), false).is_err());
+        assert!(resolver.resolve(Some("sub/new.txt"), true).is_ok());
+
+        let ctx = test_context(settings, tmp.join("ws"));
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+
+        let w = reg
+            .invoke_by_name(
+                "fs_write",
+                json!({ "path": "notes.txt", "content": "alpha\nbeta" }),
+            )
+            .await;
+        assert!(w.succeeded, "write output: {}", w.content);
+
+        let r = reg
+            .invoke_by_name("fs_read", json!({ "path": "notes.txt" }))
+            .await;
+        assert!(r.content.contains("1| alpha"));
+
+        let e = reg
+            .invoke_by_name(
+                "fs_edit",
+                json!({ "path": "notes.txt", "old": "beta", "new": "gamma" }),
+            )
+            .await;
+        assert!(e.succeeded);
+
+        let s = reg
+            .invoke_by_name("fs_search", json!({ "query": "gamma" }))
+            .await;
+        assert!(s.content.contains("notes.txt:2: gamma"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn powershell_executes_encoded_utf16le_in_workspace() {
+        let tmp = tempfile_dir("ps_tool");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+
+        assert_eq!(encode_powershell_utf16le("Write-Output 'hi'"), "VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAGgAaQAnAA==");
+
+        let res = reg
+            .invoke_by_name(
+                "execute_shell_command",
+                json!({ "command": "Write-Output 'RUST_PS_OK'" }),
+            )
+            .await;
+        assert!(res.succeeded, "ps failed: {}", res.content);
+        assert!(res.content.contains("RUST_PS_OK"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_presets_and_claude_import_work() {
+        let presets = popular_mcp_servers();
+        assert_eq!(presets.len(), 13);
+        assert!(presets.iter().any(|p| p.name == "Jina AI" && p.requires_auth));
+
+        let tmp = tempfile_dir("claude_imp");
+        let claude_dir = tmp.join("Claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("claude_desktop_config.json"),
+            r#"{"mcpServers":{"docs":{"url":"https://mcp.context7.com/mcp"},"local":{"command":"node","args":["srv.js"]}}}"#,
+        )
+        .unwrap();
+        let imp = import_claude_desktop_config(Some(vec![claude_dir]));
+        assert_eq!(imp.servers.len(), 2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn powershell_read_capped_stream_bounds_large_input() {
+        let large = vec![b'X'; 512 * 1024];
+        let (capped, truncated) = read_capped_stream(std::io::Cursor::new(large), 1024).await;
+        assert_eq!(capped.len(), 1024);
+        assert!(truncated);
+
+        let small = b"hello world".to_vec();
+        let (kept, trunc_small) = read_capped_stream(std::io::Cursor::new(small), 1024).await;
+        assert_eq!(kept, b"hello world");
+        assert!(!trunc_small);
+    }
+
+    #[tokio::test]
+    async fn powershell_timeout_kills_child_immediately() {
+        let tmp = tempfile_dir("ps_timeout");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let recorded_pid = Arc::new(std::sync::Mutex::new(None::<u32>));
+        let pid_sink = recorded_pid.clone();
+        let attach: AttachToJobFn = Arc::new(move |pid| {
+            *pid_sink.lock().unwrap() = Some(pid);
+        });
+
+        let ctx = Arc::new(ToolContext {
+            settings: settings.clone(),
+            data_dir: tmp.clone(),
+            workspace_dir: tmp.clone(),
+            conversation_id: Some("conv-timeout".into()),
+            unattended: true,
+            pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(MemoryStore::new(settings.clone())),
+            task_store: Arc::new(TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
+            gates: None,
+            attach_child_pid: Some(attach),
+        });
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+
+        let res = reg
+            .invoke_by_name(
+                "execute_shell_command",
+                json!({ "command": "Start-Sleep -Seconds 30", "timeout_seconds": 1 }),
+            )
+            .await;
+        assert!(!res.succeeded, "timed out command must fail");
+        assert!(res.content.contains("timed out"), "unexpected output: {}", res.content);
+
+        let pid = recorded_pid
+            .lock()
+            .unwrap()
+            .expect("attach_child_pid must receive spawned PowerShell PID");
+        #[cfg(windows)]
+        {
+            assert!(
+                !is_process_alive(pid),
+                "timed-out PowerShell process {pid} must be terminated immediately"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn powershell_caps_oversized_stdout_safely() {
+        let tmp = tempfile_dir("ps_cap");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+
+        let res = reg
+            .invoke_by_name(
+                "execute_shell_command",
+                json!({ "command": "Write-Output ('A' * 25000)" }),
+            )
+            .await;
+        assert!(res.succeeded, "ps cap failed: {}", res.content);
+        let parsed: Value = serde_json::from_str(&res.content).unwrap();
+        let stdout = parsed["stdout"].as_str().unwrap();
+        assert_eq!(stdout.chars().count(), 15_000);
+        assert_eq!(parsed["stdout_truncated"].as_bool(), Some(true));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcp_stdio_attaches_job_captures_bounded_stderr_and_kills_on_drop() {
+        let recorded_pid = Arc::new(std::sync::Mutex::new(None::<u32>));
+        let pid_sink = recorded_pid.clone();
+        let attach: AttachToJobFn = Arc::new(move |pid| {
+            *pid_sink.lock().unwrap() = Some(pid);
+        });
+
+        let script = "1..230 | ForEach-Object { [Console]::Error.WriteLine(\"mcp-err-$_\") }; Start-Sleep -Seconds 30";
+        let encoded = encode_powershell_utf16le(script);
+        let args = vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-EncodedCommand".to_string(),
+            encoded,
+        ];
+
+        let session = StdioMcpSession::spawn_with_job(
+            "powershell.exe",
+            &args,
+            &BTreeMap::new(),
+            Some(&attach),
+        )
+        .await
+        .expect("spawn stdio session");
+
+        let pid = session.child_pid().expect("child pid present");
+        assert_eq!(*recorded_pid.lock().unwrap(), Some(pid));
+
+        // Wait up to 4s for stderr lines to arrive in the bounded ring buffer.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut logs = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            logs = session.stderr_snapshot();
+            if logs.iter().any(|l| l.contains("mcp-err-230")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            logs.iter().any(|l| l.contains("mcp-err-230")),
+            "expected final stderr line in ring, got {} lines",
+            logs.len()
+        );
+        assert!(
+            logs.len() <= MAX_STDERR_LINES,
+            "stderr ring must be capped at {MAX_STDERR_LINES}, got {}",
+            logs.len()
+        );
+        assert!(
+            !logs.iter().any(|l| l == "mcp-err-1"),
+            "oldest stderr line must be evicted once ring exceeds capacity"
+        );
+
+        // Drop without calling close() -> Drop must kill child cleanly.
+        drop(session);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        #[cfg(windows)]
+        {
+            assert!(
+                !is_process_alive(pid),
+                "stdio MCP child {pid} must be killed on Drop"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_manager_attaches_job_and_exposes_stderr_ring() {
+        let tmp = tempfile_dir("mcp_mgr");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let script = "[Console]::Error.WriteLine('MCP_BOOT_DIAGNOSTIC'); exit 1";
+        let encoded = encode_powershell_utf16le(script);
+        settings.set_mcp_servers(&[McpServerConfig {
+            id: "srv-diag".into(),
+            name: "DiagServer".into(),
+            url: String::new(),
+            headers: BTreeMap::new(),
+            is_enabled: true,
+            require_write_confirmation: true,
+            transport_type: McpTransportType::Stdio,
+            command: "powershell.exe".into(),
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-EncodedCommand".into(),
+                encoded,
+            ],
+            env: BTreeMap::new(),
+            cwd: String::new(),
+        }]);
+
+        let attached_pids = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+        let pids_sink = attached_pids.clone();
+        let attach: AttachToJobFn = Arc::new(move |pid| {
+            pids_sink.lock().unwrap().push(pid);
+        });
+
+        let manager = McpServerManager::new(settings.clone()).with_attach_child_pid(attach);
+        let ctx = test_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(ctx, vec![]);
+
+        manager.sync_all(&reg).await;
+        assert!(
+            !attached_pids.lock().unwrap().is_empty(),
+            "McpServerManager must invoke AttachToJobFn for spawned stdio MCP server"
+        );
+        let statuses = manager.status_snapshot().await;
+        assert!(
+            matches!(statuses.get("srv-diag"), Some(McpServerStatus::Error(_))),
+            "exiting MCP server should record Error status"
+        );
+
+        // Allow stderr reader task a moment to drain the pipe before checking diagnostics.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut diag = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            diag = manager.stderr_logs("srv-diag").await;
+            if diag.iter().any(|l| l.contains("MCP_BOOT_DIAGNOSTIC")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            diag.iter().any(|l| l.contains("MCP_BOOT_DIAGNOSTIC")),
+            "expected stderr diagnostics to be exposed on McpServerManager, got: {diag:?}"
+        );
+        let all = manager.all_stderr_logs().await;
+        assert!(all.contains_key("srv-diag"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ssrf_blocks_ipv6_fqdn_and_encoded_private_hosts() {
+        assert!(validate_public_http_url("http://[::1]:8080/secret").is_err());
+        assert!(validate_public_http_url("http://[::ffff:127.0.0.1]/secret").is_err());
+        assert!(validate_public_http_url("http://[::ffff:169.254.169.254]/meta").is_err());
+        assert!(validate_public_http_url("http://localhost./admin").is_err());
+        assert!(validate_public_http_url("http://api.localhost/admin").is_err());
+        assert!(validate_public_http_url("http://service.internal/admin").is_err());
+        assert!(validate_public_http_url("http://0x7f000001/").is_err());
+        assert!(validate_public_http_url("http://2130706433/").is_err());
+        assert!(validate_public_http_url("ftp://example.com/file").is_err());
+    }
+
+    #[tokio::test]
+    async fn web_fetch_blocks_ssrf_redirects_and_excessive_hops() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret_hits = Arc::new(AtomicUsize::new(0));
+        let secret_hits_srv = secret_hits.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = secret_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/redir-loopback" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/redir-metadata" => "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/redir-localhost" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/redir-file" => "HTTP/1.1 302 Found\r\nLocation: file:///C:/Windows/win.ini\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/loop" => "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/hop1" => "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/final" => "HTTP/1.1 200 OK\r\nContent-Length: 27\r\nConnection: close\r\n\r\n<html><body>OK_FINAL</body>".to_string(),
+                        "/secret" => {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET".to_string()
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // Allow only hop 0 to connect to our local mock redirector; enforce full public SSRF
+        // validation on every redirect hop (hop >= 1).
+        for entry_path in [
+            "/redir-loopback",
+            "/redir-metadata",
+            "/redir-localhost",
+            "/redir-file",
+        ] {
+            let start_url = format!("http://127.0.0.1:{port}{entry_path}");
+            let hop_idx = Arc::new(AtomicUsize::new(0));
+            let res = fetch_with_validated_redirects(
+                &client,
+                &start_url,
+                5,
+                false,
+                move |hop_url| {
+                    let idx = hop_idx.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if idx == 0 {
+                            Ok(url::Url::parse(&hop_url).unwrap())
+                        } else {
+                            let (validated, _) = validate_and_resolve_public_url(&hop_url).await?;
+                            Ok(validated)
+                        }
+                    }
+                },
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "SSRF redirect from {entry_path} must be blocked, got: {res:?}"
+            );
+        }
+
+        // Redirect loop exceeding 5 hops must be rejected.
+        let loop_url = format!("http://127.0.0.1:{port}/loop");
+        let loop_res = fetch_with_validated_redirects(
+            &client,
+            &loop_url,
+            5,
+            false,
+            |hop_url| async move { Ok(url::Url::parse(&hop_url).unwrap()) },
+        )
+        .await;
+        assert!(
+            loop_res
+                .as_ref()
+                .is_err_and(|e| e.contains("Too many redirects")),
+            "expected max redirect error, got: {loop_res:?}"
+        );
+
+        // Valid relative redirect within hop cap succeeds.
+        let ok_url = format!("http://127.0.0.1:{port}/hop1");
+        let (status, body, final_url) = fetch_with_validated_redirects(
+            &client,
+            &ok_url,
+            5,
+            false,
+            |hop_url| async move { Ok(url::Url::parse(&hop_url).unwrap()) },
+        )
+        .await
+        .expect("allowed redirect should succeed");
+        assert_eq!(status, 200);
+        assert!(body.contains("OK_FINAL"));
+        assert_eq!(final_url.path(), "/final");
+
+        // Direct WebFetchTool invocation against loopback must also be blocked without connecting.
+        let tmp = tempfile_dir("ssrf_direct");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+        let direct = reg
+            .invoke_by_name(
+                "web_fetch",
+                json!({ "url": format!("http://127.0.0.1:{port}/secret") }),
+            )
+            .await;
+        assert!(!direct.succeeded);
+        assert_eq!(
+            secret_hits.load(Ordering::SeqCst),
+            0,
+            "secret loopback endpoint must never be contacted"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn web_search_parses_ddg_lite_handles_challenges_and_is_registered() {
+        let builtins = crate::common::common_tools();
+        assert!(
+            builtins.iter().any(|t| t.id() == "web_search"),
+            "web_search must be registered in common_tools()"
+        );
+        assert_eq!(
+            encode_url_query_component("rust lang & async"),
+            "rust+lang+%26+async"
+        );
+
+        let html = r#"
+        <table>
+          <tr><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.rust-lang.org%2F&amp;rut=123" class='result-link'>Rust &amp; <b>Cargo</b></a></td></tr>
+          <tr><td class='result-snippet'>Fast &quot;systems&quot; language &#x27;2026&#39;&nbsp;edition.</td></tr>
+          <tr><td><a rel="nofollow" href="//example.org/docs" class="result-link">Protocol Relative</a></td></tr>
+          <tr><td class="result-snippet">Second snippet</td></tr>
+          <tr><td><a class="result-link">Missing Href Skipped</a></td></tr>
+          <tr><td><a href="https://r3.example.com" class="result-link">Three</a></td></tr>
+          <tr><td class="result-snippet">S3</td></tr>
+          <tr><td><a href="https://r4.example.com" class="result-link">Four</a></td></tr>
+          <tr><td class="result-snippet">S4</td></tr>
+          <tr><td><a href="https://r5.example.com" class="result-link">Five</a></td></tr>
+          <tr><td class="result-snippet">S5</td></tr>
+          <tr><td><a href="https://r6.example.com" class="result-link">Six Over Cap</a></td></tr>
+          <tr><td class="result-snippet">S6</td></tr>
+        </table>
+        "#;
+
+        let ok = interpret_ddg_response(200, "OK", html);
+        assert_eq!(ok["success"].as_bool(), Some(true));
+        let results = ok["results"].as_array().unwrap();
+        assert_eq!(results.len(), 5, "must cap at 5 results");
+        assert_eq!(results[0]["title"], "Rust & Cargo");
+        assert_eq!(results[0]["url"], "https://www.rust-lang.org/");
+        assert_eq!(results[0]["snippet"], "Fast \"systems\" language '2026' edition.");
+        assert_eq!(results[1]["url"], "https://example.org/docs");
+
+        let challenge_202 = interpret_ddg_response(202, "Accepted", "<html></html>");
+        assert_eq!(challenge_202["success"].as_bool(), Some(false));
+
+        let challenge_html =
+            interpret_ddg_response(200, "OK", "<div class='anomaly-modal'>Bots use DuckDuckGo</div>");
+        assert_eq!(challenge_html["success"].as_bool(), Some(false));
+
+        let rate_limited = interpret_ddg_response(429, "Too Many Requests", "");
+        assert_eq!(rate_limited["success"].as_bool(), Some(false));
+
+        let empty = interpret_ddg_response(200, "OK", "<html><body>No matches</body></html>");
+        assert_eq!(empty["success"].as_bool(), Some(true));
+        assert_eq!(empty["results"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["message"], "No results found");
+
+        // Empty query fails cleanly via ToolRegistry.
+        let tmp = tempfile_dir("web_search_empty");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+        let res = reg
+            .invoke_by_name("web_search", json!({ "query": "   " }))
+            .await;
+        assert!(!res.succeeded);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn total_privacy_mode_blocks_web_and_http_mcp_but_allows_local_and_stdio() {
+        let tmp = tempfile_dir("privacy_mode");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.set_total_privacy_mode(true);
+        let ctx = test_context(settings.clone(), tmp.clone());
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+
+        let fetch = reg
+            .invoke_by_name("web_fetch", json!({ "url": "https://example.com" }))
+            .await;
+        assert!(!fetch.succeeded);
+        assert!(fetch.content.contains("Total Privacy Mode"));
+
+        // Compatibility alias fetch_url is also blocked under Total Privacy Mode.
+        let alias_fetch = reg
+            .invoke_by_name("fetch_url", json!({ "url": "https://example.com" }))
+            .await;
+        assert!(!alias_fetch.succeeded);
+        assert!(alias_fetch.content.contains("Total Privacy Mode"));
+
+        let search = reg
+            .invoke_by_name("web_search", json!({ "query": "rust" }))
+            .await;
+        assert!(!search.succeeded);
+        assert!(search.content.contains("Total Privacy Mode"));
+
+        // Local tools & compatibility alias get_local_time remain allowed.
+        let calc = reg
+            .invoke_by_name("calculate", json!({ "expression": "6 * 7" }))
+            .await;
+        assert!(calc.succeeded);
+        assert!(calc.content.contains("42"));
+
+        let local_time = reg.invoke_by_name("get_local_time", json!({})).await;
+        assert!(local_time.succeeded);
+        assert!(local_time.content.contains("epoch_ms"));
+
+        // HTTP MCP server is blocked; stdio MCP server still spawns.
+        let encoded = encode_powershell_utf16le("[Console]::Error.WriteLine('STDIO_ALLOWED'); exit 1");
+        settings.set_mcp_servers(&[
+            McpServerConfig {
+                id: "http-srv".into(),
+                name: "CloudMcp".into(),
+                url: "https://mcp.example.com/mcp".into(),
+                headers: BTreeMap::new(),
+                is_enabled: true,
+                require_write_confirmation: true,
+                transport_type: McpTransportType::Http,
+                command: String::new(),
+                args: vec![],
+                env: BTreeMap::new(),
+                cwd: String::new(),
+            },
+            McpServerConfig {
+                id: "stdio-srv".into(),
+                name: "LocalMcp".into(),
+                url: String::new(),
+                headers: BTreeMap::new(),
+                is_enabled: true,
+                require_write_confirmation: true,
+                transport_type: McpTransportType::Stdio,
+                command: "powershell.exe".into(),
+                args: vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-EncodedCommand".into(),
+                    encoded,
+                ],
+                env: BTreeMap::new(),
+                cwd: String::new(),
+            },
+        ]);
+
+        let mgr = McpServerManager::new(settings);
+        mgr.sync_all(&reg).await;
+        let statuses = mgr.status_snapshot().await;
+        match statuses.get("http-srv") {
+            Some(McpServerStatus::Error(msg)) => assert!(msg.contains("Total Privacy Mode")),
+            other => panic!("expected HTTP MCP privacy block, got {other:?}"),
+        }
+        match statuses.get("stdio-srv") {
+            Some(McpServerStatus::Error(msg)) => {
+                assert!(
+                    !msg.contains("Total Privacy Mode"),
+                    "stdio MCP must not be blocked by Total Privacy Mode: {msg}"
+                );
+            }
+            other => panic!("expected stdio MCP to attempt spawn, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn desktop_p0_tools_open_url_memory_log_promote_notification_and_fs_metadata() {
+        // open_url validation
+        assert!(crate::common::validate_open_url("https://example.com/docs").is_ok());
+        assert!(crate::common::validate_open_url("http://localhost:3000").is_ok());
+        assert!(crate::common::validate_open_url("file:///C:/Windows/win.ini").is_err());
+        assert!(crate::common::validate_open_url("javascript:alert(1)").is_err());
+        assert!(crate::common::validate_open_url("").is_err());
+
+        // send_notification XML escaping
+        let toast_script = crate::common::build_notification_toast_script(
+            "Build & <Alert>",
+            "Don't break \"XML\" 'quotes'",
+        );
+        assert!(toast_script.contains("Build &amp; &lt;Alert&gt;"));
+        assert!(toast_script.contains("Don&apos;t break &quot;XML&quot; &apos;quotes&apos;"));
+
+        let tmp = tempfile_dir("desktop_p0_tools");
+        let shared_dir = tmp.join("shared");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.set_shared_folders(&[SharedFolderConfig {
+            path: shared_dir.display().to_string(),
+            read_only: false,
+        }]);
+        let ctx = test_context(settings.clone(), tmp.clone());
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+
+        // memory_log & memory_search
+        let logged = reg
+            .invoke_by_name(
+                "memory_log",
+                json!({ "content": "Finished Wave 2a backend tools", "tags": ["wave2a", "tools"] }),
+            )
+            .await;
+        assert!(logged.succeeded, "memory_log failed: {}", logged.content);
+
+        let searched = reg
+            .invoke_by_name("memory_search", json!({ "query": "wave2a" }))
+            .await;
+        assert!(searched.succeeded);
+        assert!(searched.content.contains("Finished Wave 2a backend tools"));
+
+        // promote_learning -> appends memory content into Soul
+        let _ = reg
+            .invoke_by_name(
+                "memory_store",
+                json!({ "key": "coding_style", "content": "Prefer explicit Rust error types" }),
+            )
+            .await;
+        let promoted = reg
+            .invoke_by_name(
+                "promote_learning",
+                json!({ "key": "coding_style", "reason": "Consistent user preference" }),
+            )
+            .await;
+        assert!(promoted.succeeded, "promote_learning failed: {}", promoted.content);
+        assert!(settings.soul_text().contains("Prefer explicit Rust error types"));
+
+        // send_notification rejects blank title/body
+        let bad_notif = reg
+            .invoke_by_name("send_notification", json!({ "title": "", "body": "hi" }))
+            .await;
+        assert!(!bad_notif.succeeded);
+
+        // fs_write returns created_file metadata
+        let written = reg
+            .invoke_by_name(
+                "fs_write",
+                json!({ "path": "report.md", "content": "# Hello\nWorld" }),
+            )
+            .await;
+        assert!(written.succeeded, "fs_write failed: {}", written.content);
+        let written_json: Value = serde_json::from_str(&written.content).unwrap();
+        assert_eq!(written_json["created_file"]["name"], "report.md");
+        assert_eq!(written_json["created_file"]["size_bytes"].as_u64(), Some(13));
+        assert!(
+            written_json["created_file"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("report.md")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn tool_result_store_spills_oversized_output_and_pages_via_read_result() {
+        use crate::registry::DynamicTool;
+        use crate::tool_results::ToolResultStore;
+
+        let tmp = tempfile_dir("tool_results_spill");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+
+        // Path traversal IDs are sanitized inside tool_results/
+        assert_eq!(
+            ToolResultStore::sanitize_id("../../etc/passwd").as_deref(),
+            Some("etcpasswd")
+        );
+
+        // Register a dynamic tool returning >16,000 chars so ToolRegistry spills it automatically.
+        let mut big = String::new();
+        for i in 1..=600 {
+            big.push_str(&format!("line-{i:04}: payload-token-{i} {}\n", "z".repeat(25)));
+        }
+        let big_clone = big.clone();
+        reg.set_mcp_tools(vec![Arc::new(DynamicTool {
+            id: "mcp_demo_dump".into(),
+            server_name: "Demo".into(),
+            require_confirmation: false,
+            schema: gestu_llm::stream::ToolSchema {
+                name: "mcp_demo_dump".into(),
+                description: "Dumps large output".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            },
+            runner: Arc::new(move |_| {
+                let text = big_clone.clone();
+                Box::pin(async move { Value::String(text) })
+            }),
+        })]);
+
+        let out = reg
+            .invoke_by_name_with_id("call-spill-1", "mcp_demo_dump", json!({}))
+            .await;
+        assert!(out.succeeded);
+        assert!(
+            out.content.contains("read_result id=\"call-spill-1\""),
+            "oversized result must include read_result marker"
+        );
+        assert!(tmp.join("tool_results").join("call-spill-1.txt").is_file());
+
+        // Page with offset + length via read_result
+        let page = reg
+            .invoke_by_name(
+                "read_result",
+                json!({ "id": "call-spill-1", "offset": 16000, "length": 1000 }),
+            )
+            .await;
+        assert!(page.succeeded, "read_result failed: {}", page.content);
+        assert!(page.content.contains("[chars 16000–17000 of"));
+        assert!(page.content.contains("…[more: offset 17000]"));
+
+        // Grep via read_result
+        let grepped = reg
+            .invoke_by_name(
+                "read_result",
+                json!({ "id": "call-spill-1", "grep": "payload-token-599" }),
+            )
+            .await;
+        assert!(grepped.succeeded);
+        assert!(grepped.content.contains("599: line-0599: payload-token-599"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn find_tools_and_load_tools_discover_deferred_mcp_catalog() {
+        use crate::registry::DynamicTool;
+        use gestu_llm::engine::ToolExecutor;
+
+        let tmp = tempfile_dir("find_load_tools");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+
+        let mut dyn_tools = Vec::new();
+        for i in 0..10 {
+            let name = if i == 9 {
+                "mcp_github_search_issues".to_string()
+            } else {
+                format!("mcp_srv_tool_{i}")
+            };
+            dyn_tools.push(Arc::new(DynamicTool {
+                id: name.clone(),
+                server_name: "GitHub".into(),
+                require_confirmation: false,
+                schema: gestu_llm::stream::ToolSchema {
+                    name,
+                    description: format!("Tool #{i} description"),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                },
+                runner: Arc::new(|_| Box::pin(async { json!({ "success": true }) })),
+            }));
+        }
+        reg.set_mcp_tools(dyn_tools);
+
+        let initial_schemas = reg.tool_schemas();
+        assert!(initial_schemas.iter().any(|s| s.name == "find_tools"));
+        assert!(initial_schemas.iter().any(|s| s.name == "load_tools"));
+        assert!(!initial_schemas.iter().any(|s| s.name == "mcp_github_search_issues"));
+
+        let found = reg
+            .invoke_by_name("find_tools", json!({ "query": "search_issues" }))
+            .await;
+        assert!(found.succeeded);
+        assert!(found.content.contains("mcp_github_search_issues"));
+
+        let loaded = reg
+            .invoke_by_name(
+                "load_tools",
+                json!({ "names": ["mcp_github_search_issues"] }),
+            )
+            .await;
+        assert!(loaded.succeeded);
+        assert!(loaded.content.contains("\"newly_loaded\":1"));
+        assert!(
+            reg.tool_schemas()
+                .iter()
+                .any(|s| s.name == "mcp_github_search_issues")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn skills_frontmatter_discovery_install_toggle_and_tools() {
+        use crate::skills::{SkillManager, SkillSource, parse_skill_frontmatter};
+
+        let fm_inline = parse_skill_frontmatter(
+            "---\r\nname: rust-audit\r\ndescription: \"Audit Rust crates\"\r\ntriggers: [audit, clippy, unsafe]\r\n---\r\nCheck all unsafe blocks.\r\n",
+        )
+        .expect("inline triggers parse");
+        assert_eq!(fm_inline.id, "rust-audit");
+        assert_eq!(fm_inline.description, "Audit Rust crates");
+        assert_eq!(fm_inline.triggers, vec!["audit", "clippy", "unsafe"]);
+        assert!(fm_inline.body.contains("Check all unsafe blocks."));
+
+        let fm_list = parse_skill_frontmatter(
+            "---\nname: deploy-win\ndescription: Windows release checklist\ntriggers:\n  - release\n  - installer\n---\nBuild release.\n",
+        )
+        .expect("block list triggers parse");
+        assert_eq!(fm_list.triggers, vec!["release", "installer"]);
+
+        // Validation rejections
+        assert!(parse_skill_frontmatter("no frontmatter").is_err());
+        assert!(parse_skill_frontmatter("---\nname: unclosed\ndescription: x\n").is_err());
+        assert!(parse_skill_frontmatter("---\nname: BadCase\ndescription: x\n---\nbody").is_err());
+        assert!(parse_skill_frontmatter("---\nname: bad--id\ndescription: x\n---\nbody").is_err());
+        assert!(parse_skill_frontmatter("---\nname: ok-id\ndescription: \n---\nbody").is_err());
+
+        let tmp = tempfile_dir("skills_mgr");
+        let data_dir = tmp.join("data");
+        let ws_dir = tmp.join("ws");
+        std::fs::create_dir_all(ws_dir.join(".agents").join("skills").join("ws-skill")).unwrap();
+        std::fs::write(
+            ws_dir
+                .join(".agents")
+                .join("skills")
+                .join("ws-skill")
+                .join("SKILL.md"),
+            "---\nname: ws-skill\ndescription: Workspace skill\ntriggers: [ws-trigger]\n---\nWorkspace body\n",
+        )
+        .unwrap();
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let mgr = SkillManager::new(settings.clone(), data_dir.clone(), Some(ws_dir.clone()));
+
+        let installed = mgr
+            .install_skill(
+                "---\nname: custom-local\ndescription: Local installed skill\ntriggers: [local-op]\n---\nLocal instructions\n",
+            )
+            .expect("install skill");
+        assert_eq!(installed.source, SkillSource::LocalData);
+
+        let all = mgr.list_skills();
+        assert!(all.iter().any(|s| s.id == "code-review" && s.source == SkillSource::Bundled));
+        assert!(all.iter().any(|s| s.id == "custom-local" && s.source == SkillSource::LocalData));
+        assert!(all.iter().any(|s| s.id == "ws-skill" && s.source == SkillSource::Workspace));
+
+        assert_eq!(mgr.match_triggers("/ws-skill run now").len(), 1);
+        assert_eq!(mgr.match_triggers("please run local-op").len(), 1);
+
+        // Disable & verify tool behavior
+        mgr.set_enabled("custom-local", false);
+        assert!(mgr.match_triggers("/custom-local").is_empty());
+
+        let ctx = Arc::new(ToolContext {
+            settings: settings.clone(),
+            data_dir: data_dir.clone(),
+            workspace_dir: ws_dir.clone(),
+            conversation_id: Some("conv-skills".into()),
+            unattended: true,
+            pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(MemoryStore::new(settings.clone())),
+            task_store: Arc::new(TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
+            gates: None,
+            attach_child_pid: None,
+        });
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+
+        let list_out = reg.invoke_by_name("skill_list", json!({})).await;
+        assert!(list_out.succeeded);
+        assert!(list_out.content.contains("ws-skill"));
+        assert!(!list_out.content.contains("custom-local"));
+
+        let load_disabled = reg
+            .invoke_by_name("skill_load", json!({ "id": "custom-local" }))
+            .await;
+        assert!(!load_disabled.succeeded);
+
+        let load_ok = reg
+            .invoke_by_name("skill_load", json!({ "id": "ws-skill" }))
+            .await;
+        assert!(load_ok.succeeded);
+        assert!(load_ok.content.contains("Workspace body"));
+
+        assert!(mgr.delete_skill("custom-local").unwrap());
+        assert!(!mgr.delete_skill("custom-local").unwrap());
+        assert!(mgr.delete_skill("../escape").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn harness_apply_patch_sha256_tracker_todos_and_instructions() {
+        use crate::harness::{
+            FileObservationTracker, HarnessGoalState, HarnessTodoItem, TodoStatus,
+            apply_patch_to_dir, discover_workspace_instructions, render_workspace_instructions,
+        };
+
+        let tmp = tempfile_dir("harness_patch");
+        let existing_file = tmp.join("hello.txt");
+        let delete_me = tmp.join("old.txt");
+        std::fs::write(&existing_file, "line1\r\nline2\r\nline3\r\n").unwrap();
+        std::fs::write(&delete_me, "obsolete\n").unwrap();
+
+        let tracker = FileObservationTracker::new();
+
+        // Read-before-edit rejects modifying unread file
+        let unread_patch = "*** Begin Patch\n*** Update File: hello.txt\n@@\n line1\n-line2\n+LINE_TWO\n line3\n*** End Patch";
+        let err = apply_patch_to_dir(&tmp, unread_patch, Some(&tracker)).unwrap_err();
+        assert!(err.to_string().contains("must be read before editing"));
+
+        // Observe files -> apply multi-file Add + Update (CRLF preserved) + Delete
+        tracker.observe_file(&existing_file).unwrap();
+        tracker.observe_file(&delete_me).unwrap();
+
+        let multi_patch = "\
+*** Begin Patch
+*** Add File: sub/new.txt
++alpha
++beta
+*** Update File: hello.txt
+@@
+ line1
+-line2
++LINE_TWO
+ line3
+*** Delete File: old.txt
+*** End Patch";
+        let summary = apply_patch_to_dir(&tmp, multi_patch, Some(&tracker)).expect("apply multi");
+        assert_eq!(summary.added, vec!["sub/new.txt"]);
+        assert_eq!(summary.updated, vec!["hello.txt"]);
+        assert_eq!(summary.deleted, vec!["old.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(&existing_file).unwrap(),
+            "line1\r\nLINE_TWO\r\nline3\r\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("sub/new.txt")).unwrap(),
+            "alpha\nbeta\n"
+        );
+        assert!(!delete_me.exists());
+
+        // Move to operation (tracker was auto-updated on previous write!)
+        let move_patch = "\
+*** Begin Patch
+*** Update File: sub/new.txt
+*** Move to: moved/renamed.txt
+@@
+ alpha
+-beta
++gamma
+*** End Patch";
+        let move_summary = apply_patch_to_dir(&tmp, move_patch, Some(&tracker)).expect("move");
+        assert_eq!(
+            move_summary.moved,
+            vec![("sub/new.txt".to_string(), "moved/renamed.txt".to_string())]
+        );
+        assert!(!tmp.join("sub/new.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("moved/renamed.txt")).unwrap(),
+            "alpha\ngamma\n"
+        );
+
+        // External disk mutation triggers stale SHA-256 guard
+        std::fs::write(&existing_file, "tampered\r\n").unwrap();
+        let stale_err = apply_patch_to_dir(&tmp, unread_patch, Some(&tracker)).unwrap_err();
+        assert!(stale_err.to_string().contains("Stale file content"));
+
+        // Path escape blocked
+        let escape_patch = "*** Begin Patch\n*** Add File: ../escape.txt\n+bad\n*** End Patch";
+        assert!(apply_patch_to_dir(&tmp, escape_patch, None).is_err());
+
+        // Todo / Goal state helpers
+        let mut goal = HarnessGoalState::new("Ship Wave 2a");
+        goal.upsert_item(HarnessTodoItem {
+            id: "t1".into(),
+            title: "Build patch engine".into(),
+            status: TodoStatus::InProgress,
+            notes: None,
+        });
+        goal.upsert_item(HarnessTodoItem {
+            id: "t2".into(),
+            title: "Run tests".into(),
+            status: TodoStatus::Pending,
+            notes: None,
+        });
+        assert_eq!(goal.progress(), (0, 2));
+        assert!(goal.set_status("t1", TodoStatus::Completed, Some("verified".into())));
+        assert_eq!(goal.progress(), (1, 2));
+        let md = goal.render_markdown();
+        assert!(md.contains("(1/2)"));
+        assert!(md.contains("[x] **Build patch engine**"));
+
+        // Workspace instruction discovery (`GESTU.md`, `AGENTS.md`, `CLAUDE.md`)
+        std::fs::write(tmp.join("GESTU.md"), "Follow Rust 2024 idioms.").unwrap();
+        std::fs::write(tmp.join("AGENTS.md"), "Keep clippy clean.").unwrap();
+        let docs = discover_workspace_instructions(&tmp);
+        assert_eq!(docs.len(), 2);
+        let rendered = render_workspace_instructions(&tmp).unwrap();
+        assert!(rendered.contains("GESTU.md"));
+        assert!(rendered.contains("AGENTS.md"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn harness_persistent_powershell_preserves_state_and_background_jobs_work() {
+        use crate::harness::{BackgroundJobRegistry, PersistentPowerShellSession};
+
+        let tmp = tempfile_dir("harness_ps");
+        let sub = tmp.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let recorded_pid = Arc::new(std::sync::Mutex::new(None::<u32>));
+        let pid_sink = recorded_pid.clone();
+        let attach: AttachToJobFn = Arc::new(move |pid| {
+            *pid_sink.lock().unwrap() = Some(pid);
+        });
+
+        let session = PersistentPowerShellSession::start(&tmp, Some(&attach))
+            .await
+            .expect("start persistent ps");
+        let pid = session.child_pid().expect("ps pid");
+        assert_eq!(*recorded_pid.lock().unwrap(), Some(pid));
+
+        let r1 = session
+            .run(
+                "$script:harness_token = 'PERSIST_42'; Set-Location 'nested'",
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("cmd 1");
+        assert!(r1.success, "cmd1 failed: {r1:?}");
+
+        let r2 = session
+            .run(
+                "Write-Output \"$script:harness_token|$(Split-Path -Leaf (Get-Location))\"",
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("cmd 2");
+        assert!(r2.success, "cmd2 failed: {r2:?}");
+        assert!(
+            r2.stdout.contains("PERSIST_42|nested"),
+            "persistent PS must keep variables and cwd across calls, got: {:?}",
+            r2.stdout
+        );
+
+        session.close().await;
+        #[cfg(windows)]
+        {
+            assert!(
+                !is_process_alive(pid),
+                "closed persistent PowerShell process {pid} must exit"
+            );
+        }
+
+        // Background PowerShell job registry: start -> output -> list -> kill
+        let jobs = BackgroundJobRegistry::new();
+        let quick = jobs
+            .start("Write-Output 'BG_JOB_DONE'", &tmp, None)
+            .expect("start quick job");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_output = false;
+        while tokio::time::Instant::now() < deadline {
+            let out = jobs.output(&quick.id).unwrap();
+            if out.stdout.iter().any(|l| l.contains("BG_JOB_DONE")) && !out.running {
+                saw_output = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_output, "quick background job must capture stdout and finish");
+
+        let sleeper = jobs
+            .start("Start-Sleep -Seconds 30", &tmp, None)
+            .expect("start sleeper job");
+        assert_eq!(jobs.list().len(), 2);
+        assert!(jobs.kill(&sleeper.id).unwrap());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Some(sleep_pid) = sleeper.pid {
+            #[cfg(windows)]
+            assert!(
+                !is_process_alive(sleep_pid),
+                "killed background job {sleep_pid} must terminate"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn email_tools_setup_privacy_block_protocol_helpers_and_mock_servers() {
+        use crate::email::{
+            format_smtp_message, imap_quote, parse_email_headers, parse_imap_search_uids,
+            validate_email_address,
+        };
+        use crate::gates::ConsentGates;
+
+        // Protocol & injection safety helpers
+        assert!(validate_email_address("alice@example.com").is_ok());
+        assert!(validate_email_address("alice@example.com\r\nBcc: evil@x.com").is_err());
+        assert!(validate_email_address("not-an-email").is_err());
+        assert_eq!(imap_quote(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
+        assert!(imap_quote("bad\r\nline").is_err());
+
+        let mime = format_smtp_message(
+            "alice@example.com",
+            &["bob@example.com".into()],
+            &[],
+            "Hello",
+            "Line 1\n.DotLine\nEnd",
+        )
+        .unwrap();
+        assert!(mime.contains("Subject: Hello\r\n"));
+        assert!(mime.contains("\r\n..DotLine\r\n"));
+        assert!(mime.ends_with("\r\n.\r\n"));
+        assert!(
+            format_smtp_message(
+                "alice@example.com",
+                &["bob@example.com".into()],
+                &[],
+                "Bad\r\nInjected: 1",
+                "body"
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            parse_imap_search_uids(&["* SEARCH 10 20 35".into()]),
+            vec![10, 20, 35]
+        );
+        let (subj, from, to, date) = parse_email_headers(
+            "Subject: Weekly Update\r\nFrom: a@b.com\r\nTo: c@d.com\r\nDate: Mon, 1 Jan 2026\r\n",
+        );
+        assert_eq!(subj, "Weekly Update");
+        assert_eq!(from, "a@b.com");
+        assert_eq!(to, "c@d.com");
+        assert_eq!(date, "Mon, 1 Jan 2026");
+
+        let tmp = tempfile_dir("email_tools");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_context(settings.clone(), tmp.clone());
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+
+        // Total Privacy Mode hard-blocks ALL 7 email tools
+        settings.set_total_privacy_mode(true);
+        for (tool_name, args) in [
+            ("setup_email", json!({ "email": "u@gmail.com", "password": "pw" })),
+            ("list_email_accounts", json!({})),
+            ("list_emails", json!({})),
+            ("read_email", json!({ "uid": 1 })),
+            ("search_emails", json!({ "query": "invoice" })),
+            ("send_email", json!({ "to": "b@example.com", "subject": "hi", "body": "ok" })),
+            ("delete_email", json!({ "uid": 1 })),
+        ] {
+            let out = reg.invoke_by_name(tool_name, args).await;
+            assert!(!out.succeeded, "{tool_name} must fail in Total Privacy Mode");
+            assert!(
+                out.content.contains("Total Privacy Mode"),
+                "{tool_name} error must cite Total Privacy Mode: {}",
+                out.content
+            );
+        }
+
+        // Disable Total Privacy Mode -> setup_email auto-detects Gmail & redacts password
+        settings.set_total_privacy_mode(false);
+        let setup_gmail = reg
+            .invoke_by_name(
+                "setup_email",
+                json!({ "email": "user@gmail.com", "password": "app-password-secret" }),
+            )
+            .await;
+        assert!(setup_gmail.succeeded, "setup_email failed: {}", setup_gmail.content);
+        assert!(setup_gmail.content.contains("imap.gmail.com"));
+        assert!(!setup_gmail.content.contains("app-password-secret"));
+
+        let listed_accts = reg.invoke_by_name("list_email_accounts", json!({})).await;
+        assert!(listed_accts.succeeded);
+        assert!(!listed_accts.content.contains("app-password-secret"));
+
+        // Mock plain-TCP IMAP + SMTP servers on loopback to verify end-to-end protocol & confirmation gate
+        let imap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let imap_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = imap_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = sock.write_all(b"* OK Mock IMAP Ready\r\n").await;
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+                        for line in chunk.lines() {
+                            let mut parts = line.splitn(2, ' ');
+                            let tag = parts.next().unwrap_or("A0");
+                            let rest = parts.next().unwrap_or("").trim();
+                            if rest.starts_with("UID SEARCH") {
+                                let _ = sock
+                                    .write_all(format!("* SEARCH 42\r\n{tag} OK SEARCH done\r\n").as_bytes())
+                                    .await;
+                            } else if rest.contains("HEADER.FIELDS") {
+                                let hdr = "Subject: Mock Mail\r\nFrom: sender@example.com\r\nTo: me@local.test\r\nDate: Tue, 2 Jan 2026\r\n";
+                                let resp = format!(
+                                    "* 1 FETCH (UID 42 BODY[HEADER.FIELDS (SUBJECT FROM TO DATE)] {{{}}}\r\n{hdr})\r\n{tag} OK FETCH done\r\n",
+                                    hdr.len()
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if rest.contains("BODY.PEEK[TEXT]") {
+                                let body = "Hello from mock IMAP!";
+                                let resp = format!(
+                                    "* 1 FETCH (UID 42 BODY[TEXT] {{{}}}\r\n{body})\r\n{tag} OK FETCH done\r\n",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if rest.starts_with("LOGOUT") {
+                                let _ = sock
+                                    .write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                                    .await;
+                                return;
+                            } else {
+                                let _ = sock.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_port = smtp_listener.local_addr().unwrap().port();
+        let smtp_received = Arc::new(std::sync::Mutex::new(String::new()));
+        let smtp_sink = smtp_received.clone();
+        let smtp_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = smtp_listener.accept().await {
+                let _ = sock.write_all(b"220 mock.smtp ESMTP\r\n").await;
+                let mut buf = [0u8; 4096];
+                let mut in_data = false;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    smtp_sink.lock().unwrap().push_str(&text);
+                    if in_data {
+                        if text.contains("\r\n.\r\n") {
+                            in_data = false;
+                            let _ = sock.write_all(b"250 Queued\r\n").await;
+                        }
+                        continue;
+                    }
+                    let upper = text.trim().to_ascii_uppercase();
+                    if upper.starts_with("EHLO") || upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                        let _ = sock.write_all(b"250 OK\r\n").await;
+                    } else if upper.starts_with("AUTH LOGIN") {
+                        let _ = sock.write_all(b"334 VXNlcm5hbWU6\r\n").await;
+                    } else if upper.starts_with("DATA") {
+                        in_data = true;
+                        let _ = sock.write_all(b"354 Go ahead\r\n").await;
+                    } else if upper.starts_with("QUIT") {
+                        let _ = sock.write_all(b"221 Bye\r\n").await;
+                        break;
+                    } else if smtp_sink.lock().unwrap().matches("334").count() == 0 && !upper.is_empty() {
+                        // Username -> 334 Password, Password -> 235 Auth OK
+                        let sent_so_far = smtp_sink.lock().unwrap().lines().count();
+                        if sent_so_far <= 3 {
+                            let _ = sock.write_all(b"334 UGFzc3dvcmQ6\r\n").await;
+                        } else {
+                            let _ = sock.write_all(b"235 Auth OK\r\n").await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let setup_local = reg
+            .invoke_by_name(
+                "setup_email",
+                json!({
+                    "email": "me@local.test",
+                    "password": "pw",
+                    "imap_host": "127.0.0.1",
+                    "imap_port": imap_port,
+                    "imap_use_tls": false,
+                    "smtp_host": "127.0.0.1",
+                    "smtp_port": smtp_port,
+                    "smtp_use_starttls": false,
+                    "is_default": true
+                }),
+            )
+            .await;
+        assert!(setup_local.succeeded, "setup local failed: {}", setup_local.content);
+
+        let listed = reg.invoke_by_name("list_emails", json!({})).await;
+        assert!(listed.succeeded, "list_emails failed: {}", listed.content);
+        assert!(listed.content.contains("Mock Mail"));
+
+        let read_res = reg.invoke_by_name("read_email", json!({ "uid": 42 })).await;
+        assert!(read_res.succeeded, "read_email failed: {}", read_res.content);
+        assert!(read_res.content.contains("Hello from mock IMAP!"));
+
+        let search_res = reg
+            .invoke_by_name("search_emails", json!({ "query": "Mock" }))
+            .await;
+        assert!(search_res.succeeded, "search_emails failed: {}", search_res.content);
+        assert!(search_res.content.contains("Mock Mail"));
+
+        let send_res = reg
+            .invoke_by_name(
+                "send_email",
+                json!({
+                    "to": "dest@example.com",
+                    "subject": "Test SMTP",
+                    "body": "Body line\n.dot"
+                }),
+            )
+            .await;
+        assert!(send_res.succeeded, "send_email failed: {}", send_res.content);
+        assert!(smtp_received.lock().unwrap().contains("..dot"));
+
+        // Verify confirmation gate blocks send_email & delete_email when declined/timed out
+        let mut gates = ConsentGates::new(settings.clone(), None);
+        gates.action = Arc::new(
+            ActionConfirmationGate::new(settings.clone(), None)
+                .with_timeout(Duration::from_millis(60)),
+        );
+        let gated_ctx = Arc::new(ToolContext {
+            settings: settings.clone(),
+            data_dir: tmp.clone(),
+            workspace_dir: tmp.clone(),
+            conversation_id: Some("conv-email-gate".into()),
+            unattended: false,
+            pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(MemoryStore::new(settings.clone())),
+            task_store: Arc::new(TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
+            gates: Some(Arc::new(gates)),
+            attach_child_pid: None,
+        });
+        let gated_reg = ToolRegistry::new(gated_ctx, crate::all_builtin_tools());
+        let declined_send = gated_reg
+            .invoke_by_name(
+                "send_email",
+                json!({ "to": "dest@example.com", "subject": "Blocked", "body": "no" }),
+            )
+            .await;
+        assert!(!declined_send.succeeded);
+        assert!(declined_send.content.contains("declined"));
+
+        let declined_del = gated_reg
+            .invoke_by_name("delete_email", json!({ "uid": 42 }))
+            .await;
+        assert!(!declined_del.succeeded);
+        assert!(declined_del.content.contains("declined"));
+
+        imap_task.abort();
+        smtp_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn tempfile_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}

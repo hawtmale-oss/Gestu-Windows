@@ -1,0 +1,383 @@
+use gestu_storage::models::ToolCallRecord;
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tracing::warn;
+
+use crate::adapters::{StreamRequest, extract_quota_from_response};
+use crate::catalog::{ReasoningEffortScale, accepts_thinking_disable_toggle, resolve_url};
+use crate::messages::{MAX_REQUEST_MESSAGE_CHARS, build_openai_messages, cap_for_request, with_current_time};
+use crate::sse::{SseOrBody, read_response_sse};
+use crate::stream::{
+    LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkingDepth, TokenUsage,
+};
+
+#[derive(Debug, Deserialize)]
+struct ChatChunkDto {
+    #[serde(default)]
+    choices: Vec<ChunkChoice>,
+    #[serde(default)]
+    usage: Option<UsageDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChunkChoice {
+    #[serde(default)]
+    delta: Option<ChunkDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChunkDelta {
+    #[serde(default)]
+    content: Option<Value>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ChunkToolCall>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChunkToolCall {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<ChunkFunctionCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChunkFunctionCall {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageDto {
+    #[serde(default)]
+    prompt_tokens: Option<i64>,
+    #[serde(default)]
+    completion_tokens: Option<i64>,
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<i64>,
+    #[serde(default)]
+    prompt_cache_miss_tokens: Option<i64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WholeChatResponseDto {
+    #[serde(default)]
+    choices: Vec<WholeChoice>,
+    #[serde(default)]
+    usage: Option<UsageDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WholeChoice {
+    #[serde(default)]
+    message: Option<WholeMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WholeMessage {
+    #[serde(default)]
+    content: Option<Value>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<WholeToolCall>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WholeToolCall {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    function: WholeFunctionCall,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WholeFunctionCall {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    arguments: String,
+}
+
+fn flexible_content_to_string(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .and_then(|t| t.as_str())
+                    .or_else(|| item.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        Some(other) => other.to_string(),
+    }
+}
+
+pub async fn stream_chat_completions<F>(
+    client: &Client,
+    req: StreamRequest<'_>,
+    mut on_event: F,
+) -> Result<StreamingChatResponse, LlmError>
+where
+    F: FnMut(StreamEvent) + Send,
+{
+    let key = req.credentials.api_key.trim();
+    if req.service.requires_api_key && !req.service.supports_optional_api_key && key.is_empty() {
+        return Err(LlmError::InvalidApiKey(format!(
+            "Missing API key for {}",
+            req.service.display_name
+        )));
+    }
+
+    let model_id = if req.credentials.model_id.trim().is_empty() {
+        req.service.default_model.unwrap_or("").to_string()
+    } else {
+        req.credentials.model_id.trim().to_string()
+    };
+
+    let thinking = ThinkingDepth::from_wire(&req.credentials.thinking_effort);
+    let scale = ReasoningEffortScale::for_service_and_model(req.service.id, &model_id);
+    let can_disable = accepts_thinking_disable_toggle(req.service.id, &model_id)
+        || req.credentials.is_managed_route
+        || req.credentials.is_free_managed_route;
+
+    let prepped = with_current_time(&cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS), None);
+    let wire_messages = build_openai_messages(
+        req.service,
+        &prepped,
+        req.system_prompt,
+        &model_id,
+        !req.tools.is_empty(),
+        thinking,
+    );
+
+    let mut body = json!({
+        "messages": wire_messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if !model_id.is_empty() {
+        body["model"] = Value::String(model_id.clone());
+    }
+    if !req.tools.is_empty() {
+        let tools_json: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }
+                })
+            })
+            .collect();
+        body["tools"] = Value::Array(tools_json);
+    }
+
+    let effort = match thinking {
+        ThinkingDepth::Default | ThinkingDepth::Off => "",
+        ThinkingDepth::Low => scale.low(),
+        ThinkingDepth::Medium => scale.medium(),
+        ThinkingDepth::High => scale.high(),
+        ThinkingDepth::Max => scale.max().unwrap_or(""),
+    };
+    if !effort.is_empty() && req.service.accepts_reasoning_effort {
+        body["reasoning_effort"] = Value::String(effort.to_string());
+    }
+    if thinking == ThinkingDepth::Off && can_disable {
+        body["thinking"] = json!({ "type": "disabled" });
+    }
+
+    let url = resolve_url(req.service, req.credentials, req.service.chat_url);
+    let mut http_req = client.post(&url).json(&body);
+    if !key.is_empty() {
+        http_req = http_req.bearer_auth(key);
+    }
+    if let Some(t) = req.request_timeout {
+        http_req = http_req.timeout(t);
+    }
+
+    let resp = http_req.send().await?;
+    let status = resp.status();
+    let quota = extract_quota_from_response(resp.headers(), req.credentials);
+
+    if !status.is_success() {
+        let code = status.as_u16();
+        let err_body = resp.text().await.unwrap_or_default();
+        if (code == 429 || code == 402)
+            && (req.credentials.is_managed_route || req.credentials.is_free_managed_route)
+        {
+            let is_free_tier = req.credentials.is_free_managed_route;
+            let resets_at = quota.as_ref().and_then(|q| q.renews_at_epoch_ms);
+            let extracted_msg = serde_json::from_str::<Value>(&err_body)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.get("message").and_then(|m| m.as_str()))
+                        .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if is_free_tier {
+                        "Your monthly Gestu Free cloud allowance has been reached.".to_string()
+                    } else {
+                        "Your monthly Gestu Pro cloud allowance has been reached.".to_string()
+                    }
+                });
+            return Err(LlmError::QuotaExceeded {
+                is_free_tier,
+                resets_at,
+                message: extracted_msg,
+                quota: quota.map(Box::new),
+            });
+        }
+        return Err(LlmError::from_status(code, err_body));
+    }
+
+    let mut accumulator = StreamAccumulator::new();
+    let sse_outcome = read_response_sse(resp, |ev| {
+        if ev.data.trim() == "[DONE]" {
+            return Ok(());
+        }
+        match serde_json::from_str::<ChatChunkDto>(&ev.data) {
+            Ok(chunk) => {
+                for stream_ev in chunk_to_events(chunk) {
+                    accumulator.apply(&stream_ev);
+                    on_event(stream_ev);
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "dropped malformed openai-chat SSE chunk");
+            }
+        }
+        Ok(())
+    })
+    .await?;
+
+    match sse_outcome {
+        SseOrBody::Streamed => Ok(accumulator.finish(true, None, quota)),
+        SseOrBody::WholeBody(raw) => {
+            let whole: WholeChatResponseDto = serde_json::from_str(&raw)
+                .map_err(|e| LlmError::Generic(format!("Invalid chat response JSON: {e}")))?;
+            let msg = whole.choices.into_iter().next().and_then(|c| c.message);
+            let text = flexible_content_to_string(msg.as_ref().and_then(|m| m.content.as_ref()));
+            let reasoning = msg.as_ref().and_then(|m| {
+                m.reasoning_content
+                    .clone()
+                    .or_else(|| m.reasoning.clone())
+                    .filter(|s| !s.is_empty())
+            });
+            let tool_calls = msg
+                .and_then(|m| m.tool_calls)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| ToolCallRecord {
+                    id: c.id,
+                    name: c.function.name,
+                    arguments: c.function.arguments,
+                    thought_signature: None,
+                    responses_reasoning_items: None,
+                })
+                .collect();
+            let usage = whole
+                .usage
+                .map(|u| {
+                    let hit = u
+                        .prompt_cache_hit_tokens
+                        .or_else(|| u.prompt_tokens_details.and_then(|d| d.cached_tokens));
+                    let miss = u.prompt_cache_miss_tokens.or_else(|| {
+                        hit.and_then(|h| u.prompt_tokens.map(|tot| (tot - h).max(0)))
+                    });
+                    TokenUsage {
+                        input_tokens: u.prompt_tokens,
+                        output_tokens: u.completion_tokens,
+                        cache_hit_tokens: hit,
+                        cache_miss_tokens: miss,
+                    }
+                })
+                .unwrap_or_default();
+            Ok(StreamingChatResponse {
+                text,
+                reasoning,
+                tool_calls,
+                usage,
+                streamed: false,
+                responses_id: None,
+                updated_quota: quota,
+                timings: None,
+            })
+        }
+    }
+}
+
+fn chunk_to_events(chunk: ChatChunkDto) -> Vec<StreamEvent> {
+    let mut events = Vec::new();
+    if let Some(u) = chunk.usage {
+        let hit = u
+            .prompt_cache_hit_tokens
+            .or_else(|| u.prompt_tokens_details.and_then(|d| d.cached_tokens));
+        let miss = u
+            .prompt_cache_miss_tokens
+            .or_else(|| hit.and_then(|h| u.prompt_tokens.map(|tot| (tot - h).max(0))));
+        events.push(StreamEvent::Usage {
+            input_tokens: u.prompt_tokens,
+            output_tokens: u.completion_tokens,
+            cache_hit_tokens: hit,
+            cache_miss_tokens: miss,
+        });
+    }
+    if let Some(choice) = chunk.choices.into_iter().next()
+        && let Some(delta) = choice.delta
+    {
+        if let Some(r) = delta
+            .reasoning_content
+            .or(delta.reasoning)
+            .filter(|s| !s.is_empty())
+        {
+            events.push(StreamEvent::Reasoning(r));
+        }
+        let text = flexible_content_to_string(delta.content.as_ref());
+        if !text.is_empty() {
+            events.push(StreamEvent::Text(text));
+        }
+        if let Some(calls) = delta.tool_calls {
+            for tc in calls {
+                events.push(StreamEvent::ToolCallDelta {
+                    index: tc.index,
+                    id: tc.id,
+                    name: tc.function.as_ref().and_then(|f| f.name.clone()),
+                    arguments_delta: tc.function.and_then(|f| f.arguments),
+                    thought_signature: None,
+                    responses_reasoning_items: None,
+                });
+            }
+        }
+    }
+    events
+}

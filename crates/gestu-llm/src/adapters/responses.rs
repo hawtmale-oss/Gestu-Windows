@@ -1,0 +1,836 @@
+use std::collections::HashSet;
+
+use gestu_storage::models::ChatMessage;
+use reqwest::Client;
+use serde_json::{Map, Value, json};
+use tracing::warn;
+
+use crate::adapters::StreamRequest;
+use crate::catalog::{ReasoningEffortScale, ReasoningRequestMode, responses_endpoint};
+use crate::messages::{
+    MAX_REQUEST_MESSAGE_CHARS, OpenAIMessage, OpenAIToolCall, build_openai_chained_messages,
+    build_openai_messages, cap_for_request, with_current_time,
+};
+use crate::sse::{ResponsesStreamState, SseOrBody, read_response_sse};
+use crate::stream::{
+    LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkingDepth, ToolSchema,
+};
+
+const MAX_RESPONSES_RETRIES: usize = 3;
+
+pub async fn stream_responses<F>(
+    client: &Client,
+    req: StreamRequest<'_>,
+    mut on_event: F,
+) -> Result<StreamingChatResponse, LlmError>
+where
+    F: FnMut(StreamEvent) + Send,
+{
+    let key = req.credentials.api_key.trim();
+    if req.service.requires_api_key && !req.service.supports_optional_api_key && key.is_empty() {
+        return Err(LlmError::InvalidApiKey(format!(
+            "Missing API key for {}",
+            req.service.display_name
+        )));
+    }
+
+    let mut include_summary = req.service.reasoning_summaries;
+    let mut active_prev_id = req.previous_response_id.map(|s| s.to_string());
+
+    for _attempt in 0..MAX_RESPONSES_RETRIES {
+        match stream_responses_once(
+            client,
+            &req,
+            active_prev_id.as_deref(),
+            include_summary,
+            &mut on_event,
+        )
+        .await
+        {
+            Ok(res) => return Ok(res),
+            Err(err) => {
+                if active_prev_id.is_some() && err.rejected_previous_response_id() {
+                    active_prev_id = None;
+                    continue;
+                }
+                if include_summary && err.rejected_reasoning_summary() {
+                    include_summary = false;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Err(LlmError::Generic(
+        "Responses API retries exhausted".to_string(),
+    ))
+}
+
+async fn stream_responses_once<F>(
+    client: &Client,
+    req: &StreamRequest<'_>,
+    previous_response_id: Option<&str>,
+    include_reasoning_summary: bool,
+    on_event: &mut F,
+) -> Result<StreamingChatResponse, LlmError>
+where
+    F: FnMut(StreamEvent) + Send,
+{
+    let model_id = if req.credentials.model_id.trim().is_empty() {
+        req.service.default_model.unwrap_or("").to_string()
+    } else {
+        req.credentials.model_id.trim().to_string()
+    };
+
+    let thinking = ThinkingDepth::from_wire(&req.credentials.thinking_effort);
+    let scale = ReasoningEffortScale::for_service_and_model(req.service.id, &model_id);
+    let effort = if thinking == ThinkingDepth::Default
+        && let Some(pinned) = req.service.default_responses_effort
+    {
+        Some(pinned.to_string())
+    } else if thinking == ThinkingDepth::Off && req.service.reasoning_off_effort {
+        Some("none".to_string())
+    } else {
+        let s = match thinking {
+            ThinkingDepth::Default | ThinkingDepth::Off => "",
+            ThinkingDepth::Low => scale.low(),
+            ThinkingDepth::Medium => scale.medium(),
+            ThinkingDepth::High => scale.high(),
+            ThinkingDepth::Max => scale.max().unwrap_or(""),
+        };
+        if s.is_empty() { None } else { Some(s.to_string()) }
+    };
+
+    let chained = previous_response_id.is_some() && req.service.previous_response_id;
+    let prepped = with_current_time(&cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS), None);
+
+    let input_items = if chained {
+        let tail = tail_after_last_response(&prepped);
+        let wire = build_openai_chained_messages(req.service, tail, &model_id);
+        build_chained_input(&wire)
+    } else {
+        let wire = build_openai_messages(
+            req.service,
+            &prepped,
+            req.system_prompt,
+            &model_id,
+            !req.tools.is_empty(),
+            thinking,
+        );
+        let replay_required = req.service.encrypted_reasoning_replay
+            || req.service.reasoning_summaries
+            || req.service.reasoning_request_mode != ReasoningRequestMode::None;
+        build_replay_input(
+            &wire,
+            req.service.encrypted_reasoning_replay,
+            req.service.message_phase,
+            req.service.typed_assistant_replay,
+            replay_required,
+        )
+    };
+
+    let mut body = json!({
+        "stream": true,
+        "input": input_items,
+    });
+    if !model_id.is_empty() {
+        body["model"] = Value::String(model_id);
+    }
+    if chained {
+        if let Some(pid) = previous_response_id {
+            body["previous_response_id"] = Value::String(pid.to_string());
+        }
+        if let Some(inst) = req.system_prompt
+            && !inst.trim().is_empty()
+        {
+            body["instructions"] = Value::String(inst.to_string());
+        }
+    } else {
+        if req.service.responses_store {
+            body["store"] = Value::Bool(false);
+        }
+        if req.service.encrypted_reasoning_replay {
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
+    }
+
+    if (effort.is_some() && req.service.accepts_reasoning_effort) || include_reasoning_summary {
+        let mut r_obj = Map::new();
+        if let Some(eff) = effort
+            && req.service.accepts_reasoning_effort
+        {
+            r_obj.insert("effort".to_string(), Value::String(eff));
+        }
+        if include_reasoning_summary {
+            r_obj.insert("summary".to_string(), Value::String("auto".to_string()));
+        }
+        body["reasoning"] = Value::Object(r_obj);
+    }
+
+    if !req.tools.is_empty() {
+        body["tools"] = Value::Array(convert_tools(req.tools));
+    }
+
+    let url = responses_endpoint(req.service, req.credentials);
+    let key = req.credentials.api_key.trim();
+    let mut http_req = client.post(&url).json(&body);
+    if !key.is_empty() {
+        http_req = http_req.bearer_auth(key);
+    }
+    if let Some(t) = req.request_timeout {
+        http_req = http_req.timeout(t);
+    }
+
+    let resp = http_req.send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(LlmError::from_status(status.as_u16(), err_body));
+    }
+
+    let mut decoder_state = ResponsesStreamState::default();
+    let mut accumulator = StreamAccumulator::new();
+
+    let outcome = read_response_sse(resp, |ev| {
+        if ev.data.trim() == "[DONE]" {
+            return Ok(());
+        }
+        let Ok(payload) = serde_json::from_str::<Value>(&ev.data) else {
+            warn!("dropped malformed responses SSE chunk");
+            return Ok(());
+        };
+        let events = decode_responses_payload(&payload, &mut decoder_state)?;
+        for stream_ev in events {
+            accumulator.apply(&stream_ev);
+            on_event(stream_ev);
+        }
+        Ok(())
+    })
+    .await?;
+
+    match outcome {
+        SseOrBody::Streamed => Ok(accumulator.finish(true, decoder_state.response_id, None)),
+        SseOrBody::WholeBody(raw) => {
+            let val: Value = serde_json::from_str(&raw)
+                .map_err(|e| LlmError::Generic(format!("Invalid Responses JSON: {e}")))?;
+            let resp_id = val
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut text = String::new();
+            let mut calls = Vec::new();
+            if let Some(output) = val.get("output").and_then(|o| o.as_array()) {
+                for item in output {
+                    match item.get("type").and_then(|t| t.as_str()) {
+                        Some("message") => {
+                            if let Some(parts) = item.get("content").and_then(|c| c.as_array()) {
+                                for p in parts {
+                                    if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                                        text.push_str(t);
+                                    }
+                                }
+                            }
+                        }
+                        Some("function_call") => {
+                            let id = item
+                                .get("call_id")
+                                .or_else(|| item.get("id"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let name = item
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let arguments = item
+                                .get("arguments")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("{}")
+                                .to_string();
+                            calls.push(gestu_storage::models::ToolCallRecord {
+                                id,
+                                name,
+                                arguments,
+                                thought_signature: None,
+                                responses_reasoning_items: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(StreamingChatResponse {
+                text,
+                reasoning: None,
+                tool_calls: calls,
+                usage: Default::default(),
+                streamed: false,
+                responses_id: resp_id,
+                updated_quota: None,
+                timings: None,
+            })
+        }
+    }
+}
+
+fn convert_tools(tools: &[ToolSchema]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+                "strict": false,
+            })
+        })
+        .collect()
+}
+
+fn tail_after_last_response(messages: &[ChatMessage]) -> &[ChatMessage] {
+    if let Some(idx) = messages.iter().rposition(|m| m.responses_id.is_some()) {
+        &messages[idx + 1..]
+    } else {
+        messages
+    }
+}
+
+fn decode_responses_payload(
+    payload: &Value,
+    state: &mut ResponsesStreamState,
+) -> Result<Vec<StreamEvent>, LlmError> {
+    check_responses_failure(payload)?;
+    let mut events = Vec::new();
+    let kind = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "response.created" | "response.in_progress" => {
+            let r = payload.get("response").unwrap_or(payload);
+            if let Some(id) = r.get("id").and_then(|v| v.as_str()) {
+                state.record_response_id(id.to_string());
+            }
+        }
+        "response.output_text.delta" | "response.refusal.delta" => {
+            if let Some(d) = payload.get("delta").and_then(|v| v.as_str())
+                && !d.is_empty()
+            {
+                events.push(StreamEvent::Text(d.to_string()));
+            }
+        }
+        "response.reasoning_summary_text.delta"
+        | "response.reasoning_text.delta"
+        | "response.reasoning.delta" => {
+            if let Some(d) = payload.get("delta").and_then(|v| v.as_str())
+                && !d.is_empty()
+            {
+                events.push(StreamEvent::Reasoning(d.to_string()));
+            }
+        }
+        "response.content_part.delta" => {
+            if let Some(ev) = decode_content_part_delta(payload) {
+                events.push(ev);
+            }
+        }
+        "response.output_item.added" => {
+            let item = payload.get("item");
+            if item.and_then(|i| i.get("type")).and_then(|v| v.as_str()) == Some("function_call") {
+                let item = item.unwrap();
+                let index = payload
+                    .get("output_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let id = item
+                    .get("call_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let whole_args = item
+                    .get("arguments")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && *s != "{}")
+                    .map(|s| s.to_string());
+                state.note_call_index(index, whole_args.is_some());
+                events.push(StreamEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments_delta: whole_args,
+                    thought_signature: None,
+                    responses_reasoning_items: None,
+                });
+            }
+        }
+        "response.function_call_arguments.delta" => {
+            let index = payload
+                .get("output_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            state.note_args_delta(index);
+            if let Some(d) = payload.get("delta").and_then(|v| v.as_str()) {
+                events.push(StreamEvent::ToolCallDelta {
+                    index,
+                    id: None,
+                    name: None,
+                    arguments_delta: Some(d.to_string()),
+                    thought_signature: None,
+                    responses_reasoning_items: None,
+                });
+            }
+        }
+        "response.function_call_arguments.done" => {
+            let index = payload
+                .get("output_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            if let Some(whole) = payload
+                .get("arguments")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                && state.try_claim_whole_args(index)
+            {
+                events.push(StreamEvent::ToolCallDelta {
+                    index,
+                    id: None,
+                    name: None,
+                    arguments_delta: Some(whole.to_string()),
+                    thought_signature: None,
+                    responses_reasoning_items: None,
+                });
+            }
+        }
+        "response.output_item.done" => {
+            let index = payload
+                .get("output_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            if let Some(item) = payload.get("item") {
+                if let Some(r_item) = replayable_item_from_output(item) {
+                    let key = r_item
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("index:{index}"));
+                    state.insert_reasoning_item(key, r_item);
+                }
+                if item.get("type").and_then(|v| v.as_str()) == Some("function_call")
+                    && let Some(whole) = item
+                        .get("arguments")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    && state.try_claim_whole_args(index)
+                {
+                    events.push(StreamEvent::ToolCallDelta {
+                        index,
+                        id: None,
+                        name: None,
+                        arguments_delta: Some(whole.to_string()),
+                        thought_signature: None,
+                        responses_reasoning_items: None,
+                    });
+                }
+            }
+        }
+        "response.completed" | "response.done" => {
+            let response = payload.get("response").unwrap_or(payload);
+            check_responses_failure(response)?;
+            if let Some(id) = response.get("id").and_then(|v| v.as_str()) {
+                state.record_response_id(id.to_string());
+            }
+            if let Some(output) = response.get("output").and_then(|v| v.as_array()) {
+                for (idx, item) in output.iter().enumerate() {
+                    if let Some(r_item) = replayable_item_from_output(item) {
+                        let key = r_item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("index:{idx}"));
+                        state.insert_reasoning_item(key, r_item);
+                    }
+                }
+            }
+            if let Some(u) = response.get("usage") {
+                let input = u.get("input_tokens").and_then(|v| v.as_i64());
+                let output = u.get("output_tokens").and_then(|v| v.as_i64());
+                let cached = u
+                    .get("input_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|v| v.as_i64()));
+                let miss = cached.and_then(|c| input.map(|tot| (tot - c).max(0)));
+                events.push(StreamEvent::Usage {
+                    input_tokens: input,
+                    output_tokens: output,
+                    cache_hit_tokens: cached,
+                    cache_miss_tokens: miss,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    if let Some((idx, items)) = state.take_unpublished_reasoning() {
+        events.push(StreamEvent::ToolCallDelta {
+            index: idx,
+            id: None,
+            name: None,
+            arguments_delta: None,
+            thought_signature: None,
+            responses_reasoning_items: Some(items),
+        });
+    }
+
+    Ok(events)
+}
+
+fn check_responses_failure(payload: &Value) -> Result<(), LlmError> {
+    let kind = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let resp = payload.get("response").unwrap_or(payload);
+    let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let error = resp
+        .get("error")
+        .filter(|v| !v.is_null())
+        .or_else(|| payload.get("error").filter(|v| !v.is_null()));
+
+    if !matches!(
+        kind,
+        "response.failed" | "response.incomplete" | "error" | "response.error"
+    ) && !matches!(status, "failed" | "incomplete")
+        && error.is_none()
+    {
+        return Ok(());
+    }
+
+    let detail = error
+        .and_then(|e| e.get("message").and_then(|v| v.as_str()))
+        .or_else(|| payload.get("message").and_then(|v| v.as_str()))
+        .or_else(|| {
+            resp.get("incomplete_details")
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("unknown error");
+    Err(LlmError::Generic(format!("OpenAI Responses: {detail}")))
+}
+
+fn decode_content_part_delta(payload: &Value) -> Option<StreamEvent> {
+    let delta = payload.get("delta")?;
+    let text = delta
+        .as_str()
+        .or_else(|| {
+            delta
+                .get("text")
+                .or_else(|| delta.get("content"))
+                .or_else(|| delta.get("delta"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| payload.get("text").and_then(|v| v.as_str()))?;
+    if text.is_empty() {
+        return None;
+    }
+    let kind = delta
+        .get("type")
+        .or_else(|| payload.get("part_type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if kind.contains("reasoning") || kind.contains("thinking") {
+        Some(StreamEvent::Reasoning(text.to_string()))
+    } else {
+        Some(StreamEvent::Text(text.to_string()))
+    }
+}
+
+fn replayable_item_from_output(item: &Value) -> Option<Map<String, Value>> {
+    if item.get("type").and_then(|v| v.as_str()) != Some("reasoning") {
+        return None;
+    }
+    let has_encrypted = item
+        .get("encrypted_content")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
+    let has_content = item
+        .get("content")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    if !has_encrypted && !has_content {
+        return None;
+    }
+    let obj = item.as_object()?;
+    let mut kept = Map::new();
+    for k in ["type", "id", "summary", "encrypted_content", "content", "status"] {
+        if let Some(v) = obj.get(k) {
+            kept.insert(k.to_string(), v.clone());
+        }
+    }
+    Some(kept)
+}
+
+fn build_chained_input(messages: &[OpenAIMessage]) -> Value {
+    let mut items = Vec::new();
+    for msg in messages {
+        if msg.role == "tool" {
+            items.push(function_call_output_item(msg));
+            continue;
+        }
+        if msg.role == "assistant" {
+            let txt = assistant_text(msg);
+            if !txt.is_empty() {
+                items.push(json!({ "role": "assistant", "content": txt }));
+            }
+            if let Some(calls) = &msg.tool_calls {
+                for c in calls {
+                    items.push(function_call_input_item(c));
+                }
+            }
+        } else {
+            let content = convert_user_content(msg.content.as_ref());
+            if !content.is_empty() {
+                items.push(json!({ "role": msg.role, "content": content }));
+            }
+        }
+    }
+    Value::Array(items)
+}
+
+fn build_replay_input(
+    messages: &[OpenAIMessage],
+    encrypted_replay: bool,
+    message_phase: bool,
+    typed_assistant_replay: bool,
+    reasoning_replay_required: bool,
+) -> Value {
+    let mut items = Vec::new();
+    let mut idx = 0;
+    while idx < messages.len() {
+        let msg = &messages[idx];
+        match msg.role.as_str() {
+            "tool" => {
+                items.push(function_call_output_item(msg));
+                idx += 1;
+            }
+            "assistant" => {
+                let calls = msg.tool_calls.as_deref().unwrap_or(&[]);
+                if calls.is_empty() {
+                    if reasoning_replay_required && !encrypted_replay
+                        && let Some(rc) = msg.reasoning_content.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        items.push(json!({
+                            "type": "reasoning",
+                            "content": [{ "type": "reasoning_text", "text": rc }]
+                        }));
+                    }
+                    let txt = assistant_text(msg);
+                    if !txt.is_empty() {
+                        items.push(assistant_message_item(&txt, false, message_phase, typed_assistant_replay));
+                    }
+                    idx += 1;
+                    continue;
+                }
+
+                let mut replay_items = Vec::new();
+                for c in calls {
+                    if let Some(raw_items) = &c.responses_reasoning_items {
+                        for ri in raw_items {
+                            if let Some(norm) = normalize_replay_item(ri, encrypted_replay) {
+                                replay_items.push(Value::Object(norm));
+                            }
+                        }
+                    }
+                }
+                if replay_items.is_empty() && !encrypted_replay
+                    && let Some(rc) = msg.reasoning_content.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    replay_items.push(json!({
+                        "type": "reasoning",
+                        "content": [{ "type": "reasoning_text", "text": rc }]
+                    }));
+                }
+                let has_unreplayable_state = msg
+                    .reasoning_content
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || calls
+                        .iter()
+                        .any(|c| c.responses_reasoning_items.as_ref().is_some_and(|v| !v.is_empty()));
+
+                if replay_items.is_empty() && reasoning_replay_required && has_unreplayable_state {
+                    let call_ids: HashSet<&str> = calls.iter().map(|c| c.id.as_str()).collect();
+                    let mut next = idx + 1;
+                    let mut folded_lines = Vec::new();
+                    while next < messages.len() && messages[next].role == "tool" {
+                        let f = &messages[next];
+                        let fid = f.tool_call_id.as_deref().unwrap_or("");
+                        if !call_ids.contains(fid) {
+                            break;
+                        }
+                        let name = calls
+                            .iter()
+                            .find(|c| c.id == fid)
+                            .map(|c| c.function.name.as_str())
+                            .unwrap_or("tool");
+                        let out_txt = assistant_text(f);
+                        folded_lines.push(format!("- {name}: {out_txt}"));
+                        next += 1;
+                    }
+                    let txt = assistant_text(msg);
+                    if !txt.is_empty() {
+                        items.push(assistant_message_item(&txt, false, message_phase, typed_assistant_replay));
+                    }
+                    if !folded_lines.is_empty() {
+                        items.push(json!({
+                            "role": "user",
+                            "content": [{ "type": "input_text", "text": format!("Tool results:\n{}", folded_lines.join("\n")) }]
+                        }));
+                    }
+                    idx = next;
+                } else {
+                    items.extend(replay_items);
+                    let txt = assistant_text(msg);
+                    if !txt.is_empty() {
+                        items.push(assistant_message_item(&txt, true, message_phase, typed_assistant_replay));
+                    }
+                    for c in calls {
+                        items.push(function_call_input_item(c));
+                    }
+                    idx += 1;
+                }
+            }
+            _ => {
+                let content = convert_user_content(msg.content.as_ref());
+                if !content.is_empty() {
+                    items.push(json!({ "role": msg.role, "content": content }));
+                }
+                idx += 1;
+            }
+        }
+    }
+    Value::Array(items)
+}
+
+fn normalize_replay_item(
+    raw: &Map<String, Value>,
+    encrypted_replay: bool,
+) -> Option<Map<String, Value>> {
+    if raw.get("type").and_then(|v| v.as_str()) != Some("reasoning") {
+        return None;
+    }
+    let id = raw
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("rs_"));
+    let mut out = Map::new();
+    out.insert("type".to_string(), Value::String("reasoning".to_string()));
+    if let Some(id_val) = id {
+        out.insert("id".to_string(), Value::String(id_val.to_string()));
+    }
+    if encrypted_replay {
+        let enc = raw
+            .get("encrypted_content")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())?;
+        out.insert(
+            "summary".to_string(),
+            raw.get("summary")
+                .cloned()
+                .filter(|v| v.is_array())
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+        );
+        out.insert("encrypted_content".to_string(), Value::String(enc.to_string()));
+        Some(out)
+    } else {
+        let content = raw
+            .get("content")
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))?;
+        out.insert("content".to_string(), content.clone());
+        if let Some(sum) = raw.get("summary").filter(|v| v.is_array()) {
+            out.insert("summary".to_string(), sum.clone());
+        }
+        Some(out)
+    }
+}
+
+fn assistant_message_item(
+    text: &str,
+    has_calls: bool,
+    message_phase: bool,
+    typed_assistant_replay: bool,
+) -> Value {
+    let content = if typed_assistant_replay {
+        json!([{ "type": "output_text", "text": text }])
+    } else {
+        Value::String(text.to_string())
+    };
+    let mut obj = Map::new();
+    obj.insert("role".to_string(), Value::String("assistant".to_string()));
+    obj.insert("content".to_string(), content);
+    if has_calls && message_phase {
+        obj.insert("phase".to_string(), Value::String("commentary".to_string()));
+    }
+    Value::Object(obj)
+}
+
+fn assistant_text(msg: &OpenAIMessage) -> String {
+    match msg.content.as_ref() {
+        None => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn function_call_input_item(c: &OpenAIToolCall) -> Value {
+    json!({
+        "type": "function_call",
+        "call_id": c.id,
+        "name": c.function.name,
+        "arguments": c.function.arguments,
+    })
+}
+
+fn function_call_output_item(msg: &OpenAIMessage) -> Value {
+    json!({
+        "type": "function_call_output",
+        "call_id": msg.tool_call_id.as_deref().unwrap_or(""),
+        "output": assistant_text(msg),
+    })
+}
+
+fn convert_user_content(content: Option<&Value>) -> Vec<Value> {
+    match content {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({ "type": "input_text", "text": s })]
+            }
+        }
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|part| match part.get("type").and_then(|v| v.as_str()) {
+                Some("text") => part
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(|t| json!({ "type": "input_text", "text": t })),
+                Some("image_url") => part
+                    .get("image_url")
+                    .and_then(|v| v.get("url"))
+                    .and_then(|v| v.as_str())
+                    .map(|u| json!({ "type": "input_image", "image_url": u })),
+                Some("file") => part.get("file").map(|f| {
+                    json!({
+                        "type": "input_file",
+                        "filename": f.get("filename").and_then(|v| v.as_str()).unwrap_or("document.pdf"),
+                        "file_data": f.get("file_data").and_then(|v| v.as_str()).unwrap_or(""),
+                    })
+                }),
+                _ => None,
+            })
+            .collect(),
+        Some(other) => vec![json!({ "type": "input_text", "text": other.to_string() })],
+    }
+}

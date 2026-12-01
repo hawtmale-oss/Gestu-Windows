@@ -1,0 +1,1111 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use gestu_llm::stream::ToolSchema;
+use gestu_storage::{
+    EmailAccountConfig, EmailAccountStore, EmailProviderPreset, detect_email_provider,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+use crate::gates::DestructiveActionType;
+use crate::registry::{Tool, ToolContext, ToolEffect};
+
+const NET_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_EMAIL_BODY_CHARS: usize = 16_000;
+const MAX_LIST_EMAILS: usize = 50;
+
+const TOTAL_PRIVACY_EMAIL_ERR: &str =
+    "Blocked by Total Privacy Mode: email tools are disabled.";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailMessageSummary {
+    pub uid: u32,
+    pub subject: String,
+    pub from: String,
+    pub date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailMessageDetail {
+    pub uid: u32,
+    pub subject: String,
+    pub from: String,
+    pub to: String,
+    pub date: String,
+    pub body: String,
+}
+
+// --- Protocol Validation & Formatting Helpers ---
+
+pub fn validate_no_crlf(label: &str, value: &str) -> Result<String, String> {
+    if value.contains('\r') || value.contains('\n') || value.contains('\0') {
+        return Err(format!("{label} must not contain CR, LF, or NUL characters"));
+    }
+    Ok(value.trim().to_string())
+}
+
+pub fn validate_email_address(raw: &str) -> Result<String, String> {
+    let clean = validate_no_crlf("email address", raw)?;
+    let Some((local, domain)) = clean.split_once('@') else {
+        return Err(format!("Invalid email address '{clean}'"));
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || !domain.contains('.')
+        || clean.contains(char::is_whitespace)
+        || clean.contains('<')
+        || clean.contains('>')
+    {
+        return Err(format!("Invalid email address '{clean}'"));
+    }
+    Ok(clean)
+}
+
+pub fn imap_quote(input: &str) -> Result<String, String> {
+    let clean = validate_no_crlf("IMAP argument", input)?;
+    let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("\"{escaped}\""))
+}
+
+/// Formats an RFC 5322 message body with RFC 5321 dot-stuffing for SMTP `DATA`.
+pub fn format_smtp_message(
+    from: &str,
+    to: &[String],
+    cc: &[String],
+    subject: &str,
+    body: &str,
+) -> Result<String, String> {
+    let from_clean = validate_email_address(from)?;
+    let subj_clean = validate_no_crlf("subject", subject)?;
+    if to.is_empty() {
+        return Err("At least one recipient is required".to_string());
+    }
+    let mut validated_to = Vec::with_capacity(to.len());
+    for addr in to {
+        validated_to.push(validate_email_address(addr)?);
+    }
+    let mut validated_cc = Vec::with_capacity(cc.len());
+    for addr in cc {
+        validated_cc.push(validate_email_address(addr)?);
+    }
+
+    let mut msg = String::new();
+    msg.push_str(&format!("From: <{from_clean}>\r\n"));
+    msg.push_str(&format!("To: {}\r\n", validated_to.join(", ")));
+    if !validated_cc.is_empty() {
+        msg.push_str(&format!("Cc: {}\r\n", validated_cc.join(", ")));
+    }
+    msg.push_str(&format!("Subject: {subj_clean}\r\n"));
+    msg.push_str("MIME-Version: 1.0\r\n");
+    msg.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
+    msg.push_str("\r\n");
+
+    let normalized_body = body.replace("\r\n", "\n").replace('\r', "\n");
+    for line in normalized_body.split('\n') {
+        if line.starts_with('.') {
+            msg.push('.');
+        }
+        msg.push_str(line);
+        msg.push_str("\r\n");
+    }
+    msg.push_str(".\r\n");
+    Ok(msg)
+}
+
+pub fn parse_imap_search_uids(lines: &[String]) -> Vec<u32> {
+    let mut uids = Vec::new();
+    for line in lines {
+        if let Some(rest) = line.trim().strip_prefix("* SEARCH") {
+            for tok in rest.split_whitespace() {
+                if let Ok(uid) = tok.parse::<u32>() {
+                    uids.push(uid);
+                }
+            }
+        }
+    }
+    uids
+}
+
+pub fn parse_email_headers(raw: &str) -> (String, String, String, String) {
+    let mut subject = String::new();
+    let mut from = String::new();
+    let mut to = String::new();
+    let mut date = String::new();
+
+    for line in raw.replace("\r\n", "\n").lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let val = v.trim().to_string();
+        match k.trim().to_ascii_lowercase().as_str() {
+            "subject" if subject.is_empty() => subject = val,
+            "from" if from.is_empty() => from = val,
+            "to" if to.is_empty() => to = val,
+            "date" if date.is_empty() => date = val,
+            _ => {}
+        }
+    }
+    (subject, from, to, date)
+}
+
+// --- Async TLS Stream Abstraction ---
+
+enum MailStream {
+    Plain(BufReader<TcpStream>),
+    Tls(Box<BufReader<tokio_native_tls::TlsStream<TcpStream>>>),
+}
+
+impl MailStream {
+    async fn connect_plain(host: &str, port: u16) -> Result<Self, String> {
+        let tcp = tokio::time::timeout(NET_TIMEOUT, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| format!("Timed out connecting to {host}:{port}"))?
+            .map_err(|e| format!("Failed connecting to {host}:{port}: {e}"))?;
+        Ok(Self::Plain(BufReader::new(tcp)))
+    }
+
+    async fn connect_tls(host: &str, port: u16) -> Result<Self, String> {
+        let tcp = tokio::time::timeout(NET_TIMEOUT, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| format!("Timed out connecting to {host}:{port}"))?
+            .map_err(|e| format!("Failed connecting to {host}:{port}: {e}"))?;
+        let connector = native_tls::TlsConnector::new()
+            .map_err(|e| format!("TLS init error: {e}"))?;
+        let tls = tokio::time::timeout(
+            NET_TIMEOUT,
+            tokio_native_tls::TlsConnector::from(connector).connect(host, tcp),
+        )
+        .await
+        .map_err(|_| format!("TLS handshake timed out for {host}:{port}"))?
+        .map_err(|e| format!("TLS handshake failed for {host}:{port}: {e}"))?;
+        Ok(Self::Tls(Box::new(BufReader::new(tls))))
+    }
+
+    async fn upgrade_starttls(self, host: &str) -> Result<Self, String> {
+        let Self::Plain(reader) = self else {
+            return Ok(self);
+        };
+        let tcp = reader.into_inner();
+        let connector = native_tls::TlsConnector::new()
+            .map_err(|e| format!("TLS init error: {e}"))?;
+        let tls = tokio::time::timeout(
+            NET_TIMEOUT,
+            tokio_native_tls::TlsConnector::from(connector).connect(host, tcp),
+        )
+        .await
+        .map_err(|_| format!("STARTTLS handshake timed out for {host}"))?
+        .map_err(|e| format!("STARTTLS handshake failed for {host}: {e}"))?;
+        Ok(Self::Tls(Box::new(BufReader::new(tls))))
+    }
+
+    async fn read_line(&mut self) -> Result<String, String> {
+        let mut line = String::new();
+        let n = tokio::time::timeout(NET_TIMEOUT, async {
+            match self {
+                Self::Plain(r) => r.read_line(&mut line).await,
+                Self::Tls(r) => r.read_line(&mut line).await,
+            }
+        })
+        .await
+        .map_err(|_| "Timed out waiting for mail server response".to_string())?
+        .map_err(|e| format!("Mail server read error: {e}"))?;
+        if n == 0 {
+            return Err("Mail server closed connection unexpectedly".to_string());
+        }
+        Ok(line)
+    }
+
+    async fn read_exact_bytes(&mut self, len: usize) -> Result<Vec<u8>, String> {
+        let capped = len.min(2 * 1024 * 1024);
+        let mut buf = vec![0u8; capped];
+        tokio::time::timeout(NET_TIMEOUT, async {
+            match self {
+                Self::Plain(r) => read_exact_generic(r, &mut buf).await,
+                Self::Tls(r) => read_exact_generic(r, &mut buf).await,
+            }
+        })
+        .await
+        .map_err(|_| "Timed out reading mail literal".to_string())?
+        .map_err(|e| format!("Mail server literal read error: {e}"))?;
+        Ok(buf)
+    }
+
+    async fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+        tokio::time::timeout(NET_TIMEOUT, async {
+            match self {
+                Self::Plain(r) => {
+                    write_flush_generic(r.get_mut(), data).await
+                }
+                Self::Tls(r) => {
+                    write_flush_generic(r.get_mut(), data).await
+                }
+            }
+        })
+        .await
+        .map_err(|_| "Timed out writing to mail server".to_string())?
+        .map_err(|e| format!("Mail server write error: {e}"))
+    }
+}
+
+async fn read_exact_generic<R: AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> std::io::Result<()> {
+    r.read_exact(buf).await.map(|_| ())
+}
+
+async fn write_flush_generic<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> std::io::Result<()> {
+    w.write_all(data).await?;
+    w.flush().await
+}
+
+// --- Async IMAP Client ---
+
+struct ImapClient {
+    stream: MailStream,
+    tag_seq: u32,
+}
+
+impl ImapClient {
+    async fn connect(account: &EmailAccountConfig) -> Result<Self, String> {
+        let mut stream = if account.imap_use_tls {
+            MailStream::connect_tls(&account.imap_host, account.imap_port).await?
+        } else {
+            MailStream::connect_plain(&account.imap_host, account.imap_port).await?
+        };
+        let greeting = stream.read_line().await?;
+        if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
+            return Err(format!("Unexpected IMAP greeting: {}", greeting.trim()));
+        }
+        let mut client = Self { stream, tag_seq: 0 };
+        let user_q = imap_quote(&account.username)?;
+        let pass_q = imap_quote(&account.password)?;
+        client.command(&format!("LOGIN {user_q} {pass_q}")).await?;
+        Ok(client)
+    }
+
+    async fn command(&mut self, cmd: &str) -> Result<Vec<String>, String> {
+        self.tag_seq += 1;
+        let tag = format!("A{:04}", self.tag_seq);
+        let wire = format!("{tag} {cmd}\r\n");
+        self.stream.write_all(wire.as_bytes()).await?;
+
+        let mut lines = Vec::new();
+        loop {
+            let line = self.stream.read_line().await?;
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+
+            // Handle IMAP literal `{N}` at the end of an untagged response line.
+            if let Some(lit_len) = extract_imap_literal_len(trimmed) {
+                lines.push(trimmed.to_string());
+                let bytes = self.stream.read_exact_bytes(lit_len).await?;
+                lines.push(String::from_utf8_lossy(&bytes).into_owned());
+                continue;
+            }
+
+            if let Some(after_tag) = trimmed.strip_prefix(&tag) {
+                let status = after_tag.trim();
+                if status.starts_with("OK") {
+                    return Ok(lines);
+                }
+                return Err(format!("IMAP command failed: {status}"));
+            }
+            lines.push(trimmed.to_string());
+        }
+    }
+
+    async fn select(&mut self, mailbox: &str) -> Result<(), String> {
+        let mb = imap_quote(mailbox)?;
+        let _ = self.command(&format!("SELECT {mb}")).await?;
+        Ok(())
+    }
+
+    async fn list_messages(
+        &mut self,
+        mailbox: &str,
+        limit: usize,
+        unread_only: bool,
+    ) -> Result<Vec<EmailMessageSummary>, String> {
+        self.select(mailbox).await?;
+        let criteria = if unread_only { "UNSEEN" } else { "ALL" };
+        let lines = self.command(&format!("UID SEARCH {criteria}")).await?;
+        let mut uids = parse_imap_search_uids(&lines);
+        uids.sort_unstable();
+        let take_uids: Vec<u32> = uids
+            .into_iter()
+            .rev()
+            .take(limit.clamp(1, MAX_LIST_EMAILS))
+            .collect();
+
+        let mut out = Vec::with_capacity(take_uids.len());
+        for uid in take_uids {
+            let resp = self
+                .command(&format!(
+                    "UID FETCH {uid} (BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])"
+                ))
+                .await?;
+            let joined = resp.join("\n");
+            let (subject, from, _, date) = parse_email_headers(&joined);
+            out.push(EmailMessageSummary {
+                uid,
+                subject,
+                from,
+                date,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn search_messages(
+        &mut self,
+        mailbox: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<EmailMessageSummary>, String> {
+        self.select(mailbox).await?;
+        let q = imap_quote(query)?;
+        let lines = self.command(&format!("UID SEARCH TEXT {q}")).await?;
+        let mut uids = parse_imap_search_uids(&lines);
+        uids.sort_unstable();
+        let take_uids: Vec<u32> = uids
+            .into_iter()
+            .rev()
+            .take(limit.clamp(1, MAX_LIST_EMAILS))
+            .collect();
+
+        let mut out = Vec::with_capacity(take_uids.len());
+        for uid in take_uids {
+            let resp = self
+                .command(&format!(
+                    "UID FETCH {uid} (BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])"
+                ))
+                .await?;
+            let joined = resp.join("\n");
+            let (subject, from, _, date) = parse_email_headers(&joined);
+            out.push(EmailMessageSummary {
+                uid,
+                subject,
+                from,
+                date,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn read_message(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+    ) -> Result<EmailMessageDetail, String> {
+        self.select(mailbox).await?;
+        let hdr_lines = self
+            .command(&format!(
+                "UID FETCH {uid} (BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE)])"
+            ))
+            .await?;
+        let (subject, from, to, date) = parse_email_headers(&hdr_lines.join("\n"));
+        let body_lines = self
+            .command(&format!("UID FETCH {uid} (BODY.PEEK[TEXT])"))
+            .await?;
+        let raw_body = body_lines
+            .into_iter()
+            .filter(|l| !l.starts_with("* ") && l.trim() != ")")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped_body: String = raw_body.chars().take(MAX_EMAIL_BODY_CHARS).collect();
+        Ok(EmailMessageDetail {
+            uid,
+            subject,
+            from,
+            to,
+            date,
+            body: capped_body,
+        })
+    }
+
+    async fn delete_message(&mut self, mailbox: &str, uid: u32) -> Result<(), String> {
+        self.select(mailbox).await?;
+        let _ = self
+            .command(&format!("UID STORE {uid} +FLAGS (\\Deleted)"))
+            .await?;
+        let _ = self.command("EXPUNGE").await?;
+        Ok(())
+    }
+
+    async fn logout(mut self) {
+        let _ = self.command("LOGOUT").await;
+    }
+}
+
+fn extract_imap_literal_len(line: &str) -> Option<usize> {
+    let trimmed = line.trim_end();
+    if !trimmed.ends_with('}') {
+        return None;
+    }
+    let open = trimmed.rfind('{')?;
+    let num_str = &trimmed[open + 1..trimmed.len() - 1];
+    num_str.parse::<usize>().ok()
+}
+
+// --- Async SMTP Client ---
+
+async fn smtp_read_response(stream: &mut MailStream) -> Result<(u16, String), String> {
+    let mut lines = Vec::new();
+    let final_code = loop {
+        let line = stream.read_line().await?;
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.len() < 3 {
+            return Err(format!("Malformed SMTP response: {trimmed}"));
+        }
+        let code = trimmed[..3]
+            .parse::<u16>()
+            .map_err(|_| format!("Malformed SMTP status code: {trimmed}"))?;
+        lines.push(trimmed.to_string());
+        let is_multiline = trimmed.as_bytes().get(3) == Some(&b'-');
+        if !is_multiline {
+            break code;
+        }
+    };
+    Ok((final_code, lines.join("\n")))
+}
+
+async fn smtp_expect(
+    stream: &mut MailStream,
+    cmd: Option<&str>,
+    expected_prefix: u16,
+) -> Result<String, String> {
+    if let Some(c) = cmd {
+        stream.write_all(format!("{c}\r\n").as_bytes()).await?;
+    }
+    let (code, text) = smtp_read_response(stream).await?;
+    if code / 100 != expected_prefix {
+        return Err(format!("SMTP error {code}: {text}"));
+    }
+    Ok(text)
+}
+
+async fn send_via_smtp(
+    account: &EmailAccountConfig,
+    to: &[String],
+    cc: &[String],
+    subject: &str,
+    body: &str,
+) -> Result<(), String> {
+    let mime = format_smtp_message(&account.email, to, cc, subject, body)?;
+
+    let mut stream = if account.smtp_port == 465 && !account.smtp_use_starttls {
+        MailStream::connect_tls(&account.smtp_host, account.smtp_port).await?
+    } else {
+        MailStream::connect_plain(&account.smtp_host, account.smtp_port).await?
+    };
+
+    let _ = smtp_expect(&mut stream, None, 2).await?;
+    let _ = smtp_expect(&mut stream, Some("EHLO gestu.local"), 2).await?;
+
+    if account.smtp_use_starttls {
+        let _ = smtp_expect(&mut stream, Some("STARTTLS"), 2).await?;
+        stream = stream.upgrade_starttls(&account.smtp_host).await?;
+        let _ = smtp_expect(&mut stream, Some("EHLO gestu.local"), 2).await?;
+    }
+
+    if !account.username.is_empty() && !account.password.is_empty() {
+        let _ = smtp_expect(&mut stream, Some("AUTH LOGIN"), 3).await?;
+        let user_b64 = BASE64.encode(account.username.as_bytes());
+        let pass_b64 = BASE64.encode(account.password.as_bytes());
+        let _ = smtp_expect(&mut stream, Some(&user_b64), 3).await?;
+        let _ = smtp_expect(&mut stream, Some(&pass_b64), 2).await?;
+    }
+
+    let from_clean = validate_email_address(&account.email)?;
+    let _ = smtp_expect(&mut stream, Some(&format!("MAIL FROM:<{from_clean}>")), 2).await?;
+    for rcpt in to.iter().chain(cc.iter()) {
+        let r = validate_email_address(rcpt)?;
+        let _ = smtp_expect(&mut stream, Some(&format!("RCPT TO:<{r}>")), 2).await?;
+    }
+    let _ = smtp_expect(&mut stream, Some("DATA"), 3).await?;
+    stream.write_all(mime.as_bytes()).await?;
+    let _ = smtp_expect(&mut stream, None, 2).await?;
+    let _ = smtp_expect(&mut stream, Some("QUIT"), 2).await;
+    Ok(())
+}
+
+// --- 7 Core Email Tools ---
+
+fn resolve_account(ctx: &ToolContext, args: &Value) -> Result<EmailAccountConfig, String> {
+    let store = EmailAccountStore::new(ctx.settings.clone());
+    let key = args
+        .get("account")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    store
+        .get(key)
+        .ok_or_else(|| "No email account configured. Use setup_email first.".to_string())
+}
+
+pub struct SetupEmailTool;
+impl Tool for SetupEmailTool {
+    fn id(&self) -> &'static str { "setup_email" }
+    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "Configure an IMAP/SMTP email account (auto-detects Gmail, Outlook, iCloud, Yahoo, Fastmail, Zoho, Proton Bridge, or custom servers).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "email": { "type": "string", "description": "Email address" },
+                    "password": { "type": "string", "description": "Password or app-specific password (stored encrypted)" },
+                    "username": { "type": "string", "description": "Optional login username (defaults to email)" },
+                    "label": { "type": "string", "description": "Optional display label" },
+                    "imap_host": { "type": "string" },
+                    "imap_port": { "type": "integer" },
+                    "imap_use_tls": { "type": "boolean" },
+                    "smtp_host": { "type": "string" },
+                    "smtp_port": { "type": "integer" },
+                    "smtp_use_starttls": { "type": "boolean" },
+                    "is_default": { "type": "boolean" }
+                },
+                "required": ["email", "password"]
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.settings.total_privacy_mode() {
+                return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
+            }
+            let email = match validate_email_address(
+                args.get("email").and_then(|v| v.as_str()).unwrap_or(""),
+            ) {
+                Ok(e) => e,
+                Err(err) => return json!({ "success": false, "error": err }),
+            };
+            let password = args
+                .get("password")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if password.is_empty() {
+                return json!({ "success": false, "error": "password is required" });
+            }
+            let username = args
+                .get("username")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&email)
+                .to_string();
+            let label = args
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&email)
+                .to_string();
+
+            let detected = detect_email_provider(&email);
+            let imap_host = args
+                .get("imap_host")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| detected.as_ref().map(|p| p.imap_host.clone()))
+                .unwrap_or_default();
+            let smtp_host = args
+                .get("smtp_host")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| detected.as_ref().map(|p| p.smtp_host.clone()))
+                .unwrap_or_default();
+
+            if imap_host.is_empty() || smtp_host.is_empty() {
+                return json!({
+                    "success": false,
+                    "error": "Unknown email provider domain; specify imap_host and smtp_host explicitly."
+                });
+            }
+
+            let imap_port = args
+                .get("imap_port")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u16)
+                .or_else(|| detected.as_ref().map(|p| p.imap_port))
+                .unwrap_or(993);
+            let smtp_port = args
+                .get("smtp_port")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u16)
+                .or_else(|| detected.as_ref().map(|p| p.smtp_port))
+                .unwrap_or(587);
+            let imap_use_tls = args
+                .get("imap_use_tls")
+                .and_then(|v| v.as_bool())
+                .or_else(|| detected.as_ref().map(|p| p.imap_use_tls))
+                .unwrap_or_else(|| EmailProviderPreset::imap_use_tls_for(imap_port));
+            let smtp_use_starttls = args
+                .get("smtp_use_starttls")
+                .and_then(|v| v.as_bool())
+                .or_else(|| detected.as_ref().map(|p| p.smtp_use_starttls))
+                .unwrap_or_else(|| EmailProviderPreset::smtp_use_starttls_for(smtp_port));
+            let is_default = args
+                .get("is_default")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let provider = detected
+                .as_ref()
+                .map(|p| p.provider_name.clone())
+                .unwrap_or_else(|| "Custom".to_string());
+            let note = detected.map(|p| p.note).unwrap_or_default();
+
+            let store = EmailAccountStore::new(ctx.settings.clone());
+            let saved = store.upsert(EmailAccountConfig {
+                id: String::new(),
+                label,
+                email,
+                username,
+                password,
+                provider,
+                imap_host,
+                imap_port,
+                imap_use_tls,
+                smtp_host,
+                smtp_port,
+                smtp_use_starttls,
+                is_default,
+            });
+            json!({
+                "success": true,
+                "account": saved.to_summary(),
+                "note": note,
+            })
+        })
+    }
+}
+
+pub struct ListEmailAccountsTool;
+impl Tool for ListEmailAccountsTool {
+    fn id(&self) -> &'static str { "list_email_accounts" }
+    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "List configured email accounts (passwords are redacted).".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        _args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.settings.total_privacy_mode() {
+                return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
+            }
+            let store = EmailAccountStore::new(ctx.settings.clone());
+            let accounts = store.list_redacted();
+            json!({
+                "success": true,
+                "count": accounts.len(),
+                "accounts": accounts,
+            })
+        })
+    }
+}
+
+pub struct ListEmailsTool;
+impl Tool for ListEmailsTool {
+    fn id(&self) -> &'static str { "list_emails" }
+    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "List recent emails from an IMAP mailbox.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Optional account id, label, or email" },
+                    "mailbox": { "type": "string", "description": "Mailbox name (default INBOX)" },
+                    "limit": { "type": "integer", "description": "Max emails to return (default 15, max 50)" },
+                    "unread_only": { "type": "boolean" }
+                }
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.settings.total_privacy_mode() {
+                return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
+            }
+            let account = match resolve_account(ctx, &args) {
+                Ok(a) => a,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let mailbox = args
+                .get("mailbox")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("INBOX");
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|l| l as usize)
+                .unwrap_or(15);
+            let unread_only = args
+                .get("unread_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let mut client = match ImapClient::connect(&account).await {
+                Ok(c) => c,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let res = client.list_messages(mailbox, limit, unread_only).await;
+            client.logout().await;
+            match res {
+                Ok(messages) => json!({
+                    "success": true,
+                    "account": account.email,
+                    "mailbox": mailbox,
+                    "count": messages.len(),
+                    "messages": messages,
+                }),
+                Err(e) => json!({ "success": false, "error": e }),
+            }
+        })
+    }
+}
+
+pub struct ReadEmailTool;
+impl Tool for ReadEmailTool {
+    fn id(&self) -> &'static str { "read_email" }
+    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "Read the headers and body of an email by IMAP UID.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "uid": { "type": "integer", "description": "IMAP UID of the message" },
+                    "account": { "type": "string" },
+                    "mailbox": { "type": "string", "description": "Mailbox name (default INBOX)" }
+                },
+                "required": ["uid"]
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.settings.total_privacy_mode() {
+                return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
+            }
+            let Some(uid) = args.get("uid").and_then(|v| v.as_u64()).map(|u| u as u32) else {
+                return json!({ "success": false, "error": "uid is required" });
+            };
+            let account = match resolve_account(ctx, &args) {
+                Ok(a) => a,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let mailbox = args
+                .get("mailbox")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("INBOX");
+
+            let mut client = match ImapClient::connect(&account).await {
+                Ok(c) => c,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let res = client.read_message(mailbox, uid).await;
+            client.logout().await;
+            match res {
+                Ok(detail) => json!({ "success": true, "message": detail }),
+                Err(e) => json!({ "success": false, "error": e }),
+            }
+        })
+    }
+}
+
+pub struct SearchEmailsTool;
+impl Tool for SearchEmailsTool {
+    fn id(&self) -> &'static str { "search_emails" }
+    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "Search emails in an IMAP mailbox by keyword.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query" },
+                    "account": { "type": "string" },
+                    "mailbox": { "type": "string", "description": "Mailbox name (default INBOX)" },
+                    "limit": { "type": "integer", "description": "Max results (default 15, max 50)" }
+                },
+                "required": ["query"]
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.settings.total_privacy_mode() {
+                return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
+            }
+            let Some(query) = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json!({ "success": false, "error": "query is required" });
+            };
+            let account = match resolve_account(ctx, &args) {
+                Ok(a) => a,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let mailbox = args
+                .get("mailbox")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("INBOX");
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|l| l as usize)
+                .unwrap_or(15);
+
+            let mut client = match ImapClient::connect(&account).await {
+                Ok(c) => c,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let res = client.search_messages(mailbox, query, limit).await;
+            client.logout().await;
+            match res {
+                Ok(messages) => json!({
+                    "success": true,
+                    "count": messages.len(),
+                    "messages": messages,
+                }),
+                Err(e) => json!({ "success": false, "error": e }),
+            }
+        })
+    }
+}
+
+pub struct SendEmailTool;
+impl Tool for SendEmailTool {
+    fn id(&self) -> &'static str { "send_email" }
+    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "Send an email via SMTP (requires user confirmation).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string", "description": "Recipient email(s), comma-separated" },
+                    "cc": { "type": "string", "description": "Optional CC recipient(s), comma-separated" },
+                    "subject": { "type": "string" },
+                    "body": { "type": "string" },
+                    "account": { "type": "string" }
+                },
+                "required": ["to", "subject", "body"]
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.settings.total_privacy_mode() {
+                return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
+            }
+            let to_list = parse_recipient_list(args.get("to"));
+            if to_list.is_empty() {
+                return json!({ "success": false, "error": "At least one recipient in 'to' is required" });
+            }
+            let cc_list = parse_recipient_list(args.get("cc"));
+            let subject = args
+                .get("subject")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            if subject.is_empty() {
+                return json!({ "success": false, "error": "subject is required" });
+            }
+            let account = match resolve_account(ctx, &args) {
+                Ok(a) => a,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+
+            if let Some(gates) = &ctx.gates
+                && !gates
+                    .action
+                    .confirm_action(
+                        DestructiveActionType::EmailSend,
+                        "Send email",
+                        to_list.join(", "),
+                        vec![
+                            ("From".into(), account.email.clone()),
+                            ("To".into(), to_list.join(", ")),
+                            ("Subject".into(), subject.to_string()),
+                        ],
+                        to_list.join(", "),
+                        ctx.conversation_id.clone(),
+                    )
+                    .await
+            {
+                return json!({ "success": false, "error": "User declined send_email." });
+            }
+
+            match send_via_smtp(&account, &to_list, &cc_list, subject, body).await {
+                Ok(()) => json!({
+                    "success": true,
+                    "from": account.email,
+                    "to": to_list,
+                    "subject": subject,
+                }),
+                Err(e) => json!({ "success": false, "error": e }),
+            }
+        })
+    }
+}
+
+pub struct DeleteEmailTool;
+impl Tool for DeleteEmailTool {
+    fn id(&self) -> &'static str { "delete_email" }
+    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "Permanently delete an email by IMAP UID (requires user confirmation).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "uid": { "type": "integer", "description": "IMAP UID of the message to delete" },
+                    "account": { "type": "string" },
+                    "mailbox": { "type": "string", "description": "Mailbox name (default INBOX)" }
+                },
+                "required": ["uid"]
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.settings.total_privacy_mode() {
+                return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
+            }
+            let Some(uid) = args.get("uid").and_then(|v| v.as_u64()).map(|u| u as u32) else {
+                return json!({ "success": false, "error": "uid is required" });
+            };
+            let account = match resolve_account(ctx, &args) {
+                Ok(a) => a,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let mailbox = args
+                .get("mailbox")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("INBOX");
+
+            if let Some(gates) = &ctx.gates
+                && !gates
+                    .action
+                    .confirm_action(
+                        DestructiveActionType::EmailDelete,
+                        "Delete email",
+                        format!("UID {uid} in {mailbox}"),
+                        vec![
+                            ("Account".into(), account.email.clone()),
+                            ("Mailbox".into(), mailbox.to_string()),
+                            ("UID".into(), uid.to_string()),
+                        ],
+                        account.email.clone(),
+                        ctx.conversation_id.clone(),
+                    )
+                    .await
+            {
+                return json!({ "success": false, "error": "User declined delete_email." });
+            }
+
+            let mut client = match ImapClient::connect(&account).await {
+                Ok(c) => c,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let res = client.delete_message(mailbox, uid).await;
+            client.logout().await;
+            match res {
+                Ok(()) => json!({ "success": true, "deleted_uid": uid, "mailbox": mailbox }),
+                Err(e) => json!({ "success": false, "error": e }),
+            }
+        })
+    }
+}
+
+fn parse_recipient_list(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::String(s)) => s
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn email_tools() -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(SetupEmailTool),
+        Arc::new(ListEmailAccountsTool),
+        Arc::new(ListEmailsTool),
+        Arc::new(ReadEmailTool),
+        Arc::new(SearchEmailsTool),
+        Arc::new(SendEmailTool),
+        Arc::new(DeleteEmailTool),
+    ]
+}

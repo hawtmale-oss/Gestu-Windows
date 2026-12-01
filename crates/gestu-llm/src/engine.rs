@@ -1,0 +1,1113 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use futures::future::join_all;
+use gestu_storage::models::{ChatMessage, ChatRole, MessagePart, ResponseStat, ToolCallRecord};
+use reqwest::Client;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
+use url::{Host, Url};
+use uuid::Uuid;
+
+use crate::adapters::{StreamRequest, stream_chat_with_local_llama};
+use crate::catalog::ServiceDef;
+use crate::compaction::PromptBudgetArbitrator;
+use crate::local_llama::LocalLlamaEngine;
+use crate::pricing::estimate_cost_usd;
+use crate::pro::{FreeManagedCloudManager, ProManager};
+use crate::stream::{
+    LlmError, ServiceCredentials, StreamEvent, StreamingChatResponse, ToolSchema,
+};
+
+pub const MAX_TOOL_ITERATIONS: usize = 35;
+pub const MAX_API_RETRIES: usize = 2;
+pub const MAX_REPEATED_TOOL_BATCHES: usize = 3;
+pub const MAX_SAME_TOOL_STREAK: usize = 6;
+
+#[derive(Debug, Clone)]
+pub struct ToolExecutionOutput {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub content: String,
+    pub succeeded: bool,
+    pub duration_ms: i64,
+}
+
+pub trait ToolExecutor: Send + Sync {
+    fn tool_schemas(&self) -> Vec<ToolSchema>;
+
+    fn is_write_tool(&self, name: &str) -> bool;
+
+    fn execute_tool<'a>(
+        &'a self,
+        call: &'a ToolCallRecord,
+    ) -> Pin<Box<dyn Future<Output = ToolExecutionOutput> + Send + 'a>>;
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderCandidate {
+    pub instance_id: String,
+    pub service: ServiceDef,
+    pub credentials: ServiceCredentials,
+    pub fallback_display_name: Option<String>,
+}
+
+/// Thread-safe mid-turn steering queue matching `SteeringQueue.kt`.
+#[derive(Debug, Clone, Default)]
+pub struct SteeringQueue {
+    pending: Arc<StdMutex<VecDeque<String>>>,
+}
+
+impl SteeringQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enqueue(&self, message: impl Into<String>) {
+        let msg = message.into();
+        if msg.trim().is_empty() {
+            return;
+        }
+        self.pending
+            .lock()
+            .expect("steering queue lock")
+            .push_back(msg);
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.lock().expect("steering queue lock").is_empty()
+    }
+
+    pub fn drain(&self) -> Vec<String> {
+        let mut guard = self.pending.lock().expect("steering queue lock");
+        guard.drain(..).collect()
+    }
+
+    pub fn clear(&self) {
+        self.pending.lock().expect("steering queue lock").clear();
+    }
+}
+
+/// How a mid-turn user steering correction should be delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerDelivery {
+    InterruptStream,
+    WaitForBoundary,
+}
+
+pub fn steer_delivery_for(tool_executing: bool) -> SteerDelivery {
+    if tool_executing {
+        SteerDelivery::WaitForBoundary
+    } else {
+        SteerDelivery::InterruptStream
+    }
+}
+
+/// Returns `true` iff `raw` is a valid HTTP/HTTPS URL targeting a local loopback host
+/// (`localhost`, `127.0.0.1`, or `[::1]`).
+pub fn is_loopback_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Returns `true` when `candidate` may be called while Total Privacy Mode is active:
+/// on-device inference (unless pointed at a non-loopback URL) or an explicitly loopback
+/// OpenAI-compatible/local endpoint (never managed cloud).
+pub fn is_candidate_allowed_in_total_privacy(candidate: &ProviderCandidate) -> bool {
+    is_candidate_allowed_in_total_privacy_with_local_llama(candidate, None)
+}
+
+/// Like [`is_candidate_allowed_in_total_privacy`], also verifying that any configured
+/// `LocalLlamaEngine::config().external_server_url` is loopback when `service.is_on_device`.
+pub fn is_candidate_allowed_in_total_privacy_with_local_llama(
+    candidate: &ProviderCandidate,
+    local_llama: Option<&LocalLlamaEngine>,
+) -> bool {
+    if candidate.credentials.is_managed_route || candidate.credentials.is_free_managed_route {
+        return false;
+    }
+    let base = candidate.credentials.base_url.trim();
+    if candidate.service.is_on_device {
+        if !base.is_empty() && !is_loopback_url(base) {
+            return false;
+        }
+        if let Some(local) = local_llama {
+            let ext = local.config().external_server_url;
+            if !ext.is_empty() && !is_loopback_url(&ext) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if !base.is_empty() {
+        return is_loopback_url(base);
+    }
+    if candidate.service.id == "openai-compatible" {
+        return is_loopback_url(crate::catalog::DEFAULT_OPENAI_COMPATIBLE_BASE_URL);
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+pub enum TurnEvent {
+    Status(String),
+    TextDelta(String),
+    ReasoningDelta(String),
+    ToolCallStarted {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+    ToolCallFinished {
+        id: String,
+        name: String,
+        content: String,
+        duration_ms: i64,
+        succeeded: bool,
+    },
+    MessageAppended(Box<ChatMessage>),
+    Telemetry {
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_hit_tokens: i64,
+        tok_per_sec: f64,
+        elapsed_ms: i64,
+        estimated_cost_usd: Option<f64>,
+    },
+    Completed {
+        final_messages: Vec<ChatMessage>,
+        used_service_id: String,
+        used_model_id: String,
+        fallback_service_name: Option<String>,
+    },
+    Failed(String),
+}
+
+pub struct TurnParams {
+    pub candidates: Vec<ProviderCandidate>,
+    pub history: Vec<ChatMessage>,
+    pub system_prompt: Option<String>,
+    pub request_timeout: Option<Duration>,
+    pub allow_tools: bool,
+}
+
+/// Optional per-turn execution controls (keeps `TurnParams` struct literals backwards-compatible).
+#[derive(Default)]
+pub struct TurnOptions<'a> {
+    pub total_privacy: Option<bool>,
+    pub dry_run: Option<bool>,
+    pub steering_rx: Option<&'a mut mpsc::UnboundedReceiver<String>>,
+    pub steering_queue: Option<&'a SteeringQueue>,
+    pub context_window_override: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct ChatTurnEngine {
+    client: Client,
+    pro: Option<Arc<ProManager>>,
+    free_cloud: Option<Arc<FreeManagedCloudManager>>,
+    local_llama: Option<Arc<LocalLlamaEngine>>,
+    total_privacy: bool,
+    dry_run: bool,
+}
+
+impl ChatTurnEngine {
+    pub fn new(client: Client, pro: Option<Arc<ProManager>>) -> Self {
+        Self {
+            client,
+            pro,
+            free_cloud: None,
+            local_llama: None,
+            total_privacy: false,
+            dry_run: false,
+        }
+    }
+
+    pub fn with_local_llama(mut self, local_llama: Arc<LocalLlamaEngine>) -> Self {
+        self.local_llama = Some(local_llama);
+        self
+    }
+
+    pub fn with_free_cloud(mut self, free_cloud: Arc<FreeManagedCloudManager>) -> Self {
+        self.free_cloud = Some(free_cloud);
+        self
+    }
+
+    pub fn with_total_privacy(mut self, enabled: bool) -> Self {
+        self.total_privacy = enabled;
+        self
+    }
+
+    pub fn with_dry_run(mut self, enabled: bool) -> Self {
+        self.dry_run = enabled;
+        self
+    }
+
+    pub fn local_llama(&self) -> Option<&Arc<LocalLlamaEngine>> {
+        self.local_llama.as_ref()
+    }
+
+    pub async fn run_turn(
+        &self,
+        params: TurnParams,
+        executor: Option<&dyn ToolExecutor>,
+        events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+    ) -> Result<Vec<ChatMessage>, LlmError> {
+        self.run_turn_with_options(params, executor, events_tx, cancel_rx, TurnOptions::default())
+            .await
+    }
+
+    pub async fn run_turn_with_options(
+        &self,
+        params: TurnParams,
+        executor: Option<&dyn ToolExecutor>,
+        events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+        mut options: TurnOptions<'_>,
+    ) -> Result<Vec<ChatMessage>, LlmError> {
+        let turn_start = Instant::now();
+        let mut working_history = params.history;
+        let mut request_history = working_history.clone();
+
+        let schemas = if params.allow_tools {
+            executor.map(|e| e.tool_schemas()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let effective_total_privacy = options.total_privacy.unwrap_or(self.total_privacy);
+        let effective_dry_run = options.dry_run.unwrap_or(self.dry_run);
+
+        // Never auto-fallback into local/on-device inference.
+        let mut remote_candidates: Vec<ProviderCandidate> = if params.candidates.len() > 1 {
+            let primary = &params.candidates[0];
+            let mut filtered = vec![primary.clone()];
+            for c in params.candidates.iter().skip(1) {
+                if !c.service.is_on_device {
+                    filtered.push(c.clone());
+                }
+            }
+            filtered
+        } else {
+            params.candidates
+        };
+
+        if effective_total_privacy {
+            let original_len = remote_candidates.len();
+            let local_ref = self.local_llama.as_deref();
+            remote_candidates.retain(|c| {
+                is_candidate_allowed_in_total_privacy_with_local_llama(c, local_ref)
+            });
+            if remote_candidates.is_empty() && original_len > 0 {
+                let err = LlmError::TotalPrivacyBlocked(
+                    "All configured providers are remote cloud endpoints; select a local GGUF or loopback server while Total Privacy Mode is active."
+                        .to_string(),
+                );
+                emit(events_tx, TurnEvent::Failed(err.to_string()));
+                return Err(err);
+            }
+        }
+
+        if remote_candidates.is_empty() {
+            let err = LlmError::Generic("No model service configured".to_string());
+            emit(events_tx, TurnEvent::Failed(err.to_string()));
+            return Err(err);
+        }
+
+        let mut executed_write_ledger: HashMap<String, String> = HashMap::new();
+        let mut last_batch_sig = String::new();
+        let mut repeated_batch_count = 0usize;
+        let mut last_single_tool: Option<String> = None;
+        let mut same_tool_streak = 0usize;
+        let mut last_batch_progressed = true;
+
+        let mut active_candidate_idx = 0usize;
+
+        let mut total_input_tokens = 0i64;
+        let mut total_output_tokens = 0i64;
+        let mut total_cache_hit_tokens = 0i64;
+        let mut last_reported_tok_per_sec: Option<f64> = None;
+
+        for _iteration in 0..MAX_TOOL_ITERATIONS {
+            if cancel_rx.is_some_and(|c| *c.borrow()) {
+                return Err(LlmError::Cancelled);
+            }
+
+            // Drain any queued steering notes at the top of each iteration.
+            inject_steering_notes(
+                &mut options,
+                &mut working_history,
+                &mut request_history,
+                events_tx,
+            );
+
+            // Proactive context-window pruning & compaction before sending to the provider.
+            let target_cand = &remote_candidates[active_candidate_idx];
+            let local_ctx = self
+                .local_llama
+                .as_ref()
+                .map(|l| {
+                    let live = l.status_snapshot().context_window_tokens;
+                    if live > 0 {
+                        live
+                    } else {
+                        l.config().context_tokens
+                    }
+                });
+            let ctx_window = options.context_window_override.unwrap_or_else(|| {
+                PromptBudgetArbitrator::resolve_context_window(
+                    &target_cand.service,
+                    &target_cand.credentials,
+                    local_ctx,
+                )
+            });
+            let threshold = PromptBudgetArbitrator::compaction_threshold_for(
+                &target_cand.service,
+                &target_cand.credentials,
+            );
+            let compaction = PromptBudgetArbitrator::compact_history_if_needed(
+                &request_history,
+                params.system_prompt.as_deref(),
+                &schemas,
+                ctx_window,
+                threshold,
+                target_cand.service.is_on_device,
+            );
+            if compaction.compacted {
+                info!(
+                    before = compaction.estimated_tokens_before,
+                    after = compaction.estimated_tokens_after,
+                    pruned_tools = compaction.pruned_tool_results,
+                    dropped = compaction.dropped_messages,
+                    "compacted conversation context"
+                );
+                emit(events_tx, TurnEvent::Status("Compacting context...".to_string()));
+                request_history = compaction.messages;
+            }
+            let effective_system_prompt = compaction.system_prompt;
+
+            let iter_start = Instant::now();
+            let prev_response_id = last_assistant_response_id(&request_history);
+            let stream_resp = self
+                .call_with_fallback(
+                    &remote_candidates,
+                    &mut active_candidate_idx,
+                    &request_history,
+                    effective_system_prompt.as_deref(),
+                    &schemas,
+                    prev_response_id.as_deref(),
+                    params.request_timeout,
+                    events_tx,
+                    cancel_rx,
+                )
+                .await;
+
+            let resp = match stream_resp {
+                Ok(r) => r,
+                Err(e) => {
+                    if let LlmError::QuotaExceeded {
+                        is_free_tier,
+                        ref quota,
+                        ref message,
+                        ..
+                    } = e
+                    {
+                        if is_free_tier
+                            && let Some(free) = &self.free_cloud
+                        {
+                            free.note_quota_exhausted(
+                                quota.as_deref(),
+                                Some(message.as_str()),
+                                Utc::now().timestamp_millis(),
+                            );
+                        }
+                        if let Some(q) = quota.as_deref()
+                            && let Some(pro) = &self.pro
+                        {
+                            pro.update_quota_from_response(is_free_tier, q);
+                        }
+                    }
+                    emit(events_tx, TurnEvent::Failed(e.to_string()));
+                    return Err(e);
+                }
+            };
+
+            let active = &remote_candidates[active_candidate_idx];
+            let iter_in = resp.usage.input_tokens.unwrap_or(0).max(0);
+            let iter_out = resp.usage.output_tokens.unwrap_or(0).max(0);
+            let iter_cache_hit = resp.usage.cache_hit_tokens.unwrap_or(0).max(0);
+            total_input_tokens = total_input_tokens.saturating_add(iter_in);
+            total_output_tokens = total_output_tokens.saturating_add(iter_out);
+            total_cache_hit_tokens = total_cache_hit_tokens.saturating_add(iter_cache_hit);
+            if let Some(t) = &resp.timings
+                && t.tokens_per_second > 0.0
+            {
+                last_reported_tok_per_sec = Some(t.tokens_per_second);
+            }
+
+            if active.credentials.is_managed_route || active.credentials.is_free_managed_route {
+                if let Some(quota) = &resp.updated_quota
+                    && let Some(pro) = &self.pro
+                {
+                    pro.update_quota_from_response(active.credentials.is_free_managed_route, quota);
+                }
+                if active.credentials.is_free_managed_route
+                    && let Some(free) = &self.free_cloud
+                {
+                    free.adopt_quota(
+                        resp.updated_quota.as_ref(),
+                        iter_out,
+                        Utc::now().timestamp_millis(),
+                    );
+                }
+            }
+
+            let mut parts = Vec::new();
+            if let Some(reasoning) = resp.reasoning.clone().filter(|r| !r.is_empty()) {
+                parts.push(MessagePart::Reasoning(reasoning));
+            }
+            if !resp.text.is_empty() {
+                parts.push(MessagePart::Text(resp.text.clone()));
+            }
+            for call in &resp.tool_calls {
+                parts.push(MessagePart::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                    thought_signature: call.thought_signature.clone(),
+                    responses_reasoning_items: call.responses_reasoning_items.clone(),
+                });
+            }
+
+            let stat = Some(ResponseStat {
+                service_id: active.service.id.to_string(),
+                model_id: active.credentials.model_id.clone(),
+                input_tokens: iter_in,
+                output_tokens: iter_out,
+                duration_ms: iter_start.elapsed().as_millis() as i64,
+                timestamp_epoch_ms: Utc::now().timestamp_millis(),
+            });
+
+            let fallback_label = if active_candidate_idx > 0 {
+                active
+                    .fallback_display_name
+                    .clone()
+                    .or_else(|| Some(active.service.display_name.to_string()))
+            } else {
+                None
+            };
+
+            let assistant_msg = ChatMessage {
+                id: Uuid::new_v4().to_string(),
+                role: ChatRole::Assistant,
+                parts,
+                attachments: Vec::new(),
+                ui_submission: None,
+                pending: false,
+                fallback_service_name: fallback_label.clone(),
+                status_note: false,
+                responses_id: resp.responses_id.clone(),
+                timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                stat,
+                created_files: Vec::new(),
+            };
+            working_history.push(assistant_msg.clone());
+            request_history.push(assistant_msg.clone());
+            emit(events_tx, TurnEvent::MessageAppended(Box::new(assistant_msg)));
+
+            if resp.tool_calls.is_empty() || executor.is_none() {
+                // If user queued a steering note while the assistant was answering, inject and continue!
+                if inject_steering_notes(
+                    &mut options,
+                    &mut working_history,
+                    &mut request_history,
+                    events_tx,
+                ) > 0
+                {
+                    continue;
+                }
+
+                emit_turn_telemetry(
+                    events_tx,
+                    active,
+                    total_input_tokens,
+                    total_output_tokens,
+                    total_cache_hit_tokens,
+                    last_reported_tok_per_sec,
+                    turn_start.elapsed(),
+                );
+                emit(
+                    events_tx,
+                    TurnEvent::Completed {
+                        final_messages: working_history.clone(),
+                        used_service_id: active.service.id.to_string(),
+                        used_model_id: active.credentials.model_id.clone(),
+                        fallback_service_name: fallback_label,
+                    },
+                );
+                return Ok(working_history);
+            }
+
+            let exec = executor.expect("checked above");
+            let calls = resp.tool_calls;
+
+            // 1. Consecutive identical batch signature guard (max 3).
+            let batch_sig = calls
+                .iter()
+                .map(|c| format!("{}:{}", c.name, c.arguments))
+                .collect::<Vec<_>>()
+                .join("|");
+            if !batch_sig.is_empty() && batch_sig == last_batch_sig {
+                repeated_batch_count += 1;
+            } else {
+                last_batch_sig = batch_sig;
+                repeated_batch_count = 1;
+            }
+
+            if repeated_batch_count >= MAX_REPEATED_TOOL_BATCHES {
+                warn!("aborting tool loop due to repeated identical tool batch");
+                emit_turn_telemetry(
+                    events_tx,
+                    active,
+                    total_input_tokens,
+                    total_output_tokens,
+                    total_cache_hit_tokens,
+                    last_reported_tok_per_sec,
+                    turn_start.elapsed(),
+                );
+                return self
+                    .finish_loop_limit(
+                        &calls,
+                        "Repeated identical tool call batch 3 times; stop calling tools and summarize progress.",
+                        &mut working_history,
+                        active,
+                        fallback_label,
+                        events_tx,
+                    )
+                    .await;
+            }
+
+            // 2. Non-progressing same-tool streak guard (max 6).
+            let distinct_tools: HashSet<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+            if distinct_tools.len() == 1 {
+                let name = calls[0].name.as_str();
+                if last_single_tool.as_deref() == Some(name) && !last_batch_progressed {
+                    same_tool_streak += 1;
+                } else {
+                    last_single_tool = Some(name.to_string());
+                    same_tool_streak = 1;
+                }
+            } else {
+                last_single_tool = None;
+                same_tool_streak = 0;
+            }
+
+            if same_tool_streak >= MAX_SAME_TOOL_STREAK {
+                warn!("aborting tool loop due to non-progressing same-tool streak");
+                emit_turn_telemetry(
+                    events_tx,
+                    active,
+                    total_input_tokens,
+                    total_output_tokens,
+                    total_cache_hit_tokens,
+                    last_reported_tok_per_sec,
+                    turn_start.elapsed(),
+                );
+                return self
+                    .finish_loop_limit(
+                        &calls,
+                        "Same tool called 6 times without progress; explain the blocker cleanly.",
+                        &mut working_history,
+                        active,
+                        fallback_label,
+                        events_tx,
+                    )
+                    .await;
+            }
+
+            // 3. Classify deduplication (cross-iteration write ledger + intra-batch dedup + dry-run).
+            let mut batch_seen: HashMap<String, usize> = HashMap::new();
+            let mut exec_indices = Vec::new();
+            let mut dry_run_indices = Vec::new();
+            let mut planned_outputs: Vec<Option<ToolExecutionOutput>> = vec![None; calls.len()];
+            let mut reuse_from_batch: Vec<Option<usize>> = vec![None; calls.len()];
+
+            for (idx, call) in calls.iter().enumerate() {
+                let key = format!("{}\0{}", call.name, call.arguments);
+                if effective_dry_run && exec.is_write_tool(&call.name) {
+                    dry_run_indices.push(idx);
+                    continue;
+                }
+                if exec.is_write_tool(&call.name)
+                    && let Some(cached) = executed_write_ledger.get(&key)
+                {
+                    planned_outputs[idx] = Some(ToolExecutionOutput {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        content: cached.clone(),
+                        succeeded: true,
+                        duration_ms: 0,
+                    });
+                    continue;
+                }
+                if let Some(&orig_idx) = batch_seen.get(&key) {
+                    reuse_from_batch[idx] = Some(orig_idx);
+                    continue;
+                }
+                batch_seen.insert(key, idx);
+                exec_indices.push(idx);
+            }
+
+            let mut any_succeeded = false;
+
+            // Intercept write tools in dry-run mode without side effects.
+            for &idx in &dry_run_indices {
+                let call = &calls[idx];
+                emit(
+                    events_tx,
+                    TurnEvent::ToolCallStarted {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    },
+                );
+                let parsed_args = serde_json::from_str::<Value>(&call.arguments)
+                    .unwrap_or_else(|_| Value::String(call.arguments.clone()));
+                let preview = json!({
+                    "dry_run": true,
+                    "executed": false,
+                    "tool": call.name,
+                    "arguments": parsed_args,
+                    "preview": format!(
+                        "Dry-run mode intercepted write tool '{}' without side effects.",
+                        call.name
+                    ),
+                })
+                .to_string();
+                let out = ToolExecutionOutput {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    content: preview,
+                    succeeded: true,
+                    duration_ms: 0,
+                };
+                any_succeeded = true;
+                emit(
+                    events_tx,
+                    TurnEvent::ToolCallFinished {
+                        id: out.tool_call_id.clone(),
+                        name: out.tool_name.clone(),
+                        content: out.content.clone(),
+                        duration_ms: out.duration_ms,
+                        succeeded: out.succeeded,
+                    },
+                );
+                planned_outputs[idx] = Some(out);
+            }
+
+            for &idx in &exec_indices {
+                let call = &calls[idx];
+                emit(
+                    events_tx,
+                    TurnEvent::ToolCallStarted {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    },
+                );
+            }
+
+            // Execute non-deduplicated calls in parallel.
+            let futs = exec_indices.iter().map(|&idx| exec.execute_tool(&calls[idx]));
+            let results = join_all(futs).await;
+
+            for (pos, output) in exec_indices.iter().zip(results) {
+                let idx = *pos;
+                if output.succeeded {
+                    any_succeeded = true;
+                }
+                if exec.is_write_tool(&output.tool_name) && output.succeeded {
+                    let key = format!("{}\0{}", calls[idx].name, calls[idx].arguments);
+                    executed_write_ledger.insert(key, output.content.clone());
+                }
+                emit(
+                    events_tx,
+                    TurnEvent::ToolCallFinished {
+                        id: output.tool_call_id.clone(),
+                        name: output.tool_name.clone(),
+                        content: output.content.clone(),
+                        duration_ms: output.duration_ms,
+                        succeeded: output.succeeded,
+                    },
+                );
+                planned_outputs[idx] = Some(output);
+            }
+            last_batch_progressed = any_succeeded;
+
+            for idx in 0..calls.len() {
+                if let Some(orig) = reuse_from_batch[idx]
+                    && let Some(orig_out) = &planned_outputs[orig]
+                {
+                    last_batch_progressed |= orig_out.succeeded;
+                    planned_outputs[idx] = Some(ToolExecutionOutput {
+                        tool_call_id: calls[idx].id.clone(),
+                        tool_name: calls[idx].name.clone(),
+                        content: orig_out.content.clone(),
+                        succeeded: orig_out.succeeded,
+                        duration_ms: 0,
+                    });
+                }
+                let out = planned_outputs[idx]
+                    .take()
+                    .expect("every planned slot populated");
+                let tool_msg = ChatMessage {
+                    id: Uuid::new_v4().to_string(),
+                    role: ChatRole::Tool,
+                    parts: vec![MessagePart::ToolResult {
+                        tool_call_id: Some(out.tool_call_id),
+                        tool_name: Some(out.tool_name),
+                        content: out.content,
+                        duration_ms: Some(out.duration_ms),
+                    }],
+                    attachments: Vec::new(),
+                    ui_submission: None,
+                    pending: false,
+                    fallback_service_name: None,
+                    status_note: false,
+                    responses_id: None,
+                    timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                    stat: None,
+                    created_files: Vec::new(),
+                };
+                working_history.push(tool_msg.clone());
+                request_history.push(tool_msg.clone());
+                emit(events_tx, TurnEvent::MessageAppended(Box::new(tool_msg)));
+            }
+        }
+
+        // Hit 35-iteration ceiling.
+        let active = &remote_candidates[active_candidate_idx];
+        let stop_msg = ChatMessage {
+            id: Uuid::new_v4().to_string(),
+            role: ChatRole::Assistant,
+            parts: vec![MessagePart::Text(
+                "Reached maximum tool-call iterations (35). Stopping here.".to_string(),
+            )],
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: true,
+            responses_id: None,
+            timestamp_epoch_ms: Utc::now().timestamp_millis(),
+            stat: None,
+            created_files: Vec::new(),
+        };
+        working_history.push(stop_msg.clone());
+        emit(events_tx, TurnEvent::MessageAppended(Box::new(stop_msg)));
+        emit_turn_telemetry(
+            events_tx,
+            active,
+            total_input_tokens,
+            total_output_tokens,
+            total_cache_hit_tokens,
+            last_reported_tok_per_sec,
+            turn_start.elapsed(),
+        );
+        emit(
+            events_tx,
+            TurnEvent::Completed {
+                final_messages: working_history.clone(),
+                used_service_id: active.service.id.to_string(),
+                used_model_id: active.credentials.model_id.clone(),
+                fallback_service_name: None,
+            },
+        );
+        Ok(working_history)
+    }
+
+    async fn finish_loop_limit(
+        &self,
+        calls: &[ToolCallRecord],
+        error_text: &str,
+        history: &mut Vec<ChatMessage>,
+        active: &ProviderCandidate,
+        fallback_label: Option<String>,
+        events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+    ) -> Result<Vec<ChatMessage>, LlmError> {
+        for call in calls {
+            let tool_msg = ChatMessage {
+                id: Uuid::new_v4().to_string(),
+                role: ChatRole::Tool,
+                parts: vec![MessagePart::ToolResult {
+                    tool_call_id: Some(call.id.clone()),
+                    tool_name: Some(call.name.clone()),
+                    content: serde_json::json!({
+                        "success": false,
+                        "error": error_text
+                    })
+                    .to_string(),
+                    duration_ms: Some(0),
+                }],
+                attachments: Vec::new(),
+                ui_submission: None,
+                pending: false,
+                fallback_service_name: None,
+                status_note: false,
+                responses_id: None,
+                timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                stat: None,
+                created_files: Vec::new(),
+            };
+            history.push(tool_msg.clone());
+            emit(events_tx, TurnEvent::MessageAppended(Box::new(tool_msg)));
+        }
+
+        let stop_msg = ChatMessage {
+            id: Uuid::new_v4().to_string(),
+            role: ChatRole::Assistant,
+            parts: vec![MessagePart::Text(error_text.to_string())],
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: fallback_label.clone(),
+            status_note: true,
+            responses_id: None,
+            timestamp_epoch_ms: Utc::now().timestamp_millis(),
+            stat: None,
+            created_files: Vec::new(),
+        };
+        history.push(stop_msg.clone());
+        emit(events_tx, TurnEvent::MessageAppended(Box::new(stop_msg)));
+        emit(
+            events_tx,
+            TurnEvent::Completed {
+                final_messages: history.clone(),
+                used_service_id: active.service.id.to_string(),
+                used_model_id: active.credentials.model_id.clone(),
+                fallback_service_name: fallback_label,
+            },
+        );
+        Ok(history.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with_fallback(
+        &self,
+        candidates: &[ProviderCandidate],
+        active_idx: &mut usize,
+        messages: &[ChatMessage],
+        system_prompt: Option<&str>,
+        tools: &[ToolSchema],
+        previous_response_id: Option<&str>,
+        request_timeout: Option<Duration>,
+        events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+    ) -> Result<StreamingChatResponse, LlmError> {
+        let mut last_error: Option<LlmError> = None;
+
+        for (idx, cand) in candidates.iter().enumerate().skip(*active_idx) {
+            if idx > *active_idx {
+                let name = cand
+                    .fallback_display_name
+                    .as_deref()
+                    .unwrap_or(cand.service.display_name);
+                info!(provider = name, "falling back to next configured service");
+                emit(
+                    events_tx,
+                    TurnEvent::Status(format!("Falling back to {name}...")),
+                );
+            }
+
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                let mut emitted_visible_token = false;
+                let req = StreamRequest {
+                    service: &cand.service,
+                    credentials: &cand.credentials,
+                    messages,
+                    system_prompt,
+                    tools,
+                    previous_response_id: if idx == *active_idx {
+                        previous_response_id
+                    } else {
+                        None
+                    },
+                    request_timeout,
+                };
+
+                let res = stream_chat_with_local_llama(
+                    &self.client,
+                    self.local_llama.as_deref(),
+                    req,
+                    cancel_rx,
+                    |ev| match &ev {
+                        StreamEvent::Text(t) => {
+                            if !t.is_empty() {
+                                emitted_visible_token = true;
+                            }
+                            emit(events_tx, TurnEvent::TextDelta(t.clone()));
+                        }
+                        StreamEvent::Reasoning(r) => {
+                            emit(events_tx, TurnEvent::ReasoningDelta(r.clone()));
+                        }
+                        StreamEvent::ToolCallDelta { name: Some(_), .. } => {
+                            emitted_visible_token = true;
+                        }
+                        _ => {}
+                    },
+                )
+                .await;
+
+                match res {
+                    Ok(ok) => {
+                        *active_idx = idx;
+                        return Ok(ok);
+                    }
+                    Err(err) => {
+                        // Crucial invariant: NEVER retry or fall back once visible output has streamed.
+                        if emitted_visible_token {
+                            debug!("stream failed after emitting output; aborting without fallback");
+                            return Err(err);
+                        }
+                        if matches!(err, LlmError::Cancelled) {
+                            return Err(err);
+                        }
+                        if err.is_retryable() && attempt <= MAX_API_RETRIES {
+                            tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+                            continue;
+                        }
+                        if !err.is_fallback_eligible() {
+                            return Err(err);
+                        }
+                        last_error = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+
+        Err(last_error
+            .unwrap_or_else(|| LlmError::Generic("All configured services failed".to_string())))
+    }
+}
+
+fn inject_steering_notes(
+    options: &mut TurnOptions<'_>,
+    working_history: &mut Vec<ChatMessage>,
+    request_history: &mut Vec<ChatMessage>,
+    events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+) -> usize {
+    let mut notes = Vec::new();
+    if let Some(rx) = options.steering_rx.as_deref_mut() {
+        while let Ok(note) = rx.try_recv() {
+            if !note.trim().is_empty() {
+                notes.push(note);
+            }
+        }
+    }
+    if let Some(queue) = options.steering_queue {
+        for note in queue.drain() {
+            if !note.trim().is_empty() {
+                notes.push(note);
+            }
+        }
+    }
+    if notes.is_empty() {
+        return 0;
+    }
+
+    emit(
+        events_tx,
+        TurnEvent::Status("Applying steering note...".to_string()),
+    );
+    let count = notes.len();
+    for note in notes {
+        let steer_msg = ChatMessage {
+            id: Uuid::new_v4().to_string(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text(note)],
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: Utc::now().timestamp_millis(),
+            stat: None,
+            created_files: Vec::new(),
+        };
+        working_history.push(steer_msg.clone());
+        request_history.push(steer_msg.clone());
+        emit(events_tx, TurnEvent::MessageAppended(Box::new(steer_msg)));
+    }
+    count
+}
+
+fn emit_turn_telemetry(
+    events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+    active: &ProviderCandidate,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_hit_tokens: i64,
+    reported_tok_per_sec: Option<f64>,
+    elapsed: Duration,
+) {
+    let elapsed_ms = elapsed.as_millis() as i64;
+    let tok_per_sec = reported_tok_per_sec.unwrap_or_else(|| {
+        if elapsed_ms > 0 && output_tokens > 0 {
+            (output_tokens as f64) / ((elapsed_ms as f64) / 1000.0)
+        } else {
+            0.0
+        }
+    });
+    let estimated_cost_usd = estimate_cost_usd(
+        active.service.id,
+        &active.credentials.model_id,
+        input_tokens,
+        output_tokens,
+        cache_hit_tokens,
+    );
+    emit(
+        events_tx,
+        TurnEvent::Telemetry {
+            input_tokens,
+            output_tokens,
+            cache_hit_tokens,
+            tok_per_sec,
+            elapsed_ms,
+            estimated_cost_usd,
+        },
+    );
+}
+
+fn emit(tx: Option<&mpsc::UnboundedSender<TurnEvent>>, ev: TurnEvent) {
+    if let Some(sender) = tx {
+        let _ = sender.send(ev);
+    }
+}
+
+fn last_assistant_response_id(messages: &[ChatMessage]) -> Option<String> {
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.role == ChatRole::Assistant)
+        .and_then(|m| m.responses_id.clone())
+}

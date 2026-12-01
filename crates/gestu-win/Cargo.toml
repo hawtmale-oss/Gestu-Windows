@@ -1,0 +1,27 @@
+[package]
+name = "gestu-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+gestu-llm = { path = "../gestu-llm" }
+gestu-storage = { path = "../gestu-storage" }
+gestu-tools = { path = "../gestu-tools" }
+hex.workspace = true
+image.workspace = true
+muda.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tray-icon.workspace = true
+uuid.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+gestu-crypto = { path = "../gestu-crypto" }
+reqwest.workspace = true

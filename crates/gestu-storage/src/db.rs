@@ -1,0 +1,493 @@
+use rusqlite::{Connection, OpenFlags, params};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+use crate::models::{Conversation, PersistedMessage, TerminalLine};
+
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error("SQLite/SQLCipher error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("database migration failed: {0}")]
+    Migration(String),
+}
+
+/// Encrypted SQLCipher 4 conversation store matching `conversation.sq` schema (`user_version = 2`).
+pub struct ConversationStore {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+}
+
+impl ConversationStore {
+    /// Opens (or creates) an encrypted SQLCipher `conversations.db` using `hex_key` (64 hex chars).
+    /// If `db_path` exists as plaintext SQLite (`"SQLite format 3\0"`), safely migrates it to
+    /// SQLCipher AES-256 with integrity + row-count verification and retains a `.plaintext-backup-*`.
+    pub fn open(db_path: &Path, hex_key: &str) -> Result<Self, DbError> {
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if hex_key.len() != 64 || !hex_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(DbError::Migration(
+                "invalid SQLCipher hex key (expected 64 hex characters)".into(),
+            ));
+        }
+
+        if db_path.exists() && is_plaintext_sqlite(db_path)? {
+            migrate_plaintext_to_sqlcipher(db_path, hex_key)?;
+        }
+
+        let conn = open_sqlcipher_connection(db_path, hex_key)?;
+        ensure_schema(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: db_path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn list_conversations(&self) -> Result<Vec<Conversation>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId
+             FROM conversationEntity
+             ORDER BY pinned DESC, updatedAt DESC, createdAt DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, title, conv_type, created_at, updated_at, transcript_json, pinned_int, folder_id) =
+                row?;
+            let shell_transcript: Vec<TerminalLine> =
+                serde_json::from_str(&transcript_json).unwrap_or_default();
+            let messages = load_messages_for_id(&conn, &id)?;
+            out.push(Conversation {
+                id,
+                messages,
+                created_at,
+                updated_at,
+                title,
+                r#type: conv_type,
+                shell_transcript,
+                pinned: pinned_int != 0,
+                folder_id: folder_id.filter(|s| !s.trim().is_empty()),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId
+             FROM conversationEntity WHERE id = ?",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let conv_id: String = row.get(0)?;
+        let title: String = row.get(1)?;
+        let conv_type: String = row.get(2)?;
+        let created_at: i64 = row.get(3)?;
+        let updated_at: i64 = row.get(4)?;
+        let transcript_json: String = row.get(5)?;
+        let pinned_int: i64 = row.get(6)?;
+        let folder_id: Option<String> = row.get(7)?;
+        let shell_transcript: Vec<TerminalLine> =
+            serde_json::from_str(&transcript_json).unwrap_or_default();
+        let messages = load_messages_for_id(&conn, &conv_id)?;
+        Ok(Some(Conversation {
+            id: conv_id,
+            messages,
+            created_at,
+            updated_at,
+            title,
+            r#type: conv_type,
+            shell_transcript,
+            pinned: pinned_int != 0,
+            folder_id: folder_id.filter(|s| !s.trim().is_empty()),
+        }))
+    }
+
+    pub fn upsert_conversation(&self, conv: &Conversation) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        let transcript_json = serde_json::to_string(&conv.shell_transcript)?;
+        let pinned_int = if conv.pinned { 1i64 } else { 0i64 };
+        let folder_id = conv
+            .folder_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        tx.execute(
+            "INSERT OR REPLACE INTO conversationEntity (id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                conv.id,
+                conv.title,
+                conv.r#type,
+                conv.created_at,
+                conv.updated_at,
+                transcript_json,
+                pinned_int,
+                folder_id,
+            ],
+        )?;
+        tx.execute("DELETE FROM messageEntity WHERE conversationId = ?1", params![conv.id])?;
+        {
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO messageEntity (conversationId, orderIndex, messageJson)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (idx, msg) in conv.messages.iter().enumerate() {
+                let msg_json = serde_json::to_string(msg)?;
+                insert_stmt.execute(params![conv.id, idx as i64, msg_json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_message(
+        &self,
+        conversation_id: &str,
+        order_index: i64,
+        msg: &PersistedMessage,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let msg_json = serde_json::to_string(msg)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO messageEntity (conversationId, orderIndex, messageJson)
+             VALUES (?1, ?2, ?3)",
+            params![conversation_id, order_index, msg_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_messages_from_index(
+        &self,
+        conversation_id: &str,
+        from_index: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "DELETE FROM messageEntity WHERE conversationId = ?1 AND orderIndex >= ?2",
+            params![conversation_id, from_index],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM messageEntity WHERE conversationId = ?1", params![id])?;
+        tx.execute("DELETE FROM conversationEntity WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn rename_conversation(&self, id: &str, title: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE conversationEntity SET title = ?1 WHERE id = ?2",
+            params![title, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_conversation_pinned(&self, id: &str, pinned: bool) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let pinned_int = if pinned { 1i64 } else { 0i64 };
+        conn.execute(
+            "UPDATE conversationEntity SET pinned = ?1 WHERE id = ?2",
+            params![pinned_int, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_conversation_folder(
+        &self,
+        id: &str,
+        folder_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let cleaned = folder_id.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "UPDATE conversationEntity SET folderId = ?1 WHERE id = ?2",
+            params![cleaned, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn search_conversations(&self, query: &str) -> Result<Vec<Conversation>, DbError> {
+        let q = query.trim().to_lowercase();
+        let all = self.list_conversations()?;
+        if q.is_empty() {
+            return Ok(all
+                .into_iter()
+                .filter(|c| c.r#type != Conversation::TYPE_HEARTBEAT)
+                .collect());
+        }
+        Ok(all
+            .into_iter()
+            .filter(|c| {
+                c.r#type != Conversation::TYPE_HEARTBEAT
+                    && (c.title.to_lowercase().contains(&q)
+                        || c.messages
+                            .iter()
+                            .any(|m| m.content.to_lowercase().contains(&q)))
+            })
+            .collect())
+    }
+
+    pub fn export_markdown(conv: &Conversation) -> String {
+        let mut md = String::new();
+        let title = if conv.title.trim().is_empty() {
+            "Conversation"
+        } else {
+            conv.title.trim()
+        };
+        md.push_str("# ");
+        md.push_str(title);
+        md.push_str("\n\n");
+        for msg in &conv.messages {
+            let speaker = match msg.role.as_str() {
+                "user" => "User",
+                "tool" => "Tool",
+                _ => "Gestu",
+            };
+            md.push_str("## ");
+            md.push_str(speaker);
+            if let Some(tname) = &msg.tool_name {
+                md.push_str(" (`");
+                md.push_str(tname);
+                md.push_str("`)");
+            }
+            md.push_str("\n\n");
+            if !msg.content.trim().is_empty() {
+                md.push_str(&msg.content);
+                md.push_str("\n\n");
+            }
+        }
+        md
+    }
+}
+
+fn load_messages_for_id(conn: &Connection, id: &str) -> Result<Vec<PersistedMessage>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT messageJson FROM messageEntity WHERE conversationId = ?1 ORDER BY orderIndex ASC",
+    )?;
+    let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let json_str = row?;
+        if let Ok(msg) = serde_json::from_str::<PersistedMessage>(&json_str) {
+            out.push(msg);
+        }
+    }
+    Ok(out)
+}
+
+fn is_plaintext_sqlite(path: &Path) -> Result<bool, DbError> {
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 16];
+    let n = file.read(&mut buf)?;
+    if n == 0 {
+        return Ok(false);
+    }
+    Ok(n == 16 && &buf == SQLITE_HEADER)
+}
+
+fn apply_sqlcipher_key(conn: &Connection, hex_key: &str) -> Result<(), DbError> {
+    conn.execute_batch(&format!(
+        "PRAGMA key = \"x'{hex_key}'\"; PRAGMA cipher_compatibility = 4;"
+    ))?;
+    Ok(())
+}
+
+fn open_sqlcipher_connection(path: &Path, hex_key: &str) -> Result<Connection, DbError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    apply_sqlcipher_key(&conn, hex_key)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -16000;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    // Verify readability immediately so a wrong key fails closed.
+    let _: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+    Ok(conn)
+}
+
+fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS conversationEntity (
+            id TEXT NOT NULL PRIMARY KEY,
+            title TEXT NOT NULL,
+            type TEXT NOT NULL,
+            createdAt INTEGER NOT NULL,
+            updatedAt INTEGER NOT NULL,
+            shellTranscriptJson TEXT NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            folderId TEXT
+        );
+        CREATE TABLE IF NOT EXISTS messageEntity (
+            conversationId TEXT NOT NULL,
+            orderIndex INTEGER NOT NULL,
+            messageJson TEXT NOT NULL,
+            PRIMARY KEY (conversationId, orderIndex)
+        );",
+    )?;
+
+    // Safe, idempotent migration for existing `user_version = 2` databases.
+    let existing_cols: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(conversationEntity)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if !existing_cols.iter().any(|c| c.eq_ignore_ascii_case("pinned")) {
+        conn.execute(
+            "ALTER TABLE conversationEntity ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !existing_cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("folderId"))
+    {
+        conn.execute("ALTER TABLE conversationEntity ADD COLUMN folderId TEXT", [])?;
+    }
+
+    conn.execute_batch("PRAGMA user_version = 3;")?;
+    Ok(())
+}
+
+fn migrate_plaintext_to_sqlcipher(db_path: &Path, hex_key: &str) -> Result<(), DbError> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let temp_enc = db_path.with_file_name(format!(
+        "{}.migrating.{stamp}.enc",
+        db_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("conversations.db")
+    ));
+    let _ = fs::remove_file(&temp_enc);
+
+    let (conv_count, msg_count) = {
+        let plain = Connection::open(db_path)?;
+        let _ = plain.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+        let has_conv: i64 = plain.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='conversationEntity'",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_msg: i64 = plain.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='messageEntity'",
+            [],
+            |r| r.get(0),
+        )?;
+        let cc: i64 = if has_conv > 0 {
+            plain.query_row("SELECT count(*) FROM conversationEntity", [], |r| r.get(0))?
+        } else {
+            0
+        };
+        let mc: i64 = if has_msg > 0 {
+            plain.query_row("SELECT count(*) FROM messageEntity", [], |r| r.get(0))?
+        } else {
+            0
+        };
+
+        let escaped_temp = temp_enc.to_string_lossy().replace('\'', "''");
+        plain.execute_batch(&format!(
+            "ATTACH DATABASE '{escaped_temp}' AS encrypted KEY \"x'{hex_key}'\";
+             SELECT sqlcipher_export('encrypted');
+             DETACH DATABASE encrypted;"
+        ))?;
+        (cc, mc)
+    };
+
+    // Verify encrypted export before touching original file.
+    {
+        let check = Connection::open(&temp_enc)?;
+        apply_sqlcipher_key(&check, hex_key)?;
+        let integrity: String = check.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if integrity != "ok" {
+            let _ = fs::remove_file(&temp_enc);
+            return Err(DbError::Migration(format!(
+                "integrity_check failed: {integrity}"
+            )));
+        }
+        if conv_count > 0 {
+            let got_cc: i64 =
+                check.query_row("SELECT count(*) FROM conversationEntity", [], |r| r.get(0))?;
+            if got_cc != conv_count {
+                let _ = fs::remove_file(&temp_enc);
+                return Err(DbError::Migration(format!(
+                    "conversation count mismatch: expected {conv_count}, got {got_cc}"
+                )));
+            }
+        }
+        if msg_count > 0 {
+            let got_mc: i64 =
+                check.query_row("SELECT count(*) FROM messageEntity", [], |r| r.get(0))?;
+            if got_mc != msg_count {
+                let _ = fs::remove_file(&temp_enc);
+                return Err(DbError::Migration(format!(
+                    "message count mismatch: expected {msg_count}, got {got_mc}"
+                )));
+            }
+        }
+    }
+
+    // Preserve plaintext backup, clean WAL/SHM sidecars, then move encrypted DB into place.
+    let backup = db_path.with_file_name(format!("conversations.db.plaintext-backup-{stamp}"));
+    fs::rename(db_path, &backup)?;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
+        let _ = fs::remove_file(sidecar);
+    }
+    if let Err(err) = fs::rename(&temp_enc, db_path) {
+        let _ = fs::rename(&backup, db_path);
+        return Err(DbError::Io(err));
+    }
+    Ok(())
+}

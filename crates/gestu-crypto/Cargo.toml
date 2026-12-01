@@ -1,0 +1,14 @@
+[package]
+name = "gestu-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+windows.workspace = true
+zeroize.workspace = true

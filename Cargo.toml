@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gestu-crypto",
+    "crates/gestu-storage",
+    "crates/gestu-llm",
+    "crates/gestu-tools",
+    "crates/gestu-win",
+    "crates/gestu-app",
+]
+
+[workspace.package]
+version = "2.5.2"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+gpui-kit = "0.11.0"
+rusqlite = { version = "0.43", default-features = false, features = ["in_gecko"] }
+cc = "1.2"
+sqlcipher-src = "420.0.0"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "native-tls", "charset", "http2", "system-proxy"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+getrandom = "0.3"
+rand = "0.10"
+hex = "0.4"
+base64 = "0.22"
+zeroize = { version = "1.8", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+indexmap = { version = "2", features = ["serde"] }
+futures = "0.3"
+tray-icon = "0.27"
+muda = "0.22"
+rfd = "0.18"
+pulldown-cmark = "0.13"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+raw-window-handle = "0.6"
+url = "2"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+winresource = "0.1"

@@ -1,0 +1,880 @@
+use std::collections::HashSet;
+
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use chrono::{DateTime, FixedOffset, Local, Offset, Utc};
+use gestu_storage::models::{Attachment, ChatMessage, ChatRole, MessagePart, ToolCallRecord};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::catalog::{ApiProtocol, ReasoningRequestMode, ServiceDef, model_supports_images};
+use crate::stream::ThinkingDepth;
+
+pub const MAX_REQUEST_MESSAGE_CHARS: usize = 8_000;
+
+pub fn smart_truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let half = max_chars / 2;
+    let head: String = text.chars().take(half).collect();
+    let total = text.chars().count();
+    let tail: String = text
+        .chars()
+        .skip(total.saturating_sub(max_chars.saturating_sub(half)))
+        .collect();
+    format!("{head}\n…[truncated]…\n{tail}")
+}
+
+/// Truncates oversized historical assistant text parts to `max_chars` matching `capForRequest`.
+pub fn cap_for_request(messages: &[ChatMessage], max_chars: usize) -> Vec<ChatMessage> {
+    messages
+        .iter()
+        .map(|msg| {
+            if msg.role != ChatRole::Assistant {
+                return msg.clone();
+            }
+            let parts = msg
+                .parts
+                .iter()
+                .map(|p| match p {
+                    MessagePart::Text(t) if t.chars().count() > max_chars => {
+                        MessagePart::Text(smart_truncate(t, max_chars))
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            let mut cloned = msg.clone();
+            cloned.parts = parts;
+            cloned
+        })
+        .collect()
+}
+
+/// Appends deterministic local + UTC timestamps to USER turns matching `withCurrentTime`.
+pub fn with_current_time(messages: &[ChatMessage], now_epoch_ms: Option<i64>) -> Vec<ChatMessage> {
+    let Some(last_user_idx) = messages.iter().rposition(|m| m.role == ChatRole::User) else {
+        return messages.to_vec();
+    };
+    let fallback_ms = now_epoch_ms.unwrap_or_else(|| Utc::now().timestamp_millis());
+
+    messages
+        .iter()
+        .enumerate()
+        .map(|(idx, msg)| {
+            if msg.role != ChatRole::User {
+                return msg.clone();
+            }
+            let epoch_ms = if msg.timestamp_epoch_ms > 0 {
+                msg.timestamp_epoch_ms
+            } else if idx == last_user_idx {
+                fallback_ms
+            } else {
+                0
+            };
+            if epoch_ms <= 0 {
+                return msg.clone();
+            }
+            let stamp = format_message_timestamp(epoch_ms);
+            let mut cloned = msg.clone();
+            let mut stamped = false;
+            for part in &mut cloned.parts {
+                if let MessagePart::Text(t) = part {
+                    t.push_str(&stamp);
+                    stamped = true;
+                    break;
+                }
+            }
+            if !stamped {
+                cloned.parts.push(MessagePart::Text(stamp));
+            }
+            cloned
+        })
+        .collect()
+}
+
+fn format_message_timestamp(epoch_ms: i64) -> String {
+    let utc = DateTime::<Utc>::from_timestamp_millis(epoch_ms).unwrap_or_else(Utc::now);
+    let local = utc.with_timezone(&Local);
+    let offset_secs = local.offset().fix().local_minus_utc();
+    let sign = if offset_secs < 0 { '-' } else { '+' };
+    let abs_secs = offset_secs.unsigned_abs();
+    let off_h = abs_secs / 3600;
+    let off_m = (abs_secs % 3600) / 60;
+    let _offset_check: FixedOffset = *local.offset();
+    format!(
+        "\n\n## Current time\n- Local time: {}{sign}{off_h:02}:{off_m:02}\n- UTC: {}",
+        local.format("%Y-%m-%dT%H:%M:%S"),
+        utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    )
+}
+
+pub fn is_text_mime_type(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-yaml"
+                | "application/yaml"
+        )
+}
+
+pub fn unconsumable_note(attachments: &[Attachment]) -> String {
+    let mut out = String::new();
+    for att in attachments {
+        if !att.mime_type.starts_with("image/")
+            && att.mime_type != "application/pdf"
+            && !is_text_mime_type(&att.mime_type)
+        {
+            let name = att
+                .file_name
+                .as_deref()
+                .map(|n| format!("{n} "))
+                .unwrap_or_default();
+            out.push_str(&format!("[Attached file: {name}({})]\n", att.mime_type));
+        }
+    }
+    out
+}
+
+pub struct AttachmentSplit<'a> {
+    pub text_prefix: String,
+    pub binaries: Vec<&'a Attachment>,
+}
+
+pub fn split_attachments(attachments: &[Attachment]) -> AttachmentSplit<'_> {
+    if attachments.is_empty() {
+        return AttachmentSplit {
+            text_prefix: String::new(),
+            binaries: Vec::new(),
+        };
+    }
+    let mut prefix = String::new();
+    let mut binaries = Vec::new();
+    for att in attachments {
+        if is_text_mime_type(&att.mime_type) {
+            if let Ok(bytes) = BASE64.decode(att.data.as_bytes()) {
+                let decoded = String::from_utf8_lossy(&bytes);
+                if let Some(name) = att.file_name.as_deref() {
+                    prefix.push_str(&format!("--- {name} ---\n"));
+                }
+                prefix.push_str(&decoded);
+                prefix.push_str("\n\n");
+            }
+        } else {
+            binaries.push(att);
+        }
+    }
+    AttachmentSplit {
+        text_prefix: prefix,
+        binaries,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAIMessage {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<OpenAIToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(rename = "reasoning_content", skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAIToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: OpenAIFunctionCall,
+    #[serde(skip)]
+    pub responses_reasoning_items: Option<Vec<Map<String, Value>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAIFunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+fn tool_calls_from_message(msg: &ChatMessage) -> Vec<ToolCallRecord> {
+    msg.parts
+        .iter()
+        .filter_map(|p| match p {
+            MessagePart::ToolCall {
+                id,
+                name,
+                arguments,
+                thought_signature,
+                responses_reasoning_items,
+            } => Some(ToolCallRecord {
+                id: id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+                thought_signature: thought_signature.clone(),
+                responses_reasoning_items: responses_reasoning_items.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn to_openai_message(
+    msg: &ChatMessage,
+    reasoning_mode: ReasoningRequestMode,
+    supports_images: bool,
+    supports_pdfs: bool,
+) -> OpenAIMessage {
+    match msg.role {
+        ChatRole::User => {
+            let split = split_attachments(&msg.attachments);
+            let images: Vec<_> = if supports_images {
+                split
+                    .binaries
+                    .iter()
+                    .copied()
+                    .filter(|a| a.mime_type.starts_with("image/"))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let pdfs: Vec<_> = if supports_pdfs {
+                split
+                    .binaries
+                    .iter()
+                    .copied()
+                    .filter(|a| a.mime_type == "application/pdf")
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let dropped_pdf_notes = if supports_pdfs {
+                String::new()
+            } else {
+                split
+                    .binaries
+                    .iter()
+                    .filter(|a| a.mime_type == "application/pdf")
+                    .map(|a| {
+                        let name = a
+                            .file_name
+                            .as_deref()
+                            .map(|n| format!("{n} "))
+                            .unwrap_or_default();
+                        format!("[Attached file: {name}({})]\n", a.mime_type)
+                    })
+                    .collect()
+            };
+            let full_text = format!(
+                "{}{}{}{}",
+                split.text_prefix,
+                unconsumable_note(&msg.attachments),
+                dropped_pdf_notes,
+                msg.text()
+            );
+            let content = if images.is_empty() && pdfs.is_empty() {
+                Value::String(full_text)
+            } else {
+                let mut parts = Vec::new();
+                parts.push(json!({ "type": "text", "text": full_text }));
+                for att in images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": format!("data:{};base64,{}", att.mime_type, att.data) }
+                    }));
+                }
+                for att in pdfs {
+                    parts.push(json!({
+                        "type": "file",
+                        "file": {
+                            "filename": att.file_name.as_deref().unwrap_or("document.pdf"),
+                            "file_data": format!("data:application/pdf;base64,{}", att.data),
+                        }
+                    }));
+                }
+                Value::Array(parts)
+            };
+            OpenAIMessage {
+                role: "user".to_string(),
+                content: Some(content),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }
+        }
+        ChatRole::Assistant => {
+            let calls = tool_calls_from_message(msg);
+            let emitted_reasoning = match reasoning_mode {
+                ReasoningRequestMode::ReasoningContent => msg.reasoning(),
+                ReasoningRequestMode::None => None,
+            };
+            let text = msg.text();
+            if !calls.is_empty() {
+                OpenAIMessage {
+                    role: "assistant".to_string(),
+                    content: if text.is_empty() {
+                        None
+                    } else {
+                        Some(Value::String(text))
+                    },
+                    tool_calls: Some(
+                        calls
+                            .into_iter()
+                            .map(|c| OpenAIToolCall {
+                                id: c.id,
+                                kind: "function".to_string(),
+                                function: OpenAIFunctionCall {
+                                    name: c.name,
+                                    arguments: c.arguments,
+                                },
+                                responses_reasoning_items: c.responses_reasoning_items,
+                            })
+                            .collect(),
+                    ),
+                    tool_call_id: None,
+                    reasoning_content: emitted_reasoning,
+                }
+            } else {
+                OpenAIMessage {
+                    role: "assistant".to_string(),
+                    content: Some(Value::String(text)),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: emitted_reasoning,
+                }
+            }
+        }
+        ChatRole::Tool => {
+            let (call_id, _, content, _) =
+                msg.tool_result().unwrap_or((&None, &None, "", None));
+            OpenAIMessage {
+                role: "tool".to_string(),
+                content: Some(Value::String(content.to_string())),
+                tool_calls: None,
+                tool_call_id: call_id.clone(),
+                reasoning_content: None,
+            }
+        }
+    }
+}
+
+pub fn build_openai_messages(
+    service: &ServiceDef,
+    messages: &[ChatMessage],
+    system_prompt: Option<&str>,
+    model_id: &str,
+    tools_declared: bool,
+    thinking: ThinkingDepth,
+) -> Vec<OpenAIMessage> {
+    let supports_images = service.supports_images && model_supports_images(model_id);
+    let supports_pdfs = service.supports_pdf && service.protocol == ApiProtocol::Responses;
+    let converted: Vec<OpenAIMessage> = messages
+        .iter()
+        .filter(|m| !m.pending)
+        .map(|m| to_openai_message(m, service.reasoning_request_mode, supports_images, supports_pdfs))
+        .collect();
+
+    let mut out = Vec::new();
+    if let Some(sp) = system_prompt
+        && !sp.is_empty()
+    {
+        out.push(OpenAIMessage {
+            role: "system".to_string(),
+            content: Some(Value::String(sp.to_string())),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+    }
+    let require_reasoning = service.reasoning_request_mode == ReasoningRequestMode::ReasoningContent
+        && tools_declared
+        && thinking != ThinkingDepth::Off;
+    out.extend(sanitize_tool_messages(&converted, require_reasoning));
+    out
+}
+
+pub fn build_openai_chained_messages(
+    service: &ServiceDef,
+    messages: &[ChatMessage],
+    model_id: &str,
+) -> Vec<OpenAIMessage> {
+    let supports_images = service.supports_images && model_supports_images(model_id);
+    let supports_pdfs = service.supports_pdf && service.protocol == ApiProtocol::Responses;
+    messages
+        .iter()
+        .filter(|m| !m.pending)
+        .map(|m| to_openai_message(m, service.reasoning_request_mode, supports_images, supports_pdfs))
+        .collect()
+}
+
+pub fn sanitize_tool_messages(
+    messages: &[OpenAIMessage],
+    require_reasoning_content: bool,
+) -> Vec<OpenAIMessage> {
+    let mut result = Vec::with_capacity(messages.len());
+    let mut i = 0;
+    while i < messages.len() {
+        let msg = &messages[i];
+        if msg.role == "assistant"
+            && let Some(calls) = msg.tool_calls.as_ref()
+            && !calls.is_empty()
+        {
+            let mut j = i + 1;
+            let mut following = Vec::new();
+            while j < messages.len() && messages[j].role == "tool" {
+                following.push(&messages[j]);
+                j += 1;
+            }
+            let call_ids: HashSet<&str> = calls.iter().map(|c| c.id.as_str()).collect();
+            let responded_ids: HashSet<&str> = following
+                .iter()
+                .filter_map(|m| m.tool_call_id.as_deref())
+                .collect();
+            let all_answered = !following.is_empty()
+                && following.len() == calls.len()
+                && responded_ids.len() == calls.len()
+                && call_ids.iter().all(|id| responded_ids.contains(id))
+                && following
+                    .iter()
+                    .all(|m| m.tool_call_id.as_deref().is_some_and(|id| call_ids.contains(id)));
+
+            let has_required_reasoning = !require_reasoning_content
+                || msg
+                    .reasoning_content
+                    .as_deref()
+                    .is_some_and(|r| !r.trim().is_empty());
+
+            if all_answered && has_required_reasoning {
+                result.push(msg.clone());
+                for f in following {
+                    result.push(f.clone());
+                }
+            } else if all_answered {
+                let text = content_as_string(msg.content.as_ref());
+                if !text.is_empty() {
+                    let mut demoted = msg.clone();
+                    demoted.tool_calls = None;
+                    demoted.reasoning_content = None;
+                    result.push(demoted);
+                }
+                result.push(OpenAIMessage {
+                    role: "user".to_string(),
+                    content: Some(Value::String(fold_unplayable_tool_turn(calls, &following))),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                });
+            } else {
+                let text = content_as_string(msg.content.as_ref());
+                if !text.is_empty() {
+                    let mut stripped = msg.clone();
+                    stripped.tool_calls = None;
+                    result.push(stripped);
+                }
+            }
+            i = j;
+            continue;
+        }
+        if msg.role == "tool" {
+            i += 1;
+            continue;
+        }
+        if msg.role == "assistant"
+            && msg.tool_calls.as_ref().is_none_or(|c| c.is_empty())
+            && content_as_string(msg.content.as_ref()).is_empty()
+        {
+            i += 1;
+            continue;
+        }
+        result.push(msg.clone());
+        i += 1;
+    }
+
+    if require_reasoning_content {
+        while let Some(last) = result.last() {
+            if last.role == "assistant"
+                && last
+                    .reasoning_content
+                    .as_deref()
+                    .is_none_or(|r| r.trim().is_empty())
+            {
+                result.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    result
+}
+
+fn content_as_string(v: Option<&Value>) -> String {
+    match v {
+        None => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn fold_unplayable_tool_turn(calls: &[OpenAIToolCall], replies: &[&OpenAIMessage]) -> String {
+    let mut out = String::from(
+        "Tool results. The reasoning trace for the calls below was not returned, so they cannot be \
+         replayed in their original form. They did run; these are their results:\n",
+    );
+    for reply in replies {
+        let name = calls
+            .iter()
+            .find(|c| Some(c.id.as_str()) == reply.tool_call_id.as_deref())
+            .map(|c| c.function.name.as_str())
+            .unwrap_or("tool");
+        out.push_str(&format!(
+            "\n- {name}: {}\n",
+            content_as_string(reply.content.as_ref())
+        ));
+    }
+    out.push_str("\nContinue the task using these results.");
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnthropicMessage {
+    pub role: String,
+    pub content: Value,
+}
+
+pub fn build_anthropic_messages(messages: &[ChatMessage]) -> Vec<AnthropicMessage> {
+    let mut out = Vec::new();
+    let mut pending_tool_results: Vec<Value> = Vec::new();
+
+    for msg in messages {
+        if msg.pending {
+            continue;
+        }
+        match msg.role {
+            ChatRole::Tool => {
+                if let Value::Array(arr) = to_anthropic_content_blocks(msg) {
+                    pending_tool_results.extend(arr);
+                }
+            }
+            _ => {
+                if !pending_tool_results.is_empty() {
+                    out.push(AnthropicMessage {
+                        role: "user".to_string(),
+                        content: Value::Array(std::mem::take(&mut pending_tool_results)),
+                    });
+                }
+                out.push(AnthropicMessage {
+                    role: if msg.role == ChatRole::Assistant {
+                        "assistant".to_string()
+                    } else {
+                        "user".to_string()
+                    },
+                    content: to_anthropic_content_blocks(msg),
+                });
+            }
+        }
+    }
+    if !pending_tool_results.is_empty() {
+        out.push(AnthropicMessage {
+            role: "user".to_string(),
+            content: Value::Array(pending_tool_results),
+        });
+    }
+    if out.first().is_some_and(|m| m.role == "assistant") {
+        out.insert(
+            0,
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: Value::String("(The conversation so far.)".to_string()),
+            },
+        );
+    }
+    out
+}
+
+fn to_anthropic_content_blocks(msg: &ChatMessage) -> Value {
+    match msg.role {
+        ChatRole::User => {
+            let split = split_attachments(&msg.attachments);
+            let full_text = format!(
+                "{}{}{}",
+                split.text_prefix,
+                unconsumable_note(&msg.attachments),
+                msg.text()
+            );
+            let consumable: Vec<_> = split
+                .binaries
+                .into_iter()
+                .filter(|a| a.mime_type.starts_with("image/") || a.mime_type == "application/pdf")
+                .collect();
+            if consumable.is_empty() {
+                Value::String(full_text)
+            } else {
+                let mut blocks = Vec::new();
+                for att in consumable {
+                    if att.mime_type == "application/pdf" {
+                        blocks.push(json!({
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": att.data,
+                            }
+                        }));
+                    } else {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": att.mime_type,
+                                "data": att.data,
+                            }
+                        }));
+                    }
+                }
+                blocks.push(json!({ "type": "text", "text": full_text }));
+                Value::Array(blocks)
+            }
+        }
+        ChatRole::Assistant => {
+            let calls = tool_calls_from_message(msg);
+            let text = msg.text();
+            if !calls.is_empty() {
+                let mut blocks = Vec::new();
+                if !text.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": text }));
+                }
+                for c in calls {
+                    let input = serde_json::from_str::<Value>(&c.arguments)
+                        .unwrap_or_else(|_| json!({}));
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": c.id,
+                        "name": c.name,
+                        "input": input,
+                    }));
+                }
+                Value::Array(blocks)
+            } else {
+                Value::String(text)
+            }
+        }
+        ChatRole::Tool => {
+            let (call_id, _, content, _) =
+                msg.tool_result().unwrap_or((&None, &None, "", None));
+            json!([{
+                "type": "tool_result",
+                "tool_use_id": call_id.as_deref().unwrap_or(""),
+                "content": content,
+            }])
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiContent {
+    pub role: String,
+    pub parts: Vec<GeminiPart>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiPart {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(rename = "functionCall", skip_serializing_if = "Option::is_none")]
+    pub function_call: Option<GeminiFunctionCall>,
+    #[serde(rename = "functionResponse", skip_serializing_if = "Option::is_none")]
+    pub function_response: Option<GeminiFunctionResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_data: Option<GeminiInlineData>,
+    #[serde(rename = "thoughtSignature", skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiFunctionCall {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiFunctionResponse {
+    pub name: String,
+    pub response: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiInlineData {
+    pub mime_type: String,
+    pub data: String,
+}
+
+pub fn build_gemini_contents(messages: &[ChatMessage]) -> Vec<GeminiContent> {
+    let raw: Vec<GeminiContent> = messages
+        .iter()
+        .filter(|m| !m.pending)
+        .map(to_gemini_content)
+        .filter(|c| !c.parts.is_empty())
+        .collect();
+    let step1 = merge_function_response_turns(raw);
+    let step2 = drop_tool_exchanges_before_first_user_turn(step1);
+    let step3 = merge_adjacent_model_turns(step2);
+    drop_trailing_model_turns(step3)
+}
+
+fn to_gemini_content(msg: &ChatMessage) -> GeminiContent {
+    let role = match msg.role {
+        ChatRole::User | ChatRole::Tool => "user".to_string(),
+        ChatRole::Assistant => "model".to_string(),
+    };
+    let mut parts = Vec::new();
+    match msg.role {
+        ChatRole::Tool => {
+            let (_, tool_name, content, _) =
+                msg.tool_result().unwrap_or((&None, &None, "", None));
+            let response_obj = match serde_json::from_str::<Value>(content) {
+                Ok(Value::Object(obj)) => Value::Object(obj),
+                _ => json!({ "result": content }),
+            };
+            parts.push(GeminiPart {
+                text: None,
+                function_call: None,
+                function_response: Some(GeminiFunctionResponse {
+                    name: tool_name.clone().unwrap_or_else(|| "unknown".to_string()),
+                    response: response_obj,
+                }),
+                inline_data: None,
+                thought_signature: None,
+            });
+        }
+        ChatRole::Assistant => {
+            for call in tool_calls_from_message(msg) {
+                let args = match serde_json::from_str::<Value>(&call.arguments) {
+                    Ok(v @ Value::Object(_)) => Some(v),
+                    _ => None,
+                };
+                parts.push(GeminiPart {
+                    text: None,
+                    function_call: Some(GeminiFunctionCall {
+                        name: call.name,
+                        args,
+                    }),
+                    function_response: None,
+                    inline_data: None,
+                    thought_signature: call.thought_signature,
+                });
+            }
+            let text = msg.text();
+            if !text.is_empty() {
+                parts.push(GeminiPart {
+                    text: Some(text),
+                    function_call: None,
+                    function_response: None,
+                    inline_data: None,
+                    thought_signature: None,
+                });
+            }
+        }
+        ChatRole::User => {
+            let split = split_attachments(&msg.attachments);
+            for att in split.binaries {
+                parts.push(GeminiPart {
+                    text: None,
+                    function_call: None,
+                    function_response: None,
+                    inline_data: Some(GeminiInlineData {
+                        mime_type: att.mime_type.clone(),
+                        data: att.data.clone(),
+                    }),
+                    thought_signature: None,
+                });
+            }
+            parts.push(GeminiPart {
+                text: Some(format!("{}{}", split.text_prefix, msg.text())),
+                function_call: None,
+                function_response: None,
+                inline_data: None,
+                thought_signature: None,
+            });
+        }
+    }
+    GeminiContent { role, parts }
+}
+
+fn is_function_response_turn(c: &GeminiContent) -> bool {
+    !c.parts.is_empty() && c.parts.iter().all(|p| p.function_response.is_some())
+}
+
+fn merge_function_response_turns(contents: Vec<GeminiContent>) -> Vec<GeminiContent> {
+    let mut merged: Vec<GeminiContent> = Vec::with_capacity(contents.len());
+    for content in contents {
+        if let Some(prev) = merged.last_mut()
+            && is_function_response_turn(prev)
+            && is_function_response_turn(&content)
+        {
+            prev.parts.extend(content.parts);
+        } else {
+            merged.push(content);
+        }
+    }
+    merged
+}
+
+fn drop_tool_exchanges_before_first_user_turn(contents: Vec<GeminiContent>) -> Vec<GeminiContent> {
+    let first_user = contents
+        .iter()
+        .position(|c| c.role != "model" && !is_function_response_turn(c));
+    let opening_end = first_user.unwrap_or(contents.len());
+    let has_tool = contents[..opening_end]
+        .iter()
+        .any(|c| is_function_response_turn(c) || c.parts.iter().any(|p| p.function_call.is_some()));
+    if !has_tool {
+        return contents;
+    }
+    let mut out = Vec::new();
+    for c in contents[..opening_end].iter() {
+        if is_function_response_turn(c) {
+            continue;
+        }
+        let text_only: Vec<_> = c
+            .parts
+            .iter()
+            .filter(|p| p.function_call.is_none())
+            .cloned()
+            .collect();
+        if !text_only.is_empty() {
+            out.push(GeminiContent {
+                role: c.role.clone(),
+                parts: text_only,
+            });
+        }
+    }
+    out.extend_from_slice(&contents[opening_end..]);
+    out
+}
+
+fn merge_adjacent_model_turns(contents: Vec<GeminiContent>) -> Vec<GeminiContent> {
+    let mut merged: Vec<GeminiContent> = Vec::with_capacity(contents.len());
+    for content in contents {
+        if let Some(prev) = merged.last_mut()
+            && prev.role == "model"
+            && content.role == "model"
+        {
+            prev.parts.extend(content.parts);
+        } else {
+            merged.push(content);
+        }
+    }
+    merged
+}
+
+fn drop_trailing_model_turns(mut contents: Vec<GeminiContent>) -> Vec<GeminiContent> {
+    while contents.last().is_some_and(|c| c.role == "model") {
+        contents.pop();
+    }
+    contents
+}
