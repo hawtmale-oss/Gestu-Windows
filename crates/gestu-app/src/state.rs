@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
 use std::io::Cursor;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -10,15 +10,23 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use gestu_crypto::{DpapiSettings, SettingsStore, get_or_create_db_key};
 use gestu_llm::catalog::{RemoteModelInfo, ServiceDef, all_services, fetch_models, service_by_id};
-use gestu_llm::engine::{ChatTurnEngine, ProviderCandidate, TurnEvent, TurnParams};
-use gestu_llm::pro::{ProKeyProvisioner, ProManager};
+use gestu_llm::engine::{
+    ChatTurnEngine, ProviderCandidate, SteeringQueue, TurnEvent, TurnOptions, TurnParams,
+};
+use gestu_llm::local_llama::{
+    KvCacheQuant, LlamaLaunchConfig, LocalLlamaEngine, LocalModelEntry, discover_gguf_models,
+};
+use gestu_llm::pricing::estimate_cost_usd;
+use gestu_llm::pro::{FreeManagedCloudManager, ProKeyProvisioner, ProManager};
 use gestu_llm::prompt::{
     ChatPromptRuntimeContext, ChatSystemPromptParams, SystemPromptVariant, build_chat_system_prompt,
 };
-use gestu_llm::stream::ServiceCredentials;
+use gestu_llm::stream::{LlmError, ServiceCredentials};
+use gestu_storage::email::EmailAccountStore;
 use gestu_storage::models::{
-    Attachment, ChatMessage, ChatRole, Conversation, MemoryCategory,
-    McpServerConfig, MessagePart, ServiceInstance, SharedFolderConfig, ThemeMode,
+    Attachment, ChatMessage, ChatRole, Conversation, ConversationFolder, CreatedFile,
+    LocalEngineLaunchConfig, McpServerConfig, MemoryCategory, MessagePart, ServiceInstance,
+    SharedFolderConfig, ThemeMode,
 };
 use gestu_storage::settings::AppSettings;
 use gestu_storage::{
@@ -31,14 +39,18 @@ use gestu_tools::mcp::manager::{McpServerManager, McpServerStatus};
 use gestu_tools::mcp::presets::{PopularMcpServer, import_claude_desktop_config, popular_mcp_servers};
 use gestu_tools::powershell::default_documents_gestu_workspace;
 use gestu_tools::registry::{ToolContext, ToolRegistry};
+use gestu_tools::skills::SkillManager;
 use gestu_win::debug_server::{DebugBridge, DesktopDebugServer};
+use gestu_win::diagnostics::DiagnosticsLogBuffer;
 use gestu_win::host::{WindowGeometry, WindowsHost};
 use gestu_win::hotkey::GlobalHotkey;
 use gestu_win::job_object::WindowsJobObject;
 use gestu_win::registry::{is_start_with_windows, set_start_with_windows};
-use gestu_win::scheduler::{SchedulerDeps, spawn_scheduler};
+use gestu_win::scheduler::{SchedulerDeps, spawn_scheduler_with_db};
 use gestu_win::single_instance::{SingleInstanceGuard, SingleInstanceOutcome, acquire_or_activate};
+use gestu_win::stt::{SttEvent, WindowsStt};
 use gestu_win::tray::{SystemTrayController, TrayAction, show_windows_toast};
+use gestu_win::tts::WindowsTts;
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -46,11 +58,14 @@ use uuid::Uuid;
 
 use crate::theme::{GestuPalette, palette_for};
 use crate::ui::dynamic_ui::DynamicUiStore;
+use crate::ui::harness::{HarnessEntryRole, HarnessSandboxMode, HarnessWorkspaceState};
+use crate::ui::onboarding::OnboardingDraft;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppRoute {
     Chat,
     Activity,
+    Harness,
     Settings,
 }
 
@@ -59,6 +74,7 @@ impl AppRoute {
         match self {
             Self::Chat => "chat",
             Self::Activity => "activity",
+            Self::Harness => "harness",
             Self::Settings => "settings",
         }
     }
@@ -67,6 +83,7 @@ impl AppRoute {
         match s.trim().to_ascii_lowercase().as_str() {
             "chat" => Some(Self::Chat),
             "activity" => Some(Self::Activity),
+            "harness" => Some(Self::Harness),
             "settings" => Some(Self::Settings),
             _ => None,
         }
@@ -75,24 +92,28 @@ impl AppRoute {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
-    Providers,
-    ProLicence,
-    SoulMemory,
-    ToolsPermissions,
-    McpServers,
-    Automation,
-    AppearanceData,
+    General,
+    Theme,
+    Services,
+    Agent,
+    Voice,
+    Tools,
+    Integrations,
+    Skills,
+    Developer,
 }
 
 impl SettingsSection {
     pub const ALL: &'static [(Self, &'static str)] = &[
-        (Self::Providers, "Providers & Models"),
-        (Self::ProLicence, "Gestu Pro & Licence"),
-        (Self::SoulMemory, "Soul & Memory"),
-        (Self::ToolsPermissions, "Tools & Permissions"),
-        (Self::McpServers, "MCP Servers"),
-        (Self::Automation, "Automation & Heartbeat"),
-        (Self::AppearanceData, "Appearance & Data"),
+        (Self::General, "General"),
+        (Self::Theme, "Theme & Canvas"),
+        (Self::Services, "Services & Local AI"),
+        (Self::Agent, "Agent, Soul & Memory"),
+        (Self::Voice, "Voice & Audio"),
+        (Self::Tools, "Tools & Permissions"),
+        (Self::Integrations, "Integrations"),
+        (Self::Skills, "Skills"),
+        (Self::Developer, "Developer & Diagnostics"),
     ];
 }
 
@@ -103,8 +124,64 @@ pub enum UiNotification {
     ThemeChanged,
     WindowActivate,
     NewChat,
+    ShowOnboarding,
     Quit,
     StatusMessage(String),
+    DictationText(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct QuotaLockoutInfo {
+    pub is_free_tier: bool,
+    pub resets_at: Option<i64>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelemetrySnapshot {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_hit_tokens: i64,
+    pub tok_per_sec: f64,
+    pub elapsed_ms: i64,
+    pub estimated_cost_usd: Option<f64>,
+}
+
+pub fn local_llama_config_from_settings(
+    cfg: &LocalEngineLaunchConfig,
+    data_dir: &Path,
+) -> LlamaLaunchConfig {
+    let norm = cfg.normalized();
+    LlamaLaunchConfig {
+        context_tokens: norm.ctx_size.max(0) as u32,
+        gpu_layers: norm.gpu_layers,
+        cpu_fallback: true,
+        threads: norm.threads.max(0) as u32,
+        max_output_tokens: 0,
+        flash_attention: norm.flash_attn,
+        kv_cache_quant: KvCacheQuant::from_str_lossy(&norm.kv_cache_quant),
+        cache_reuse_tokens: norm.cache_reuse.max(0) as u32,
+        vram_headroom_mb: norm.vram_headroom_mb.max(0) as u32,
+        vision_projector_enabled: !norm.mmproj_path.trim().is_empty(),
+        idle_unload_minutes: norm.idle_unload_minutes.max(0) as u32,
+        server_executable_path: norm.server_exe_path,
+        external_server_url: norm.external_url,
+        models_dir: Some(data_dir.join("models")),
+        extra_args: Vec::new(),
+        reuse_existing_server: true,
+    }
+    .normalized()
+}
+
+pub fn extract_created_file_from_tool_output(content: &str) -> Option<CreatedFile> {
+    let val: Value = serde_json::from_str(content.trim()).ok()?;
+    let cf = val.get("created_file")?.as_object()?;
+    let path = cf.get("path")?.as_str()?.trim().to_string();
+    if path.is_empty() {
+        return None;
+    }
+    let size_bytes = cf.get("size_bytes").and_then(Value::as_i64).unwrap_or(0);
+    Some(CreatedFile { path, size_bytes })
 }
 
 pub const GEOMETRY_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -364,12 +441,22 @@ pub struct AppController {
     pub registry: Arc<ToolRegistry>,
     pub mcp_manager: Arc<McpServerManager>,
     pub pro_manager: Arc<ProManager>,
+    pub free_cloud: Arc<FreeManagedCloudManager>,
+    pub local_llama: Arc<LocalLlamaEngine>,
     pub engine: Arc<ChatTurnEngine>,
+    pub tts: Arc<WindowsTts>,
+    pub stt: Arc<WindowsStt>,
+    pub skills: Arc<SkillManager>,
+    pub steering_queue: Arc<SteeringQueue>,
+    pub diagnostics: Arc<DiagnosticsLogBuffer>,
+    pub email_store: Arc<EmailAccountStore>,
+    pub harness: Arc<HarnessWorkspaceState>,
     pub _job_object: Option<Arc<WindowsJobObject>>,
     _single_instance: SingleInstanceGuard,
     _tray: Option<SystemTrayController>,
     _hotkey: Option<GlobalHotkey>,
     debug_server: Option<DesktopDebugServer>,
+    pub debug_server_enabled: bool,
     shutdown_tx: watch::Sender<bool>,
     pub ui_tx: mpsc::UnboundedSender<UiNotification>,
     pub ui_rx: Mutex<Option<mpsc::UnboundedReceiver<UiNotification>>>,
@@ -378,6 +465,7 @@ pub struct AppController {
     pub active_route: RwLock<AppRoute>,
     pub active_settings_section: RwLock<SettingsSection>,
     pub current_conversation_id: RwLock<String>,
+    pub selected_folder_id: RwLock<Option<String>>,
     pub saved_conversations: RwLock<Arc<Vec<Conversation>>>,
     pub chat_messages: RwLock<Arc<Vec<ChatMessage>>>,
     pub pending_attachments: RwLock<Vec<Attachment>>,
@@ -385,13 +473,20 @@ pub struct AppController {
     pub stream_text: RwLock<String>,
     pub stream_reasoning: RwLock<String>,
     pub stream_status: RwLock<String>,
+    pub stream_started_at: Mutex<Option<Instant>>,
+    pub last_telemetry: RwLock<Option<TelemetrySnapshot>>,
+    pub pending_steering_count: AtomicUsize,
+    pub quota_lockout: RwLock<Option<QuotaLockoutInfo>>,
+    pub is_dictating: AtomicBool,
+    pub dictation_partial: RwLock<String>,
+    pub is_speaking_msg_id: RwLock<Option<String>>,
+    tts_voices_cache: Arc<RwLock<Vec<String>>>,
     pub fetched_models_cache: RwLock<HashMap<String, Vec<RemoteModelInfo>>>,
-    pub mcp_statuses: RwLock<HashMap<String, McpServerStatus>>,
+    pub mcp_statuses: Arc<RwLock<HashMap<String, McpServerStatus>>>,
     turn_cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     geometry_debouncer: Mutex<GeometryDebouncer>,
     geometry_timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub message_versions: RwLock<MessageVersionStore>,
-    pub pinned_conversation_ids: RwLock<HashSet<String>>,
     pub pending_undo_delete: Mutex<Option<PendingUndoDelete>>,
     undo_token_seq: AtomicU64,
     pub dynamic_ui_store: Arc<Mutex<DynamicUiStore>>,
@@ -404,6 +499,7 @@ impl AppController {
     pub fn initialize(
         enable_debug_server: bool,
         start_minimized: bool,
+        diagnostics: Arc<DiagnosticsLogBuffer>,
     ) -> Result<Option<Arc<Self>>, String> {
         let data_dir = WindowsHost::data_dir();
         let (instance_outcome, mut instance_rx) = acquire_or_activate(&data_dir);
@@ -468,7 +564,7 @@ impl AppController {
         let tool_ctx = Arc::new(ToolContext {
             settings: settings.clone(),
             data_dir: data_dir.clone(),
-            workspace_dir,
+            workspace_dir: workspace_dir.clone(),
             conversation_id: settings.current_conversation_id(),
             unattended: false,
             pinned_notes: pinned_notes.clone(),
@@ -478,14 +574,58 @@ impl AppController {
             commitment_store: commitment_store.clone(),
             trust_ledger: trust_ledger.clone(),
             gates: Some(gates.clone()),
-            attach_child_pid: attach_job,
+            attach_child_pid: attach_job.clone(),
         });
 
         let registry = Arc::new(ToolRegistry::new(tool_ctx, all_builtin_tools()));
-        let mcp_manager = Arc::new(McpServerManager::new(settings.clone()));
+        let mcp_manager = Arc::new(
+            McpServerManager::new(settings.clone())
+                .with_optional_attach_child_pid(attach_job.clone()),
+        );
         let provisioner = ProKeyProvisioner::new(http_client.clone());
         let pro_manager = Arc::new(ProManager::new(settings.clone(), provisioner));
-        let engine = Arc::new(ChatTurnEngine::new(http_client, Some(pro_manager.clone())));
+        let free_provisioner = ProKeyProvisioner::new(http_client.clone());
+        let free_cloud = Arc::new(FreeManagedCloudManager::new(
+            settings.clone(),
+            free_provisioner,
+        ));
+        let local_cfg =
+            local_llama_config_from_settings(&settings.local_engine_launch_config(), &data_dir);
+        let mut local_llama_engine = LocalLlamaEngine::new(http_client.clone(), local_cfg);
+        if let Some(job_cb) = attach_job.clone() {
+            local_llama_engine = local_llama_engine.with_child_pid_callback(job_cb);
+        }
+        let local_llama = Arc::new(local_llama_engine);
+        let engine = Arc::new(
+            ChatTurnEngine::new(http_client, Some(pro_manager.clone()))
+                .with_local_llama(local_llama.clone())
+                .with_free_cloud(free_cloud.clone()),
+        );
+        let tts = Arc::new(WindowsTts::new().with_optional_attach_child_pid(attach_job.clone()));
+        let stt = Arc::new(WindowsStt::new().with_optional_attach_child_pid(attach_job.clone()));
+        let skills = Arc::new(SkillManager::new(
+            settings.clone(),
+            data_dir.clone(),
+            Some(workspace_dir.clone()),
+        ));
+        let steering_queue = Arc::new(SteeringQueue::new());
+        let email_store = Arc::new(EmailAccountStore::new(settings.clone()));
+        let harness_root = settings
+            .shared_folders()
+            .into_iter()
+            .map(|f| PathBuf::from(f.path))
+            .find(|p| p.is_dir())
+            .unwrap_or_else(|| workspace_dir.clone());
+        let harness = HarnessWorkspaceState::new(harness_root, runtime.handle().clone());
+        harness.set_attach_child_pid(attach_job);
+        harness.set_skills_context(settings.clone(), data_dir.clone());
+        let ui_tx_harness = ui_tx.clone();
+        harness.set_on_refresh(Arc::new(move || {
+            let _ = ui_tx_harness.send(UiNotification::Refresh);
+        }));
+
+        let debug_server_enabled =
+            enable_debug_server || std::env::var("GESTU_DEBUG_SERVER").as_deref() == Ok("1");
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -519,12 +659,6 @@ impl AppController {
             (id, Vec::new(), vec![fresh])
         };
 
-        let initial_pinned: HashSet<String> = all_convs
-            .iter()
-            .filter(|c| c.pinned)
-            .map(|c| c.id.clone())
-            .collect();
-
         // Tray + Hotkey (disabled only if headless or fail-safe; non-fatal if missing)
         let icon_png = include_bytes!("../../../assets/icons/gestu-icon.png");
         let (tray, mut tray_rx) = SystemTrayController::start(icon_png);
@@ -545,18 +679,29 @@ impl AppController {
             registry: registry.clone(),
             mcp_manager: mcp_manager.clone(),
             pro_manager: pro_manager.clone(),
+            free_cloud: free_cloud.clone(),
+            local_llama: local_llama.clone(),
             engine: engine.clone(),
+            tts,
+            stt,
+            skills,
+            steering_queue,
+            diagnostics,
+            email_store,
+            harness,
             _job_object: job_object,
             _single_instance: guard,
             _tray: Some(tray),
             _hotkey: Some(hotkey),
             debug_server: None,
+            debug_server_enabled,
             shutdown_tx,
             ui_tx: ui_tx.clone(),
             ui_rx: Mutex::new(Some(ui_rx)),
             active_route: RwLock::new(AppRoute::Chat),
-            active_settings_section: RwLock::new(SettingsSection::Providers),
+            active_settings_section: RwLock::new(SettingsSection::General),
             current_conversation_id: RwLock::new(current_id),
+            selected_folder_id: RwLock::new(None),
             saved_conversations: RwLock::new(Arc::new(all_convs)),
             chat_messages: RwLock::new(Arc::new(current_msgs)),
             pending_attachments: RwLock::new(Vec::new()),
@@ -564,13 +709,20 @@ impl AppController {
             stream_text: RwLock::new(String::new()),
             stream_reasoning: RwLock::new(String::new()),
             stream_status: RwLock::new(String::new()),
+            stream_started_at: Mutex::new(None),
+            last_telemetry: RwLock::new(None),
+            pending_steering_count: AtomicUsize::new(0),
+            quota_lockout: RwLock::new(None),
+            is_dictating: AtomicBool::new(false),
+            dictation_partial: RwLock::new(String::new()),
+            is_speaking_msg_id: RwLock::new(None),
+            tts_voices_cache: Arc::new(RwLock::new(Vec::new())),
             fetched_models_cache: RwLock::new(HashMap::new()),
-            mcp_statuses: RwLock::new(HashMap::new()),
+            mcp_statuses: Arc::new(RwLock::new(HashMap::new())),
             turn_cancel_tx: Mutex::new(None),
             geometry_debouncer: Mutex::new(GeometryDebouncer::default()),
             geometry_timer: Mutex::new(None),
             message_versions: RwLock::new(MessageVersionStore::default()),
-            pinned_conversation_ids: RwLock::new(initial_pinned),
             pending_undo_delete: Mutex::new(None),
             undo_token_seq: AtomicU64::new(1),
             dynamic_ui_store: Arc::new(Mutex::new(DynamicUiStore::default())),
@@ -581,7 +733,7 @@ impl AppController {
 
         let arc_tmp = Arc::new(controller);
         // Note: Start debug server cleanly using Arc<Self> if enabled
-        let arc_ctrl = if enable_debug_server || std::env::var("GESTU_DEBUG_SERVER").as_deref() == Ok("1") {
+        let arc_ctrl = if debug_server_enabled {
             let mut mutable = Arc::try_unwrap(arc_tmp).ok().expect("unique right after init");
             let weak_slot: Arc<RwLock<Option<std::sync::Weak<Self>>>> = Arc::new(RwLock::new(None));
             let bridge = Arc::new(ControllerDebugBridge {
@@ -595,7 +747,15 @@ impl AppController {
             arc_tmp
         };
 
-        // Spawn scheduler + MCP initial sync + gate/tray/hotkey forwarders inside Tokio runtime
+        // Wire Harness Agent prompt dispatch to ChatTurnEngine + workspace context
+        let weak_harness_ctrl = Arc::downgrade(&arc_ctrl);
+        arc_ctrl.harness.set_on_agent_prompt(Arc::new(move |prompt| {
+            if let Some(ctrl) = weak_harness_ctrl.upgrade() {
+                ctrl.run_harness_agent_prompt(prompt);
+            }
+        }));
+
+        // Spawn scheduler + MCP initial sync + TTS voice discovery + gate/tray/hotkey forwarders inside Tokio runtime
         let sched_deps = Arc::new(SchedulerDeps {
             settings: arc_ctrl.settings.clone(),
             task_store: arc_ctrl.task_store.clone(),
@@ -607,8 +767,22 @@ impl AppController {
             registry: arc_ctrl.registry.clone(),
             pro: arc_ctrl.pro_manager.clone(),
         });
+        let sched_db = arc_ctrl.conversations_db.clone();
         arc_ctrl.runtime.spawn(async move {
-            spawn_scheduler(sched_deps, shutdown_rx);
+            spawn_scheduler_with_db(sched_deps, Some(sched_db), shutdown_rx);
+        });
+
+        // Pre-warm Windows SAPI TTS voices cache in background so Settings renders without blocking
+        let tts_warm = arc_ctrl.tts.clone();
+        let tts_cache = arc_ctrl.tts_voices_cache.clone();
+        let ui_tx_tts = arc_ctrl.ui_tx.clone();
+        arc_ctrl.runtime.spawn(async move {
+            if let Ok(voices) = tts_warm.list_voices().await
+                && !voices.is_empty()
+            {
+                *tts_cache.write().expect("tts voices") = voices;
+                let _ = ui_tx_tts.send(UiNotification::Refresh);
+            }
         });
 
         // Initial MCP sync
@@ -809,19 +983,211 @@ impl AppController {
     }
 
     pub fn toggle_pin_conversation(&self, id: &str) {
-        let mut pins = self.pinned_conversation_ids.write().expect("pins");
-        if !pins.remove(id) {
-            pins.insert(id.to_string());
-        }
-        drop(pins);
+        let cur_pinned = self.is_conversation_pinned(id);
+        let _ = self.conversations_db.set_conversation_pinned(id, !cur_pinned);
+        *self.saved_conversations.write().expect("convs") =
+            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
     pub fn is_conversation_pinned(&self, id: &str) -> bool {
-        self.pinned_conversation_ids
+        self.saved_conversations
             .read()
-            .expect("pins")
-            .contains(id)
+            .expect("convs")
+            .iter()
+            .find(|c| c.id == id)
+            .is_some_and(|c| c.pinned)
+    }
+
+    pub fn set_conversation_folder(&self, id: &str, folder_id: Option<&str>) {
+        let _ = self.conversations_db.set_conversation_folder(id, folder_id);
+        *self.saved_conversations.write().expect("convs") =
+            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    pub fn folders(&self) -> Vec<ConversationFolder> {
+        self.settings.folders()
+    }
+
+    pub fn upsert_folder(&self, folder: ConversationFolder) {
+        self.settings.upsert_folder(folder);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    pub fn delete_folder(&self, folder_id: &str) {
+        // Unassign any conversations in this folder first
+        let to_clear: Vec<String> = self
+            .saved_conversations
+            .read()
+            .expect("convs")
+            .iter()
+            .filter(|c| c.folder_id.as_deref() == Some(folder_id))
+            .map(|c| c.id.clone())
+            .collect();
+        for cid in to_clear {
+            let _ = self.conversations_db.set_conversation_folder(&cid, None);
+        }
+        let _ = self.settings.delete_folder(folder_id);
+        if self.selected_folder_id.read().expect("sf").as_deref() == Some(folder_id) {
+            *self.selected_folder_id.write().expect("sf") = None;
+        }
+        *self.saved_conversations.write().expect("convs") =
+            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    pub fn search_conversations(&self, query: &str) -> Vec<Conversation> {
+        if query.trim().is_empty() {
+            return self.saved_conversations.read().expect("convs").as_ref().clone();
+        }
+        self.conversations_db
+            .search_conversations(query)
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub fn reload_local_llama_config(&self) {
+        let cfg = local_llama_config_from_settings(
+            &self.settings.local_engine_launch_config(),
+            &self.data_dir,
+        );
+        self.local_llama.update_config(cfg);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    pub fn speak_message(self: &Arc<Self>, msg_id: String, text: String) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let voice = {
+            let v = self.settings.tts_voice();
+            if v.trim().is_empty() { None } else { Some(v) }
+        };
+        let speed = self.settings.tts_speed();
+        let pitch = self.settings.tts_pitch();
+        *self.is_speaking_msg_id.write().expect("spk") = Some(msg_id.clone());
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+
+        let this = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let res = this
+                .tts
+                .speak(&trimmed, voice.as_deref(), speed, pitch)
+                .await;
+            if res.is_err() {
+                let mut g = this.is_speaking_msg_id.write().expect("spk");
+                if g.as_deref() == Some(msg_id.as_str()) {
+                    *g = None;
+                }
+                let _ = this.ui_tx.send(UiNotification::Refresh);
+                return;
+            }
+            // Wait until speech finishes or another message replaces it
+            loop {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if !this.tts.is_speaking() {
+                    let mut g = this.is_speaking_msg_id.write().expect("spk");
+                    if g.as_deref() == Some(msg_id.as_str()) {
+                        *g = None;
+                    }
+                    let _ = this.ui_tx.send(UiNotification::Refresh);
+                    break;
+                }
+                if this.is_speaking_msg_id.read().expect("spk").as_deref()
+                    != Some(msg_id.as_str())
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub fn stop_speaking(&self) {
+        self.tts.stop();
+        *self.is_speaking_msg_id.write().expect("spk") = None;
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    pub fn toggle_dictation(self: &Arc<Self>) {
+        if self.is_dictating.load(Ordering::SeqCst) {
+            self.stt.stop();
+            self.is_dictating.store(false, Ordering::SeqCst);
+            *self.dictation_partial.write().expect("dp") = String::new();
+            let _ = self.ui_tx.send(UiNotification::Refresh);
+            return;
+        }
+
+        self.is_dictating.store(true, Ordering::SeqCst);
+        *self.dictation_partial.write().expect("dp") = "Listening...".into();
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+
+        let this = Arc::clone(self);
+        let _guard = self.runtime.enter();
+        let res = self.stt.start(Arc::new(move |ev| match ev {
+            SttEvent::Partial(text) => {
+                *this.dictation_partial.write().expect("dp") = text;
+                let _ = this.ui_tx.send(UiNotification::Refresh);
+            }
+            SttEvent::Final(text) => {
+                *this.dictation_partial.write().expect("dp") = String::new();
+                if !text.trim().is_empty() {
+                    let _ = this.ui_tx.send(UiNotification::DictationText(text));
+                }
+                let _ = this.ui_tx.send(UiNotification::Refresh);
+            }
+            SttEvent::Error(err) => {
+                this.is_dictating.store(false, Ordering::SeqCst);
+                *this.dictation_partial.write().expect("dp") = String::new();
+                let _ = this
+                    .ui_tx
+                    .send(UiNotification::StatusMessage(format!("Dictation: {err}")));
+            }
+            SttEvent::Stopped => {
+                this.is_dictating.store(false, Ordering::SeqCst);
+                *this.dictation_partial.write().expect("dp") = String::new();
+                let _ = this.ui_tx.send(UiNotification::Refresh);
+            }
+        }));
+
+        if let Err(err) = res {
+            self.is_dictating.store(false, Ordering::SeqCst);
+            *self.dictation_partial.write().expect("dp") = String::new();
+            let _ = self
+                .ui_tx
+                .send(UiNotification::StatusMessage(format!("Dictation error: {err}")));
+        }
+    }
+
+    pub fn dismiss_quota_lockout(&self) {
+        *self.quota_lockout.write().expect("ql") = None;
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    pub fn toggle_dry_run(&self) {
+        let next = !self.settings.dry_run_mode();
+        self.settings.set_dry_run_mode(next);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    #[allow(dead_code)]
+    pub fn toggle_total_privacy(&self) {
+        let next = !self.settings.total_privacy_mode();
+        self.settings.set_total_privacy_mode(next);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    pub fn disable_full_access(&self) {
+        self.settings.set_full_access_mode(false);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    pub fn stream_elapsed_secs(&self) -> Option<f32> {
+        self.stream_started_at
+            .lock()
+            .expect("ss")
+            .map(|t| t.elapsed().as_secs_f32())
     }
 
     #[allow(dead_code)]
@@ -1077,11 +1443,25 @@ impl AppController {
 
     pub fn send_user_message(self: &Arc<Self>, raw_text: String) {
         let trimmed = raw_text.trim().to_string();
+        if self.is_streaming.load(Ordering::SeqCst) {
+            if !trimmed.is_empty() {
+                self.steering_queue.enqueue(trimmed);
+                let count = self.pending_steering_count.fetch_add(1, Ordering::SeqCst) + 1;
+                *self.stream_status.write().expect("sstat") =
+                    format!("Steering queued ({count})...");
+                let _ = self.ui_tx.send(UiNotification::Refresh);
+            }
+            return;
+        }
         let attachments = std::mem::take(&mut *self.pending_attachments.write().expect("att"));
         if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
         if self.is_streaming.swap(true, Ordering::SeqCst) {
+            if !trimmed.is_empty() {
+                self.steering_queue.enqueue(trimmed);
+                self.pending_steering_count.fetch_add(1, Ordering::SeqCst);
+            }
             return;
         }
 
@@ -1308,6 +1688,9 @@ impl AppController {
         *self.stream_text.write().expect("stext") = String::new();
         *self.stream_reasoning.write().expect("sreas") = String::new();
         *self.stream_status.write().expect("sstat") = "Thinking...".into();
+        *self.stream_started_at.lock().expect("ss") = Some(Instant::now());
+        self.steering_queue.clear();
+        self.pending_steering_count.store(0, Ordering::SeqCst);
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1325,6 +1708,7 @@ impl AppController {
             let fwd = tokio::spawn(async move {
                 let mut throttler = StreamRefreshThrottler::new(STREAM_REFRESH_INTERVAL);
                 let mut flush_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+                let mut pending_created_files: Vec<CreatedFile> = Vec::new();
 
                 loop {
                     tokio::select! {
@@ -1364,11 +1748,54 @@ impl AppController {
                                             format!("Running {name}...");
                                         immediate_refresh = true;
                                     }
-                                    TurnEvent::MessageAppended(msg) => {
+                                    TurnEvent::ToolCallFinished {
+                                        content, succeeded, ..
+                                    } => {
+                                        if succeeded
+                                            && let Some(cf) =
+                                                extract_created_file_from_tool_output(&content)
+                                        {
+                                            pending_created_files.push(cf);
+                                        }
+                                        immediate_refresh = true;
+                                    }
+                                    TurnEvent::Telemetry {
+                                        input_tokens,
+                                        output_tokens,
+                                        cache_hit_tokens,
+                                        tok_per_sec,
+                                        elapsed_ms,
+                                        estimated_cost_usd,
+                                    } => {
+                                        *this_ev.last_telemetry.write().expect("tel") =
+                                            Some(TelemetrySnapshot {
+                                                input_tokens,
+                                                output_tokens,
+                                                cache_hit_tokens,
+                                                tok_per_sec,
+                                                elapsed_ms,
+                                                estimated_cost_usd,
+                                            });
+                                        immediate_refresh = true;
+                                    }
+                                    TurnEvent::MessageAppended(mut msg) => {
                                         *this_ev.stream_text.write().expect("stext") =
                                             String::new();
                                         *this_ev.stream_reasoning.write().expect("sreas") =
                                             String::new();
+                                        if msg.role == ChatRole::Assistant
+                                            && !pending_created_files.is_empty()
+                                        {
+                                            msg.created_files.append(&mut pending_created_files);
+                                        }
+                                        let auto_speak = msg.role == ChatRole::Assistant
+                                            && !msg.status_note
+                                            && this_ev.settings.read_replies_aloud();
+                                        let speak_payload = if auto_speak {
+                                            Some((msg.id.clone(), msg.text()))
+                                        } else {
+                                            None
+                                        };
                                         let idx = {
                                             let mut guard =
                                                 this_ev.chat_messages.write().expect("msgs");
@@ -1385,13 +1812,20 @@ impl AppController {
                                                 .message_versions
                                                 .write()
                                                 .expect("vers")
-                                                .push_new_version(&conv_id, slot_idx, (*msg).clone());
+                                                .push_new_version(
+                                                    &conv_id,
+                                                    slot_idx,
+                                                    (*msg).clone(),
+                                                );
                                         }
                                         let _ = this_ev.conversations_db.upsert_message(
                                             &conv_id,
                                             idx as i64,
                                             &msg.to_persisted(),
                                         );
+                                        if let Some((mid, mtxt)) = speak_payload {
+                                            this_ev.speak_message(mid, mtxt);
+                                        }
                                         immediate_refresh = true;
                                     }
                                     TurnEvent::Failed(err_msg) => {
@@ -1463,9 +1897,16 @@ impl AppController {
                 }
             });
 
-            let _ = this
+            let turn_opts = TurnOptions {
+                total_privacy: Some(this.settings.total_privacy_mode()),
+                dry_run: Some(this.settings.dry_run_mode()),
+                steering_queue: Some(this.steering_queue.as_ref()),
+                ..Default::default()
+            };
+
+            let turn_res = this
                 .engine
-                .run_turn(
+                .run_turn_with_options(
                     TurnParams {
                         candidates,
                         history: history_snapshot,
@@ -1476,12 +1917,30 @@ impl AppController {
                     Some(this.registry.as_ref()),
                     Some(&ev_tx),
                     Some(&cancel_rx),
+                    turn_opts,
                 )
                 .await;
+
+            if let Err(LlmError::QuotaExceeded {
+                is_free_tier,
+                resets_at,
+                message,
+                ..
+            }) = turn_res
+            {
+                *this.quota_lockout.write().expect("ql") = Some(QuotaLockoutInfo {
+                    is_free_tier,
+                    resets_at,
+                    message,
+                });
+            }
 
             drop(ev_tx);
             let _ = fwd.await;
             this.is_streaming.store(false, Ordering::SeqCst);
+            *this.stream_started_at.lock().expect("ss") = None;
+            this.steering_queue.clear();
+            this.pending_steering_count.store(0, Ordering::SeqCst);
             *this.stream_status.write().expect("sstat") = String::new();
             *this.saved_conversations.write().expect("convs") =
                 Arc::new(this.conversations_db.list_conversations().unwrap_or_default());
@@ -1492,6 +1951,8 @@ impl AppController {
     fn build_candidates(&self) -> Vec<ProviderCandidate> {
         let instances = self.settings.configured_service_instances();
         let cur_id = self.settings.current_service_id();
+        let total_privacy = self.settings.total_privacy_mode();
+        let now_ms = Utc::now().timestamp_millis();
 
         let mut ordered = Vec::new();
         if let Some(primary) = instances.iter().find(|i| i.instance_id == cur_id) {
@@ -1503,10 +1964,75 @@ impl AppController {
             }
         }
 
+        let has_local = ordered.iter().any(|i| service_by_id(&i.service_id).is_on_device);
+        let local_cfg = self.settings.local_engine_launch_config();
+        let local_selected = if !local_cfg.selected_local_model_id.trim().is_empty() {
+            local_cfg.selected_local_model_id.clone()
+        } else {
+            discover_gguf_models(&self.data_dir.join("models"))
+                .into_iter()
+                .next()
+                .map(|m| m.file_name)
+                .unwrap_or_default()
+        };
+
+        if total_privacy && !has_local && !local_selected.is_empty() {
+            ordered.insert(
+                0,
+                ServiceInstance {
+                    instance_id: "litert".to_string(),
+                    service_id: "litert".to_string(),
+                },
+            );
+        }
+
         ordered
             .into_iter()
             .map(|inst| {
                 let svc = service_by_id(&inst.service_id);
+                let raw_base = self.settings.instance_base_url(&inst.instance_id);
+                let is_free = self
+                    .free_cloud
+                    .is_free_managed_route(&inst.instance_id, &inst.service_id, &raw_base);
+
+                if svc.is_on_device {
+                    let m = self.settings.instance_effective_model_id(&inst.instance_id);
+                    let model_id = if !m.is_empty() {
+                        m
+                    } else {
+                        local_selected.clone()
+                    };
+                    return ProviderCandidate {
+                        instance_id: inst.instance_id.clone(),
+                        service: svc,
+                        credentials: ServiceCredentials {
+                            api_key: String::new(),
+                            model_id,
+                            base_url: raw_base,
+                            thinking_effort: self.settings.instance_thinking_mode(&inst.instance_id),
+                            is_managed_route: false,
+                            is_free_managed_route: false,
+                        },
+                        fallback_display_name: Some("Local GGUF".to_string()),
+                    };
+                }
+
+                if is_free {
+                    return ProviderCandidate {
+                        instance_id: inst.instance_id.clone(),
+                        service: svc,
+                        credentials: ServiceCredentials {
+                            api_key: self.free_cloud.virtual_key(now_ms),
+                            model_id: self.free_cloud.model_alias().to_string(),
+                            base_url: self.free_cloud.base_url(),
+                            thinking_effort: self.settings.instance_thinking_mode(&inst.instance_id),
+                            is_managed_route: true,
+                            is_free_managed_route: true,
+                        },
+                        fallback_display_name: Some("Gestu Free Cloud".to_string()),
+                    };
+                }
+
                 let managed_url = self.pro_manager.managed_base_url_for_service(&svc);
                 let api_key = if managed_url.is_some() {
                     self.pro_manager.virtual_key()
@@ -1524,9 +2050,7 @@ impl AppController {
                             m
                         }
                     });
-                let base_url = managed_url
-                    .clone()
-                    .unwrap_or_else(|| self.settings.instance_base_url(&inst.instance_id));
+                let base_url = managed_url.clone().unwrap_or(raw_base);
                 let fallback_name = self.pro_manager.display_name_for_instance(&inst);
                 ProviderCandidate {
                     instance_id: inst.instance_id.clone(),
@@ -1653,13 +2177,365 @@ impl AppController {
         });
     }
 
-    pub fn sync_mcp_servers(self: &Arc<Self>) {
-        let this = self.clone();
+    pub fn list_local_gguf_models(&self) -> Vec<LocalModelEntry> {
+        self.local_llama.discover_model_entries()
+    }
+
+    pub fn import_local_gguf(&self, src: &Path) -> Result<LocalModelEntry, String> {
+        let imported = self
+            .local_llama
+            .import_model(src)
+            .map_err(|e| e.to_string())?;
+        let entry = self
+            .local_llama
+            .discover_model_entries()
+            .into_iter()
+            .find(|e| e.id == imported.id)
+            .unwrap_or_else(|| {
+                let size_mb = (imported.size_bytes / (1024 * 1024)).max(1) as u32;
+                LocalModelEntry {
+                    id: imported.id,
+                    display_name: imported.display_name,
+                    file_name: imported.file_name,
+                    file_path: Some(imported.file_path),
+                    size_bytes: imported.size_bytes,
+                    download_url: String::new(),
+                    sha256: String::new(),
+                    gpu_memory_mb: (size_mb / 4).max(300),
+                    default_context_tokens: 8_192,
+                    max_context_tokens: 32_768,
+                    kv_per_token_bytes: 50_000,
+                    is_recommended: false,
+                    is_imported: true,
+                    format: "GGUF".into(),
+                    quantization: imported.quantization,
+                    architecture: None,
+                    supports_vision: imported.mmproj_path.is_some(),
+                    mmproj_path: imported.mmproj_path,
+                }
+            });
+        let _ = self.ui_tx.send(UiNotification::StatusMessage(format!(
+            "Imported local model: {}",
+            entry.display_name
+        )));
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(entry)
+    }
+
+    pub fn delete_local_gguf(&self, id: &str) -> Result<(), String> {
+        self.local_llama
+            .delete_model(id)
+            .map_err(|e| e.to_string())?;
+        let mut cfg = self.settings.local_engine_launch_config();
+        if cfg.selected_local_model_id == id {
+            cfg.selected_local_model_id.clear();
+            self.settings.set_local_engine_launch_config(&cfg);
+        }
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(())
+    }
+
+    pub fn unload_local_llama(&self) {
+        let llama = self.local_llama.clone();
+        let ui_tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            this.mcp_manager.sync_all(&this.registry).await;
-            let st = this.mcp_manager.status_snapshot().await;
-            *this.mcp_statuses.write().expect("mcp status") = st;
+            llama.shutdown().await;
+            let _ = ui_tx.send(UiNotification::StatusMessage(
+                "Local llama-server unloaded".into(),
+            ));
+            let _ = ui_tx.send(UiNotification::Refresh);
+        });
+    }
+
+    pub fn list_tts_voices(&self) -> Vec<String> {
+        self.tts_voices_cache.read().expect("tts voices").clone()
+    }
+
+    pub fn test_tts_speak(&self, sample: &str) {
+        let text = if sample.trim().is_empty() {
+            "Hello from Gestu on Windows.".to_string()
+        } else {
+            sample.trim().to_string()
+        };
+        let voice = {
+            let v = self.settings.tts_voice();
+            if v.trim().is_empty() { None } else { Some(v) }
+        };
+        let speed = self.settings.tts_speed();
+        let pitch = self.settings.tts_pitch();
+        let tts = self.tts.clone();
+        let ui_tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = tts.speak(&text, voice.as_deref(), speed, pitch).await {
+                let _ = ui_tx.send(UiNotification::StatusMessage(format!(
+                    "TTS test failed: {err}"
+                )));
+            }
+            let _ = ui_tx.send(UiNotification::Refresh);
+        });
+    }
+
+    pub fn usage_stats_summary(&self) -> (usize, i64, i64, f64) {
+        let convs = self.saved_conversations.read().expect("convs");
+        let mut assistant_msgs: usize = 0;
+        let mut total_in: i64 = 0;
+        let mut total_out: i64 = 0;
+        let mut total_cost: f64 = 0.0;
+        for conv in convs.iter() {
+            for msg in &conv.messages {
+                if msg.role.eq_ignore_ascii_case("assistant") {
+                    assistant_msgs += 1;
+                    if let Some(stat) = &msg.stat {
+                        let inp = stat.input_tokens.max(0);
+                        let out = stat.output_tokens.max(0);
+                        total_in = total_in.saturating_add(inp);
+                        total_out = total_out.saturating_add(out);
+                        if let Some(usd) =
+                            estimate_cost_usd(&stat.service_id, &stat.model_id, inp, out, 0)
+                        {
+                            total_cost += usd;
+                        }
+                    }
+                }
+            }
+        }
+        (assistant_msgs, total_in, total_out, total_cost)
+    }
+
+    pub fn reorder_service_instance(&self, instance_id: &str, delta: isize) {
+        let mut list = self.settings.configured_service_instances();
+        let Some(pos) = list.iter().position(|i| i.instance_id == instance_id) else {
+            return;
+        };
+        if list.len() <= 1 || delta == 0 {
+            return;
+        }
+        let max_idx = (list.len() - 1) as isize;
+        let target = (pos as isize + delta).clamp(0, max_idx) as usize;
+        if target == pos {
+            return;
+        }
+        let item = list.remove(pos);
+        list.insert(target, item);
+        self.settings.set_configured_service_instances(&list);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    pub fn apply_onboarding(&self, draft: &OnboardingDraft) {
+        self.settings.set_total_privacy_mode(draft.total_privacy);
+        self.settings.set_read_replies_aloud(draft.read_replies_aloud);
+        self.settings.set_first_night_completed(true);
+
+        if (draft.prefer_local || draft.total_privacy)
+            && !self
+                .settings
+                .configured_service_instances()
+                .iter()
+                .any(|i| service_by_id(&i.service_id).is_on_device)
+        {
+            self.add_service_instance("litert");
+        } else if !draft.total_privacy
+            && !draft.prefer_local
+            && let Some(provider_id) = draft.api_key_provider.as_deref()
+            && provider_id != "gestu-free"
+        {
+            let has_existing = self
+                .settings
+                .configured_service_instances()
+                .iter()
+                .any(|i| i.service_id == provider_id);
+            if !has_existing {
+                self.add_service_instance(provider_id);
+            }
+            *self.active_settings_section.write().expect("sec") = SettingsSection::Services;
+            *self.active_route.write().expect("route") = AppRoute::Settings;
+        }
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    fn run_harness_agent_prompt(self: &Arc<Self>, prompt: String) {
+        let candidates = self.build_candidates();
+        if candidates.is_empty() {
+            self.harness.append_transcript(
+                HarnessEntryRole::System,
+                "No AI provider configured. Open Settings -> Services & Local AI to add a provider or local GGUF model.",
+            );
+            return;
+        }
+
+        let workspace_root = self.harness.workspace_root();
+        let sandbox = self.harness.sandbox_mode();
+        let plan_mode = self.harness.plan_mode();
+        let instructions = self.harness.instructions();
+
+        let mut sys_prompt = self.build_system_prompt_for(&candidates[0]);
+        sys_prompt.push_str("\n\n## Gestu Harness Coding Workspace\n");
+        sys_prompt.push_str(&format!(
+            "- Active workspace directory: {}\n- Sandbox mode: {}\n- Plan mode: {}\n",
+            workspace_root.display(),
+            sandbox.label(),
+            if plan_mode { "ON (propose a concrete plan before modifying files)" } else { "OFF" }
+        ));
+        if matches!(sandbox, HarnessSandboxMode::ReadOnly) {
+            sys_prompt.push_str(
+                "- Sandbox policy: READ-ONLY. Do not write, delete, or mutate workspace files.\n",
+            );
+        }
+        if !instructions.is_empty() {
+            sys_prompt.push_str("\n### Workspace Instructions (GESTU.md)\n");
+            for inst in &instructions {
+                sys_prompt.push_str(&format!(
+                    "\n#### {} ({})\n{}\n",
+                    inst.file_name,
+                    inst.path.display(),
+                    inst.content.trim()
+                ));
+            }
+        }
+
+        // Convert recent Harness transcript entries into ChatMessage history
+        let transcript = self.harness.transcript();
+        let mut history: Vec<ChatMessage> = transcript
+            .iter()
+            .filter_map(|e| {
+                let role = match e.role {
+                    HarnessEntryRole::User => ChatRole::User,
+                    HarnessEntryRole::Assistant => ChatRole::Assistant,
+                    HarnessEntryRole::System => return None,
+                };
+                Some(ChatMessage {
+                    id: e.id.clone(),
+                    role,
+                    parts: vec![MessagePart::Text(e.content.clone())],
+                    attachments: Vec::new(),
+                    ui_submission: None,
+                    pending: false,
+                    fallback_service_name: None,
+                    status_note: false,
+                    responses_id: None,
+                    timestamp_epoch_ms: e.timestamp_epoch_ms,
+                    stat: None,
+                    created_files: Vec::new(),
+                })
+            })
+            .collect();
+        let needs_prompt_push = history
+            .last()
+            .is_none_or(|m| m.role != ChatRole::User || m.text().trim() != prompt.trim());
+        if needs_prompt_push {
+            history.push(ChatMessage {
+                id: Uuid::new_v4().to_string(),
+                role: ChatRole::User,
+                parts: vec![MessagePart::Text(prompt)],
+                attachments: Vec::new(),
+                ui_submission: None,
+                pending: false,
+                fallback_service_name: None,
+                status_note: false,
+                responses_id: None,
+                timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                stat: None,
+                created_files: Vec::new(),
+            });
+        }
+
+        let this = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
+            let harness_ev = this.harness.clone();
+            let fwd = tokio::spawn(async move {
+                let mut got_reply = false;
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        TurnEvent::MessageAppended(msg) => {
+                            if msg.role == ChatRole::Assistant {
+                                let txt = msg.text();
+                                if !txt.trim().is_empty() {
+                                    harness_ev.append_transcript(HarnessEntryRole::Assistant, txt);
+                                    got_reply = true;
+                                }
+                            }
+                        }
+                        TurnEvent::Failed(err) => {
+                            harness_ev.append_transcript(
+                                HarnessEntryRole::System,
+                                format!("Agent turn failed: {err}"),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                got_reply
+            });
+
+            let turn_opts = TurnOptions {
+                total_privacy: Some(this.settings.total_privacy_mode()),
+                dry_run: Some(
+                    this.settings.dry_run_mode()
+                        || matches!(sandbox, HarnessSandboxMode::ReadOnly),
+                ),
+                ..Default::default()
+            };
+
+            let res = this
+                .engine
+                .run_turn_with_options(
+                    TurnParams {
+                        candidates,
+                        history,
+                        system_prompt: Some(sys_prompt),
+                        request_timeout: Some(Duration::from_secs(180)),
+                        allow_tools: true,
+                    },
+                    Some(this.registry.as_ref()),
+                    Some(&ev_tx),
+                    None,
+                    turn_opts,
+                )
+                .await;
+            drop(ev_tx);
+            let got_reply = fwd.await.unwrap_or(false);
+
+            match res {
+                Err(LlmError::QuotaExceeded {
+                    is_free_tier,
+                    resets_at,
+                    message,
+                    ..
+                }) => {
+                    *this.quota_lockout.write().expect("ql") = Some(QuotaLockoutInfo {
+                        is_free_tier,
+                        resets_at,
+                        message: message.clone(),
+                    });
+                    this.harness.append_transcript(
+                        HarnessEntryRole::System,
+                        format!("Quota exceeded: {message}"),
+                    );
+                }
+                Err(err) if !got_reply => {
+                    this.harness.append_transcript(
+                        HarnessEntryRole::System,
+                        format!("Agent error: {err}"),
+                    );
+                }
+                _ => {}
+            }
+            this.harness.reload_workspace_metadata();
             let _ = this.ui_tx.send(UiNotification::Refresh);
+        });
+    }
+
+    pub fn sync_mcp_servers(&self) {
+        let mcp_manager = self.mcp_manager.clone();
+        let registry = self.registry.clone();
+        let mcp_statuses = self.mcp_statuses.clone();
+        let ui_tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            mcp_manager.sync_all(&registry).await;
+            let st = mcp_manager.status_snapshot().await;
+            *mcp_statuses.write().expect("mcp status") = st;
+            let _ = ui_tx.send(UiNotification::Refresh);
         });
     }
 
@@ -1733,6 +2609,12 @@ impl AppController {
 
     pub fn shutdown(&self) {
         self.flush_pending_geometry();
+        self.tts.stop();
+        self.stt.stop();
+        let llama = self.local_llama.clone();
+        self.runtime.block_on(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(3), llama.shutdown()).await;
+        });
         let _ = self.shutdown_tx.send(true);
         if let Some(srv) = &self.debug_server {
             srv.shutdown();
@@ -1770,6 +2652,8 @@ impl DebugBridge for ControllerDebugBridge {
                 "activeModel": model,
                 "themeMode": c.settings.theme_mode().as_name(),
                 "canvasBackground": c.settings.canvas_background().as_name(),
+                "totalPrivacyMode": c.settings.total_privacy_mode(),
+                "dryRunMode": c.settings.dry_run_mode(),
                 "availableToolsCount": c.registry.builtin_ids().len(),
             })
         })
@@ -1782,8 +2666,9 @@ impl DebugBridge for ControllerDebugBridge {
     }
 
     fn navigate(&self, route: &str) -> Result<(), String> {
-        let parsed = AppRoute::from_str(route)
-            .ok_or_else(|| format!("Unknown route: '{route}' (expected chat|activity|settings)"))?;
+        let parsed = AppRoute::from_str(route).ok_or_else(|| {
+            format!("Unknown route: '{route}' (expected chat|activity|harness|settings)")
+        })?;
         self.with_ctrl(|c| {
             *c.active_route.write().expect("r") = parsed;
             let _ = c.ui_tx.send(UiNotification::Navigate(parsed));
@@ -1982,5 +2867,42 @@ mod tests {
         assert_eq!(branched.messages[1].to_chat_message().text(), "Hi there");
 
         assert!(build_branched_conversation("Project Plan", &msgs, 99).is_none());
+    }
+
+    #[test]
+    fn extracts_created_file_metadata_from_fs_write_output() {
+        let ok_json = r#"{"ok":true,"created_file":{"path":"C:\\Users\\test\\report.md","name":"report.md","size_bytes":2048}}"#;
+        let cf = extract_created_file_from_tool_output(ok_json).expect("created file");
+        assert_eq!(cf.path, r"C:\Users\test\report.md");
+        assert_eq!(cf.size_bytes, 2048);
+
+        assert!(extract_created_file_from_tool_output("plain text output").is_none());
+        assert!(extract_created_file_from_tool_output(r#"{"ok":true}"#).is_none());
+    }
+
+    #[test]
+    fn maps_local_engine_launch_config_cleanly() {
+        let storage_cfg = LocalEngineLaunchConfig {
+            selected_local_model_id: "qwen3-4b.gguf".into(),
+            gpu_layers: 32,
+            vram_headroom_mb: 768,
+            threads: 8,
+            ctx_size: 16_384,
+            flash_attn: true,
+            kv_cache_quant: "q8_0".into(),
+            cache_reuse: 256,
+            mmproj_path: "mmproj.gguf".into(),
+            external_url: String::new(),
+            server_exe_path: String::new(),
+            idle_unload_minutes: 10,
+        };
+        let mapped = local_llama_config_from_settings(&storage_cfg, Path::new("C:\\GestuData"));
+        assert_eq!(mapped.context_tokens, 16_384);
+        assert_eq!(mapped.gpu_layers, 32);
+        assert_eq!(mapped.threads, 8);
+        assert!(mapped.flash_attention);
+        assert!(mapped.vision_projector_enabled);
+        assert_eq!(mapped.kv_cache_quant, KvCacheQuant::Q8_0);
+        assert_eq!(mapped.models_dir, Some(PathBuf::from("C:\\GestuData\\models")));
     }
 }

@@ -1,26 +1,38 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Local, Timelike, Utc};
 use gestu_llm::catalog::service_by_id;
-use gestu_llm::engine::{ChatTurnEngine, ProviderCandidate, TurnParams};
+use gestu_llm::engine::{
+    ChatTurnEngine, ProviderCandidate, ToolExecutionOutput, ToolExecutor, TurnOptions, TurnParams,
+    is_candidate_allowed_in_total_privacy,
+};
+use gestu_llm::pro::ProManager;
 use gestu_llm::prompt::{
     ChatPromptRuntimeContext, ChatSystemPromptParams, SystemPromptVariant, build_chat_system_prompt,
 };
-use gestu_llm::pro::ProManager;
-use gestu_llm::stream::{ServiceCredentials, ThinkingDepth};
+use gestu_llm::stream::{ServiceCredentials, ThinkingDepth, ToolSchema};
 use gestu_storage::models::{
-    ChatMessage, ChatRole, HeartbeatLogEntry, MessagePart, RunKind, RunRecord, RunStatus,
-    ScheduledTask,
+    ChatMessage, ChatRole, Conversation, HeartbeatLogEntry, MessagePart, PersistedMessage, RunKind,
+    RunRecord, RunStatus, ScheduledTask, ToolCallRecord,
 };
 use gestu_storage::settings::AppSettings;
-use gestu_storage::{CommitmentStore, HeartbeatStore, MemoryStore, RunLedgerStore, TaskStore};
-use gestu_tools::registry::ToolRegistry;
+use gestu_storage::{
+    CommitmentStore, ConversationStore, DbError, HeartbeatStore, MemoryStore, RunLedgerStore,
+    TaskStore,
+};
+use gestu_tools::registry::{ToolRegistry, resolve_tool_alias};
+use serde_json::json;
 use tokio::sync::watch;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::tray::show_windows_toast;
+
+pub const HEARTBEAT_CONVERSATION_ID: &str = "gestu-heartbeat-thread";
+const MAX_HEARTBEAT_MESSAGES: usize = 100;
 
 pub struct SchedulerDeps {
     pub settings: AppSettings,
@@ -34,9 +46,120 @@ pub struct SchedulerDeps {
     pub pro: Arc<ProManager>,
 }
 
+/// Safe unattended `ToolExecutor` policy wrapper for scheduled tasks and heartbeats.
+/// Blocks destructive/world tools (shell, desktop control, file delete/write/move/edit,
+/// email send/delete, URL launching, task cancellation, soul mutation, and confirmation-gated MCP
+/// tools) unless `full_access_mode` or (`root_access_enabled` && `unattended_root_allowed`) is on.
+pub struct UnattendedToolPolicy<E: ToolExecutor + ?Sized> {
+    inner: Arc<E>,
+    settings: AppSettings,
+}
+
+impl<E: ToolExecutor + ?Sized> UnattendedToolPolicy<E> {
+    pub fn new(inner: Arc<E>, settings: AppSettings) -> Self {
+        Self { inner, settings }
+    }
+
+    pub fn is_elevated_unattended_allowed(&self) -> bool {
+        self.settings.is_full_access_mode()
+            || (self.settings.is_root_access_enabled()
+                && self.settings.is_unattended_root_allowed())
+    }
+
+    pub fn is_tool_allowed(&self, tool_name: &str) -> bool {
+        if self.is_elevated_unattended_allowed() {
+            return true;
+        }
+        let canonical = resolve_tool_alias(tool_name);
+        if is_unattended_safe_world_tool(canonical) {
+            return true;
+        }
+        if is_unattended_blocked_tool(canonical) {
+            return false;
+        }
+        !self.inner.is_write_tool(canonical)
+    }
+}
+
+fn is_unattended_safe_world_tool(canonical_name: &str) -> bool {
+    matches!(
+        canonical_name,
+        "send_notification" | "schedule_task" | "create_commitment" | "complete_commitment"
+    )
+}
+
+fn is_unattended_blocked_tool(canonical_name: &str) -> bool {
+    canonical_name.starts_with("desktop_")
+        || matches!(
+            canonical_name,
+            "execute_shell_command"
+                | "fs_delete"
+                | "fs_move"
+                | "fs_write"
+                | "fs_edit"
+                | "fs_mkdir"
+                | "send_email"
+                | "delete_email"
+                | "setup_email"
+                | "open_url"
+                | "cancel_task"
+                | "update_soul"
+                | "promote_learning"
+        )
+}
+
+impl<E: ToolExecutor + ?Sized> ToolExecutor for UnattendedToolPolicy<E> {
+    fn tool_schemas(&self) -> Vec<ToolSchema> {
+        self.inner
+            .tool_schemas()
+            .into_iter()
+            .filter(|schema| self.is_tool_allowed(&schema.name))
+            .collect()
+    }
+
+    fn is_write_tool(&self, name: &str) -> bool {
+        self.inner.is_write_tool(name)
+    }
+
+    fn execute_tool<'a>(
+        &'a self,
+        call: &'a ToolCallRecord,
+    ) -> Pin<Box<dyn Future<Output = ToolExecutionOutput> + Send + 'a>> {
+        Box::pin(async move {
+            if !self.is_tool_allowed(&call.name) {
+                return ToolExecutionOutput {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    content: json!({
+                        "success": false,
+                        "error": format!(
+                            "Blocked by unattended ToolPolicy: '{}' is a destructive/world tool and requires full_access_mode or unattended root allowance.",
+                            call.name
+                        )
+                    })
+                    .to_string(),
+                    succeeded: false,
+                    duration_ms: 0,
+                };
+            }
+            self.inner.execute_tool(call).await
+        })
+    }
+}
+
 /// Runs due scheduled tasks (`TaskStore`), periodic heartbeats (`HeartbeatStore`), and overdue
 /// commitment notifications (`CommitmentStore`) until `shutdown` flips true.
-pub fn spawn_scheduler(deps: Arc<SchedulerDeps>, mut shutdown: watch::Receiver<bool>) {
+pub fn spawn_scheduler(deps: Arc<SchedulerDeps>, shutdown: watch::Receiver<bool>) {
+    spawn_scheduler_with_db(deps, None, shutdown);
+}
+
+/// Same as `spawn_scheduler`, additionally persisting completed Heartbeat replies into a dedicated
+/// Heartbeat conversation (`type = "heartbeat"`) when `conversations_db` is supplied.
+pub fn spawn_scheduler_with_db(
+    deps: Arc<SchedulerDeps>,
+    conversations_db: Option<Arc<ConversationStore>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     tokio::spawn(async move {
         let mut rev_rx = deps.task_store.subscribe_revisions();
         loop {
@@ -69,7 +192,7 @@ pub fn spawn_scheduler(deps: Arc<SchedulerDeps>, mut shutdown: watch::Receiver<b
                 let interval_ms = (hb_cfg.interval_minutes.max(15) as i64) * 60_000;
                 if in_active_hours && now_ms - hb_cfg.last_heartbeat_attempt_epoch_ms >= interval_ms
                 {
-                    execute_heartbeat(&deps).await;
+                    execute_heartbeat(&deps, conversations_db.as_deref()).await;
                 }
             }
 
@@ -93,12 +216,96 @@ pub fn spawn_scheduler(deps: Arc<SchedulerDeps>, mut shutdown: watch::Receiver<b
     });
 }
 
+/// Appends one Heartbeat prompt/reply pair to the dedicated `type = "heartbeat"` conversation.
+pub fn persist_heartbeat_turn(
+    db: &ConversationStore,
+    prompt: &str,
+    reply: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<(), DbError> {
+    let existing = db
+        .list_conversations()?
+        .into_iter()
+        .find(|c| c.r#type == Conversation::TYPE_HEARTBEAT || c.id == HEARTBEAT_CONVERSATION_ID);
+
+    let mut conv = existing.unwrap_or_else(|| Conversation {
+        id: HEARTBEAT_CONVERSATION_ID.to_string(),
+        messages: Vec::new(),
+        created_at: start_ms,
+        updated_at: end_ms,
+        title: "Heartbeat".to_string(),
+        r#type: Conversation::TYPE_HEARTBEAT.to_string(),
+        shell_transcript: Vec::new(),
+        pinned: false,
+        folder_id: None,
+    });
+
+    conv.messages.push(PersistedMessage {
+        id: Uuid::new_v4().to_string(),
+        role: "user".to_string(),
+        content: prompt.to_string(),
+        attachments: vec![],
+        ui_submission: None,
+        is_thinking: false,
+        reasoning_content: None,
+        tool_calls: vec![],
+        tool_call_id: None,
+        tool_name: None,
+        tool_duration_ms: None,
+        timestamp_epoch_ms: start_ms,
+        responses_id: None,
+        stat: None,
+        created_files: vec![],
+        generated_images: vec![],
+        story_notes: None,
+        mime_type: None,
+        data: None,
+        file_name: None,
+    });
+
+    conv.messages.push(PersistedMessage {
+        id: Uuid::new_v4().to_string(),
+        role: "assistant".to_string(),
+        content: reply.to_string(),
+        attachments: vec![],
+        ui_submission: None,
+        is_thinking: false,
+        reasoning_content: None,
+        tool_calls: vec![],
+        tool_call_id: None,
+        tool_name: None,
+        tool_duration_ms: None,
+        timestamp_epoch_ms: end_ms,
+        responses_id: None,
+        stat: None,
+        created_files: vec![],
+        generated_images: vec![],
+        story_notes: None,
+        mime_type: None,
+        data: None,
+        file_name: None,
+    });
+
+    if conv.messages.len() > MAX_HEARTBEAT_MESSAGES {
+        let excess = conv.messages.len() - MAX_HEARTBEAT_MESSAGES;
+        conv.messages.drain(0..excess);
+    }
+    conv.updated_at = end_ms;
+    db.upsert_conversation(&conv)
+}
+
 async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
     let start_ms = Utc::now().timestamp_millis();
     let candidates = build_unattended_candidates(deps);
     if candidates.is_empty() {
+        let reason = if deps.settings.total_privacy_mode() {
+            "No local/loopback service available under Total Privacy Mode"
+        } else {
+            "No configured service"
+        };
         deps.task_store
-            .complete_task_run(&task.id, Utc::now().timestamp_millis(), false, "No configured service");
+            .complete_task_run(&task.id, Utc::now().timestamp_millis(), false, reason);
         return;
     }
 
@@ -122,9 +329,14 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
     };
 
     let sys = build_unattended_system_prompt(deps, &candidates[0]);
+    let policy = UnattendedToolPolicy::new(deps.registry.clone(), deps.settings.clone());
+    let options = TurnOptions {
+        total_privacy: Some(deps.settings.total_privacy_mode()),
+        ..Default::default()
+    };
     let res = deps
         .engine
-        .run_turn(
+        .run_turn_with_options(
             TurnParams {
                 candidates,
                 history: vec![user_msg],
@@ -132,9 +344,10 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
                 request_timeout: Some(Duration::from_secs(120)),
                 allow_tools: true,
             },
-            Some(deps.registry.as_ref()),
+            Some(&policy),
             None,
             None,
+            options,
         )
         .await;
 
@@ -143,7 +356,8 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
         Ok(msgs) => {
             let reply = msgs.last().map(|m| m.text()).unwrap_or_default();
             let preview: String = reply.chars().take(240).collect();
-            deps.task_store.complete_task_run(&task.id, end_ms, true, &preview);
+            deps.task_store
+                .complete_task_run(&task.id, end_ms, true, &preview);
             deps.run_ledger.append(RunRecord {
                 id: Uuid::new_v4().to_string(),
                 task_id: Some(task.id.clone()),
@@ -164,7 +378,8 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
         Err(err) => {
             let msg = err.to_string();
             warn!(task_id = %task.id, error = %msg, "scheduled task failed");
-            deps.task_store.complete_task_run(&task.id, end_ms, false, &msg);
+            deps.task_store
+                .complete_task_run(&task.id, end_ms, false, &msg);
             deps.run_ledger.append(RunRecord {
                 id: Uuid::new_v4().to_string(),
                 task_id: Some(task.id.clone()),
@@ -184,7 +399,7 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
     }
 }
 
-async fn execute_heartbeat(deps: &SchedulerDeps) {
+async fn execute_heartbeat(deps: &SchedulerDeps, conversations_db: Option<&ConversationStore>) {
     let start_ms = Utc::now().timestamp_millis();
     let mut cfg = deps.heartbeat_store.config();
     cfg.last_heartbeat_attempt_epoch_ms = start_ms;
@@ -199,7 +414,7 @@ async fn execute_heartbeat(deps: &SchedulerDeps) {
     let user_msg = ChatMessage {
         id: Uuid::new_v4().to_string(),
         role: ChatRole::User,
-        parts: vec![MessagePart::Text(hb_prompt)],
+        parts: vec![MessagePart::Text(hb_prompt.clone())],
         attachments: vec![],
         ui_submission: None,
         pending: false,
@@ -212,9 +427,14 @@ async fn execute_heartbeat(deps: &SchedulerDeps) {
     };
 
     let sys = build_unattended_system_prompt(deps, &candidates[0]);
+    let policy = UnattendedToolPolicy::new(deps.registry.clone(), deps.settings.clone());
+    let options = TurnOptions {
+        total_privacy: Some(deps.settings.total_privacy_mode()),
+        ..Default::default()
+    };
     let res = deps
         .engine
-        .run_turn(
+        .run_turn_with_options(
             TurnParams {
                 candidates,
                 history: vec![user_msg],
@@ -222,9 +442,10 @@ async fn execute_heartbeat(deps: &SchedulerDeps) {
                 request_timeout: Some(Duration::from_secs(120)),
                 allow_tools: true,
             },
-            Some(deps.registry.as_ref()),
+            Some(&policy),
             None,
             None,
+            options,
         )
         .await;
 
@@ -240,6 +461,12 @@ async fn execute_heartbeat(deps: &SchedulerDeps) {
                 error: None,
             });
             let reply = msgs.last().map(|m| m.text()).unwrap_or_default();
+            if let Some(db) = conversations_db
+                && !reply.trim().is_empty()
+                && let Err(e) = persist_heartbeat_turn(db, &hb_prompt, &reply, start_ms, end_ms)
+            {
+                warn!(error = %e, "failed persisting heartbeat turn");
+            }
             deps.run_ledger.append(RunRecord {
                 id: Uuid::new_v4().to_string(),
                 task_id: None,
@@ -268,28 +495,42 @@ async fn execute_heartbeat(deps: &SchedulerDeps) {
     }
 }
 
-fn build_unattended_candidates(deps: &SchedulerDeps) -> Vec<ProviderCandidate> {
+pub fn build_unattended_candidates(deps: &SchedulerDeps) -> Vec<ProviderCandidate> {
+    build_unattended_candidates_from_settings(&deps.settings, &deps.pro)
+}
+
+pub fn build_unattended_candidates_from_settings(
+    settings: &AppSettings,
+    pro: &ProManager,
+) -> Vec<ProviderCandidate> {
+    let total_privacy = settings.total_privacy_mode();
     let mut out = Vec::new();
-    for inst in deps.settings.configured_service_instances() {
-        if !deps.settings.service_instance_enabled(&inst.instance_id) {
+    for inst in settings.configured_service_instances() {
+        if !settings.service_instance_enabled(&inst.instance_id) {
             continue;
         }
         let svc = service_by_id(&inst.service_id);
-        if svc.is_on_device {
-            continue;
-        }
-        let managed_url = deps.pro.managed_base_url_for_service(&svc);
-        let api_key = if managed_url.is_some() {
-            deps.pro.virtual_key()
+        let managed_url = if total_privacy {
+            None
         } else {
-            deps.settings.instance_api_key(&inst.instance_id)
+            pro.managed_base_url_for_service(&svc)
         };
-        let model_id = deps
-            .pro
-            .managed_prompt_alias(&inst)
-            .unwrap_or_else(|| deps.settings.instance_effective_model_id(&inst.instance_id));
-        let base_url = managed_url.unwrap_or_else(|| deps.settings.instance_base_url(&inst.instance_id));
-        out.push(ProviderCandidate {
+        let api_key = if managed_url.is_some() {
+            pro.virtual_key()
+        } else {
+            settings.instance_api_key(&inst.instance_id)
+        };
+        let model_id = if managed_url.is_some() {
+            pro.managed_prompt_alias(&inst)
+                .unwrap_or_else(|| settings.instance_effective_model_id(&inst.instance_id))
+        } else {
+            settings.instance_effective_model_id(&inst.instance_id)
+        };
+        let base_url = managed_url
+            .clone()
+            .unwrap_or_else(|| settings.instance_base_url(&inst.instance_id));
+
+        let candidate = ProviderCandidate {
             instance_id: inst.instance_id.clone(),
             service: svc,
             credentials: ServiceCredentials {
@@ -297,11 +538,16 @@ fn build_unattended_candidates(deps: &SchedulerDeps) -> Vec<ProviderCandidate> {
                 model_id,
                 base_url,
                 thinking_effort: ThinkingDepth::High.wire_value().to_string(),
-                is_managed_route: deps.pro.managed_base_url_for_service(&service_by_id(&inst.service_id)).is_some(),
+                is_managed_route: managed_url.is_some(),
                 is_free_managed_route: false,
             },
             fallback_display_name: None,
-        });
+        };
+
+        if total_privacy && !is_candidate_allowed_in_total_privacy(&candidate) {
+            continue;
+        }
+        out.push(candidate);
     }
     out
 }

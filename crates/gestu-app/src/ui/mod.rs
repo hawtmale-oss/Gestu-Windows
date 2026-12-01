@@ -1,7 +1,9 @@
 pub mod activity;
 pub mod chat;
 pub mod dynamic_ui;
+pub mod harness;
 pub mod markdown;
+pub mod onboarding;
 pub mod settings;
 pub mod shell;
 pub mod sidebar;

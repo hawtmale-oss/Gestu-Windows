@@ -1,5 +1,6 @@
 pub mod chrome;
 pub mod debug_server;
+pub mod diagnostics;
 pub mod elevation;
 pub mod host;
 pub mod hotkey;
@@ -327,6 +328,194 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         stt.stop();
         assert!(!stt.is_listening());
+    }
+
+    #[test]
+    fn diagnostics_log_buffer_ring_cap_export_and_tracing_layer() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        use crate::diagnostics::{DiagnosticsLayer, DiagnosticsLogBuffer};
+
+        let buf = DiagnosticsLogBuffer::with_capacity(3);
+        assert!(buf.is_empty());
+        buf.push("INFO", "gestu::boot", "line-1");
+        buf.push("WARN", "gestu::mcp", "line-2");
+        buf.push("ERROR", "gestu::llm", "line-3");
+        buf.push("DEBUG", "gestu::ui", "line-4");
+
+        let snap = buf.snapshot();
+        assert_eq!(snap.len(), 3, "ring buffer must cap at capacity");
+        assert_eq!(snap[0].message, "line-2");
+        assert_eq!(snap[2].message, "line-4");
+
+        let exported = buf.export_text();
+        assert!(exported.contains("[WARN] gestu::mcp: line-2"));
+        assert!(exported.contains("[DEBUG] gestu::ui: line-4"));
+        assert!(!exported.contains("line-1"));
+
+        buf.clear();
+        assert!(buf.is_empty());
+
+        let subscriber = tracing_subscriber::registry().with(DiagnosticsLayer::new(buf.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(server = "local-llama", "engine started");
+            tracing::warn!(vram_mb = 512u64, "headroom tight");
+        });
+
+        let captured = buf.snapshot();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].level, "INFO");
+        assert!(captured[0].message.contains("engine started"));
+        assert!(captured[0].message.contains("server=local-llama"));
+        assert_eq!(captured[1].level, "WARN");
+        assert!(captured[1].message.contains("headroom tight"));
+        assert!(captured[1].message.contains("vram_mb=512"));
+    }
+
+    #[tokio::test]
+    async fn unattended_tool_policy_blocks_destructive_tools_and_honors_elevation() {
+        use gestu_crypto::InMemorySettings;
+        use gestu_llm::engine::ToolExecutor;
+        use gestu_storage::models::ToolCallRecord;
+        use gestu_storage::settings::AppSettings;
+        use gestu_storage::{CommitmentStore, MemoryStore, TaskStore, TrustLedgerStore};
+        use gestu_tools::registry::{ToolContext, ToolRegistry};
+
+        use crate::scheduler::UnattendedToolPolicy;
+
+        let dir = tmp_dir("unattended_policy");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = Arc::new(ToolContext {
+            settings: settings.clone(),
+            data_dir: dir.clone(),
+            workspace_dir: dir.clone(),
+            conversation_id: Some("sched-1".into()),
+            unattended: true,
+            pinned_notes: Arc::new(Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(MemoryStore::new(settings.clone())),
+            task_store: Arc::new(TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings.clone())),
+            gates: None,
+            attach_child_pid: None,
+        });
+        let reg = Arc::new(ToolRegistry::new(ctx, gestu_tools::all_builtin_tools()));
+        let policy = UnattendedToolPolicy::new(reg, settings.clone());
+
+        // Default: destructive tools hidden from schemas and blocked at execution
+        let schemas = policy.tool_schemas();
+        assert!(!schemas.iter().any(|s| s.name == "execute_shell_command"));
+        assert!(!schemas.iter().any(|s| s.name == "fs_delete"));
+        assert!(!schemas.iter().any(|s| s.name == "send_email"));
+        assert!(!schemas.iter().any(|s| s.name == "delete_email"));
+        assert!(schemas.iter().any(|s| s.name == "calculate"));
+        assert!(schemas.iter().any(|s| s.name == "send_notification"));
+
+        let blocked_shell = policy
+            .execute_tool(&ToolCallRecord {
+                id: "tc-1".into(),
+                name: "execute_shell_command".into(),
+                arguments: json!({ "command": "Write-Output nope" }).to_string(),
+                thought_signature: None,
+                responses_reasoning_items: None,
+            })
+            .await;
+        assert!(!blocked_shell.succeeded);
+        assert!(blocked_shell.content.contains("unattended ToolPolicy"));
+
+        let allowed_calc = policy
+            .execute_tool(&ToolCallRecord {
+                id: "tc-2".into(),
+                name: "calculate".into(),
+                arguments: json!({ "expression": "21 * 2" }).to_string(),
+                thought_signature: None,
+                responses_reasoning_items: None,
+            })
+            .await;
+        assert!(allowed_calc.succeeded);
+        assert!(allowed_calc.content.contains("42"));
+
+        // Elevation via full_access_mode
+        settings.set_full_access_mode(true);
+        assert!(policy.is_tool_allowed("execute_shell_command"));
+        assert!(policy.is_tool_allowed("send_email"));
+        settings.set_full_access_mode(false);
+
+        // Elevation via root_access_enabled + unattended_root_allowed
+        settings.set_root_access_enabled(true);
+        settings.set_unattended_root_allowed(true);
+        assert!(policy.is_tool_allowed("execute_shell_command"));
+        settings.set_unattended_root_allowed(false);
+        assert!(!policy.is_tool_allowed("execute_shell_command"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unattended_candidates_respect_total_privacy_and_heartbeat_persists_thread() {
+        use gestu_crypto::InMemorySettings;
+        use gestu_llm::pro::{ProKeyProvisioner, ProManager};
+        use gestu_storage::ConversationStore;
+        use gestu_storage::models::{Conversation, ServiceInstance};
+        use gestu_storage::settings::AppSettings;
+
+        use crate::scheduler::{
+            HEARTBEAT_CONVERSATION_ID, build_unattended_candidates_from_settings,
+            persist_heartbeat_turn,
+        };
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.set_configured_service_instances(&[
+            ServiceInstance {
+                instance_id: "openai".into(),
+                service_id: "openai".into(),
+            },
+            ServiceInstance {
+                instance_id: "local-ollama".into(),
+                service_id: "openai-compatible".into(),
+            },
+        ]);
+        settings.set_instance_base_url("local-ollama", "http://127.0.0.1:11434/v1");
+        settings.set_instance_model_id("local-ollama", "qwen3");
+        settings.set_instance_model_id("openai", "gpt-4.1");
+
+        let pro = ProManager::new(
+            settings.clone(),
+            ProKeyProvisioner::new(reqwest::Client::new()),
+        );
+
+        let normal = build_unattended_candidates_from_settings(&settings, &pro);
+        assert_eq!(normal.len(), 2);
+
+        settings.set_total_privacy_mode(true);
+        let private = build_unattended_candidates_from_settings(&settings, &pro);
+        assert_eq!(private.len(), 1, "Total Privacy Mode must strip remote cloud candidates");
+        assert_eq!(private[0].instance_id, "local-ollama");
+
+        // Dedicated Heartbeat conversation persistence
+        let dir = tmp_dir("hb_thread");
+        let db_path = dir.join("conversations.db");
+        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let db = ConversationStore::open(&db_path, hex_key).expect("open db");
+
+        persist_heartbeat_turn(&db, "Check system", "All systems nominal.", 1000, 1100).unwrap();
+        persist_heartbeat_turn(&db, "Check tasks", "No overdue tasks.", 2000, 2100).unwrap();
+
+        let hb = db
+            .get_conversation(HEARTBEAT_CONVERSATION_ID)
+            .unwrap()
+            .expect("heartbeat thread persisted");
+        assert_eq!(hb.r#type, Conversation::TYPE_HEARTBEAT);
+        assert_eq!(hb.messages.len(), 4);
+        assert_eq!(hb.messages[1].content, "All systems nominal.");
+        assert_eq!(hb.messages[3].content, "No overdue tasks.");
+
+        // Heartbeat thread stays out of normal chat search listings
+        assert!(db.search_conversations("").unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

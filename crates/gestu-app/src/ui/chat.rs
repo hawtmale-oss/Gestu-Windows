@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use chrono::Timelike as _;
-use gestu_storage::models::{ChatMessage, ChatRole, MessagePart, ThemeMode};
+use gestu_llm::pricing::{estimate_cost_usd, format_cost_usd};
+use gestu_storage::models::{ChatMessage, ChatRole, CreatedFile, MessagePart, ThemeMode};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
@@ -52,6 +54,44 @@ pub fn render_chat(
 ) -> impl IntoElement {
     let (provider_name, model_name) = ctrl.active_provider_label();
     let messages = Arc::clone(&*ctrl.chat_messages.read().expect("msgs"));
+    let total_privacy = ctrl.settings.total_privacy_mode();
+    let full_access = ctrl.settings.is_full_access_mode();
+    let dry_run = ctrl.settings.dry_run_mode();
+    let show_thinking = ctrl.settings.show_thinking_in_chat();
+    let show_tool_runs = ctrl.settings.show_tool_runs_in_chat();
+    let show_stats = ctrl.settings.show_response_stats_in_chat();
+    let speaking_id = ctrl.is_speaking_msg_id.read().expect("spk").clone();
+    let is_dictating = ctrl.is_dictating.load(Ordering::SeqCst);
+    let dictation_partial = if is_dictating {
+        ctrl.dictation_partial.read().expect("dp").clone()
+    } else {
+        String::new()
+    };
+
+    // `/skill` autocomplete suggestions when composer starts with `/`
+    let composer_draft = composer.read(cx_app).value().to_string();
+    let skill_matches: Vec<(String, String, String)> = if let Some(rest) =
+        composer_draft.strip_prefix('/')
+        && !rest.contains('\n')
+        && !rest.contains(' ')
+    {
+        let q = rest.to_ascii_lowercase();
+        ctrl.skills
+            .list_skills()
+            .into_iter()
+            .filter(|s| {
+                s.enabled
+                    && (q.is_empty()
+                        || s.id.to_ascii_lowercase().contains(&q)
+                        || s.display_name.to_ascii_lowercase().contains(&q))
+            })
+            .take(5)
+            .map(|s| (s.id, s.display_name, s.description))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let pending_views: Vec<PendingAttachmentView> = ctrl
         .pending_attachments
         .read()
@@ -68,6 +108,8 @@ pub fn render_chat(
         })
         .collect();
     let is_streaming = ctrl.is_streaming.load(Ordering::SeqCst);
+    let pending_steer_count = ctrl.pending_steering_count.load(Ordering::SeqCst);
+    let stream_elapsed = ctrl.stream_elapsed_secs();
     let (stream_text, stream_reasoning, stream_status) = if is_streaming {
         (
             ctrl.stream_text.read().expect("st").clone(),
@@ -77,6 +119,7 @@ pub fn render_chat(
     } else {
         (String::new(), String::new(), String::new())
     };
+    let last_telemetry = ctrl.last_telemetry.read().expect("tel").clone();
 
     let action_req = ctrl.gates.action.current_pending();
     let root_req = ctrl.gates.root.current_pending();
@@ -86,18 +129,23 @@ pub fn render_chat(
 
     let ctrl_provider = ctrl.clone();
     let ctrl_theme = ctrl.clone();
+    let ctrl_full_access = ctrl.clone();
+    let ctrl_dry_run = ctrl.clone();
     let ctrl_attach = ctrl.clone();
+    let ctrl_mic = ctrl.clone();
     let ctrl_send = ctrl.clone();
+    let ctrl_steer = ctrl.clone();
     let ctrl_stop = ctrl.clone();
     let ctrl_dui = ctrl.clone();
     let comp_for_send = composer.clone();
     let comp_for_clear = composer.clone();
+    let comp_for_steer = composer.clone();
+    let comp_for_steer_clear = composer.clone();
     let line = hairline(palette);
 
-    let on_dui_callback: crate::ui::dynamic_ui::UiCallbackFn =
-        Arc::new(move |event, fields| {
-            ctrl_dui.submit_ui_callback(event, fields);
-        });
+    let on_dui_callback: crate::ui::dynamic_ui::UiCallbackFn = Arc::new(move |event, fields| {
+        ctrl_dui.submit_ui_callback(event, fields);
+    });
 
     let mut dui_ctx = DynamicUiContext {
         store: ctrl.dynamic_ui_store.clone(),
@@ -107,17 +155,31 @@ pub fn render_chat(
         cx: cx_app,
     };
 
-    // Pre-build message bubble elements while holding mutable access to DynamicUiContext
+    let last_assistant_idx = messages
+        .iter()
+        .rposition(|m| m.role == ChatRole::Assistant && !m.status_note);
+
     let rendered_messages: Vec<gpui_kit::AnyElement> = messages
         .iter()
         .enumerate()
+        .filter(|(_, m)| show_tool_runs || m.role != ChatRole::Tool)
         .map(|(idx, msg)| {
+            let extra_tel = if Some(idx) == last_assistant_idx {
+                last_telemetry.as_ref()
+            } else {
+                None
+            };
             render_message_bubble(
                 ctrl,
                 idx,
                 msg,
                 palette,
                 expanded_reasoning.contains(&msg.id),
+                show_thinking,
+                show_tool_runs,
+                show_stats,
+                speaking_id.as_deref() == Some(msg.id.as_str()),
+                extra_tel,
                 editing_message,
                 callbacks,
                 &mut dui_ctx,
@@ -159,7 +221,7 @@ pub fn render_chat(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(12.0))
+                .gap(px(10.0))
                 .border_b_1()
                 .border_color(line)
                 .child(
@@ -169,12 +231,12 @@ pub fn render_chat(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(8.0))
                         .child(
                             div()
                                 .id("header-model-pill")
                                 .cursor_pointer()
-                                .max_w(px(460.0))
+                                .max_w(px(360.0))
                                 .min_w_0()
                                 .px(px(12.0))
                                 .py(px(5.0))
@@ -189,7 +251,7 @@ pub fn render_chat(
                                 .gap(px(8.0))
                                 .on_click(move |_, _, cx| {
                                     *ctrl_provider.active_settings_section.write().expect("sec") =
-                                        SettingsSection::Providers;
+                                        SettingsSection::Services;
                                     *ctrl_provider.active_route.write().expect("r") =
                                         AppRoute::Settings;
                                     cx.refresh_windows();
@@ -211,35 +273,116 @@ pub fn render_chat(
                                         .text_color(argb_to_hsla(palette.on_background))
                                         .child(format!("{provider_name} · {model_name}")),
                                 ),
-                        ),
+                        )
+                        .when(total_privacy, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(999.0))
+                                    .bg(argb_alpha(palette.tertiary, 0.16))
+                                    .border_1()
+                                    .border_color(argb_alpha(palette.tertiary, 0.45))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(argb_to_hsla(palette.tertiary))
+                                    .child("Total Privacy"),
+                            )
+                        })
+                        .when(full_access, |el| {
+                            el.child(
+                                div()
+                                    .id("header-full-access-pill")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(999.0))
+                                    .bg(argb_to_hsla(palette.error_container))
+                                    .border_1()
+                                    .border_color(argb_alpha(palette.error, 0.55))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(argb_to_hsla(palette.on_error_container))
+                                    .on_click(move |_, _, cx| {
+                                        ctrl_full_access.disable_full_access();
+                                        cx.refresh_windows();
+                                    })
+                                    .child("Full Access ×"),
+                            )
+                        }),
                 )
                 .child(
                     div()
-                        .id("header-theme-toggle")
-                        .cursor_pointer()
                         .flex_shrink_0()
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(999.0))
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .border_1()
-                        .border_color(line)
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .whitespace_nowrap()
-                        .text_size(px(12.0))
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .on_click(move |_, _, cx| {
-                            let all = ThemeMode::ALL;
-                            let cur = ctrl_theme.settings.theme_mode();
-                            let idx = all.iter().position(|&m| m == cur).unwrap_or(0);
-                            let next = all[(idx + 1) % all.len()];
-                            ctrl_theme.settings.set_theme_mode(next);
-                            let _ = ctrl_theme
-                                .ui_tx
-                                .send(crate::state::UiNotification::ThemeChanged);
-                            cx.refresh_windows();
-                        })
-                        .child(ctrl.settings.theme_mode().display_name()),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("header-dry-run-toggle")
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(999.0))
+                                .bg(if dry_run {
+                                    argb_to_hsla(palette.primary_container)
+                                } else {
+                                    argb_to_hsla(palette.surface_container)
+                                })
+                                .border_1()
+                                .border_color(if dry_run {
+                                    argb_alpha(palette.primary, 0.5)
+                                } else {
+                                    line
+                                })
+                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                .text_size(px(11.5))
+                                .font_weight(if dry_run {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if dry_run {
+                                    argb_to_hsla(palette.on_primary_container)
+                                } else {
+                                    argb_to_hsla(palette.on_surface_variant)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    ctrl_dry_run.toggle_dry_run();
+                                    cx.refresh_windows();
+                                })
+                                .child(if dry_run { "Dry-Run: ON" } else { "Dry-Run" }),
+                        )
+                        .child(
+                            div()
+                                .id("header-theme-toggle")
+                                .cursor_pointer()
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(999.0))
+                                .bg(argb_to_hsla(palette.surface_container))
+                                .border_1()
+                                .border_color(line)
+                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                .whitespace_nowrap()
+                                .text_size(px(12.0))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .on_click(move |_, _, cx| {
+                                    let all = ThemeMode::ALL;
+                                    let cur = ctrl_theme.settings.theme_mode();
+                                    let idx = all.iter().position(|&m| m == cur).unwrap_or(0);
+                                    let next = all[(idx + 1) % all.len()];
+                                    ctrl_theme.settings.set_theme_mode(next);
+                                    let _ = ctrl_theme
+                                        .ui_tx
+                                        .send(crate::state::UiNotification::ThemeChanged);
+                                    cx.refresh_windows();
+                                })
+                                .child(ctrl.settings.theme_mode().display_name()),
+                        ),
                 ),
         )
         // Global 5-Gate Approval Banner Area
@@ -360,6 +503,12 @@ pub fn render_chat(
                         .when_some(horizon_el, |el, home| el.child(home))
                         .children(rendered_messages)
                         .when(is_streaming, |el| {
+                            let status_label = if stream_status.is_empty() {
+                                "Generating...".to_string()
+                            } else {
+                                stream_status.clone()
+                            };
+                            let elapsed_pill = stream_elapsed.map(|s| format!("{s:.1}s"));
                             el.child(
                                 div()
                                     .w_full()
@@ -371,6 +520,7 @@ pub fn render_chat(
                                         div()
                                             .flex()
                                             .flex_row()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap(px(8.0))
                                             .child(
@@ -382,18 +532,51 @@ pub fn render_chat(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12.0))
+                                                    .px(px(8.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(argb_to_hsla(palette.surface_container))
+                                                    .border_1()
+                                                    .border_color(line)
+                                                    .text_size(px(11.5))
                                                     .text_color(argb_to_hsla(
                                                         palette.on_surface_variant,
                                                     ))
-                                                    .child(if stream_status.is_empty() {
-                                                        "Generating...".to_string()
-                                                    } else {
-                                                        stream_status.clone()
-                                                    }),
-                                            ),
+                                                    .child(status_label),
+                                            )
+                                            .when_some(elapsed_pill, |row, elap| {
+                                                row.child(
+                                                    div()
+                                                        .font_family("JetBrains Mono")
+                                                        .text_size(px(11.0))
+                                                        .text_color(argb_alpha(
+                                                            palette.on_surface_variant,
+                                                            0.75,
+                                                        ))
+                                                        .child(elap),
+                                                )
+                                            })
+                                            .when(pending_steer_count > 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(argb_to_hsla(
+                                                            palette.secondary_container,
+                                                        ))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(argb_to_hsla(
+                                                            palette.on_secondary_container,
+                                                        ))
+                                                        .child(format!(
+                                                            "Steering queued ({pending_steer_count})"
+                                                        )),
+                                                )
+                                            }),
                                     )
-                                    .when(!stream_reasoning.is_empty(), |inner| {
+                                    .when(show_thinking && !stream_reasoning.is_empty(), |inner| {
                                         inner.child(
                                             div()
                                                 .w_full()
@@ -416,7 +599,7 @@ pub fn render_chat(
                         }),
                 ),
         )
-        // Floating Pill Composer Dock
+        // Floating Pill Composer Dock + `/skill` Autocomplete + Dictation Strip
         .child(
             div()
                 .w_full()
@@ -424,6 +607,99 @@ pub fn render_chat(
                 .px(px(20.0))
                 .pb(px(18.0))
                 .pt(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                // `/skill` Autocomplete Popup
+                .when(!skill_matches.is_empty(), |el| {
+                    let mut popup = div()
+                        .w_full()
+                        .max_w(px(820.0))
+                        .mx_auto()
+                        .p(px(6.0))
+                        .rounded(px(12.0))
+                        .bg(argb_to_hsla(palette.surface_container_high))
+                        .border_1()
+                        .border_color(line)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+                    for (sid, sname, sdesc) in skill_matches {
+                        let comp_pick = composer.clone();
+                        let insert_text = format!("Use the `{sid}` skill: ");
+                        popup = popup.child(
+                            div()
+                                .id(SharedString::from(format!("skill-ac-{sid}")))
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .on_click(move |_, window, cx| {
+                                    comp_pick.update(cx, |st, cx_in| {
+                                        st.set_value(insert_text.clone(), window, cx_in);
+                                    });
+                                    cx.refresh_windows();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(argb_to_hsla(palette.primary))
+                                                .child(format!("/{sid}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(argb_to_hsla(palette.on_background))
+                                                .child(sname),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_right()
+                                        .text_size(px(11.5))
+                                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                                        .child(sdesc),
+                                ),
+                        );
+                    }
+                    el.child(popup)
+                })
+                // Live Dictation Partial Preview
+                .when(is_dictating && !dictation_partial.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .max_w(px(820.0))
+                            .mx_auto()
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(10.0))
+                            .bg(argb_alpha(palette.primary_container, 0.7))
+                            .border_1()
+                            .border_color(argb_alpha(palette.primary, 0.4))
+                            .text_size(px(12.0))
+                            .text_color(argb_to_hsla(palette.on_primary_container))
+                            .child(format!("🎙 {dictation_partial}")),
+                    )
+                })
                 .child(
                     div()
                         .w_full()
@@ -545,7 +821,7 @@ pub fn render_chat(
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(10.0))
+                                        .gap(px(8.0))
                                         .child(
                                             div()
                                                 .id("attach-file-btn")
@@ -577,12 +853,54 @@ pub fn render_chat(
                                         )
                                         .child(
                                             div()
+                                                .id("mic-dictate-btn")
+                                                .cursor_pointer()
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(8.0))
+                                                .bg(if is_dictating {
+                                                    argb_to_hsla(palette.error_container)
+                                                } else {
+                                                    argb_alpha(palette.surface_container_high, 0.0)
+                                                })
+                                                .hover(|s| {
+                                                    s.bg(argb_to_hsla(
+                                                        palette.surface_container_high,
+                                                    ))
+                                                })
+                                                .text_size(px(12.0))
+                                                .font_weight(if is_dictating {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_dictating {
+                                                    argb_to_hsla(palette.on_error_container)
+                                                } else {
+                                                    argb_to_hsla(palette.on_surface_variant)
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    ctrl_mic.toggle_dictation();
+                                                    cx.refresh_windows();
+                                                })
+                                                .child(if is_dictating {
+                                                    "● Listening"
+                                                } else {
+                                                    "🎙 Mic"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
                                                 .text_size(px(11.5))
                                                 .text_color(argb_alpha(
                                                     palette.on_surface_variant,
                                                     0.75,
                                                 ))
-                                                .child("Enter send · Shift+Enter newline · Ctrl+V image"),
+                                                .child(if is_streaming {
+                                                    "Enter to steer mid-turn · Esc to stop"
+                                                } else {
+                                                    "Enter send · /skill · Ctrl+V image"
+                                                }),
                                         ),
                                 )
                                 .when(!is_streaming, |el| {
@@ -613,20 +931,60 @@ pub fn render_chat(
                                 .when(is_streaming, |el| {
                                     el.child(
                                         div()
-                                            .id("stop-stream-btn")
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .px(px(16.0))
-                                            .py(px(6.0))
-                                            .rounded(px(999.0))
-                                            .bg(argb_to_hsla(palette.error_container))
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(argb_to_hsla(palette.on_error_container))
-                                            .on_click(move |_, _, _| {
-                                                ctrl_stop.stop_streaming();
-                                            })
-                                            .child("Stop"),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("steer-msg-btn")
+                                                    .cursor_pointer()
+                                                    .flex_shrink_0()
+                                                    .px(px(12.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(argb_to_hsla(palette.secondary_container))
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(argb_to_hsla(
+                                                        palette.on_secondary_container,
+                                                    ))
+                                                    .on_click(move |_, window, cx| {
+                                                        let text = comp_for_steer
+                                                            .read(cx)
+                                                            .value()
+                                                            .to_string();
+                                                        if !text.trim().is_empty() {
+                                                            comp_for_steer_clear.update(
+                                                                cx,
+                                                                |st, cx_in| {
+                                                                    st.set_value("", window, cx_in);
+                                                                },
+                                                            );
+                                                            ctrl_steer.send_user_message(text);
+                                                        }
+                                                    })
+                                                    .child("Steer"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("stop-stream-btn")
+                                                    .cursor_pointer()
+                                                    .flex_shrink_0()
+                                                    .px(px(16.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(argb_to_hsla(palette.error_container))
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(argb_to_hsla(
+                                                        palette.on_error_container,
+                                                    ))
+                                                    .on_click(move |_, _, _| {
+                                                        ctrl_stop.stop_streaming();
+                                                    })
+                                                    .child("Stop"),
+                                            ),
                                     )
                                 }),
                         ),
@@ -678,7 +1036,6 @@ fn render_horizon_home(ctrl: &Arc<AppController>, palette: &GestuPalette) -> imp
         .flex_col()
         .items_center()
         .gap(px(20.0))
-        // Time-of-day Horizon greeting
         .child(
             div()
                 .flex()
@@ -707,7 +1064,6 @@ fn render_horizon_home(ctrl: &Arc<AppController>, palette: &GestuPalette) -> imp
                         .child(tagline),
                 ),
         )
-        // Subtle Horizon waterline accent
         .child(
             div()
                 .w(px(220.0))
@@ -715,7 +1071,6 @@ fn render_horizon_home(ctrl: &Arc<AppController>, palette: &GestuPalette) -> imp
                 .rounded(px(999.0))
                 .bg(argb_alpha(palette.primary, 0.45)),
         )
-        // 4 Quick-Start Prompt Cards (2x2 grid)
         .child(
             div()
                 .w_full()
@@ -785,7 +1140,6 @@ fn render_horizon_home(ctrl: &Arc<AppController>, palette: &GestuPalette) -> imp
                         )),
                 ),
         )
-        // Recent Chats Jump Bar
         .when(!recent.is_empty(), |el| {
             let mut bar = div()
                 .w_full()
@@ -988,6 +1342,11 @@ fn render_message_bubble(
     msg: &ChatMessage,
     palette: &GestuPalette,
     reasoning_expanded: bool,
+    show_thinking: bool,
+    show_tool_runs: bool,
+    show_stats: bool,
+    is_speaking: bool,
+    extra_telemetry: Option<&crate::state::TelemetrySnapshot>,
     editing_message: Option<&(usize, Entity<InputState>)>,
     callbacks: &ChatCallbacks,
     dui_ctx: &mut DynamicUiContext<'_>,
@@ -1040,7 +1399,6 @@ fn render_message_bubble(
     let msg_id = msg.id.clone();
 
     if is_user {
-        // Inline Edit & Resend editor for this user message
         if let Some((edit_idx, edit_input)) = editing_message
             && *edit_idx == msg_index
         {
@@ -1205,7 +1563,6 @@ fn render_message_bubble(
                     .text_color(argb_to_hsla(palette.on_primary_container))
                     .child(msg_text),
             )
-            // Compact User Message Action Bar
             .child(
                 div()
                     .flex()
@@ -1242,22 +1599,24 @@ fn render_message_bubble(
     }
 
     // Assistant message
-    let reasoning_text = msg.reasoning();
+    let reasoning_text = if show_thinking { msg.reasoning() } else { None };
     let is_error = msg.status_note || msg_text.starts_with("Error:");
     let version_info = ctrl.message_version_info(msg_index);
-    let stat_text = msg.stat.as_ref().map(|s| {
-        format!(
-            "{} · {} · {} in / {} out · {} ms",
-            s.service_id, s.model_id, s.input_tokens, s.output_tokens, s.duration_ms
-        )
-    });
+    let telemetry_chips = if show_stats {
+        format_telemetry_chips(msg, extra_telemetry)
+    } else {
+        Vec::new()
+    };
 
     let md_el = render_markdown_with_ui(&msg_text, palette, &msg.id, Some(dui_ctx));
     let on_toggle_reas = callbacks.on_toggle_reasoning.clone();
     let on_ctx = callbacks.on_open_context_menu.clone();
     let copy_text = msg_text.clone();
+    let speak_text = msg_text.clone();
+    let speak_id = msg_id.clone();
     let ctx_text = msg_text.clone();
     let ctx_id = msg_id.clone();
+    let ctrl_speak = ctrl.clone();
     let ctrl_regen = ctrl.clone();
     let ctrl_retry = ctrl.clone();
     let ctrl_branch = ctrl.clone();
@@ -1361,7 +1720,19 @@ fn render_message_bubble(
             )
         })
         .child(md_el)
-        .when(!msg.tool_calls().is_empty(), |el| {
+        // Created Files Cards
+        .when(!msg.created_files.is_empty(), |el| {
+            let mut row = div().w_full().flex().flex_row().flex_wrap().gap(px(8.0));
+            for (fi, cf) in msg.created_files.iter().enumerate() {
+                row = row.child(render_created_file_card(
+                    &format!("{msg_id}-cf-{fi}"),
+                    cf,
+                    palette,
+                ));
+            }
+            el.child(row)
+        })
+        .when(show_tool_runs && !msg.tool_calls().is_empty(), |el| {
             let names: Vec<String> = msg
                 .tool_calls()
                 .into_iter()
@@ -1381,7 +1752,7 @@ fn render_message_bubble(
                     .child(format!("Tools used: {}", names.join(", "))),
             )
         })
-        // Assistant Footer: Actions + Version Switcher + Stats
+        // Assistant Footer: Actions + Speak/Stop + Version Switcher + Telemetry Chips
         .child(
             div()
                 .w_full()
@@ -1407,6 +1778,22 @@ fn render_message_bubble(
                                 ));
                             },
                         ))
+                        .when(!is_error, |el| {
+                            el.child(msg_action_btn(
+                                SharedString::from(format!("act-speak-{msg_id}")),
+                                if is_speaking { "Stop TTS" } else { "Speak" },
+                                palette,
+                                move |_, cx| {
+                                    if is_speaking {
+                                        ctrl_speak.stop_speaking();
+                                    } else {
+                                        ctrl_speak
+                                            .speak_message(speak_id.clone(), speak_text.clone());
+                                    }
+                                    cx.refresh_windows();
+                                },
+                            ))
+                        })
                         .when(!is_error, |el| {
                             el.child(msg_action_btn(
                                 SharedString::from(format!("act-regen-{msg_id}")),
@@ -1490,17 +1877,209 @@ fn render_message_bubble(
                             )
                         }),
                 )
-                .when_some(stat_text, |el, st| {
-                    el.child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_family("JetBrains Mono")
-                            .text_color(argb_alpha(palette.on_surface_variant, 0.7))
-                            .child(st),
-                    )
+                .when(!telemetry_chips.is_empty(), |el| {
+                    let mut strip = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                    for chip in telemetry_chips {
+                        strip = strip.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(argb_to_hsla(palette.surface_container))
+                                .border_1()
+                                .border_color(line)
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.5))
+                                .text_color(argb_alpha(palette.on_surface_variant, 0.85))
+                                .child(chip),
+                        );
+                    }
+                    el.child(strip)
                 }),
         )
         .into_any_element()
+}
+
+fn format_telemetry_chips(
+    msg: &ChatMessage,
+    extra_tel: Option<&crate::state::TelemetrySnapshot>,
+) -> Vec<String> {
+    let mut chips = Vec::new();
+    if let Some(s) = &msg.stat {
+        chips.push(format!("In {}", s.input_tokens));
+        chips.push(format!("Out {}", s.output_tokens));
+        let secs = (s.duration_ms.max(0) as f64) / 1000.0;
+        chips.push(format!("{secs:.1}s"));
+        if s.duration_ms > 0 && s.output_tokens > 0 {
+            let tps = (s.output_tokens as f64) / (s.duration_ms as f64 / 1000.0);
+            chips.push(format!("{tps:.1} tok/s"));
+        }
+        let cache_hit = extra_tel.map(|t| t.cache_hit_tokens).unwrap_or(0);
+        if cache_hit > 0 && s.input_tokens > 0 {
+            let pct = ((cache_hit as f64 / s.input_tokens as f64) * 100.0).round() as i64;
+            chips.push(format!("cache {pct}%"));
+        }
+        let cost = extra_tel
+            .and_then(|t| t.estimated_cost_usd)
+            .or_else(|| {
+                estimate_cost_usd(
+                    &s.service_id,
+                    &s.model_id,
+                    s.input_tokens,
+                    s.output_tokens,
+                    cache_hit,
+                )
+            });
+        if let Some(usd) = cost
+            && usd > 0.0
+        {
+            chips.push(format_cost_usd(usd));
+        }
+    } else if let Some(t) = extra_tel {
+        chips.push(format!("In {}", t.input_tokens));
+        chips.push(format!("Out {}", t.output_tokens));
+        chips.push(format!("{:.1}s", t.elapsed_ms.max(0) as f64 / 1000.0));
+        if t.tok_per_sec > 0.0 {
+            chips.push(format!("{:.1} tok/s", t.tok_per_sec));
+        }
+        if t.cache_hit_tokens > 0 && t.input_tokens > 0 {
+            let pct = ((t.cache_hit_tokens as f64 / t.input_tokens as f64) * 100.0).round() as i64;
+            chips.push(format!("cache {pct}%"));
+        }
+        if let Some(usd) = t.estimated_cost_usd
+            && usd > 0.0
+        {
+            chips.push(format_cost_usd(usd));
+        }
+    }
+    chips
+}
+
+fn format_file_size(bytes: i64) -> String {
+    let b = bytes.max(0) as u64;
+    if b < 1024 {
+        format!("{b} B")
+    } else if b < 1024 * 1024 {
+        format!("{:.1} KB", b as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn render_created_file_card(
+    id_prefix: &str,
+    cf: &CreatedFile,
+    palette: &GestuPalette,
+) -> impl IntoElement {
+    let line = hairline(palette);
+    let file_name = Path::new(&cf.path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&cf.path)
+        .to_string();
+    let path_open = cf.path.clone();
+    let path_reveal = cf.path.clone();
+
+    div()
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(line)
+        .bg(argb_to_hsla(palette.surface_container))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .child(file_name),
+                )
+                .child(
+                    div()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(10.5))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(format_file_size(cf.size_bytes)),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-open")))
+                .cursor_pointer()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(argb_to_hsla(palette.primary_container))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(argb_to_hsla(palette.on_primary_container))
+                .on_click(move |_, _, _| {
+                    let _ = open_path_default(&path_open);
+                })
+                .child("Open"),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-reveal")))
+                .cursor_pointer()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(argb_to_hsla(palette.surface_container_high))
+                .border_1()
+                .border_color(line)
+                .text_size(px(11.5))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .on_click(move |_, _, _| {
+                    let _ = reveal_in_explorer(&path_reveal);
+                })
+                .child("Reveal"),
+        )
+}
+
+fn open_path_default(path: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn reveal_in_explorer(path: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{path}"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 fn msg_action_btn(

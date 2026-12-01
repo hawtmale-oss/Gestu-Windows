@@ -6,11 +6,14 @@ mod ui;
 
 use std::sync::Arc;
 
+use gestu_win::diagnostics::{DiagnosticsLayer, DiagnosticsLogBuffer};
 use gpui_kit::{
-    AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, point, size,
+    AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::state::AppController;
 use crate::theme::register_bundled_fonts;
@@ -32,9 +35,14 @@ fn log_startup_error(msg: &str) {
 }
 
 fn main() {
+    let diagnostics = Arc::new(DiagnosticsLogBuffer::with_capacity(500));
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(DiagnosticsLayer::new((*diagnostics).clone()))
+        .try_init();
 
     let args: Vec<String> = std::env::args().collect();
     let enable_debug = args.iter().any(|a| a == "--debug-server");
@@ -50,7 +58,7 @@ fn main() {
         prev_hook(info);
     }));
 
-    let ctrl = match AppController::initialize(enable_debug, start_minimized) {
+    let ctrl = match AppController::initialize(enable_debug, start_minimized, diagnostics) {
         Ok(Some(c)) => c,
         Ok(None) => {
             info!("Activated existing Gestu instance; exiting.");

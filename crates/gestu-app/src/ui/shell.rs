@@ -2,20 +2,25 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Local};
 use gestu_storage::models::ChatRole;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
     AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, Focusable as _, FontWeight,
     ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit,
-    ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, StyledImage as _,
-    Window, WindowAppearance, div, img, prelude::FluentBuilder as _, px,
+    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, Window, WindowAppearance, div, img, prelude::FluentBuilder as _, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::state::{AppController, AppRoute, UiNotification};
+use crate::state::{AppController, AppRoute, QuotaLockoutInfo, SettingsSection, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline, sync_gpui_theme};
 use crate::ui::activity::render_activity;
 use crate::ui::chat::{ChatCallbacks, StartEditFn, render_chat};
+use crate::ui::harness::render_harness;
+use crate::ui::onboarding::{
+    OnboardingCallbacks, OnboardingDraft, OnboardingStep, render_onboarding,
+};
 use crate::ui::settings::{SettingsInputs, render_settings};
 use crate::ui::sidebar::{
     SidebarCallbacks, StartRenameFn, export_conversation_with_dialog, render_sidebar,
@@ -31,6 +36,7 @@ enum ContextMenuKind {
         id: String,
         title: String,
         is_pinned: bool,
+        folder_id: Option<String>,
     },
     ChatMessage {
         index: usize,
@@ -49,9 +55,17 @@ struct ActiveContextMenu {
 pub struct GestuShell {
     ctrl: Arc<AppController>,
     sidebar_search: Entity<InputState>,
+    new_folder_input: Entity<InputState>,
+    folders_expanded: Arc<Mutex<bool>>,
     composer: Entity<TextareaState>,
+    harness_prompt: Entity<TextareaState>,
+    harness_terminal: Entity<InputState>,
     settings_inputs: SettingsInputs,
+    onboarding_step: Arc<Mutex<OnboardingStep>>,
+    onboarding_draft: Arc<Mutex<OnboardingDraft>>,
+    show_onboarding: Arc<Mutex<bool>>,
     expanded_reasoning: Arc<Mutex<HashSet<String>>>,
+    expanded_runs: Arc<Mutex<HashSet<String>>>,
     dynamic_ui_inputs: Arc<Mutex<HashMap<String, Entity<InputState>>>>,
     editing_message: EditingSlot,
     renaming_conversation: RenamingSlot,
@@ -65,67 +79,33 @@ impl GestuShell {
     pub fn new(ctrl: Arc<AppController>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sidebar_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search chats... (Ctrl+K)"));
+        let new_folder_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New folder..."));
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 5)
                 .placeholder("Message Gestu (Enter to send, Shift+Enter for newline)...")
         });
+        let harness_prompt = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 5)
+                .placeholder("Ask Harness agent or type /goal, /plan, /todos, /jobs...")
+        });
+        let harness_terminal = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("PowerShell command (Enter to run in workspace)...")
+        });
 
-        let active_inst = ctrl.active_service_instance();
-        let (init_key, init_model, init_base) = if let Some(inst) = active_inst {
-            (
-                ctrl.settings.instance_api_key(&inst.instance_id),
-                ctrl.settings.instance_model_id(&inst.instance_id),
-                ctrl.settings.instance_base_url(&inst.instance_id),
-            )
-        } else {
-            (String::new(), String::new(), String::new())
-        };
+        let settings_inputs = SettingsInputs::new(&ctrl, window, cx);
 
-        let settings_inputs = SettingsInputs {
-            search: cx.new(|cx| InputState::new(window, cx).placeholder("Filter settings...")),
-            provider_api_key: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(init_key)
-                    .masked(true)
-                    .placeholder("API Key")
-            }),
-            provider_model: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(init_model)
-                    .placeholder("Model ID")
-            }),
-            provider_base_url: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(init_base)
-                    .placeholder("Custom Base URL (optional)")
-            }),
-            pro_key: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("GESTU-XXXXX-XXXXX-XXXXX-XXXXX, GESTU1...., or sk-...")
-            }),
-            soul_editor: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(ctrl.settings.soul_text())
-                    .placeholder("System Soul prompt...")
-            }),
-            mcp_name: cx.new(|cx| InputState::new(window, cx).placeholder("Server Name")),
-            mcp_url: cx.new(|cx| InputState::new(window, cx).placeholder("https://.../mcp")),
-            custom_primary: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(ctrl.settings.custom_theme_primary_hex())
-                    .placeholder("#64B2FF")
-            }),
-            custom_secondary: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(ctrl.settings.custom_theme_secondary_hex())
-                    .placeholder("#7CE8B4")
-            }),
-            custom_bg: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(ctrl.settings.custom_theme_background_hex())
-                    .placeholder("#10131A")
-            }),
+        let initial_show_onboarding = !ctrl.settings.first_night_completed()
+            && !ctrl.debug_server_enabled
+            && ctrl.settings.configured_service_instances().is_empty();
+        let initial_onboarding_draft = OnboardingDraft {
+            total_privacy: ctrl.settings.total_privacy_mode(),
+            read_replies_aloud: ctrl.settings.read_replies_aloud(),
+            prefer_local: ctrl.settings.total_privacy_mode(),
+            api_key_provider: None,
         };
 
         let comp_clone = composer.clone();
@@ -133,18 +113,67 @@ impl GestuShell {
         let enter_sub = cx.subscribe_in(
             &composer,
             window,
-            move |_this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter {
+            move |_this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter {
                     secondary: false,
                     shift: false,
-                } = ev
-                {
+                } => {
                     let text = comp_clone.read(cx).value().to_string();
                     if !text.trim().is_empty() {
                         comp_clone.update(cx, |st, c| st.set_value("", window, c));
                         ctrl_enter.send_user_message(text);
                     }
                 }
+                InputEvent::Change => {
+                    // Refresh so `/skill` autocomplete updates live while typing
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
+        let hp_clone = harness_prompt.clone();
+        let harness_for_prompt = ctrl.harness.clone();
+        let hp_sub = cx.subscribe_in(
+            &harness_prompt,
+            window,
+            move |_this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => {
+                    let text = hp_clone.read(cx).value().to_string();
+                    if !text.trim().is_empty() {
+                        hp_clone.update(cx, |st, c| st.set_value("", window, c));
+                        harness_for_prompt.submit_agent_input(&text);
+                        cx.notify();
+                    }
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
+        let ht_clone = harness_terminal.clone();
+        let harness_for_term = ctrl.harness.clone();
+        let ht_sub = cx.subscribe_in(
+            &harness_terminal,
+            window,
+            move |_this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    let cmd = ht_clone.read(cx).value().to_string();
+                    if !cmd.trim().is_empty() {
+                        ht_clone.update(cx, |st, c| st.set_value("", window, c));
+                        harness_for_term.run_powershell_command(cmd);
+                        cx.notify();
+                    }
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
             },
         );
 
@@ -192,8 +221,36 @@ impl GestuShell {
                                 UiNotification::NewChat => {
                                     this.ctrl.new_conversation();
                                 }
+                                UiNotification::ShowOnboarding => {
+                                    *this.onboarding_step.lock().expect("ob step") =
+                                        OnboardingStep::Welcome;
+                                    *this.onboarding_draft.lock().expect("ob draft") =
+                                        OnboardingDraft {
+                                            total_privacy: this.ctrl.settings.total_privacy_mode(),
+                                            read_replies_aloud: this
+                                                .ctrl
+                                                .settings
+                                                .read_replies_aloud(),
+                                            prefer_local: this.ctrl.settings.total_privacy_mode(),
+                                            api_key_provider: None,
+                                        };
+                                    *this.show_onboarding.lock().expect("ob show") = true;
+                                }
                                 UiNotification::StatusMessage(msg) => {
                                     this.status_banner = Some(msg.clone());
+                                }
+                                UiNotification::DictationText(spoken) => {
+                                    let comp = this.composer.clone();
+                                    let spoken_owned = spoken.clone();
+                                    let _ = cx_view.update_window(win_handle, |_, win, app| {
+                                        let cur = comp.read(app).value().to_string();
+                                        let next = if cur.trim().is_empty() {
+                                            spoken_owned
+                                        } else {
+                                            format!("{cur} {spoken_owned}")
+                                        };
+                                        comp.update(app, |st, c| st.set_value(next, win, c));
+                                    });
                                 }
                                 UiNotification::ThemeChanged => {
                                     let _ = cx_view.update_window(win_handle, |_, win, app| {
@@ -226,16 +283,24 @@ impl GestuShell {
         Self {
             ctrl,
             sidebar_search,
+            new_folder_input,
+            folders_expanded: Arc::new(Mutex::new(false)),
             composer,
+            harness_prompt,
+            harness_terminal,
             settings_inputs,
+            onboarding_step: Arc::new(Mutex::new(OnboardingStep::Welcome)),
+            onboarding_draft: Arc::new(Mutex::new(initial_onboarding_draft)),
+            show_onboarding: Arc::new(Mutex::new(initial_show_onboarding)),
             expanded_reasoning: Arc::new(Mutex::new(HashSet::new())),
+            expanded_runs: Arc::new(Mutex::new(HashSet::new())),
             dynamic_ui_inputs: Arc::new(Mutex::new(HashMap::new())),
             editing_message: Arc::new(Mutex::new(None)),
             renaming_conversation: Arc::new(Mutex::new(None)),
             lightbox_image: Arc::new(Mutex::new(None)),
             context_menu: Arc::new(Mutex::new(None)),
             status_banner: None,
-            _subscriptions: vec![enter_sub, search_sub, s_search_sub],
+            _subscriptions: vec![enter_sub, hp_sub, ht_sub, search_sub, s_search_sub],
         }
     }
 }
@@ -268,6 +333,7 @@ impl Render for GestuShell {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let palette = self.ctrl.current_palette(sys_dark);
+        let ui_scale = self.ctrl.settings.ui_scale().clamp(0.85, 1.35);
         let active_route = *self.ctrl.active_route.read().expect("route");
 
         // Schedule debounced geometry persistence off the UI thread (>=400ms settle or on shutdown)
@@ -283,13 +349,19 @@ impl Render for GestuShell {
         let composer = self.composer.clone();
         let expanded = self.expanded_reasoning.lock().expect("exp").clone();
         let expanded_ref = self.expanded_reasoning.clone();
+        let expanded_runs = self.expanded_runs.lock().expect("er").clone();
+        let expanded_runs_ref = self.expanded_runs.clone();
         let sidebar_search = self.sidebar_search.clone();
+        let new_folder_input = self.new_folder_input.clone();
+        let folders_expanded = *self.folders_expanded.lock().expect("fe");
+        let folders_toggle_ref = self.folders_expanded.clone();
         let ctrl = self.ctrl.clone();
         let status_banner = self.status_banner.clone();
         let editing_snapshot = self.editing_message.lock().expect("edit").clone();
         let renaming_snapshot = self.renaming_conversation.lock().expect("ren").clone();
         let lightbox_snapshot = self.lightbox_image.lock().expect("lb").clone();
         let ctx_menu_snapshot = self.context_menu.lock().expect("ctx").clone();
+        let quota_lockout = self.ctrl.quota_lockout.read().expect("ql").clone();
 
         // Sidebar callbacks
         let ren_slot_start = self.renaming_conversation.clone();
@@ -322,13 +394,19 @@ impl Render for GestuShell {
                 *ren_slot_cancel.lock().expect("ren") = None;
                 app.refresh_windows();
             }),
-            on_open_context_menu: Arc::new(move |pos, id, title, is_pinned, app| {
+            on_toggle_folders: Arc::new(move |app| {
+                let mut g = folders_toggle_ref.lock().expect("fe");
+                *g = !*g;
+                app.refresh_windows();
+            }),
+            on_open_context_menu: Arc::new(move |pos, id, title, is_pinned, folder_id, app| {
                 *ctx_slot_sidebar.lock().expect("ctx") = Some(ActiveContextMenu {
                     position: pos,
                     kind: ContextMenuKind::SidebarConversation {
                         id,
                         title,
                         is_pinned,
+                        folder_id,
                     },
                 });
                 app.refresh_windows();
@@ -403,6 +481,8 @@ impl Render for GestuShell {
             &ctrl,
             &palette,
             &sidebar_search,
+            &new_folder_input,
+            folders_expanded,
             renaming_snapshot.as_ref(),
             &sidebar_callbacks,
             cx,
@@ -421,7 +501,33 @@ impl Render for GestuShell {
                 cx,
             )
             .into_any_element(),
-            AppRoute::Activity => render_activity(&ctrl, &palette).into_any_element(),
+            AppRoute::Harness => {
+                let ctrl_exit = ctrl.clone();
+                render_harness(
+                    &ctrl.harness,
+                    &palette,
+                    &self.harness_prompt,
+                    &self.harness_terminal,
+                    move |app| {
+                        *ctrl_exit.active_route.write().expect("r") = AppRoute::Chat;
+                        app.refresh_windows();
+                    },
+                    cx,
+                )
+                .into_any_element()
+            }
+            AppRoute::Activity => render_activity(
+                &ctrl,
+                &palette,
+                &expanded_runs,
+                move |run_id| {
+                    let mut guard = expanded_runs_ref.lock().expect("er");
+                    if !guard.remove(&run_id) {
+                        guard.insert(run_id);
+                    }
+                },
+            )
+            .into_any_element(),
             AppRoute::Settings => render_settings(
                 &ctrl,
                 &palette,
@@ -430,6 +536,48 @@ impl Render for GestuShell {
                 cx,
             )
             .into_any_element(),
+        };
+
+        // FirstNight Onboarding Overlay
+        let show_onboarding = *self.show_onboarding.lock().expect("ob show");
+        let onboarding_el = if show_onboarding {
+            let ob_step = *self.onboarding_step.lock().expect("ob step");
+            let ob_draft = self.onboarding_draft.lock().expect("ob draft").clone();
+            let step_slot = self.onboarding_step.clone();
+            let draft_slot = self.onboarding_draft.clone();
+            let show_slot_skip = self.show_onboarding.clone();
+            let show_slot_done = self.show_onboarding.clone();
+            let ctrl_skip = ctrl.clone();
+            let ctrl_done = ctrl.clone();
+            let callbacks = OnboardingCallbacks {
+                on_step_change: Arc::new(move |next_step, app| {
+                    *step_slot.lock().expect("ob step") = next_step;
+                    app.refresh_windows();
+                }),
+                on_draft_change: Arc::new(move |next_draft, app| {
+                    *draft_slot.lock().expect("ob draft") = next_draft;
+                    app.refresh_windows();
+                }),
+                on_skip: Arc::new(move |app| {
+                    ctrl_skip.settings.set_first_night_completed(true);
+                    *show_slot_skip.lock().expect("ob show") = false;
+                    app.refresh_windows();
+                }),
+                on_complete: Arc::new(move |final_draft, app| {
+                    ctrl_done.apply_onboarding(&final_draft);
+                    *show_slot_done.lock().expect("ob show") = false;
+                    app.refresh_windows();
+                }),
+            };
+            Some(
+                div()
+                    .id("onboarding-modal-overlay")
+                    .absolute()
+                    .inset_0()
+                    .child(render_onboarding(ob_step, &ob_draft, &palette, &callbacks)),
+            )
+        } else {
+            None
         };
 
         // Context Menu Overlay
@@ -444,6 +592,9 @@ impl Render for GestuShell {
                 chat_callbacks.on_start_edit.clone(),
             )
         });
+
+        // Quota Lockout Dialog Overlay
+        let quota_modal_el = quota_lockout.map(|info| render_quota_lockout_modal(info, &palette, &ctrl));
 
         // Full-size Image Lightbox Modal Overlay
         let lb_slot_close = self.lightbox_image.clone();
@@ -536,6 +687,7 @@ impl Render for GestuShell {
             .flex()
             .flex_row()
             .font_family("Plus Jakarta Sans")
+            .text_size(px(14.0 * ui_scale))
             .bg(argb_to_hsla(palette.background))
             .text_color(argb_to_hsla(palette.on_background))
             .capture_key_down(move |ev: &KeyDownEvent, window, app| {
@@ -612,7 +764,11 @@ impl Render for GestuShell {
                 }
 
                 if key == "escape" {
-                    if lb_kb.lock().expect("lb").take().is_some()
+                    if ctrl_kb.quota_lockout.read().expect("ql").is_some() {
+                        ctrl_kb.dismiss_quota_lockout();
+                        app.refresh_windows();
+                        app.stop_propagation();
+                    } else if lb_kb.lock().expect("lb").take().is_some()
                         || ctx_kb.lock().expect("ctx").take().is_some()
                         || edit_kb.lock().expect("edit").take().is_some()
                         || ren_kb.lock().expect("ren").take().is_some()
@@ -629,8 +785,133 @@ impl Render for GestuShell {
             .child(sidebar_el)
             .child(main_el)
             .when_some(ctx_menu_el, |el, menu| el.child(menu))
+            .when_some(quota_modal_el, |el, modal| el.child(modal))
             .when_some(lightbox_el, |el, modal| el.child(modal))
+            .when_some(onboarding_el, |el, modal| el.child(modal))
     }
+}
+
+fn render_quota_lockout_modal(
+    info: QuotaLockoutInfo,
+    palette: &GestuPalette,
+    ctrl: &Arc<AppController>,
+) -> impl IntoElement {
+    let line = hairline(palette);
+    let title = if info.is_free_tier {
+        "Gestu Free Cloud Quota Reached"
+    } else {
+        "Managed Cloud Quota Reached"
+    };
+    let reset_text = info.resets_at.and_then(|ms| {
+        DateTime::from_timestamp_millis(ms).map(|dt| {
+            let local: DateTime<Local> = dt.into();
+            format!("Resets around {}", local.format("%Y-%m-%d %H:%M"))
+        })
+    });
+    let ctrl_dismiss_bg = ctrl.clone();
+    let ctrl_dismiss_btn = ctrl.clone();
+    let ctrl_settings = ctrl.clone();
+
+    div()
+        .id("quota-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(argb_alpha(0xFF00_0000, 0.68))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(24.0))
+        .on_click(move |_, _, app| {
+            ctrl_dismiss_bg.dismiss_quota_lockout();
+            app.refresh_windows();
+        })
+        .child(
+            div()
+                .id("quota-modal-card")
+                .w(px(460.0))
+                .p(px(20.0))
+                .rounded(px(16.0))
+                .border_1()
+                .border_color(argb_alpha(palette.primary, 0.45))
+                .bg(argb_to_hsla(palette.surface_container))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .on_click(|_, _, app| app.stop_propagation())
+                .child(
+                    div()
+                        .text_size(px(16.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(20.0))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(info.message),
+                )
+                .when_some(reset_text, |el, rt| {
+                    el.child(
+                        div()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(11.5))
+                            .text_color(argb_to_hsla(palette.primary))
+                            .child(rt),
+                    )
+                })
+                .child(
+                    div()
+                        .pt(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("quota-dismiss-btn")
+                                .cursor_pointer()
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .rounded(px(9.0))
+                                .border_1()
+                                .border_color(line)
+                                .text_size(px(12.5))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .on_click(move |_, _, app| {
+                                    ctrl_dismiss_btn.dismiss_quota_lockout();
+                                    app.refresh_windows();
+                                })
+                                .child("Dismiss"),
+                        )
+                        .child(
+                            div()
+                                .id("quota-open-settings-btn")
+                                .cursor_pointer()
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded(px(9.0))
+                                .bg(argb_to_hsla(palette.primary))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_primary))
+                                .on_click(move |_, _, app| {
+                                    ctrl_settings.dismiss_quota_lockout();
+                                    *ctrl_settings.active_settings_section.write().expect("sec") =
+                                        SettingsSection::Services;
+                                    *ctrl_settings.active_route.write().expect("r") =
+                                        AppRoute::Settings;
+                                    app.refresh_windows();
+                                })
+                                .child(if info.is_free_tier {
+                                    "Upgrade / Switch Model"
+                                } else {
+                                    "Switch Provider"
+                                }),
+                        ),
+                ),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -644,8 +925,8 @@ fn render_context_menu_overlay(
     on_start_edit: StartEditFn,
 ) -> impl IntoElement {
     let line = hairline(palette);
-    let max_x = (f32::from(win_size.width) - 210.0).max(8.0);
-    let max_y = (f32::from(win_size.height) - 190.0).max(8.0);
+    let max_x = (f32::from(win_size.width) - 220.0).max(8.0);
+    let max_y = (f32::from(win_size.height) - 260.0).max(8.0);
     let left_px = f32::from(menu.position.x).clamp(8.0, max_x);
     let top_px = f32::from(menu.position.y).clamp(8.0, max_y);
 
@@ -657,7 +938,7 @@ fn render_context_menu_overlay(
         .absolute()
         .left(px(left_px))
         .top(px(top_px))
-        .w(px(196.0))
+        .w(px(210.0))
         .p(px(5.0))
         .rounded(px(10.0))
         .bg(argb_to_hsla(palette.surface_container_high))
@@ -673,20 +954,27 @@ fn render_context_menu_overlay(
             id,
             title,
             is_pinned,
+            folder_id,
         } => {
             let m1 = menu_slot.clone();
             let id1 = id.clone();
             let t1 = title.clone();
-            card = card.child(ctx_menu_item("ctx-ren", "Rename", false, palette, move |w, app| {
-                *m1.lock().expect("ctx") = None;
-                on_start_rename(id1.clone(), t1.clone(), w, app);
-            }));
+            card = card.child(ctx_menu_item(
+                SharedString::from("ctx-ren"),
+                "Rename",
+                false,
+                palette,
+                move |w, app| {
+                    *m1.lock().expect("ctx") = None;
+                    on_start_rename(id1.clone(), t1.clone(), w, app);
+                },
+            ));
 
             let m2 = menu_slot.clone();
             let c2 = ctrl.clone();
             let id2 = id.clone();
             card = card.child(ctx_menu_item(
-                "ctx-pin",
+                SharedString::from("ctx-pin"),
                 if is_pinned { "Unpin" } else { "Pin to top" },
                 false,
                 palette,
@@ -697,12 +985,57 @@ fn render_context_menu_overlay(
                 },
             ));
 
+            let folders = ctrl.folders();
+            if !folders.is_empty() || folder_id.is_some() {
+                card = card.child(div().w_full().h(px(1.0)).my(px(2.0)).bg(line));
+                if folder_id.is_some() {
+                    let mf = menu_slot.clone();
+                    let cf = ctrl.clone();
+                    let idf = id.clone();
+                    card = card.child(ctx_menu_item(
+                        SharedString::from("ctx-folder-clear"),
+                        "Remove from folder",
+                        false,
+                        palette,
+                        move |_, app| {
+                            *mf.lock().expect("ctx") = None;
+                            cf.set_conversation_folder(&idf, None);
+                            app.refresh_windows();
+                        },
+                    ));
+                }
+                for f in folders.into_iter().take(6) {
+                    let mf = menu_slot.clone();
+                    let cf = ctrl.clone();
+                    let idf = id.clone();
+                    let fid = f.id.clone();
+                    let is_cur = folder_id.as_deref() == Some(f.id.as_str());
+                    let label = if is_cur {
+                        format!("✓ Folder: {}", f.name)
+                    } else {
+                        format!("Move to: {}", f.name)
+                    };
+                    card = card.child(ctx_menu_item_owned(
+                        SharedString::from(format!("ctx-folder-{}", f.id)),
+                        label,
+                        false,
+                        palette,
+                        move |_, app| {
+                            *mf.lock().expect("ctx") = None;
+                            cf.set_conversation_folder(&idf, Some(&fid));
+                            app.refresh_windows();
+                        },
+                    ));
+                }
+                card = card.child(div().w_full().h(px(1.0)).my(px(2.0)).bg(line));
+            }
+
             let m3 = menu_slot.clone();
             let c3 = ctrl.clone();
             let id3 = id.clone();
             let t3 = title.clone();
             card = card.child(ctx_menu_item(
-                "ctx-exp",
+                SharedString::from("ctx-exp"),
                 "Export Markdown...",
                 false,
                 palette,
@@ -716,7 +1049,7 @@ fn render_context_menu_overlay(
             let m4 = menu_slot.clone();
             let c4 = ctrl.clone();
             card = card.child(ctx_menu_item(
-                "ctx-del",
+                SharedString::from("ctx-del"),
                 "Delete",
                 true,
                 palette,
@@ -735,17 +1068,23 @@ fn render_context_menu_overlay(
         } => {
             let m1 = menu_slot.clone();
             let copy_txt = text.clone();
-            card = card.child(ctx_menu_item("ctx-msg-copy", "Copy message", false, palette, move |_, app| {
-                *m1.lock().expect("ctx") = None;
-                app.write_to_clipboard(ClipboardItem::new_string(copy_txt.clone()));
-                app.refresh_windows();
-            }));
+            card = card.child(ctx_menu_item(
+                SharedString::from("ctx-msg-copy"),
+                "Copy message",
+                false,
+                palette,
+                move |_, app| {
+                    *m1.lock().expect("ctx") = None;
+                    app.write_to_clipboard(ClipboardItem::new_string(copy_txt.clone()));
+                    app.refresh_windows();
+                },
+            ));
 
             if role == ChatRole::User {
                 let m2 = menu_slot.clone();
                 let edit_txt = text.clone();
                 card = card.child(ctx_menu_item(
-                    "ctx-msg-edit",
+                    SharedString::from("ctx-msg-edit"),
                     "Edit & Resend",
                     false,
                     palette,
@@ -758,7 +1097,7 @@ fn render_context_menu_overlay(
                 let m2 = menu_slot.clone();
                 let c2 = ctrl.clone();
                 card = card.child(ctx_menu_item(
-                    "ctx-msg-regen",
+                    SharedString::from("ctx-msg-regen"),
                     if is_error { "Retry turn" } else { "Regenerate" },
                     false,
                     palette,
@@ -777,7 +1116,7 @@ fn render_context_menu_overlay(
             let m3 = menu_slot.clone();
             let c3 = ctrl.clone();
             card = card.child(ctx_menu_item(
-                "ctx-msg-branch",
+                SharedString::from("ctx-msg-branch"),
                 "Branch from here",
                 false,
                 palette,
@@ -806,8 +1145,18 @@ fn render_context_menu_overlay(
 }
 
 fn ctx_menu_item(
-    id: &'static str,
+    id: SharedString,
     label: &'static str,
+    danger: bool,
+    palette: &GestuPalette,
+    on_click: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    ctx_menu_item_owned(id, label.to_string(), danger, palette, on_click)
+}
+
+fn ctx_menu_item_owned(
+    id: SharedString,
+    label: String,
     danger: bool,
     palette: &GestuPalette,
     on_click: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
