@@ -17,8 +17,13 @@ pub struct GestuPalette {
     pub on_secondary_container: u32,
     pub tertiary: u32,
     pub on_tertiary: u32,
+    pub tertiary_container: u32,
+    pub on_tertiary_container: u32,
     pub background: u32,
     pub on_background: u32,
+    pub surface_variant: u32,
+    pub surface_bright: u32,
+    pub surface_container_lowest: u32,
     pub surface_container_low: u32,
     pub surface_container: u32,
     pub surface_container_high: u32,
@@ -33,8 +38,13 @@ pub struct GestuPalette {
 }
 
 impl GestuPalette {
+    pub fn is_oled(&self) -> bool {
+        self.background == 0xFF00_0000
+    }
+
     pub fn with_black_background(mut self) -> Self {
         self.background = 0xFF00_0000;
+        self.surface_container_lowest = 0xFF00_0000;
         self
     }
 
@@ -45,41 +55,61 @@ impl GestuPalette {
                 self.dark = true;
                 self.background = 0xFF00_0000;
                 self.on_background = 0xFFF2_F6FC;
+                self.surface_container_lowest = 0xFF00_0000;
                 self.surface_container_low = 0xFF0B_0E14;
                 self.surface_container = 0xFF11_1622;
                 self.surface_container_high = 0xFF17_1E2D;
+                self.surface_container_highest = 0xFF23_2C3D;
+                self.surface_variant = 0xFF2A_3346;
+                self.surface_bright = 0xFF2E_3647;
             }
             CanvasBackground::DeepObsidian => {
                 self.dark = true;
                 self.background = 0xFF0B_0A08;
                 self.on_background = 0xFFF2_F0EB;
+                self.surface_container_lowest = 0xFF06_0504;
                 self.surface_container_low = 0xFF14_120F;
                 self.surface_container = 0xFF1A_1814;
                 self.surface_container_high = 0xFF24_211B;
+                self.surface_container_highest = 0xFF2F_2B23;
+                self.surface_variant = 0xFF3A_352C;
+                self.surface_bright = 0xFF3E_382E;
             }
             CanvasBackground::MidnightSlate => {
                 self.dark = true;
                 self.background = 0xFF0B_1017;
                 self.on_background = 0xFFEA_F1F8;
+                self.surface_container_lowest = 0xFF06_0A10;
                 self.surface_container_low = 0xFF11_1822;
                 self.surface_container = 0xFF17_202D;
                 self.surface_container_high = 0xFF20_2C3D;
+                self.surface_container_highest = 0xFF2A_394E;
+                self.surface_variant = 0xFF34_4456;
+                self.surface_bright = 0xFF33_4659;
             }
             CanvasBackground::ForestMist => {
                 self.dark = true;
                 self.background = 0xFF0A_1410;
                 self.on_background = 0xFFE8_F2EC;
+                self.surface_container_lowest = 0xFF06_0C0A;
                 self.surface_container_low = 0xFF10_1E18;
                 self.surface_container = 0xFF16_2820;
                 self.surface_container_high = 0xFF1F_362B;
+                self.surface_container_highest = 0xFF29_4437;
+                self.surface_variant = 0xFF31_4B3E;
+                self.surface_bright = 0xFF2F_4A3D;
             }
             CanvasBackground::WarmParchment => {
                 self.dark = false;
                 self.background = 0xFFF2_ECE1;
                 self.on_background = 0xFF1A_1713;
+                self.surface_container_lowest = 0xFFE6_DFD2;
                 self.surface_container_low = 0xFFE9_E2D5;
                 self.surface_container = 0xFFF7_F3EC;
                 self.surface_container_high = 0xFFDF_D7C8;
+                self.surface_container_highest = 0xFFD5_CCBC;
+                self.surface_variant = 0xFFDC_D3C4;
+                self.surface_bright = 0xFFFA_F7F2;
             }
             CanvasBackground::CustomColor => {
                 if let Some(bg) = parse_hex_argb(custom_hex) {
@@ -87,9 +117,25 @@ impl GestuPalette {
                     self.dark = is_dark;
                     self.background = bg;
                     self.on_background = if is_dark { 0xFFF2_F5FA } else { 0xFF14_1821 };
+                    self.surface_container_lowest = if is_dark {
+                        if bg == 0xFF00_0000 {
+                            0xFF00_0000
+                        } else {
+                            lerp_argb(bg, 0xFF00_0000, 0.35)
+                        }
+                    } else {
+                        lerp_argb(bg, 0xFF16_1A22, 0.04)
+                    };
                     self.surface_container_low = lerp_argb(bg, self.on_background, 0.04);
                     self.surface_container = lerp_argb(bg, self.on_background, 0.08);
                     self.surface_container_high = lerp_argb(bg, self.on_background, 0.13);
+                    self.surface_container_highest = lerp_argb(bg, self.on_background, 0.18);
+                    self.surface_variant = lerp_argb(bg, self.on_background, if is_dark { 0.18 } else { 0.09 });
+                    self.surface_bright = if is_dark {
+                        lerp_argb(bg, self.on_background, 0.22)
+                    } else {
+                        lerp_argb(bg, 0xFFF0_F2F5, 0.50)
+                    };
                 }
             }
         }
@@ -201,21 +247,44 @@ pub fn custom_palette_from_hex(primary_hex: &str, secondary_hex: &str, bg_hex: &
     let on_bg = if dark { 0xFFF2_F6FC } else { 0xFF14_1821 };
     let primary = ensure_aa_accent(parse_hex_argb(primary_hex).unwrap_or(0xFF64_B2FF), bg, dark);
     let secondary = ensure_aa_accent(parse_hex_argb(secondary_hex).unwrap_or(0xFF7C_E8B4), bg, dark);
-    let tertiary = lerp_argb(primary, secondary, 0.5);
+    let tertiary = ensure_aa_accent(lerp_argb(primary, secondary, 0.5), bg, dark);
+    let primary_container = lerp_argb(bg, primary, if dark { 0.26 } else { 0.20 });
+    let secondary_container = lerp_argb(bg, secondary, if dark { 0.24 } else { 0.18 });
+    let tertiary_container = lerp_argb(bg, tertiary, if dark { 0.24 } else { 0.18 });
+    let surface_container_lowest = if dark {
+        if bg == 0xFF00_0000 {
+            0xFF00_0000
+        } else {
+            lerp_argb(bg, 0xFF00_0000, 0.35)
+        }
+    } else {
+        lerp_argb(bg, 0xFF16_1A22, 0.04)
+    };
+    let surface_variant = lerp_argb(bg, on_bg, if dark { 0.18 } else { 0.09 });
+    let surface_bright = if dark {
+        lerp_argb(bg, on_bg, 0.23)
+    } else {
+        lerp_argb(bg, 0xFFF0_F2F5, 0.50)
+    };
     GestuPalette {
         dark,
         primary,
         on_primary: pick_contrasting_on_accent(primary),
-        primary_container: lerp_argb(bg, primary, if dark { 0.26 } else { 0.20 }),
-        on_primary_container: on_bg,
+        primary_container,
+        on_primary_container: pick_contrasting_on_accent(primary_container),
         secondary,
         on_secondary: pick_contrasting_on_accent(secondary),
-        secondary_container: lerp_argb(bg, secondary, if dark { 0.24 } else { 0.18 }),
-        on_secondary_container: on_bg,
+        secondary_container,
+        on_secondary_container: pick_contrasting_on_accent(secondary_container),
         tertiary,
-        on_tertiary: on_bg,
+        on_tertiary: pick_contrasting_on_accent(tertiary),
+        tertiary_container,
+        on_tertiary_container: pick_contrasting_on_accent(tertiary_container),
         background: bg,
         on_background: on_bg,
+        surface_variant,
+        surface_bright,
+        surface_container_lowest,
         surface_container_low: lerp_argb(bg, on_bg, 0.04),
         surface_container: lerp_argb(bg, on_bg, 0.08),
         surface_container_high: lerp_argb(bg, on_bg, 0.12),
@@ -391,8 +460,13 @@ pub const DARK_PALETTE: GestuPalette = GestuPalette {
     on_secondary_container: 0xFFCD_EBFB,
     tertiary: 0xFF8C_C4A1,
     on_tertiary: 0xFF0E_2618,
+    tertiary_container: 0xFF1E_3D2B,
+    on_tertiary_container: 0xFFCB_EAD6,
     background: 0xFF0B_0E14,
     on_background: 0xFFF2_F6FC,
+    surface_variant: 0xFF2A_3346,
+    surface_bright: 0xFF2E_3647,
+    surface_container_lowest: 0xFF07_090D,
     surface_container_low: 0xFF11_1622,
     surface_container: 0xFF15_1B28,
     surface_container_high: 0xFF1A_2231,
@@ -418,8 +492,13 @@ pub const LIGHT_PALETTE: GestuPalette = GestuPalette {
     on_secondary_container: 0xFF00_283B,
     tertiary: 0xFF2D_5439,
     on_tertiary: 0xFFF2_F8F3,
+    tertiary_container: 0xFFCD_E3D2,
+    on_tertiary_container: 0xFF0E_2415,
     background: 0xFFE6_E1D5,
     on_background: 0xFF1A_1713,
+    surface_variant: 0xFFDA_D2C2,
+    surface_bright: 0xFFF0_EDE5,
+    surface_container_lowest: 0xFFDF_D9CB,
     surface_container_low: 0xFFED_E9DF,
     surface_container: 0xFFF0_EDE5,
     surface_container_high: 0xFFDC_D5C6,
@@ -445,8 +524,13 @@ pub const FROST_IRON: GestuPalette = GestuPalette {
     on_secondary_container: 0xFFE2_EEFA,
     tertiary: 0xFF7C_F0D8,
     on_tertiary: 0xFF05_2B24,
+    tertiary_container: 0xFF14_4B42,
+    on_tertiary_container: 0xFFCF_FAF0,
     background: 0xFF09_111A,
     on_background: 0xFFEA_F1F8,
+    surface_variant: 0xFF34_4456,
+    surface_bright: 0xFF33_4659,
+    surface_container_lowest: 0xFF05_0B11,
     surface_container_low: 0xFF0F_1A25,
     surface_container: 0xFF15_2230,
     surface_container_high: 0xFF1E_2E3F,
@@ -472,8 +556,13 @@ pub const EMBER_ASH: GestuPalette = GestuPalette {
     on_secondary_container: 0xFFFC_E0DA,
     tertiary: 0xFFF2_C872,
     on_tertiary: 0xFF2E_1E02,
+    tertiary_container: 0xFF4D_360C,
+    on_tertiary_container: 0xFFFC_EBC4,
     background: 0xFF12_0E0D,
     on_background: 0xFFF2_ECE8,
+    surface_variant: 0xFF47_3C37,
+    surface_bright: 0xFF43_3731,
+    surface_container_lowest: 0xFF0A_0807,
     surface_container_low: 0xFF19_1412,
     surface_container: 0xFF21_1B18,
     surface_container_high: 0xFF2B_2320,
@@ -499,8 +588,13 @@ pub const SEIDR_VIOLET: GestuPalette = GestuPalette {
     on_secondary_container: 0xFFD4_F0FF,
     tertiary: 0xFFF5_9CC8,
     on_tertiary: 0xFF3A_0C24,
+    tertiary_container: 0xFF59_1E3C,
+    on_tertiary_container: 0xFFFC_D9EA,
     background: 0xFF0C_0A18,
     on_background: 0xFFEF_EAF6,
+    surface_variant: 0xFF3E_3654,
+    surface_bright: 0xFF3B_3254,
+    surface_container_lowest: 0xFF07_0510,
     surface_container_low: 0xFF13_1024,
     surface_container: 0xFF1A_162F,
     surface_container_high: 0xFF23_1E3E,
@@ -526,8 +620,13 @@ pub const TIDE_SALT: GestuPalette = GestuPalette {
     on_secondary_container: 0xFFF8_ECC8,
     tertiary: 0xFF7E_D8F2,
     on_tertiary: 0xFF06_2633,
+    tertiary_container: 0xFF14_4254,
+    on_tertiary_container: 0xFFCF_F2FC,
     background: 0xFF07_1317,
     on_background: 0xFFE7_F0F2,
+    surface_variant: 0xFF31_464D,
+    surface_bright: 0xFF2F_4850,
+    surface_container_lowest: 0xFF04_0C0F,
     surface_container_low: 0xFF0D_1B20,
     surface_container: 0xFF13_252C,
     surface_container_high: 0xFF1B_3139,
@@ -553,8 +652,13 @@ pub const BLOOD_BRONZE: GestuPalette = GestuPalette {
     on_secondary_container: 0xFFFA_E6BE,
     tertiary: 0xFFE5_B3A0,
     on_tertiary: 0xFF33_180E,
+    tertiary_container: 0xFF4D_2B1F,
+    on_tertiary_container: 0xFFF9_DFD5,
     background: 0xFF14_0A0D,
     on_background: 0xFFF0_E7E9,
+    surface_variant: 0xFF4B_373C,
+    surface_bright: 0xFF46_3237,
+    surface_container_lowest: 0xFF0B_0507,
     surface_container_low: 0xFF1C_1013,
     surface_container: 0xFF24_161A,
     surface_container_high: 0xFF30_1E23,
@@ -580,8 +684,13 @@ pub const BIRCH_SAGE: GestuPalette = GestuPalette {
     on_secondary_container: 0xFF2E_1406,
     tertiary: 0xFF1E_5A63,
     on_tertiary: 0xFFF0_F9FA,
+    tertiary_container: 0xFFC3_E2E7,
+    on_tertiary_container: 0xFF06_2328,
     background: 0xFFE2_EAE0,
     on_background: 0xFF13_1D15,
+    surface_variant: 0xFFD1_DCD0,
+    surface_bright: 0xFFED_F3EB,
+    surface_container_lowest: 0xFFDA_E4D8,
     surface_container_low: 0xFFE9_F0E7,
     surface_container: 0xFFED_F3EB,
     surface_container_high: 0xFFD7_E1D5,
@@ -607,8 +716,13 @@ pub const LINEN_COBALT: GestuPalette = GestuPalette {
     on_secondary_container: 0xFF2C_1802,
     tertiary: 0xFF19_5E63,
     on_tertiary: 0xFFF0_FAFA,
+    tertiary_container: 0xFFC2_E4E6,
+    on_tertiary_container: 0xFF05_2426,
     background: 0xFFE4_E7EE,
     on_background: 0xFF14_1821,
+    surface_variant: 0xFFD4_DAE5,
+    surface_bright: 0xFFEE_F1F6,
+    surface_container_lowest: 0xFFDC_E1EA,
     surface_container_low: 0xFFE9_EDF3,
     surface_container: 0xFFEE_F1F6,
     surface_container_high: 0xFFD8_DEE8,
@@ -634,8 +748,13 @@ pub const LANTERN_SLATE: GestuPalette = GestuPalette {
     on_secondary_container: 0xFFE5_EAF2,
     tertiary: 0xFF86_D4A4,
     on_tertiary: 0xFF09_2917,
+    tertiary_container: 0xFF1B_472E,
+    on_tertiary_container: 0xFFC8_F2D8,
     background: 0xFF10_1114,
     on_background: 0xFFEE_ECE5,
+    surface_variant: 0xFF3A_3C42,
+    surface_bright: 0xFF38_3A40,
+    surface_container_lowest: 0xFF08_090B,
     surface_container_low: 0xFF16_171B,
     surface_container: 0xFF1C_1E23,
     surface_container_high: 0xFF25_272D,
@@ -661,8 +780,13 @@ pub const LINUX_TERMINAL: GestuPalette = GestuPalette {
     on_secondary_container: 0xFFFC_E6C2,
     tertiary: 0xFF78_D6F5,
     on_tertiary: 0xFF05_2430,
+    tertiary_container: 0xFF14_4254,
+    on_tertiary_container: 0xFFCF_F1FC,
     background: 0xFF0B_100D,
     on_background: 0xFFE8_F2EB,
+    surface_variant: 0xFF2F_4035,
+    surface_bright: 0xFF2D_4034,
+    surface_container_lowest: 0xFF06_0A08,
     surface_container_low: 0xFF11_1814,
     surface_container: 0xFF17_211B,
     surface_container_high: 0xFF1F_2C24,
@@ -688,8 +812,13 @@ pub const LINUX_UBUNTU: GestuPalette = GestuPalette {
     on_secondary_container: 0xFFF5_DFFA,
     tertiary: 0xFF7C_D9A3,
     on_tertiary: 0xFF06_2916,
+    tertiary_container: 0xFF16_4A2D,
+    on_tertiary_container: 0xFFC8_F5DA,
     background: 0xFF16_0E15,
     on_background: 0xFFF2_EAF1,
+    surface_variant: 0xFF47_3745,
+    surface_bright: 0xFF44_3342,
+    surface_container_lowest: 0xFF0D_080C,
     surface_container_low: 0xFF1E_141D,
     surface_container: 0xFF26_1A25,
     surface_container_high: 0xFF30_222F,
@@ -715,8 +844,13 @@ pub const APPLE_LIGHT: GestuPalette = GestuPalette {
     on_secondary_container: 0xFF14_1B29,
     tertiary: 0xFF16_683A,
     on_tertiary: 0xFFF2_FAF5,
+    tertiary_container: 0xFFC5_E8D2,
+    on_tertiary_container: 0xFF04_2613,
     background: 0xFFE4_E7EC,
     on_background: 0xFF12_151C,
+    surface_variant: 0xFFD5_DAE2,
+    surface_bright: 0xFFEC_EFF3,
+    surface_container_lowest: 0xFFDC_E0E7,
     surface_container_low: 0xFFE9_ECF0,
     surface_container: 0xFFEC_EFF3,
     surface_container_high: 0xFFD9_DEE6,
@@ -742,8 +876,13 @@ pub const APPLE_DARK: GestuPalette = GestuPalette {
     on_secondary_container: 0xFFE5_EAF2,
     tertiary: 0xFF62_E08E,
     on_tertiary: 0xFF03_2912,
+    tertiary_container: 0xFF12_4A27,
+    on_tertiary_container: 0xFFC8_F7D8,
     background: 0xFF11_1215,
     on_background: 0xFFF0_F2F6,
+    surface_variant: 0xFF35_3840,
+    surface_bright: 0xFF34_3740,
+    surface_container_lowest: 0xFF0A_0B0D,
     surface_container_low: 0xFF18_191D,
     surface_container: 0xFF1F_2026,
     surface_container_high: 0xFF28_2A32,
@@ -785,6 +924,20 @@ mod tests {
             );
             assert_ne!(p_dark.primary, 0);
             assert_ne!(p_light.primary, 0);
+            assert_ne!(p_dark.surface_container_lowest, 0);
+            assert_ne!(p_light.surface_container_lowest, 0);
+            assert_ne!(p_dark.tertiary_container, 0);
+            assert_ne!(p_dark.on_tertiary_container, 0);
+            assert_ne!(p_dark.surface_bright, 0);
+            assert_ne!(p_dark.surface_variant, 0);
+            assert!(
+                contrast_ratio(
+                    relative_luminance(p_dark.on_tertiary_container),
+                    relative_luminance(p_dark.tertiary_container),
+                ) >= 4.5,
+                "tertiary container contrast failed for {:?}",
+                mode
+            );
             assert_ne!(p_dark.background, p_dark.on_background);
             assert_ne!(p_light.background, p_light.on_background);
             if *mode == ThemeMode::System {
@@ -793,6 +946,8 @@ mod tests {
             }
             if *mode == ThemeMode::OledBlack {
                 assert_eq!(p_dark.background, 0xFF00_0000);
+                assert_eq!(p_dark.surface_container_lowest, 0xFF00_0000);
+                assert!(p_dark.is_oled());
             }
         }
     }

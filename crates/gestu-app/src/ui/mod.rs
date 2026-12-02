@@ -9,3 +9,7 @@ pub mod onboarding;
 pub mod settings;
 pub mod shell;
 pub mod sidebar;
+pub mod stats;
+pub mod studio;
+pub mod today;
+pub mod tokens;

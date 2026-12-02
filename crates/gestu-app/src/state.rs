@@ -64,8 +64,11 @@ use crate::ui::onboarding::OnboardingDraft;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppRoute {
     Chat,
-    Activity,
+    Today,
+    Studio,
     Harness,
+    Activity,
+    Stats,
     Settings,
 }
 
@@ -73,8 +76,11 @@ impl AppRoute {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
-            Self::Activity => "activity",
+            Self::Today => "today",
+            Self::Studio => "studio",
             Self::Harness => "harness",
+            Self::Activity => "activity",
+            Self::Stats => "stats",
             Self::Settings => "settings",
         }
     }
@@ -82,8 +88,11 @@ impl AppRoute {
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "chat" => Some(Self::Chat),
-            "activity" => Some(Self::Activity),
+            "today" => Some(Self::Today),
+            "studio" => Some(Self::Studio),
             "harness" => Some(Self::Harness),
+            "activity" => Some(Self::Activity),
+            "stats" => Some(Self::Stats),
             "settings" => Some(Self::Settings),
             _ => None,
         }
@@ -464,6 +473,8 @@ pub struct AppController {
 
     // Live UI/Chat State
     pub active_route: RwLock<AppRoute>,
+    pub today_drawer_open: AtomicBool,
+    pub sidebar_collapsed: AtomicBool,
     pub active_settings_section: RwLock<SettingsSection>,
     pub current_conversation_id: RwLock<String>,
     pub selected_folder_id: RwLock<Option<String>>,
@@ -705,6 +716,8 @@ impl AppController {
             ui_tx: ui_tx.clone(),
             ui_rx: Mutex::new(Some(ui_rx)),
             active_route: RwLock::new(AppRoute::Chat),
+            today_drawer_open: AtomicBool::new(false),
+            sidebar_collapsed: AtomicBool::new(false),
             active_settings_section: RwLock::new(SettingsSection::General),
             current_conversation_id: RwLock::new(current_id),
             selected_folder_id: RwLock::new(None),
@@ -2702,7 +2715,7 @@ impl DebugBridge for ControllerDebugBridge {
 
     fn navigate(&self, route: &str) -> Result<(), String> {
         let parsed = AppRoute::from_str(route).ok_or_else(|| {
-            format!("Unknown route: '{route}' (expected chat|activity|harness|settings)")
+            format!("Unknown route: '{route}' (expected chat|today|studio|harness|activity|stats|settings)")
         })?;
         self.with_ctrl(|c| {
             *c.active_route.write().expect("r") = parsed;

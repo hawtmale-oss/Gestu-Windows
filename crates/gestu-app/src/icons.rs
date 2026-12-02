@@ -3,18 +3,29 @@
 
 use std::borrow::Cow;
 
-use gpui_kit::assets::{Assets, IconName, icon_assets};
+use gpui_kit::assets::{Assets, icon_assets};
+pub use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::{AssetSource, Hsla, Pixels, SharedString, Styled};
 
 icon_assets!(
     GestuIcons,
     [
-        ArrowUp, AudioLines, Brain, BrainCircuit, Check, ChevronDown, ChevronRight, ChevronUp,
-        CircleStop, Cloud, Copy, Cpu, Ellipsis, FolderOpen, FolderPlus, Gauge, GitBranch, Globe,
-        HardDrive, Lightbulb, LoaderCircle, Lock, LockOpen, ArrowDown, ArrowDownToLine, MessageSquarePlus, Mic, MicOff, Monitor, Moon,
-        PanelLeft, Paperclip, Pencil, Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles,
-        Square, SquarePen, Sun, Volume2, X, Zap,
+        Activity, Archive, ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUp, AudioLines,
+        Bell, BookOpen, Bookmark, Bot, Brain, BrainCircuit, Calendar, CalendarCheck, CalendarDays,
+        ChartBar, ChartColumn, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
+        ChevronsLeft, ChevronsRight, Circle, CircleAlert, CircleCheck, CirclePlus, CircleStop,
+        Clock, Cloud, Code, Compass, Copy, CopyCheck, Cpu, Database, Download, Ellipsis,
+        EllipsisVertical, ExternalLink, Eye, EyeOff, FileCode, FileText, Flame, Folder,
+        FolderClosed, FolderOpen, FolderPlus, Funnel, Gauge, GitBranch, Globe, HardDrive, House,
+        Inbox, Info, Key, Layers, LayoutDashboard, LayoutGrid, Lightbulb, List, ListChecks,
+        ListFilter, LoaderCircle, Lock, LockOpen, Mail, Maximize2, MessageCircle, MessageSquare,
+        MessageSquarePlus, Mic, MicOff, Minimize2, Monitor, Moon, Palette, PanelLeft,
+        PanelLeftClose, PanelLeftOpen, PanelRight, PanelRightClose, PanelRightOpen, Paperclip,
+        Pause, Pencil, Pin, PinOff, Play, Plus, RefreshCw, RotateCcw, Save, Search, Send, Server,
+        Settings, Settings2, Shield, ShieldAlert, ShieldCheck, SlidersHorizontal, Sparkles, Square,
+        SquarePen, Star, Sun, SunMoon, Tag, Terminal, Trash, TrendingDown, TrendingUp,
+        TriangleAlert, Undo2, Upload, User, Volume2, VolumeX, WandSparkles, Wrench, X, Zap,
     ]
 );
 
