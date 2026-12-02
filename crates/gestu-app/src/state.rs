@@ -572,9 +572,10 @@ impl AppController {
 
         let http_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            // A stall timeout, not a total one: streamed answers may legitimately run for many
-            // minutes, but a server that sends nothing for this long has gone away.
-            .read_timeout(Duration::from_secs(150))
+            // Keep reqwest's socket read_timeout >= 300s so it never shadows per-request TTFB
+            // timeouts (180s remote / 300s local); per-chunk 150s stall detection runs inside
+            // gestu-llm's SSE stream loops.
+            .read_timeout(Duration::from_secs(300))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -2142,8 +2143,13 @@ impl AppController {
             model_id: active.credentials.model_id.clone(),
             provider_name: active.service.display_name.to_string(),
         };
+        let variant = if active.service.is_on_device {
+            SystemPromptVariant::ChatLocal
+        } else {
+            SystemPromptVariant::ChatRemote
+        };
         build_chat_system_prompt(&ChatSystemPromptParams {
-            variant: Some(SystemPromptVariant::ChatRemote),
+            variant: Some(variant),
             soul: &self.settings.soul_text(),
             has_tools: true,
             memory_enabled: self.settings.is_memory_enabled(),
@@ -2162,6 +2168,7 @@ impl AppController {
             runtime: Some(&rt),
             dynamic_ui: chat_ui,
             vector_art: chat_ui && self.settings.vector_art_enabled(),
+            ..Default::default()
         })
     }
 

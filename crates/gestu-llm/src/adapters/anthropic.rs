@@ -164,7 +164,11 @@ where
         .json(&body);
 
 
-    let resp = crate::adapters::send_with_first_byte_timeout(http_req, req.request_timeout).await?;
+    let first_byte_timeout = crate::adapters::effective_first_byte_timeout(
+        req.service.is_on_device,
+        req.request_timeout,
+    );
+    let resp = crate::adapters::send_with_first_byte_timeout(http_req, Some(first_byte_timeout)).await?;
     let status = resp.status();
     if !status.is_success() {
         let code = status.as_u16();

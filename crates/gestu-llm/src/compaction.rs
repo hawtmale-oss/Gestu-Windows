@@ -230,36 +230,6 @@ impl PromptBudgetArbitrator {
         ((total_chars as f64) / STRUCTURED_CHARS_PER_TOKEN).ceil() as usize
     }
 
-    /// Removes only the `## Dynamic UI` section (up to the next `\n## ` heading) when cloud UI
-    /// instructions are present on a local prompt, preserving tail sections (`## Pinned Notes`,
-    /// `## Your Memories`, `## Active Skill`).
-    pub fn strip_dynamic_ui_section(system_prompt: Option<&str>) -> Option<String> {
-        let prompt = system_prompt?;
-        if !prompt.contains("gestu-ui") {
-            return Some(prompt.to_string());
-        }
-        let Some(start_idx) = prompt.find("## Dynamic UI") else {
-            return Some(prompt.to_string());
-        };
-        let after_start = start_idx + "## Dynamic UI".len();
-        let cleaned = if let Some(rel_next) = prompt[after_start..].find("\n## ") {
-            let next_section = after_start + rel_next;
-            format!(
-                "{}\n\n{}",
-                prompt[..start_idx].trim_end(),
-                prompt[next_section + 1..].trim_start()
-            )
-        } else {
-            prompt[..start_idx].trim_end().to_string()
-        };
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    }
-
     /// Resolves the effective context window in tokens for a provider + model.
     pub fn resolve_context_window(
         service: &ServiceDef,
@@ -328,11 +298,9 @@ impl PromptBudgetArbitrator {
         let trigger_tokens = ((available_input as f64) * threshold_ratio.clamp(0.5, 0.98)) as usize;
         let retention_target = ((available_input as f64) * CONTEXT_RETENTION_RATIO) as usize;
 
-        let effective_prompt = if is_local {
-            Self::strip_dynamic_ui_section(system_prompt)
-        } else {
-            system_prompt.map(ToString::to_string)
-        };
+        // `build_chat_system_prompt` is the single source of truth for prompt shape (never strip
+        // sections post-hoc inside compaction).
+        let effective_prompt = system_prompt.map(ToString::to_string);
         let prompt_tokens = effective_prompt
             .as_deref()
             .map(|p| Self::estimate_tokens(p, false))
@@ -607,13 +575,17 @@ mod tests {
     }
 
     #[test]
-    fn strip_dynamic_ui_preserves_tail_sections() {
-        let prompt = "## Identity\nYou are Gestu.\n\n## Dynamic UI\nUse ```gestu-ui``` blocks.\n\n## Pinned Notes\nBuy milk.";
-        let stripped = PromptBudgetArbitrator::strip_dynamic_ui_section(Some(prompt)).unwrap();
-        assert!(stripped.contains("## Identity"));
-        assert!(!stripped.contains("## Dynamic UI"));
-        assert!(stripped.contains("## Pinned Notes"));
-        assert!(stripped.contains("Buy milk."));
+    fn local_compaction_preserves_system_prompt_verbatim() {
+        let prompt = "## Identity\nYou are Gestu.\n\n## Interactive UI & Widgets\nUse ```gestu-ui``` blocks.\n\n## Pinned Notes\nBuy milk.";
+        let res = PromptBudgetArbitrator::compact_history_if_needed(
+            &[],
+            Some(prompt),
+            &[],
+            8_192,
+            LOCAL_COMPACTION_THRESHOLD,
+            true,
+        );
+        assert_eq!(res.system_prompt.as_deref(), Some(prompt));
     }
 
     #[test]

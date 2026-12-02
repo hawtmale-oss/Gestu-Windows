@@ -6,15 +6,41 @@
 //! only the opening paragraph is the one that reaches for a row of buttons — a decision that
 //! commits on the first tap, with no way to review it.
 
+/// Explicit rule preventing models from calling file/web/memory/tool-search tools to look up
+/// built-in response fence syntax.
+pub const UI_NO_TOOL_LOOKUP_RULE: &str = "These UI formats (`gestu-ui`, `gestu-widget`, `gestu-art`) are built-in response fences defined right here. NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget documentation or schemas.";
+
 /// The drawing rules, shared by the Vector Art section and the catalogue's drawn-image line.
 /// They mirror what the app's SVG sanitiser keeps.
 pub const VECTOR_ART_RULES: &str = "write one <svg> with a viewBox (e.g. \"0 0 400 240\") and no width or height; use shapes only — path, rect, circle, ellipse, line, polyline, polygon, text, g, defs, linearGradient, radialGradient, clipPath, mask, pattern, filter with feGaussianBlur or feDropShadow. No script, foreignObject, image, animation, links or external URLs (they are stripped). Give it a <title>. Build depth the way a painter would: a sky gradient, a horizon, a soft glow, layered silhouettes, reflections. Keep it under about 8 KB and always close the svg.";
 
+/// Compact UI prompt for `SystemPromptVariant::ChatLocal` (~1.0–1.2 KB).
+/// Gives smaller on-device models everything needed to emit interactive `gestu-ui` choice cards
+/// (plus brief `gestu-widget` / `gestu-art` pointers) without burning context or triggering
+/// documentation tool-search loops.
+pub fn compact_local_ui_section(vector_art: bool) -> String {
+    let mut s = String::with_capacity(1_200);
+    s.push_str("## Interactive UI & Widgets\n");
+    s.push_str(UI_NO_TOOL_LOOKUP_RULE);
+    s.push_str("\n\n");
+    s.push_str("- `gestu-ui` (JSON): Use for choices, forms, and cards instead of markdown tables. For decisions, use a `\"choice\"` node (2-6 `options` with `label`, `value`, `detail`); the app draws the confirm button, so never add a submit button or button row.\n");
+    s.push_str("```gestu-ui\n{\"type\":\"column\",\"children\":[{\"type\":\"card\",\"children\":[{\"type\":\"text\",\"value\":\"Choose a hike\",\"style\":\"title\",\"bold\":true},{\"type\":\"choice\",\"id\":\"hike\",\"label\":\"Pick one\",\"options\":[{\"label\":\"Ridge Loop\",\"value\":\"ridge\",\"detail\":\"4 mi · Moderate\"},{\"label\":\"Creek Trail\",\"value\":\"creek\",\"detail\":\"2.5 mi · Easy\"},{\"label\":\"Summit Spur\",\"value\":\"summit\",\"detail\":\"7 mi · Hard\"}]}]}]}\n```\n");
+    s.push_str("- `gestu-widget` (HTML): For simulations, calculators, or charts, emit one offline HTML doc (inline `<style>`/`<script>`, no external URLs).\n");
+    s.push_str("  API: `Gestu.state({...}, fn)`, `data-bind`/`data-text`, `new Chart(el, cfg)`, `Gestu.send(\"...\")`.\n");
+    s.push_str("  Prefer `gestu-ui` for choices/forms; use `gestu-widget` for live controls.\n");
+    if vector_art {
+        s.push_str("- `gestu-art` (SVG): One `<svg viewBox=\"0 0 400 240\"><title>...</title>...</svg>`, shapes/gradients only, no script/URLs, <= 8 KB.\n");
+    }
+    s
+}
+
 /// `## Dynamic UI`: when to reach for gestu-ui, the component catalogue, the decision rule and
 /// one worked layout.
 pub fn dynamic_ui_section(vector_art: bool) -> String {
-    let mut s = String::with_capacity(9_000);
+    let mut s = String::with_capacity(9_200);
     s.push_str("## Dynamic UI\n");
+    s.push_str(UI_NO_TOOL_LOOKUP_RULE);
+    s.push('\n');
     s.push_str("You can enhance your chat responses with interactive UI elements using gestu-ui blocks. ");
     s.push_str("Proactively use them whenever you need input from the user — don't just ask in plain text if a form, selector, or choice would be more natural. ");
     s.push_str("For example, if the user asks you to help plan a trip, present destination options as a choice; if you need preferences, show a form; if presenting structured information, use cards and stats. ");

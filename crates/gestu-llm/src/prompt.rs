@@ -1,6 +1,7 @@
+use chrono::{DateTime, Utc};
 use gestu_storage::models::{MemoryEntry, ScheduledTask};
 
-pub const REMOTE_MEMORY_BUDGET_CHARS: usize = 48_000;
+pub const REMOTE_MEMORY_BUDGET_CHARS: usize = 8_000;
 pub const LOCAL_MEMORY_BUDGET_CHARS: usize = 2_000;
 
 pub const DEFAULT_HONESTY_RULE: &str =
@@ -22,6 +23,9 @@ Look before you ask: gather what is already reachable — the calendar, mail, me
 files, the sandbox, what you remember — and open with what you found rather than with \
 questions the user has to answer first. \
 Check for a tool before saying a capability is unavailable. \
+Built-in Gestu UI response fences (`gestu-ui`, `gestu-widget`, `gestu-art`) are defined directly \
+in this prompt — NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget \
+documentation or schemas. \
 When calling a tool, include a short `summary` in plain layman English explaining what the call does for the user. \
 Summarize noisy output and state any uncertainty — don't dump raw logs.";
 
@@ -34,13 +38,15 @@ If a first attempt fails, try another approach or explain the blocker. \
 See work through to a usable result.";
 
 pub const DEFAULT_STRUCTURED_LEARNING_SECTION: &str = "## Structured Learning\n\
-Use memory_learn to record categorized learnings:\n\
-- Record user corrections and preferences as PREFERENCE entries\n\
-- Record things that worked well as LEARNING entries\n\
-- Record error resolutions as ERROR entries\n\
-If the fact is already stored in the sections below, reuse its existing key so it is updated \
-in place rather than duplicated.\n\
-Use memory_reinforce when a stored learning produced a good outcome.";
+Use `memory_store` with optional `category` to record concise, single-line facts (<= 200 chars):\n\
+- Record user corrections and preferences with `category: \"PREFERENCE\"`\n\
+- Record things that worked well with `category: \"LEARNING\"`\n\
+- Record error resolutions with `category: \"ERROR\"`\n\
+If the fact is already stored in the sections below, reuse its existing key and REWRITE it \
+cleanly in place — never append extra paragraphs.\n\
+Use `memory_reinforce` when a stored learning produced a good outcome.\n\
+Use `memory_log` for dated episodic events or session progress, and `memory_search` to recall \
+past logs or memories on demand.";
 
 pub const DEFAULT_AUTOMATION_SECTION: &str = "## Automation\n\
 Every form of \"run something without the user typing it\" goes through `schedule_task`. \
@@ -92,6 +98,12 @@ pub struct ChatSystemPromptParams<'a> {
     pub dynamic_ui: bool,
     /// Teach ```gestu-art drawings and drawn `image` nodes (`## Vector Art`).
     pub vector_art: bool,
+    /// Connected user email addresses (cacheable invariant prefix; rendered as `## Email Accounts`).
+    pub email_accounts: Vec<String>,
+    /// Validation/sanitization issues from the previous assistant `gestu-ui` layout.
+    pub last_ui_issues: Option<String>,
+    /// Runtime/sanitizer issues from the previous assistant `gestu-widget` answer.
+    pub last_widget_report: Option<String>,
 }
 
 fn append_section(out: &mut String, block: &str) {
@@ -125,6 +137,40 @@ fn shared_folders_section(folders: &[String]) -> String {
     s
 }
 
+fn format_memory_iso_date_utc(raw_ts: i64) -> Option<String> {
+    if raw_ts <= 0 {
+        return None;
+    }
+    let dt: DateTime<Utc> = if raw_ts >= 10_000_000_000 {
+        DateTime::from_timestamp_millis(raw_ts)?
+    } else {
+        DateTime::from_timestamp(raw_ts, 0)?
+    };
+    Some(dt.format("%Y-%m-%d").to_string())
+}
+
+fn email_accounts_section(addresses: &[String]) -> Option<String> {
+    let clean: Vec<&str> = addresses
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "## Email Accounts\n\
+The user's connected email accounts: {}. Use them via the existing email tools — \
+do NOT suggest adding, re-authenticating, or connecting a new account unless the user explicitly asks.\n\
+**Sending policy**: before calling `send_email`, `compose_email`, or `reply_email`, present the full draft \
+(to, subject, body) in chat and get explicit confirmation (\"send it\" / \"looks good\" / \"yes\"). \
+Never call send tools on the same turn you draft — the user must have a chance to correct tone, recipients, or content first. \
+If the user later says \"change X and send\", re-present the updated draft and confirm again.\n\
+Unread totals and sync state are not carried in this prompt — use the email tools to check or search current mail.",
+        clean.join(", ")
+    ))
+}
+
 fn append_memory_category(
     out: &mut String,
     header: &str,
@@ -139,7 +185,18 @@ fn append_memory_category(
     let mut included = 0usize;
     for entry in entries {
         let start_len = section.len();
-        section.push_str("- **");
+        section.push_str("- ");
+        let ts = if entry.updated_at > 0 {
+            entry.updated_at
+        } else {
+            entry.created_at
+        };
+        if let Some(date) = format_memory_iso_date_utc(ts) {
+            section.push('[');
+            section.push_str(&date);
+            section.push_str("] ");
+        }
+        section.push_str("**");
         section.push_str(&entry.key);
         section.push_str("**");
         if with_hit_count {
@@ -189,13 +246,29 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
     if variant == SystemPromptVariant::ChatRemote && params.scheduling_enabled {
         append_section(&mut out, DEFAULT_AUTOMATION_SECTION);
     }
-    // Interactive cards and drawn art (Android's Dynamic UI + Vector Art sections). Part of the
-    // invariant prefix, so they cost nothing per turn once cached.
-    if variant == SystemPromptVariant::ChatRemote && params.dynamic_ui {
-        append_section(&mut out, &crate::prompt_ui::dynamic_ui_section(params.vector_art));
-        append_section(&mut out, &crate::prompt_ui::live_widget_section());
-        if params.vector_art {
-            append_section(&mut out, &crate::prompt_ui::vector_art_section());
+    if variant == SystemPromptVariant::ChatRemote
+        && let Some(email_block) = email_accounts_section(&params.email_accounts)
+    {
+        append_section(&mut out, &email_block);
+    }
+    // Interactive cards, live widgets, and drawn art. Part of the invariant prefix so they stay
+    // cache-stable. `ChatLocal` receives a compact (~1.1 KB) self-contained guide with a 1-shot
+    // choice card example; `ChatRemote` receives the full catalogue.
+    if params.dynamic_ui {
+        match variant {
+            SystemPromptVariant::ChatRemote => {
+                append_section(&mut out, &crate::prompt_ui::dynamic_ui_section(params.vector_art));
+                append_section(&mut out, &crate::prompt_ui::live_widget_section());
+                if params.vector_art {
+                    append_section(&mut out, &crate::prompt_ui::vector_art_section());
+                }
+            }
+            SystemPromptVariant::ChatLocal => {
+                append_section(
+                    &mut out,
+                    &crate::prompt_ui::compact_local_ui_section(params.vector_art),
+                );
+            }
         }
     }
 
@@ -244,6 +317,37 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
         }
         if let Some(loaded) = params.loaded_tools_section {
             append_section(&mut out, loaded);
+        }
+    }
+
+    if params.dynamic_ui {
+        if let Some(issues) = params.last_ui_issues.as_deref()
+            && !issues.trim().is_empty()
+        {
+            append_section(
+                &mut out,
+                &format!(
+                    "## UI Issues In Your Last Layout\n\
+Parts of the gestu-ui you produced did not render as intended:\n\
+{}\n\
+Fix these in your next layout, and do not repeat them.",
+                    issues.trim()
+                ),
+            );
+        }
+        if let Some(report) = params.last_widget_report.as_deref()
+            && !report.trim().is_empty()
+        {
+            append_section(
+                &mut out,
+                &format!(
+                    "## Live Widget Report For Your Last Answer\n\
+Your last live widget did not run as you wrote it:\n\
+{}\n\
+Fix these in your next widget, and do not repeat them.",
+                    report.trim()
+                ),
+            );
         }
     }
 

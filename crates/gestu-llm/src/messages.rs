@@ -1,4 +1,58 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+/// Maximum length allowed by Anthropic/OpenAI/Gemini for tool call identifiers.
+pub const MAX_TOOL_CALL_ID_LEN: usize = 64;
+
+/// Normalizes a provider tool call identifier to `[a-zA-Z0-9_-]` (1..=64 chars) so tool histories
+/// remain valid when switching providers mid-conversation (OpenAI / Anthropic / Gemini / Local).
+pub fn normalize_tool_call_id(raw: &str, fallback_index: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return format!("call_{fallback_index}");
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.len() <= MAX_TOOL_CALL_ID_LEN {
+        return sanitized;
+    }
+    let mut hasher = DefaultHasher::new();
+    trimmed.hash(&mut hasher);
+    let suffix = format!("_{:08x}", hasher.finish() as u32);
+    let prefix_len = MAX_TOOL_CALL_ID_LEN - suffix.len();
+    format!("{}{}", &sanitized[..prefix_len], suffix)
+}
+
+fn map_normalized_tool_id(
+    raw: &str,
+    id_map: &mut HashMap<String, String>,
+    used_ids: &mut HashSet<String>,
+    counter: &mut usize,
+) -> String {
+    if let Some(existing) = id_map.get(raw) {
+        return existing.clone();
+    }
+    *counter += 1;
+    let base = normalize_tool_call_id(raw, *counter);
+    let mut candidate = base.clone();
+    let mut n = 2usize;
+    while !used_ids.insert(candidate.clone()) {
+        let suffix = format!("_{n}");
+        let prefix_len = MAX_TOOL_CALL_ID_LEN.saturating_sub(suffix.len());
+        candidate = format!("{}{}", &base[..base.len().min(prefix_len)], suffix);
+        n += 1;
+    }
+    id_map.insert(raw.to_string(), candidate.clone());
+    candidate
+}
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, FixedOffset, Local, Offset, Utc};
@@ -416,6 +470,9 @@ pub fn sanitize_tool_messages(
     require_reasoning_content: bool,
 ) -> Vec<OpenAIMessage> {
     let mut result = Vec::with_capacity(messages.len());
+    let mut id_map: HashMap<String, String> = HashMap::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut id_counter: usize = 0;
     let mut i = 0;
     while i < messages.len() {
         let msg = &messages[i];
@@ -449,9 +506,29 @@ pub fn sanitize_tool_messages(
                     .is_some_and(|r| !r.trim().is_empty());
 
             if all_answered && has_required_reasoning {
-                result.push(msg.clone());
+                let mut cloned_msg = msg.clone();
+                if let Some(cloned_calls) = cloned_msg.tool_calls.as_mut() {
+                    for call in cloned_calls.iter_mut() {
+                        call.id = map_normalized_tool_id(
+                            &call.id,
+                            &mut id_map,
+                            &mut used_ids,
+                            &mut id_counter,
+                        );
+                    }
+                }
+                result.push(cloned_msg);
                 for f in following {
-                    result.push(f.clone());
+                    let mut cloned_tool = (*f).clone();
+                    if let Some(raw_id) = cloned_tool.tool_call_id.as_deref() {
+                        cloned_tool.tool_call_id = Some(map_normalized_tool_id(
+                            raw_id,
+                            &mut id_map,
+                            &mut used_ids,
+                            &mut id_counter,
+                        ));
+                    }
+                    result.push(cloned_tool);
                 }
             } else if all_answered {
                 let text = content_as_string(msg.content.as_ref());
@@ -548,6 +625,9 @@ pub struct AnthropicMessage {
 pub fn build_anthropic_messages(messages: &[ChatMessage]) -> Vec<AnthropicMessage> {
     let mut out = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
+    let mut id_map: HashMap<String, String> = HashMap::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut id_counter: usize = 0;
 
     for msg in messages {
         if msg.pending {
@@ -555,7 +635,9 @@ pub fn build_anthropic_messages(messages: &[ChatMessage]) -> Vec<AnthropicMessag
         }
         match msg.role {
             ChatRole::Tool => {
-                if let Value::Array(arr) = to_anthropic_content_blocks(msg) {
+                if let Value::Array(arr) =
+                    to_anthropic_content_blocks(msg, &mut id_map, &mut used_ids, &mut id_counter)
+                {
                     pending_tool_results.extend(arr);
                 }
             }
@@ -572,7 +654,12 @@ pub fn build_anthropic_messages(messages: &[ChatMessage]) -> Vec<AnthropicMessag
                     } else {
                         "user".to_string()
                     },
-                    content: to_anthropic_content_blocks(msg),
+                    content: to_anthropic_content_blocks(
+                        msg,
+                        &mut id_map,
+                        &mut used_ids,
+                        &mut id_counter,
+                    ),
                 });
             }
         }
@@ -595,7 +682,12 @@ pub fn build_anthropic_messages(messages: &[ChatMessage]) -> Vec<AnthropicMessag
     out
 }
 
-fn to_anthropic_content_blocks(msg: &ChatMessage) -> Value {
+fn to_anthropic_content_blocks(
+    msg: &ChatMessage,
+    id_map: &mut HashMap<String, String>,
+    used_ids: &mut HashSet<String>,
+    id_counter: &mut usize,
+) -> Value {
     match msg.role {
         ChatRole::User => {
             let split = split_attachments(&msg.attachments);
@@ -648,11 +740,12 @@ fn to_anthropic_content_blocks(msg: &ChatMessage) -> Value {
                     blocks.push(json!({ "type": "text", "text": text }));
                 }
                 for c in calls {
+                    let norm_id = map_normalized_tool_id(&c.id, id_map, used_ids, id_counter);
                     let input = serde_json::from_str::<Value>(&c.arguments)
                         .unwrap_or_else(|_| json!({}));
                     blocks.push(json!({
                         "type": "tool_use",
-                        "id": c.id,
+                        "id": norm_id,
                         "name": c.name,
                         "input": input,
                     }));
@@ -665,9 +758,15 @@ fn to_anthropic_content_blocks(msg: &ChatMessage) -> Value {
         ChatRole::Tool => {
             let (call_id, _, content, _) =
                 msg.tool_result().unwrap_or((&None, &None, "", None));
+            let norm_id = map_normalized_tool_id(
+                call_id.as_deref().unwrap_or(""),
+                id_map,
+                used_ids,
+                id_counter,
+            );
             json!([{
                 "type": "tool_result",
-                "tool_use_id": call_id.as_deref().unwrap_or(""),
+                "tool_use_id": norm_id,
                 "content": content,
             }])
         }
