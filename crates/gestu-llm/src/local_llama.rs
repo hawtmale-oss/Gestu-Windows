@@ -21,6 +21,12 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::adapters::StreamRequest;
+use crate::local_engines::{
+    BasaltLaunchConfig, LocalBasaltEngine, LocalSafeTensorsEngine, SafeTensorsLaunchConfig,
+};
+use crate::local_models::{
+    LocalModelFormat, discover_unified_local_model_entries_in, resolve_local_model_in,
+};
 use crate::messages::{
     MAX_REQUEST_MESSAGE_CHARS, OpenAIMessage, cap_for_request, sanitize_tool_messages,
     split_attachments, to_openai_message, unconsumable_note, with_current_time,
@@ -198,6 +204,8 @@ pub struct LocalGenerationTimings {
     pub prompt_tokens: u64,
     pub cache_tokens: u64,
     pub generated_tokens: u64,
+    #[serde(default)]
+    pub predicted_ms: f64,
     pub tokens_per_second: f64,
     pub prompt_tokens_per_second: f64,
     pub context_tokens_used: u64,
@@ -242,6 +250,13 @@ pub struct LocalModelEntry {
     pub architecture: Option<String>,
     pub supports_vision: bool,
     pub mmproj_path: Option<PathBuf>,
+}
+
+impl LocalModelEntry {
+    /// Returns the typed [`LocalModelFormat`] for this model entry (defaults to GGUF).
+    pub fn model_format(&self) -> LocalModelFormat {
+        LocalModelFormat::from_str_lossy(&self.format)
+    }
 }
 
 /// A local `.gguf` file discovered on disk and ready to launch with `llama-server`.
@@ -601,43 +616,13 @@ pub fn discover_local_model_entries(models_dir: &Path) -> Vec<LocalModelEntry> {
     discover_local_model_entries_in(models_dir, &[])
 }
 
-/// [`discover_local_model_entries`] across the managed folder and user-added model folders.
+/// [`discover_local_model_entries`] across the managed folder and user-added model folders,
+/// discovering GGUF, Basalt (`.basalt`), and HuggingFace SafeTensors directories in place.
 pub fn discover_local_model_entries_in(
     models_dir: &Path,
     extra_dirs: &[PathBuf],
 ) -> Vec<LocalModelEntry> {
-    let canonical_root =
-        std::fs::canonicalize(models_dir).unwrap_or_else(|_| models_dir.to_path_buf());
-    discover_gguf_models_in(models_dir, extra_dirs)
-        .into_iter()
-        .map(|m| {
-            let size_mb = (m.size_bytes / (1024 * 1024)).max(1) as u32;
-            let is_imported = std::fs::canonicalize(&m.file_path)
-                .unwrap_or_else(|_| m.file_path.clone())
-                .starts_with(&canonical_root);
-            LocalModelEntry {
-                id: m.id,
-                display_name: m.display_name,
-                file_name: m.file_name,
-                file_path: Some(m.file_path),
-                size_bytes: m.size_bytes,
-                download_url: String::new(),
-                sha256: String::new(),
-                // Weights load whole, so the file size is the floor; the rest is compute buffers.
-                gpu_memory_mb: size_mb + size_mb / 10 + 300,
-                default_context_tokens: DEFAULT_CONTEXT_TOKENS,
-                max_context_tokens: MAX_CONTEXT_TOKENS,
-                kv_per_token_bytes: 50_000,
-                is_recommended: false,
-                is_imported,
-                format: "GGUF".into(),
-                quantization: m.quantization,
-                architecture: None,
-                supports_vision: m.mmproj_path.is_some(),
-                mmproj_path: m.mmproj_path,
-            }
-        })
-        .collect()
+    discover_unified_local_model_entries_in(models_dir, extra_dirs)
 }
 
 /// Imports a user-supplied `.gguf` file into `models_dir/imports/` using atomic copy + rename,
@@ -1353,6 +1338,9 @@ impl ManagedServerState {
 struct LocalLlamaInner {
     client: Client,
     config: StdRwLock<LlamaLaunchConfig>,
+    basalt: LocalBasaltEngine,
+    safetensors: LocalSafeTensorsEngine,
+    active_format: StdRwLock<LocalModelFormat>,
     on_child_spawned: StdRwLock<Option<ChildPidCallback>>,
     extra_search_dirs: StdRwLock<Vec<PathBuf>>,
     reuse_probe_ports: StdRwLock<Vec<u16>>,
@@ -1386,10 +1374,16 @@ pub struct LocalLlamaEngine {
 impl LocalLlamaEngine {
     pub fn new(client: Client, config: LlamaLaunchConfig) -> Self {
         let (timings_tx, _) = watch::channel(None);
+        let basalt = LocalBasaltEngine::new(client.clone(), BasaltLaunchConfig::default());
+        let safetensors =
+            LocalSafeTensorsEngine::new(client.clone(), SafeTensorsLaunchConfig::default());
         Self {
             inner: Arc::new(LocalLlamaInner {
                 client,
                 config: StdRwLock::new(config.normalized()),
+                basalt,
+                safetensors,
+                active_format: StdRwLock::new(LocalModelFormat::Gguf),
                 on_child_spawned: StdRwLock::new(None),
                 extra_search_dirs: StdRwLock::new(Vec::new()),
                 reuse_probe_ports: StdRwLock::new(DEFAULT_REUSE_PORTS.to_vec()),
@@ -1412,15 +1406,37 @@ impl LocalLlamaEngine {
         }
     }
 
-    /// Registers an optional callback invoked with each spawned `llama-server` PID
+    /// Registers an optional callback invoked with each spawned local server PID
     /// (for attaching to `WindowsJobObject`).
     pub fn with_child_pid_callback(self, cb: ChildPidCallback) -> Self {
-        *self.inner.on_child_spawned.write().expect("pid cb lock") = Some(cb);
+        self.set_child_pid_callback(Some(cb));
         self
     }
 
     pub fn set_child_pid_callback(&self, cb: Option<ChildPidCallback>) {
+        self.inner.basalt.set_child_pid_callback(cb.clone());
+        self.inner.safetensors.set_child_pid_callback(cb.clone());
         *self.inner.on_child_spawned.write().expect("pid cb lock") = cb;
+    }
+
+    pub fn set_basalt_exe_path(&self, path: String) {
+        self.inner.basalt.set_basalt_exe_path(path);
+    }
+
+    pub fn set_safetensors_runtime_cmd(&self, cmd: String) {
+        self.inner.safetensors.set_runtime_cmd(cmd);
+    }
+
+    pub fn active_format(&self) -> LocalModelFormat {
+        *self.inner.active_format.read().expect("fmt lock")
+    }
+
+    pub fn basalt_engine(&self) -> &LocalBasaltEngine {
+        &self.inner.basalt
+    }
+
+    pub fn safetensors_engine(&self) -> &LocalSafeTensorsEngine {
+        &self.inner.safetensors
     }
 
     pub fn with_extra_search_dirs(self, dirs: Vec<PathBuf>) -> Self {
@@ -1463,7 +1479,11 @@ impl LocalLlamaEngine {
     }
 
     pub fn status_snapshot(&self) -> LocalEngineStatusSnapshot {
-        self.inner.status.read().expect("status lock").clone()
+        match self.active_format() {
+            LocalModelFormat::Basalt => self.inner.basalt.status_snapshot(),
+            LocalModelFormat::SafeTensors => self.inner.safetensors.status_snapshot(),
+            LocalModelFormat::Gguf => self.inner.status.read().expect("status lock").clone(),
+        }
     }
 
     pub fn last_timings(&self) -> Option<LocalGenerationTimings> {
@@ -1553,7 +1573,8 @@ impl LocalLlamaEngine {
         }
     }
 
-    /// Ensures a healthy `llama-server` is running (or attached externally) for `model_id_or_path`.
+    /// Ensures a healthy local server is running (or attached externally) for `model_id_or_path`
+    /// across GGUF (`llama-server`), Basalt/Adamant (`.basalt`), and SafeTensors directories.
     pub async fn ensure_started(
         &self,
         model_id_or_path: &str,
@@ -1564,6 +1585,56 @@ impl LocalLlamaEngine {
         }
 
         let cfg = self.config();
+
+        // Dispatch `.basalt` packs and HuggingFace SafeTensors directories to their dedicated
+        // loopback engines (unless an external server URL is explicitly overriding local spawning).
+        if cfg.external_server_url.is_empty()
+            && let Some(resolved) = resolve_local_model_in(
+                &cfg.effective_models_dir(),
+                &cfg.extra_model_dirs,
+                model_id_or_path,
+            )
+            && resolved.format != LocalModelFormat::Gguf
+        {
+            {
+                let mut state = self.inner.lifecycle.lock().await;
+                Self::shutdown_state_locked(&mut state, &self.inner.logs, true).await;
+                self.update_status_from_state(
+                    &state,
+                    LocalEngineState::Uninitialized,
+                    None,
+                    Some(Vec::new()),
+                );
+            }
+            return match resolved.format {
+                LocalModelFormat::Basalt => {
+                    self.inner.safetensors.shutdown().await;
+                    *self.inner.active_format.write().expect("fmt lock") =
+                        LocalModelFormat::Basalt;
+                    self.inner
+                        .basalt
+                        .ensure_started(&resolved.file_path, cancel_rx)
+                        .await
+                }
+                LocalModelFormat::SafeTensors => {
+                    *self.inner.active_format.write().expect("fmt lock") =
+                        LocalModelFormat::SafeTensors;
+                    self.inner
+                        .safetensors
+                        .ensure_started(&resolved.file_path, Some(&self.inner.basalt), cancel_rx)
+                        .await
+                }
+                LocalModelFormat::Gguf => unreachable!(),
+            };
+        }
+
+        // Switching back to GGUF: unload any active Basalt/SafeTensors process first.
+        if self.active_format() != LocalModelFormat::Gguf {
+            self.inner.basalt.shutdown().await;
+            self.inner.safetensors.shutdown().await;
+            *self.inner.active_format.write().expect("fmt lock") = LocalModelFormat::Gguf;
+        }
+
         let mut state = self.inner.lifecycle.lock().await;
 
         // 1. External server URL takes precedence over local process management.
@@ -2039,8 +2110,12 @@ impl LocalLlamaEngine {
         true
     }
 
-    /// Cleanly and deadlock-free shuts down any managed `llama-server` process and drains pipes.
+    /// Cleanly and deadlock-free shuts down any managed local server process (GGUF, Basalt, or
+    /// SafeTensors) and drains pipes.
     pub async fn shutdown(&self) {
+        self.inner.basalt.shutdown().await;
+        self.inner.safetensors.shutdown().await;
+        *self.inner.active_format.write().expect("fmt lock") = LocalModelFormat::Gguf;
         let mut state = self.inner.lifecycle.lock().await;
         Self::shutdown_state_locked(&mut state, &self.inner.logs, true).await;
         self.update_status_from_state(&state, LocalEngineState::Uninitialized, None, Some(Vec::new()));
@@ -2137,6 +2212,42 @@ impl LocalLlamaEngine {
 
         let _active_guard = ActiveRequestGuard::new(&self.inner);
         let model_selector = req.credentials.model_id.trim();
+
+        let cfg = self.config();
+        if cfg.external_server_url.is_empty()
+            && let Some(resolved) = resolve_local_model_in(
+                &cfg.effective_models_dir(),
+                &cfg.extra_model_dirs,
+                model_selector,
+            )
+            && resolved.format != LocalModelFormat::Gguf
+        {
+            return match resolved.format {
+                LocalModelFormat::Basalt => {
+                    *self.inner.active_format.write().expect("fmt lock") =
+                        LocalModelFormat::Basalt;
+                    self.inner
+                        .basalt
+                        .stream_chat(&resolved.file_path, req, cancel_rx, on_event)
+                        .await
+                }
+                LocalModelFormat::SafeTensors => {
+                    *self.inner.active_format.write().expect("fmt lock") =
+                        LocalModelFormat::SafeTensors;
+                    self.inner
+                        .safetensors
+                        .stream_chat(
+                            &resolved.file_path,
+                            Some(&self.inner.basalt),
+                            req,
+                            cancel_rx,
+                            on_event,
+                        )
+                        .await
+                }
+                LocalModelFormat::Gguf => unreachable!(),
+            };
+        }
 
         for attempt in 0..2 {
             self.ensure_started(model_selector, cancel_rx).await?;
@@ -2599,6 +2710,8 @@ struct LlamaTimingsDto {
     #[serde(default)]
     predicted_n: Option<u64>,
     #[serde(default)]
+    predicted_ms: Option<f64>,
+    #[serde(default)]
     predicted_per_second: Option<f64>,
     #[serde(default)]
     prompt_per_second: Option<f64>,
@@ -2652,6 +2765,17 @@ fn parse_timings_dto(dto: &LlamaTimingsDto, live_n_ctx: u32) -> LocalGenerationT
     let prompt = dto.prompt_n.unwrap_or(0);
     let cache = dto.cache_n.unwrap_or(0);
     let generated = dto.predicted_n.unwrap_or(0);
+    let tps = dto.predicted_per_second.unwrap_or(0.0);
+    let predicted_ms = dto
+        .predicted_ms
+        .filter(|&ms| ms > 0.0)
+        .unwrap_or_else(|| {
+            if generated > 0 && tps > 0.0 {
+                (generated as f64 / tps) * 1000.0
+            } else {
+                0.0
+            }
+        });
     let total_used = prompt.saturating_add(cache).saturating_add(generated);
     let n_ctx = if live_n_ctx > 0 {
         u64::from(live_n_ctx)
@@ -2662,7 +2786,8 @@ fn parse_timings_dto(dto: &LlamaTimingsDto, live_n_ctx: u32) -> LocalGenerationT
         prompt_tokens: prompt,
         cache_tokens: cache,
         generated_tokens: generated,
-        tokens_per_second: dto.predicted_per_second.unwrap_or(0.0),
+        predicted_ms,
+        tokens_per_second: tps,
         prompt_tokens_per_second: dto.prompt_per_second.unwrap_or(0.0),
         context_tokens_used: total_used.min(n_ctx),
         context_window_tokens: n_ctx,
@@ -2808,18 +2933,25 @@ pub fn local_thinking_budget(thinking: ThinkingDepth) -> Option<u32> {
 
 /// Writes the thinking controls for one local request into `body`.
 ///
-/// Off switches the template's thinking off (`enable_thinking: false`, ignored by templates
-/// without the switch); Low–High cap the thought tokens; Max asks for thinking with no cap;
-/// Default leaves the model's own behaviour alone.
-fn apply_local_thinking(body: &mut Value, thinking: ThinkingDepth) {
+/// Sends BOTH `reasoning_budget` (`0` for off, `-1` for unlimited, `N` for cap) AND
+/// `thinking_budget_tokens` alongside `chat_template_kwargs.enable_thinking` so all
+/// `llama-server` versions honor thinking budgets.
+pub(crate) fn apply_local_thinking(body: &mut Value, thinking: ThinkingDepth) {
     match thinking {
         ThinkingDepth::Default => {}
         ThinkingDepth::Off => {
             body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            body["reasoning_budget"] = json!(0);
+            body["thinking_budget_tokens"] = json!(0);
+        }
+        ThinkingDepth::Max => {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": true });
+            body["reasoning_budget"] = json!(-1);
         }
         _ => {
             body["chat_template_kwargs"] = json!({ "enable_thinking": true });
             if let Some(budget) = local_thinking_budget(thinking) {
+                body["reasoning_budget"] = Value::Number(budget.into());
                 body["thinking_budget_tokens"] = Value::Number(budget.into());
             }
         }
@@ -2883,10 +3015,12 @@ where
     }
 
 
+    let first_byte_timeout =
+        crate::adapters::effective_first_byte_timeout(true, request_timeout);
     let resp = tokio::select! {
         biased;
         _ = wait_for_cancelled(cancel_rx) => return Err(LlmError::Cancelled),
-        res = crate::adapters::send_with_first_byte_timeout(http_req, request_timeout) => res?,
+        res = crate::adapters::send_with_first_byte_timeout(http_req, Some(first_byte_timeout)) => res?,
     };
 
     let status = resp.status();
@@ -3007,11 +3141,22 @@ where
         Ok(())
     };
 
+    let chunk_idle_timeout = crate::adapters::DEFAULT_SSE_CHUNK_IDLE_TIMEOUT;
     loop {
         let next_chunk = tokio::select! {
             biased;
             _ = wait_for_cancelled(cancel_rx) => return Err(LlmError::Cancelled),
-            item = byte_stream.next() => item,
+            res = tokio::time::timeout(chunk_idle_timeout, byte_stream.next()) => {
+                match res {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return Err(LlmError::Connection(format!(
+                            "Local stream stalled: no data received for {}s",
+                            chunk_idle_timeout.as_secs()
+                        )));
+                    }
+                }
+            }
         };
         let Some(chunk_res) = next_chunk else {
             break;

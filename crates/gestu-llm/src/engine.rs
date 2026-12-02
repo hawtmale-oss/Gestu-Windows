@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -28,6 +29,122 @@ pub const MAX_TOOL_ITERATIONS: usize = 35;
 pub const MAX_API_RETRIES: usize = 2;
 pub const MAX_REPEATED_TOOL_BATCHES: usize = 3;
 pub const MAX_SAME_TOOL_STREAK: usize = 6;
+pub const MAX_EMPTY_SEARCH_STREAK: usize = 4;
+
+/// Returns `true` when `tool_name` is a search, discovery, or directory/list lookup tool whose
+/// empty or repeated results should be treated as non-progressing by the loop guard.
+pub fn is_search_or_list_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("search")
+        || lower.contains("find")
+        || lower.contains("list")
+        || lower.contains("grep")
+        || lower.contains("glob")
+        || lower.contains("lookup")
+        || lower.contains("query")
+        || lower.ends_with("_ls")
+        || lower == "ls"
+}
+
+/// Returns `true` when a search/list tool output carries zero matches (`"count":0`, `"matches":[]`,
+/// `"results":[]`, `"entries":[]`, `"items":[]`, `"files":[]`, `"tools":[]`, or empty payload).
+pub fn is_empty_search_result(tool_name: &str, content: &str) -> bool {
+    if !is_search_or_list_tool(tool_name) {
+        return false;
+    }
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed == "[]" || trimmed == "{}" {
+        return true;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        match val {
+            Value::Array(arr) => return arr.is_empty(),
+            Value::Object(map) => {
+                if let Some(count) = map
+                    .get("count")
+                    .or_else(|| map.get("total"))
+                    .and_then(|v| v.as_u64())
+                {
+                    if count == 0 {
+                        return true;
+                    }
+                }
+                let list_keys = [
+                    "matches", "results", "entries", "items", "files", "tools", "emails",
+                    "memories",
+                ];
+                let mut saw_list_key = false;
+                let mut any_non_empty = false;
+                for key in list_keys {
+                    if let Some(Value::Array(arr)) = map.get(key) {
+                        saw_list_key = true;
+                        if !arr.is_empty() {
+                            any_non_empty = true;
+                        }
+                    }
+                }
+                if saw_list_key && !any_non_empty {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Fast substring fallback for non-standard or truncated JSON payloads.
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("\"count\":0")
+        || compact.contains("\"matches\":[]")
+        || compact.contains("\"results\":[]")
+        || compact.contains("\"entries\":[]")
+}
+
+fn search_output_hash(tool_name: &str, content: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    tool_name.to_ascii_lowercase().hash(&mut h);
+    content.trim().hash(&mut h);
+    h.finish()
+}
+
+/// Computes weighted decode-only tokens/sec across all iterations of a turn:
+/// 1. When local/timings reports `(predicted_tokens, predicted_ms)`, uses weighted sum `sum(n) / sum(ms)`.
+/// 2. Otherwise falls back to any reported `tok/s`, or decode-only `output_tokens / decode_secs`
+///    (excluding TTFT/prefill, retries, and tool execution time).
+pub fn compute_weighted_tok_per_sec(
+    timings_predicted_tokens: f64,
+    timings_predicted_ms: f64,
+    fallback_reported_tok_per_sec: Option<f64>,
+    total_output_tokens: i64,
+    total_decode_ms: f64,
+) -> f64 {
+    if timings_predicted_tokens > 0.0 && timings_predicted_ms > 0.0 {
+        return timings_predicted_tokens / (timings_predicted_ms / 1000.0);
+    }
+    if let Some(tps) = fallback_reported_tok_per_sec
+        && tps > 0.0
+    {
+        return tps;
+    }
+    if total_output_tokens > 0 && total_decode_ms > 0.0 {
+        return (total_output_tokens as f64) / (total_decode_ms / 1000.0);
+    }
+    0.0
+}
+
+/// Aggregated per-turn telemetry surfaced on [`TurnEvent::Completed`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TurnStats {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_hit_tokens: i64,
+    pub cache_miss_tokens: i64,
+    pub tok_per_sec: f64,
+    pub decode_elapsed_ms: i64,
+    pub total_elapsed_ms: i64,
+    pub estimated_cost_usd: Option<f64>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ToolExecutionOutput {
@@ -194,6 +311,7 @@ pub enum TurnEvent {
         used_service_id: String,
         used_model_id: String,
         fallback_service_name: Option<String>,
+        stats: TurnStats,
     },
     Failed(String),
 }
@@ -336,12 +454,19 @@ impl ChatTurnEngine {
         let mut last_single_tool: Option<String> = None;
         let mut same_tool_streak = 0usize;
         let mut last_batch_progressed = true;
+        let mut empty_search_streak = 0usize;
+        let mut search_stop_injected = false;
+        let mut seen_search_output_hashes: HashSet<u64> = HashSet::new();
 
         let mut active_candidate_idx = 0usize;
 
         let mut total_input_tokens = 0i64;
         let mut total_output_tokens = 0i64;
         let mut total_cache_hit_tokens = 0i64;
+        let mut total_cache_miss_tokens = 0i64;
+        let mut total_decode_ms = 0.0f64;
+        let mut timings_predicted_tokens = 0.0f64;
+        let mut timings_predicted_ms = 0.0f64;
         let mut last_reported_tok_per_sec: Option<f64> = None;
 
         for _iteration in 0..MAX_TOOL_ITERATIONS {
@@ -418,7 +543,7 @@ impl ChatTurnEngine {
                 )
                 .await;
 
-            let resp = match stream_resp {
+            let (resp, iter_decode_elapsed) = match stream_resp {
                 Ok(r) => r,
                 Err(e) => {
                     if let LlmError::QuotaExceeded {
@@ -452,13 +577,41 @@ impl ChatTurnEngine {
             let iter_in = resp.usage.input_tokens.unwrap_or(0).max(0);
             let iter_out = resp.usage.output_tokens.unwrap_or(0).max(0);
             let iter_cache_hit = resp.usage.cache_hit_tokens.unwrap_or(0).max(0);
+            let iter_cache_miss = resp
+                .usage
+                .cache_miss_tokens
+                .unwrap_or_else(|| {
+                    if resp.usage.cache_hit_tokens.is_some() {
+                        (iter_in - iter_cache_hit).max(0)
+                    } else {
+                        0
+                    }
+                })
+                .max(0);
             total_input_tokens = total_input_tokens.saturating_add(iter_in);
             total_output_tokens = total_output_tokens.saturating_add(iter_out);
             total_cache_hit_tokens = total_cache_hit_tokens.saturating_add(iter_cache_hit);
-            if let Some(t) = &resp.timings
-                && t.tokens_per_second > 0.0
-            {
-                last_reported_tok_per_sec = Some(t.tokens_per_second);
+            total_cache_miss_tokens = total_cache_miss_tokens.saturating_add(iter_cache_miss);
+            if iter_out > 0 || !resp.text.is_empty() || resp.reasoning.is_some() {
+                total_decode_ms += iter_decode_elapsed.as_secs_f64() * 1000.0;
+            }
+            if let Some(t) = &resp.timings {
+                if t.generated_tokens > 0 {
+                    let pred_ms = if t.predicted_ms > 0.0 {
+                        t.predicted_ms
+                    } else if t.tokens_per_second > 0.0 {
+                        (t.generated_tokens as f64 / t.tokens_per_second) * 1000.0
+                    } else {
+                        0.0
+                    };
+                    if pred_ms > 0.0 {
+                        timings_predicted_tokens += t.generated_tokens as f64;
+                        timings_predicted_ms += pred_ms;
+                    }
+                }
+                if t.tokens_per_second > 0.0 {
+                    last_reported_tok_per_sec = Some(t.tokens_per_second);
+                }
             }
 
             if active.credentials.is_managed_route || active.credentials.is_free_managed_route {
@@ -543,13 +696,17 @@ impl ChatTurnEngine {
                     continue;
                 }
 
-                emit_turn_telemetry(
+                let stats = emit_turn_telemetry(
                     events_tx,
                     active,
                     total_input_tokens,
                     total_output_tokens,
                     total_cache_hit_tokens,
+                    total_cache_miss_tokens,
+                    timings_predicted_tokens,
+                    timings_predicted_ms,
                     last_reported_tok_per_sec,
+                    total_decode_ms,
                     turn_start.elapsed(),
                 );
                 emit(
@@ -559,6 +716,7 @@ impl ChatTurnEngine {
                         used_service_id: active.service.id.to_string(),
                         used_model_id: active.credentials.model_id.clone(),
                         fallback_service_name: fallback_label,
+                        stats,
                     },
                 );
                 return Ok(working_history);
@@ -566,6 +724,37 @@ impl ChatTurnEngine {
 
             let exec = executor.expect("checked above");
             let calls = resp.tool_calls;
+
+            // 0. If we already injected a hard stop-searching instruction after 4 consecutive
+            //    empty/repeating search batches and the model still tries to call search/list tools,
+            //    terminate cleanly immediately without running another futile lookup.
+            if search_stop_injected && calls.iter().all(|c| is_search_or_list_tool(&c.name)) {
+                warn!("aborting tool loop: model continued searching after empty-search stop instruction");
+                let stats = emit_turn_telemetry(
+                    events_tx,
+                    active,
+                    total_input_tokens,
+                    total_output_tokens,
+                    total_cache_hit_tokens,
+                    total_cache_miss_tokens,
+                    timings_predicted_tokens,
+                    timings_predicted_ms,
+                    last_reported_tok_per_sec,
+                    total_decode_ms,
+                    turn_start.elapsed(),
+                );
+                return self
+                    .finish_loop_limit(
+                        &calls,
+                        "Stopped repeated empty search loop after 4 non-progressing search calls; answer directly with the information already available.",
+                        &mut working_history,
+                        active,
+                        fallback_label,
+                        stats,
+                        events_tx,
+                    )
+                    .await;
+            }
 
             // 1. Consecutive identical batch signature guard (max 3).
             let batch_sig = calls
@@ -582,13 +771,17 @@ impl ChatTurnEngine {
 
             if repeated_batch_count >= MAX_REPEATED_TOOL_BATCHES {
                 warn!("aborting tool loop due to repeated identical tool batch");
-                emit_turn_telemetry(
+                let stats = emit_turn_telemetry(
                     events_tx,
                     active,
                     total_input_tokens,
                     total_output_tokens,
                     total_cache_hit_tokens,
+                    total_cache_miss_tokens,
+                    timings_predicted_tokens,
+                    timings_predicted_ms,
                     last_reported_tok_per_sec,
+                    total_decode_ms,
                     turn_start.elapsed(),
                 );
                 return self
@@ -598,6 +791,7 @@ impl ChatTurnEngine {
                         &mut working_history,
                         active,
                         fallback_label,
+                        stats,
                         events_tx,
                     )
                     .await;
@@ -620,13 +814,17 @@ impl ChatTurnEngine {
 
             if same_tool_streak >= MAX_SAME_TOOL_STREAK {
                 warn!("aborting tool loop due to non-progressing same-tool streak");
-                emit_turn_telemetry(
+                let stats = emit_turn_telemetry(
                     events_tx,
                     active,
                     total_input_tokens,
                     total_output_tokens,
                     total_cache_hit_tokens,
+                    total_cache_miss_tokens,
+                    timings_predicted_tokens,
+                    timings_predicted_ms,
                     last_reported_tok_per_sec,
+                    total_decode_ms,
                     turn_start.elapsed(),
                 );
                 return self
@@ -636,6 +834,7 @@ impl ChatTurnEngine {
                         &mut working_history,
                         active,
                         fallback_label,
+                        stats,
                         events_tx,
                     )
                     .await;
@@ -674,7 +873,8 @@ impl ChatTurnEngine {
                 exec_indices.push(idx);
             }
 
-            let mut any_succeeded = false;
+            let mut any_progressed = false;
+            let all_calls_are_search = calls.iter().all(|c| is_search_or_list_tool(&c.name));
 
             // Intercept write tools in dry-run mode without side effects.
             for &idx in &dry_run_indices {
@@ -707,7 +907,7 @@ impl ChatTurnEngine {
                     succeeded: true,
                     duration_ms: 0,
                 };
-                any_succeeded = true;
+                any_progressed = true;
                 emit(
                     events_tx,
                     TurnEvent::ToolCallFinished {
@@ -740,7 +940,13 @@ impl ChatTurnEngine {
             for (pos, output) in exec_indices.iter().zip(results) {
                 let idx = *pos;
                 if output.succeeded {
-                    any_succeeded = true;
+                    let non_progressing_search = is_search_or_list_tool(&output.tool_name)
+                        && (is_empty_search_result(&output.tool_name, &output.content)
+                            || !seen_search_output_hashes
+                                .insert(search_output_hash(&output.tool_name, &output.content)));
+                    if !non_progressing_search {
+                        any_progressed = true;
+                    }
                 }
                 if exec.is_write_tool(&output.tool_name) && output.succeeded {
                     let key = format!("{}\0{}", calls[idx].name, calls[idx].arguments);
@@ -758,13 +964,12 @@ impl ChatTurnEngine {
                 );
                 planned_outputs[idx] = Some(output);
             }
-            last_batch_progressed = any_succeeded;
+            last_batch_progressed = any_progressed;
 
             for idx in 0..calls.len() {
                 if let Some(orig) = reuse_from_batch[idx]
                     && let Some(orig_out) = &planned_outputs[orig]
                 {
-                    last_batch_progressed |= orig_out.succeeded;
                     planned_outputs[idx] = Some(ToolExecutionOutput {
                         tool_call_id: calls[idx].id.clone(),
                         tool_name: calls[idx].name.clone(),
@@ -799,6 +1004,38 @@ impl ChatTurnEngine {
                 request_history.push(tool_msg.clone());
                 emit(events_tx, TurnEvent::MessageAppended(Box::new(tool_msg)));
             }
+
+            // Track consecutive empty / non-progressing search streaks (capped at 4).
+            if all_calls_are_search && !any_progressed {
+                empty_search_streak += 1;
+                if empty_search_streak >= MAX_EMPTY_SEARCH_STREAK && !search_stop_injected {
+                    warn!(
+                        streak = empty_search_streak,
+                        "empty/non-progressing search streak hit limit; injecting stop-searching instruction"
+                    );
+                    search_stop_injected = true;
+                    let stop_instruction = ChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: ChatRole::User,
+                        parts: vec![MessagePart::Text(
+                            "STOP SEARCHING: Your last 4 search/list tool calls returned no new results. Do NOT call any more search, list, or lookup tools. Answer the user's request directly right now using what you already know and the formats defined in your system prompt.".to_string(),
+                        )],
+                        attachments: Vec::new(),
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: true,
+                        responses_id: None,
+                        timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                        stat: None,
+                        created_files: Vec::new(),
+                    };
+                    request_history.push(stop_instruction);
+                }
+            } else {
+                empty_search_streak = 0;
+                search_stop_injected = false;
+            }
         }
 
         // Hit 35-iteration ceiling.
@@ -821,13 +1058,17 @@ impl ChatTurnEngine {
         };
         working_history.push(stop_msg.clone());
         emit(events_tx, TurnEvent::MessageAppended(Box::new(stop_msg)));
-        emit_turn_telemetry(
+        let stats = emit_turn_telemetry(
             events_tx,
             active,
             total_input_tokens,
             total_output_tokens,
             total_cache_hit_tokens,
+            total_cache_miss_tokens,
+            timings_predicted_tokens,
+            timings_predicted_ms,
             last_reported_tok_per_sec,
+            total_decode_ms,
             turn_start.elapsed(),
         );
         emit(
@@ -837,11 +1078,13 @@ impl ChatTurnEngine {
                 used_service_id: active.service.id.to_string(),
                 used_model_id: active.credentials.model_id.clone(),
                 fallback_service_name: None,
+                stats,
             },
         );
         Ok(working_history)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_loop_limit(
         &self,
         calls: &[ToolCallRecord],
@@ -849,6 +1092,7 @@ impl ChatTurnEngine {
         history: &mut Vec<ChatMessage>,
         active: &ProviderCandidate,
         fallback_label: Option<String>,
+        stats: TurnStats,
         events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
     ) -> Result<Vec<ChatMessage>, LlmError> {
         for call in calls {
@@ -902,6 +1146,7 @@ impl ChatTurnEngine {
                 used_service_id: active.service.id.to_string(),
                 used_model_id: active.credentials.model_id.clone(),
                 fallback_service_name: fallback_label,
+                stats,
             },
         );
         Ok(history.clone())
@@ -919,7 +1164,7 @@ impl ChatTurnEngine {
         request_timeout: Option<Duration>,
         events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
         cancel_rx: Option<&watch::Receiver<bool>>,
-    ) -> Result<StreamingChatResponse, LlmError> {
+    ) -> Result<(StreamingChatResponse, Duration), LlmError> {
         let mut last_error: Option<LlmError> = None;
 
         for (idx, cand) in candidates.iter().enumerate().skip(*active_idx) {
@@ -939,6 +1184,7 @@ impl ChatTurnEngine {
             loop {
                 attempt += 1;
                 let mut emitted_visible_token = false;
+                let mut first_decode_token_at: Option<Instant> = None;
                 let req = StreamRequest {
                     service: &cand.service,
                     credentials: &cand.credentials,
@@ -962,14 +1208,29 @@ impl ChatTurnEngine {
                         StreamEvent::Text(t) => {
                             if !t.is_empty() {
                                 emitted_visible_token = true;
+                                first_decode_token_at.get_or_insert_with(Instant::now);
                             }
                             emit(events_tx, TurnEvent::TextDelta(t.clone()));
                         }
                         StreamEvent::Reasoning(r) => {
+                            if !r.is_empty() {
+                                first_decode_token_at.get_or_insert_with(Instant::now);
+                            }
                             emit(events_tx, TurnEvent::ReasoningDelta(r.clone()));
                         }
-                        StreamEvent::ToolCallDelta { name: Some(_), .. } => {
-                            emitted_visible_token = true;
+                        StreamEvent::ToolCallDelta {
+                            name,
+                            arguments_delta,
+                            ..
+                        } => {
+                            if name.is_some() {
+                                emitted_visible_token = true;
+                            }
+                            if name.is_some()
+                                || arguments_delta.as_ref().is_some_and(|s| !s.is_empty())
+                            {
+                                first_decode_token_at.get_or_insert_with(Instant::now);
+                            }
                         }
                         _ => {}
                     },
@@ -978,8 +1239,11 @@ impl ChatTurnEngine {
 
                 match res {
                     Ok(ok) => {
+                        let decode_elapsed = first_decode_token_at
+                            .map(|t| t.elapsed())
+                            .unwrap_or(Duration::ZERO);
                         *active_idx = idx;
-                        return Ok(ok);
+                        return Ok((ok, decode_elapsed));
                     }
                     Err(err) => {
                         // Crucial invariant: NEVER retry or fall back once visible output has streamed.
@@ -1061,23 +1325,33 @@ fn inject_steering_notes(
     count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_turn_telemetry(
     events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
     active: &ProviderCandidate,
     input_tokens: i64,
     output_tokens: i64,
     cache_hit_tokens: i64,
+    cache_miss_tokens: i64,
+    timings_predicted_tokens: f64,
+    timings_predicted_ms: f64,
     reported_tok_per_sec: Option<f64>,
+    decode_ms: f64,
     elapsed: Duration,
-) {
+) -> TurnStats {
     let elapsed_ms = elapsed.as_millis() as i64;
-    let tok_per_sec = reported_tok_per_sec.unwrap_or_else(|| {
-        if elapsed_ms > 0 && output_tokens > 0 {
-            (output_tokens as f64) / ((elapsed_ms as f64) / 1000.0)
-        } else {
-            0.0
-        }
-    });
+    let decode_elapsed_ms = if timings_predicted_ms > 0.0 {
+        timings_predicted_ms.round() as i64
+    } else {
+        decode_ms.round() as i64
+    };
+    let tok_per_sec = compute_weighted_tok_per_sec(
+        timings_predicted_tokens,
+        timings_predicted_ms,
+        reported_tok_per_sec,
+        output_tokens,
+        decode_ms,
+    );
     let estimated_cost_usd = estimate_cost_usd(
         active.service.id,
         &active.credentials.model_id,
@@ -1096,6 +1370,16 @@ fn emit_turn_telemetry(
             estimated_cost_usd,
         },
     );
+    TurnStats {
+        input_tokens,
+        output_tokens,
+        cache_hit_tokens,
+        cache_miss_tokens,
+        tok_per_sec,
+        decode_elapsed_ms,
+        total_elapsed_ms: elapsed_ms,
+        estimated_cost_usd,
+    }
 }
 
 fn emit(tx: Option<&mpsc::UnboundedSender<TurnEvent>>, ev: TurnEvent) {

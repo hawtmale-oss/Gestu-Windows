@@ -596,5 +596,6 @@ fn build_unattended_system_prompt(deps: &SchedulerDeps, active: &ProviderCandida
         runtime: Some(&rt),
         dynamic_ui: false,
         vector_art: false,
+        ..Default::default()
     })
 }

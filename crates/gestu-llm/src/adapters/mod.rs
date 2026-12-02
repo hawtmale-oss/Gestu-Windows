@@ -28,11 +28,33 @@ pub struct StreamRequest<'a> {
     pub request_timeout: Option<Duration>,
 }
 
+/// Default time-to-first-byte timeout for remote cloud providers (180s).
+pub const DEFAULT_REMOTE_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Minimum time-to-first-byte timeout for local/on-device models (300s) so long prompt prefill
+/// or initial reasoning on large local weights never times out prematurely.
+pub const DEFAULT_LOCAL_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Maximum idle gap between consecutive SSE chunks before treating the stream as stalled (150s).
+pub const DEFAULT_SSE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Resolves the effective TTFB timeout: local models always get at least 300s, remote models
+/// default to 180s (or the caller's explicit override).
+pub fn effective_first_byte_timeout(is_on_device: bool, requested: Option<Duration>) -> Duration {
+    if is_on_device {
+        requested
+            .map(|d| d.max(DEFAULT_LOCAL_FIRST_BYTE_TIMEOUT))
+            .unwrap_or(DEFAULT_LOCAL_FIRST_BYTE_TIMEOUT)
+    } else {
+        requested.unwrap_or(DEFAULT_REMOTE_FIRST_BYTE_TIMEOUT)
+    }
+}
+
 /// Sends a streaming request, bounding only the wait for the response to begin.
 ///
 /// A whole-request timeout on a streaming body cuts a long answer off mid-sentence (a local
 /// model thinking for minutes, a 5,000-word essay). The wait for the first response is bounded
-/// here; a body that goes silent is caught by the HTTP client's per-read timeout instead.
+/// here; a body that goes silent is caught by the per-chunk idle timeout inside the SSE reader.
 pub async fn send_with_first_byte_timeout(
     req: reqwest::RequestBuilder,
     first_byte: Option<Duration>,
