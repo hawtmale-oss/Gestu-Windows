@@ -1771,6 +1771,9 @@ fn render_local_gguf_card(
         .unwrap_or_default();
 
     let c_import = ctrl.clone();
+    let c_folder = ctrl.clone();
+    let folders = ctrl.model_folders();
+    let selected_path = ctrl.selected_local_model_path();
     let c_apply = ctrl.clone();
     let c_unload = ctrl.clone();
     let exe_in = inputs.local_server_exe.clone();
@@ -1851,10 +1854,31 @@ fn render_local_gguf_card(
                     &format!("Local .gguf Models ({})", models.len()),
                     palette,
                 ))
-                .child(action_pill(
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(action_pill(
+                            "add-model-folder-btn",
+                            "Add model folder...",
+                            true,
+                            false,
+                            palette,
+                            move |_, cx| {
+                                if let Some(dir) = rfd::FileDialog::new()
+                                    .set_title("Choose a folder with .gguf models")
+                                    .pick_folder()
+                                {
+                                    c_folder.add_model_folder(&dir);
+                                }
+                                cx.refresh_windows();
+                            },
+                        ))
+                        .child(action_pill(
                     "import-gguf-btn",
-                    "Import .gguf...",
-                    true,
+                    "Copy .gguf in...",
+                    false,
                     false,
                     palette,
                     move |_, cx| {
@@ -1871,17 +1895,62 @@ fn render_local_gguf_card(
                         }
                     },
                 )),
+                ),
+        )
+        // Model folders: searched in place, three levels deep.
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child("Model folders:"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_family("JetBrains Mono")
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(r"%LOCALAPPDATA%\Gestu Data\models"),
+                )
+                .children(folders.into_iter().map(|f| {
+                    let c_rm = ctrl.clone();
+                    let f_rm = f.clone();
+                    chip_pill(
+                        format!("model-folder-{f}"),
+                        format!("{f}  ×"),
+                        true,
+                        palette,
+                        move |_, cx| {
+                            c_rm.remove_model_folder(&f_rm);
+                            cx.refresh_windows();
+                        },
+                    )
+                })),
         )
         .when(models.is_empty(), |el| {
             el.child(
                 div()
                     .text_size(px(12.0))
                     .text_color(argb_to_hsla(palette.on_surface_variant))
-                    .child(r#"No local .gguf files found in %LOCALAPPDATA%\Gestu Data\models. Click "Import .gguf..." to add one."#),
+                    .child("No .gguf files found yet. Add a folder that holds them (for example E:\\Models) — models run in place, nothing is copied."),
             )
         })
         .children(models.into_iter().map(|m| {
-            let is_sel = cfg.selected_local_model_id == m.id;
+            let is_sel = match (&selected_path, &m.file_path) {
+                (Some(sel), Some(p)) => {
+                    std::fs::canonicalize(sel).ok() == std::fs::canonicalize(p).ok()
+                }
+                _ => cfg.selected_local_model_id == m.id,
+            };
+            let path_sel = m.file_path.clone();
+            let is_imported = m.is_imported;
             let mid_sel = m.id.clone();
             let mid_del = m.id.clone();
             let c_sel = ctrl.clone();
@@ -1946,20 +2015,18 @@ fn render_local_gguf_card(
                             is_sel,
                             palette,
                             move |_, cx| {
-                                let mut next = c_sel.settings.local_engine_launch_config();
-                                next.selected_local_model_id = mid_sel.clone();
-                                c_sel.settings.set_local_engine_launch_config(&next);
-                                // Also sync any configured `litert` provider instance to use this model.
-                                for inst in c_sel.settings.configured_service_instances() {
-                                    if inst.service_id == "litert" {
-                                        c_sel.settings.set_instance_model_id(&inst.instance_id, &mid_sel);
-                                    }
+                                // Selecting makes this file the model chat uses, and starts
+                                // loading it.
+                                match &path_sel {
+                                    Some(p) => c_sel.select_local_model(p),
+                                    None => c_sel.update_local_engine_config(|next| {
+                                        next.selected_local_model_id = mid_sel.clone();
+                                    }),
                                 }
-                                c_sel.reload_local_llama_config();
                                 cx.refresh_windows();
                             },
                         ))
-                        .child(action_pill(
+                        .when(is_imported, |row| row.child(action_pill(
                             format!("gguf-del-{}", m.id),
                             "Delete",
                             false,
@@ -1973,7 +2040,7 @@ fn render_local_gguf_card(
                                 let _ = c_del.ui_tx.send(UiNotification::StatusMessage(msg));
                                 cx.refresh_windows();
                             },
-                        )),
+                        ))),
                 )
         }))
         // Launch Config Controls
@@ -1994,7 +2061,7 @@ fn render_local_gguf_card(
                         move |_, cx| {
                             let mut next = c_ctx.settings.local_engine_launch_config();
                             next.ctx_size = ctx;
-                            c_ctx.settings.set_local_engine_launch_config(&next);
+                            c_ctx.settings.set_local_engine_launch_config(&next); c_ctx.reload_local_llama_config();
                             cx.refresh_windows();
                         },
                     )
@@ -2022,7 +2089,7 @@ fn render_local_gguf_card(
                         move |_, cx| {
                             let mut next = c_gpu.settings.local_engine_launch_config();
                             next.gpu_layers = layers;
-                            c_gpu.settings.set_local_engine_launch_config(&next);
+                            c_gpu.settings.set_local_engine_launch_config(&next); c_gpu.reload_local_llama_config();
                             cx.refresh_windows();
                         },
                     )
@@ -2038,7 +2105,7 @@ fn render_local_gguf_card(
                         move |_, cx| {
                             let mut next = c_fa.settings.local_engine_launch_config();
                             next.flash_attn = !fa;
-                            c_fa.settings.set_local_engine_launch_config(&next);
+                            c_fa.settings.set_local_engine_launch_config(&next); c_fa.reload_local_llama_config();
                             cx.refresh_windows();
                         },
                     )
@@ -2061,7 +2128,7 @@ fn render_local_gguf_card(
                         move |_, cx| {
                             let mut next = c_kv.settings.local_engine_launch_config();
                             next.kv_cache_quant = val.to_string();
-                            c_kv.settings.set_local_engine_launch_config(&next);
+                            c_kv.settings.set_local_engine_launch_config(&next); c_kv.reload_local_llama_config();
                             cx.refresh_windows();
                         },
                     )
@@ -2084,7 +2151,7 @@ fn render_local_gguf_card(
                         move |_, cx| {
                             let mut next = c_id.settings.local_engine_launch_config();
                             next.idle_unload_minutes = mins;
-                            c_id.settings.set_local_engine_launch_config(&next);
+                            c_id.settings.set_local_engine_launch_config(&next); c_id.reload_local_llama_config();
                             cx.refresh_windows();
                         },
                     )
@@ -2123,7 +2190,7 @@ fn render_local_gguf_card(
                         let mut next = c_apply.settings.local_engine_launch_config();
                         next.server_exe_path = exe_in.read(cx).value().trim().to_string();
                         next.external_url = url_in.read(cx).value().trim().to_string();
-                        c_apply.settings.set_local_engine_launch_config(&next);
+                        c_apply.settings.set_local_engine_launch_config(&next); c_apply.reload_local_llama_config();
                         c_apply.reload_local_llama_config();
                         let _ = c_apply.ui_tx.send(UiNotification::StatusMessage(
                             "Applied local GGUF engine configuration".into(),

@@ -21,6 +21,11 @@ pub trait DebugBridge: Send + Sync {
     fn list_conversations(&self) -> Value;
     fn invoke_tool(&self, name: &str, args: Value) -> Value;
     fn request_quit(&self);
+    /// Drives a named UI action (open a picker, pick a model, send a message…) for automated
+    /// end-to-end checks of the running app.
+    fn ui_action(&self, action: &str, _args: Value) -> Value {
+        json!({ "ok": false, "error": format!("Unsupported UI action: {action}") })
+    }
 }
 
 pub struct DesktopDebugServer {
@@ -231,6 +236,14 @@ fn handle_connection(
                 let res = bridge.invoke_tool(name, args);
                 (200, res.to_string())
             }
+        }
+        ("POST", "/ui/action") => {
+            let action = body_json
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args = body_json.get("args").cloned().unwrap_or_else(|| json!({}));
+            (200, bridge.ui_action(action, args).to_string())
         }
         ("POST", "/quit") | ("POST", "/app/quit") => {
             bridge.request_quit();

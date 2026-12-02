@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod chat;
+pub mod composer;
 pub mod dynamic_ui;
 pub mod harness;
 pub mod markdown;

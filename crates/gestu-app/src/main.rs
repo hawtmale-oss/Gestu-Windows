@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod icons;
+mod model_picker;
 mod state;
 mod theme;
 mod ui;
@@ -80,7 +82,9 @@ fn main() {
     geom.height = geom.height.max(620.0);
     let ctrl_run = Arc::clone(&ctrl);
 
-    gpui_kit::application().run(move |cx| {
+    gpui_kit::application()
+        .with_assets(crate::icons::GestuAssets)
+        .run(move |cx| {
         gpui_kit::init(cx);
         register_bundled_fonts(cx);
         let sys_dark = matches!(

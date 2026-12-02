@@ -14,7 +14,7 @@ use gestu_llm::engine::{
     ChatTurnEngine, ProviderCandidate, SteeringQueue, TurnEvent, TurnOptions, TurnParams,
 };
 use gestu_llm::local_llama::{
-    KvCacheQuant, LlamaLaunchConfig, LocalLlamaEngine, LocalModelEntry, discover_gguf_models,
+    KvCacheQuant, LlamaLaunchConfig, LocalLlamaEngine, LocalModelEntry,
 };
 use gestu_llm::pricing::estimate_cost_usd;
 use gestu_llm::pro::{FreeManagedCloudManager, ProKeyProvisioner, ProManager};
@@ -493,6 +493,7 @@ pub struct AppController {
     pub dynamic_ui_store: Arc<Mutex<DynamicUiStore>>,
     image_cache: Mutex<HashMap<u64, Arc<gpui_kit::Image>>>,
     pinned_notes: Arc<std::sync::Mutex<String>>,
+    pub composer_menu: RwLock<Option<crate::ui::composer::ComposerMenu>>,
     pub start_minimized: bool,
 }
 
@@ -729,6 +730,7 @@ impl AppController {
             dynamic_ui_store: Arc::new(Mutex::new(DynamicUiStore::default())),
             image_cache: Mutex::new(HashMap::new()),
             pinned_notes,
+            composer_menu: RwLock::new(None),
             start_minimized,
         };
 
@@ -842,6 +844,11 @@ impl AppController {
             });
         }
 
+        crate::model_picker::start_model_folder_suggestions(
+            arc_ctrl.local_llama.clone(),
+            arc_ctrl.ui_tx.clone(),
+        );
+
         Ok(Some(arc_ctrl))
     }
 
@@ -917,6 +924,12 @@ impl AppController {
 
     pub fn active_provider_label(&self) -> (String, String) {
         if let Some(inst) = self.active_service_instance() {
+            if service_by_id(&inst.service_id).is_on_device {
+                return (
+                    "On this PC".into(),
+                    crate::model_picker::local_model_display_name(&self.selected_local_model()),
+                );
+            }
             let pname = self.pro_manager.display_name_for_instance(&inst);
             let model = self
                 .pro_manager
@@ -934,7 +947,7 @@ impl AppController {
                 });
             (pname, model)
         } else {
-            ("No Provider Configured".into(), "Add in Settings".into())
+            ("No model yet".into(), "Choose a model".into())
         }
     }
 
@@ -1966,16 +1979,9 @@ impl AppController {
         }
 
         let has_local = ordered.iter().any(|i| service_by_id(&i.service_id).is_on_device);
-        let local_cfg = self.settings.local_engine_launch_config();
-        let local_selected = if !local_cfg.selected_local_model_id.trim().is_empty() {
-            local_cfg.selected_local_model_id.clone()
-        } else {
-            discover_gguf_models(&self.data_dir.join("models"))
-                .into_iter()
-                .next()
-                .map(|m| m.file_name)
-                .unwrap_or_default()
-        };
+        // One local model is "the" local model: the picker's selection (a full path), else the
+        // first file found in any model folder.
+        let local_selected = self.selected_local_model();
 
         if total_privacy && !has_local && !local_selected.is_empty() {
             ordered.insert(
@@ -1997,11 +2003,14 @@ impl AppController {
                     .is_free_managed_route(&inst.instance_id, &inst.service_id, &raw_base);
 
                 if svc.is_on_device {
+                    // The global selection wins over the instance's own model id: an older build
+                    // stored `custom-<stem>` ids there that no longer resolve once a file lives in
+                    // a model folder rather than the imports folder.
                     let m = self.settings.instance_effective_model_id(&inst.instance_id);
-                    let model_id = if !m.is_empty() {
-                        m
-                    } else {
+                    let model_id = if !local_selected.is_empty() {
                         local_selected.clone()
+                    } else {
+                        m
                     };
                     return ProviderCandidate {
                         instance_id: inst.instance_id.clone(),
@@ -2178,8 +2187,10 @@ impl AppController {
         });
     }
 
+    /// Local `.gguf` models across all model folders, from a short-lived cache: the UI asks every
+    /// frame and a large library on a spinning disk is not free to walk.
     pub fn list_local_gguf_models(&self) -> Vec<LocalModelEntry> {
-        self.local_llama.discover_model_entries()
+        crate::model_picker::cached_local_models(&self.local_llama)
     }
 
     pub fn import_local_gguf(&self, src: &Path) -> Result<LocalModelEntry, String> {
@@ -2187,6 +2198,7 @@ impl AppController {
             .local_llama
             .import_model(src)
             .map_err(|e| e.to_string())?;
+        crate::model_picker::invalidate_model_scan();
         let entry = self
             .local_llama
             .discover_model_entries()
@@ -2227,6 +2239,7 @@ impl AppController {
         self.local_llama
             .delete_model(id)
             .map_err(|e| e.to_string())?;
+        crate::model_picker::invalidate_model_scan();
         let mut cfg = self.settings.local_engine_launch_config();
         if cfg.selected_local_model_id == id {
             cfg.selected_local_model_id.clear();
@@ -2732,6 +2745,11 @@ impl DebugBridge for ControllerDebugBridge {
             let _ = c.ui_tx.send(UiNotification::Quit);
         });
     }
+
+    fn ui_action(&self, action: &str, args: Value) -> Value {
+        self.with_ctrl(|c| crate::model_picker::debug_ui_action(c, action, &args))
+            .unwrap_or_else(|| json!({ "ok": false, "error": "Controller unavailable" }))
+    }
 }
 
 #[cfg(test)]
@@ -2896,7 +2914,7 @@ mod tests {
             external_url: String::new(),
             server_exe_path: String::new(),
             idle_unload_minutes: 10,
-            model_folders: vec!["E:\Models".into()],
+            model_folders: vec![r"E:\Models".into()],
         };
         let mapped = local_llama_config_from_settings(&storage_cfg, Path::new("C:\\GestuData"));
         assert_eq!(mapped.context_tokens, 16_384);

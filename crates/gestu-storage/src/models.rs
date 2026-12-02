@@ -470,7 +470,7 @@ impl LocalEngineLaunchConfig {
                 let mut seen = std::collections::HashSet::new();
                 self.model_folders
                     .iter()
-                    .map(|p| p.trim().trim_end_matches(['\', '/']).to_string())
+                    .map(|p| p.trim().replace('/', "\\").trim_end_matches('\\').to_string())
                     .map(|p| if p.ends_with(':') { format!("{p}\\") } else { p })
                     .filter(|p| !p.is_empty() && seen.insert(p.to_ascii_lowercase()))
                     .collect()

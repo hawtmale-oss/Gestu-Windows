@@ -768,6 +768,10 @@ impl Render for GestuShell {
                         ctrl_kb.dismiss_quota_lockout();
                         app.refresh_windows();
                         app.stop_propagation();
+                    } else if ctrl_kb.composer_menu().is_some() {
+                        ctrl_kb.set_composer_menu(None);
+                        app.refresh_windows();
+                        app.stop_propagation();
                     } else if lb_kb.lock().expect("lb").take().is_some()
                         || ctx_kb.lock().expect("ctx").take().is_some()
                         || edit_kb.lock().expect("edit").take().is_some()
@@ -784,6 +788,20 @@ impl Render for GestuShell {
             })
             .child(sidebar_el)
             .child(main_el)
+            // Click-away layer for the composer pickers; the picker itself floats above it.
+            .when(ctrl.composer_menu().is_some(), |el| {
+                let c_close = ctrl.clone();
+                el.child(
+                    div()
+                        .id("composer-menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(MouseButton::Left, move |_, _, app| {
+                            c_close.set_composer_menu(None);
+                            app.refresh_windows();
+                        }),
+                )
+            })
             .when_some(ctx_menu_el, |el, menu| el.child(menu))
             .when_some(quota_modal_el, |el, modal| el.child(modal))
             .when_some(lightbox_el, |el, modal| el.child(modal))

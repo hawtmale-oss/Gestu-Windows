@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use chrono::Timelike as _;
 use gestu_llm::pricing::{estimate_cost_usd, format_cost_usd};
 use gestu_storage::models::{ChatMessage, ChatRole, CreatedFile, MessagePart, ThemeMode};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
@@ -14,7 +15,7 @@ use gpui_kit::{
     StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
 
-use crate::state::{AppController, AppRoute, SettingsSection};
+use crate::state::AppController;
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::dynamic_ui::DynamicUiContext;
 use crate::ui::markdown::render_markdown_with_ui;
@@ -52,7 +53,6 @@ pub fn render_chat(
     window: &mut Window,
     cx_app: &mut gpui_kit::App,
 ) -> impl IntoElement {
-    let (provider_name, model_name) = ctrl.active_provider_label();
     let messages = Arc::clone(&*ctrl.chat_messages.read().expect("msgs"));
     let total_privacy = ctrl.settings.total_privacy_mode();
     let full_access = ctrl.settings.is_full_access_mode();
@@ -107,6 +107,7 @@ pub fn render_chat(
             image: ctrl.gpui_image_for_attachment(att),
         })
         .collect();
+    let pending_attachment_count = pending_views.len();
     let is_streaming = ctrl.is_streaming.load(Ordering::SeqCst);
     let pending_steer_count = ctrl.pending_steering_count.load(Ordering::SeqCst);
     let stream_elapsed = ctrl.stream_elapsed_secs();
@@ -127,7 +128,6 @@ pub fn render_chat(
     let plan_req = ctrl.gates.plan.current_pending();
     let soul_req = ctrl.gates.soul.current_pending();
 
-    let ctrl_provider = ctrl.clone();
     let ctrl_theme = ctrl.clone();
     let ctrl_full_access = ctrl.clone();
     let ctrl_dry_run = ctrl.clone();
@@ -232,48 +232,7 @@ pub fn render_chat(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            div()
-                                .id("header-model-pill")
-                                .cursor_pointer()
-                                .max_w(px(360.0))
-                                .min_w_0()
-                                .px(px(12.0))
-                                .py(px(5.0))
-                                .rounded(px(999.0))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .border_1()
-                                .border_color(line)
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .on_click(move |_, _, cx| {
-                                    *ctrl_provider.active_settings_section.write().expect("sec") =
-                                        SettingsSection::Services;
-                                    *ctrl_provider.active_route.write().expect("r") =
-                                        AppRoute::Settings;
-                                    cx.refresh_windows();
-                                })
-                                .child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(999.0))
-                                        .bg(argb_to_hsla(palette.primary)),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(argb_to_hsla(palette.on_background))
-                                        .child(format!("{provider_name} · {model_name}")),
-                                ),
-                        )
+                        .child(crate::ui::composer::header_model_pill(ctrl, palette))
                         .when(total_privacy, |el| {
                             el.child(
                                 div()
@@ -808,187 +767,163 @@ pub fn render_chat(
                                     .bordered(false),
                             ),
                         )
-                        .child(
+                        .child({
+                            // Toolbar: attach + mic on the left, then the model and thinking chips
+                            // and the local engine readout; send/stop on the right.
+                            let mut left = div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(crate::ui::composer::icon_button(
+                                    "attach-file-btn",
+                                    IconName::Paperclip,
+                                    palette,
+                                    false,
+                                    move |_, cx| {
+                                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                            for p in paths {
+                                                let _ = ctrl_attach.add_attachment_from_path(&p);
+                                            }
+                                            cx.refresh_windows();
+                                        }
+                                    },
+                                ))
+                                .child(crate::ui::composer::icon_button(
+                                    "mic-dictate-btn",
+                                    if is_dictating { IconName::AudioLines } else { IconName::Mic },
+                                    palette,
+                                    is_dictating,
+                                    move |_, cx| {
+                                        ctrl_mic.toggle_dictation();
+                                        cx.refresh_windows();
+                                    },
+                                ))
+                                .child(div().w(px(4.0)))
+                                .child(crate::ui::composer::model_chip(ctrl, palette));
+                            if let Some(th) = crate::ui::composer::thinking_chip(ctrl, palette) {
+                                left = left.child(th);
+                            }
+                            if let Some(pill) = crate::ui::composer::local_engine_pill(ctrl, palette) {
+                                left = left.child(pill);
+                            }
+                            let has_draft = !composer_draft.trim().is_empty()
+                                || pending_attachment_count > 0;
                             div()
                                 .w_full()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .justify_between()
                                 .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .id("attach-file-btn")
-                                                .cursor_pointer()
-                                                .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(8.0))
-                                                .hover(|s| {
-                                                    s.bg(argb_to_hsla(
-                                                        palette.surface_container_high,
-                                                    ))
-                                                })
-                                                .text_size(px(12.5))
-                                                .text_color(argb_to_hsla(
-                                                    palette.on_surface_variant,
-                                                ))
-                                                .on_click(move |_, _, cx| {
-                                                    if let Some(paths) =
-                                                        rfd::FileDialog::new().pick_files()
-                                                    {
-                                                        for p in paths {
-                                                            let _ = ctrl_attach
-                                                                .add_attachment_from_path(&p);
-                                                        }
-                                                        cx.refresh_windows();
-                                                    }
-                                                })
-                                                .child("+ Attach"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("mic-dictate-btn")
-                                                .cursor_pointer()
-                                                .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(8.0))
-                                                .bg(if is_dictating {
-                                                    argb_to_hsla(palette.error_container)
-                                                } else {
-                                                    argb_alpha(palette.surface_container_high, 0.0)
-                                                })
-                                                .hover(|s| {
-                                                    s.bg(argb_to_hsla(
-                                                        palette.surface_container_high,
-                                                    ))
-                                                })
-                                                .text_size(px(12.0))
-                                                .font_weight(if is_dictating {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
-                                                .text_color(if is_dictating {
-                                                    argb_to_hsla(palette.on_error_container)
-                                                } else {
-                                                    argb_to_hsla(palette.on_surface_variant)
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    ctrl_mic.toggle_dictation();
-                                                    cx.refresh_windows();
-                                                })
-                                                .child(if is_dictating {
-                                                    "● Listening"
-                                                } else {
-                                                    "🎙 Mic"
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(argb_alpha(
-                                                    palette.on_surface_variant,
-                                                    0.75,
-                                                ))
-                                                .child(if is_streaming {
-                                                    "Enter to steer mid-turn · Esc to stop"
-                                                } else {
-                                                    "Enter send · /skill · Ctrl+V image"
-                                                }),
-                                        ),
-                                )
+                                .child(left)
+                                .when(is_streaming, |el| {
+                                    el.child(
+                                        div()
+                                            .id("steer-msg-btn")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .h(px(32.0))
+                                            .px(px(12.0))
+                                            .rounded(px(999.0))
+                                            .flex()
+                                            .items_center()
+                                            .bg(argb_to_hsla(palette.secondary_container))
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(argb_to_hsla(palette.on_secondary_container))
+                                            .on_click(move |_, window, cx| {
+                                                let text = comp_for_steer.read(cx).value().to_string();
+                                                if !text.trim().is_empty() {
+                                                    comp_for_steer_clear.update(cx, |st, cx_in| {
+                                                        st.set_value("", window, cx_in);
+                                                    });
+                                                    ctrl_steer.send_user_message(text);
+                                                }
+                                            })
+                                            .child("Steer"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("stop-stream-btn")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .w(px(34.0))
+                                            .h(px(34.0))
+                                            .rounded(px(999.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(argb_to_hsla(palette.error_container))
+                                            .hover(|s| s.bg(argb_alpha(palette.error, 0.35)))
+                                            .on_click(move |_, _, _| {
+                                                ctrl_stop.stop_streaming();
+                                            })
+                                            .child(crate::icons::icon(
+                                                IconName::Square,
+                                                px(14.0),
+                                                argb_to_hsla(palette.on_error_container),
+                                            )),
+                                    )
+                                })
                                 .when(!is_streaming, |el| {
                                     el.child(
                                         div()
                                             .id("send-msg-btn")
-                                            .cursor_pointer()
                                             .flex_shrink_0()
-                                            .px(px(16.0))
-                                            .py(px(6.0))
+                                            .w(px(34.0))
+                                            .h(px(34.0))
                                             .rounded(px(999.0))
-                                            .bg(argb_to_hsla(palette.primary))
-                                            .hover(|s| s.bg(argb_alpha(palette.primary, 0.86)))
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(argb_to_hsla(palette.on_primary))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(if has_draft {
+                                                argb_to_hsla(palette.primary)
+                                            } else {
+                                                argb_alpha(palette.on_surface_variant, 0.18)
+                                            })
+                                            .when(has_draft, |b| {
+                                                b.cursor_pointer()
+                                                    .hover(|s| s.bg(argb_alpha(palette.primary, 0.86)))
+                                            })
                                             .on_click(move |_, window, cx| {
-                                                let text =
-                                                    comp_for_send.read(cx).value().to_string();
+                                                let text = comp_for_send.read(cx).value().to_string();
                                                 comp_for_clear.update(cx, |st, cx_in| {
                                                     st.set_value("", window, cx_in);
                                                 });
                                                 ctrl_send.send_user_message(text);
                                             })
-                                            .child("Send"),
+                                            .child(crate::icons::icon(
+                                                IconName::ArrowUp,
+                                                px(17.0),
+                                                if has_draft {
+                                                    argb_to_hsla(palette.on_primary)
+                                                } else {
+                                                    argb_alpha(palette.on_surface_variant, 0.7)
+                                                },
+                                            )),
                                     )
                                 })
-                                .when(is_streaming, |el| {
-                                    el.child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .id("steer-msg-btn")
-                                                    .cursor_pointer()
-                                                    .flex_shrink_0()
-                                                    .px(px(12.0))
-                                                    .py(px(6.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(argb_to_hsla(palette.secondary_container))
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(argb_to_hsla(
-                                                        palette.on_secondary_container,
-                                                    ))
-                                                    .on_click(move |_, window, cx| {
-                                                        let text = comp_for_steer
-                                                            .read(cx)
-                                                            .value()
-                                                            .to_string();
-                                                        if !text.trim().is_empty() {
-                                                            comp_for_steer_clear.update(
-                                                                cx,
-                                                                |st, cx_in| {
-                                                                    st.set_value("", window, cx_in);
-                                                                },
-                                                            );
-                                                            ctrl_steer.send_user_message(text);
-                                                        }
-                                                    })
-                                                    .child("Steer"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("stop-stream-btn")
-                                                    .cursor_pointer()
-                                                    .flex_shrink_0()
-                                                    .px(px(16.0))
-                                                    .py(px(6.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(argb_to_hsla(palette.error_container))
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(argb_to_hsla(
-                                                        palette.on_error_container,
-                                                    ))
-                                                    .on_click(move |_, _, _| {
-                                                        ctrl_stop.stop_streaming();
-                                                    })
-                                                    .child("Stop"),
-                                            ),
-                                    )
-                                }),
-                        ),
+                        }),
                 ),
+        )
+        // Keyboard hint under the composer
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .pb(px(8.0))
+                .mt(px(-12.0))
+                .flex()
+                .justify_center()
+                .text_size(px(10.5))
+                .text_color(argb_alpha(palette.on_surface_variant, 0.6))
+                .child(if is_streaming {
+                    "Enter steers the reply · Esc stops"
+                } else {
+                    "Enter to send · Shift+Enter new line · / for skills · Ctrl+V pastes images"
+                }),
         )
 }
 
