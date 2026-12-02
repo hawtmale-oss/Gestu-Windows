@@ -437,7 +437,7 @@ pub struct LocalEngineLaunchConfig {
 impl LocalEngineLaunchConfig {
     pub const DEFAULT_GPU_LAYERS: i32 = 99;
     pub const MAX_GPU_LAYERS: i32 = 999;
-    pub const DEFAULT_VRAM_HEADROOM_MB: i32 = 512;
+    pub const DEFAULT_VRAM_HEADROOM_MB: i32 = 1_536;
     pub const MAX_VRAM_HEADROOM_MB: i32 = 16_384;
     pub const MAX_THREADS: i32 = 256;
     pub const MAX_CTX_SIZE: i32 = 262_144;

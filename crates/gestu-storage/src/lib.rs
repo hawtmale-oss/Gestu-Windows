@@ -313,7 +313,7 @@ mod tests {
         // LocalEngineLaunchConfig normalization & persistence
         let def = settings.local_engine_launch_config();
         assert_eq!(def.gpu_layers, 99);
-        assert_eq!(def.vram_headroom_mb, 512);
+        assert_eq!(def.vram_headroom_mb, 1_536);
         assert!(def.flash_attn);
         assert_eq!(def.kv_cache_quant, "q8_0");
 

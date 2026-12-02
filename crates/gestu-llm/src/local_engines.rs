@@ -817,7 +817,139 @@ fn venv_python_is_valid(venv_dir: &Path) -> Option<PathBuf> {
     Some(py)
 }
 
-/// Resolves a working Python interpreter for `basalt.exe serve` (`serve.server`).
+/// Returns `true` when `path` is Microsoft's 0-byte Windows Store Python app-execution alias
+/// (`...\Microsoft\WindowsApps\python*.exe`) which fails with "Python was not found" when spawned.
+pub fn is_windows_store_python_stub(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        if lower.contains(r"\microsoft\windowsapps\") {
+            return true;
+        }
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.len() == 0
+        {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    false
+}
+
+/// Discovers CUDA runtime DLL directories (notably CUDA 13 `cudart64_13.dll` required by
+/// Adamant/Basalt binaries) so spawned local engines never abort with `STATUS_DLL_NOT_FOUND`.
+pub fn discover_cuda_runtime_bin_dirs(extra_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_if_dir = |p: PathBuf| {
+        if p.is_dir() && !dirs.iter().any(|d: &PathBuf| d == &p) {
+            dirs.push(p);
+        }
+    };
+
+    for root in extra_roots {
+        push_if_dir(root.clone());
+        push_if_dir(root.join("bin").join("x64"));
+        push_if_dir(root.join("bin"));
+    }
+
+    for env_key in ["GESTU_CUDA_BIN", "CUDA_PATH", "CUDA_PATH_V13_0", "CUDA_PATH_V12_8"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let p = PathBuf::from(val.trim());
+            push_if_dir(p.join("bin").join("x64"));
+            push_if_dir(p.join("bin"));
+            push_if_dir(p);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let known_roots = [
+            r"C:\Users\BIG_R\Desktop\Projects\tools\_cuda13",
+            r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA",
+        ];
+        for known in known_roots {
+            let root = PathBuf::from(known);
+            push_if_dir(root.join("bin").join("x64"));
+            push_if_dir(root.join("bin"));
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                let mut subs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                subs.sort();
+                subs.reverse(); // Prefer newest version (e.g. v13.x before v12.x)
+                for sub in subs {
+                    push_if_dir(sub.join("bin").join("x64"));
+                    push_if_dir(sub.join("bin"));
+                }
+            }
+        }
+    }
+
+    dirs
+}
+
+/// Builds a `PATH` environment value with `prefix_dirs` prepended ahead of the current `PATH`.
+pub fn prepend_dirs_to_path_env(prefix_dirs: &[PathBuf]) -> std::ffi::OsString {
+    let mut all: Vec<PathBuf> = prefix_dirs.to_vec();
+    if let Some(existing) = std::env::var_os("PATH") {
+        all.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(all).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// Locates `uv` / `uv.exe` for isolated ephemeral Python environments (e.g. Adamant `serve.server`).
+pub fn find_uv_executable() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["uv.exe", "uv"]
+    } else {
+        &["uv"]
+    };
+
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            for name in names {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let py_root = PathBuf::from(&appdata).join("Python");
+            if let Ok(entries) = std::fs::read_dir(&py_root) {
+                let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                dirs.sort();
+                dirs.reverse();
+                for d in dirs {
+                    let cand = d.join("Scripts").join("uv.exe");
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            for rel in [r".local\bin\uv.exe", r".cargo\bin\uv.exe"] {
+                let cand = PathBuf::from(&profile).join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolves a working Python interpreter for `basalt.exe serve` (`serve.server`), skipping
+/// Microsoft Store 0-byte `WindowsApps\python.exe` stubs.
 pub fn resolve_basalt_python(
     install_root: &Path,
     configured_python: Option<&str>,
@@ -826,7 +958,7 @@ pub fn resolve_basalt_python(
         let trimmed = cfg.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if p.is_file() {
+            if p.is_file() && !is_windows_store_python_stub(&p) {
                 return Some(p);
             }
         }
@@ -843,8 +975,47 @@ pub fn resolve_basalt_python(
         for dir in std::env::split_paths(&path_os) {
             for name in names {
                 let cand = dir.join(name);
-                if cand.is_file() {
+                if cand.is_file() && !is_windows_store_python_stub(&cand) {
                     return Some(cand);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let uv_py_dir = PathBuf::from(&appdata).join("uv").join("python");
+            if let Ok(entries) = std::fs::read_dir(&uv_py_dir) {
+                let mut dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                dirs.sort();
+                dirs.reverse();
+                for d in dirs {
+                    let cand = d.join("python.exe");
+                    if cand.is_file() && !is_windows_store_python_stub(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let py_dir = PathBuf::from(&local_app).join("Programs").join("Python");
+            if let Ok(entries) = std::fs::read_dir(&py_dir) {
+                let mut dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                dirs.sort();
+                dirs.reverse();
+                for d in dirs {
+                    let cand = d.join("python.exe");
+                    if cand.is_file() && !is_windows_store_python_stub(&cand) {
+                        return Some(cand);
+                    }
                 }
             }
         }
@@ -853,8 +1024,9 @@ pub fn resolve_basalt_python(
 }
 
 /// Constructs the exact command `(program, args, work_dir)` to serve a `.basalt` pack via
-/// Adamant/Basalt's OpenAI-compatible HTTP server (`basalt.exe serve --model <file.basalt> ...`,
-/// which dispatches `serve.server --engine-bin <basalt.exe>`).
+/// Adamant/Basalt's OpenAI-compatible HTTP server (`basalt.exe serve --model <file.basalt> ...`
+/// when a valid `.venv` or configured Python is available, or `uv run --with-requirements ...
+/// python -m serve.server --engine-bin <basalt.exe>` when `.venv` is missing/broken).
 pub fn build_basalt_serve_command(
     basalt_exe: &Path,
     model_path: &Path,
@@ -862,7 +1034,9 @@ pub fn build_basalt_serve_command(
     api_key: Option<&str>,
     cfg: &BasaltLaunchConfig,
 ) -> (PathBuf, Vec<String>, Option<PathBuf>) {
-    let install_root = basalt_exe
+    let clean_model = crate::local_llama::strip_windows_verbatim_prefix(model_path);
+    let clean_exe = crate::local_llama::strip_windows_verbatim_prefix(basalt_exe);
+    let install_root = clean_exe
         .parent()
         .and_then(|bin| {
             let up = bin.parent()?;
@@ -872,12 +1046,67 @@ pub fn build_basalt_serve_command(
                 None
             }
         })
-        .or_else(|| basalt_exe.parent().map(Path::to_path_buf));
+        .or_else(|| clean_exe.parent().map(Path::to_path_buf));
+
+    let configured_py =
+        (!cfg.python_exe_path.trim().is_empty()).then_some(cfg.python_exe_path.as_str());
+    let has_valid_venv = install_root
+        .as_deref()
+        .and_then(|root| venv_python_is_valid(&root.join(".venv")))
+        .is_some();
+
+    // If the Adamant source tree has serve/server.py + requirements.txt but its `.venv` is missing
+    // or points to a removed Python install, launch via `uv run --with-requirements` so all
+    // lightweight server deps (numpy, jinja2, pillow, pyyaml, etc.) resolve automatically.
+    if configured_py.is_none()
+        && !has_valid_venv
+        && let Some(root) = &install_root
+        && root.join("serve").join("server.py").is_file()
+        && root.join("requirements.txt").is_file()
+        && let Some(uv_exe) = find_uv_executable()
+    {
+        let mut args = vec![
+            "run".to_string(),
+            "--no-project".to_string(),
+            "--python".to_string(),
+            "3.12".to_string(),
+            "--with-requirements".to_string(),
+            root.join("requirements.txt").to_string_lossy().into_owned(),
+            "python".to_string(),
+            "-m".to_string(),
+            "serve.server".to_string(),
+            "--model".to_string(),
+            clean_model.to_string_lossy().into_owned(),
+            "--engine-bin".to_string(),
+            clean_exe.to_string_lossy().into_owned(),
+            "--host".to_string(),
+            LOOPBACK_HOST.to_string(),
+            "--port".to_string(),
+            port.to_string(),
+        ];
+        if !cfg.gpu_indices.trim().is_empty() {
+            args.push("--gpu".to_string());
+            args.push(cfg.gpu_indices.trim().to_string());
+        }
+        if let Some(key) = api_key
+            && !key.trim().is_empty()
+        {
+            args.push("--api-key".to_string());
+            args.push(key.trim().to_string());
+        }
+        args.extend(
+            cfg.extra_args
+                .iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty()),
+        );
+        return (uv_exe, args, Some(root.clone()));
+    }
 
     let mut args = vec![
         "serve".to_string(),
         "--model".to_string(),
-        model_path.to_string_lossy().into_owned(),
+        clean_model.to_string_lossy().into_owned(),
         "--host".to_string(),
         LOOPBACK_HOST.to_string(),
         "--port".to_string(),
@@ -885,10 +1114,7 @@ pub fn build_basalt_serve_command(
     ];
 
     if let Some(root) = &install_root
-        && let Some(py) = resolve_basalt_python(
-            root,
-            (!cfg.python_exe_path.trim().is_empty()).then_some(cfg.python_exe_path.as_str()),
-        )
+        && let Some(py) = resolve_basalt_python(root, configured_py)
     {
         args.push("--python".to_string());
         args.push(py.to_string_lossy().into_owned());
@@ -913,7 +1139,7 @@ pub fn build_basalt_serve_command(
             .filter(|a| !a.is_empty()),
     );
 
-    (basalt_exe.to_path_buf(), args, install_root)
+    (clean_exe, args, install_root)
 }
 
 #[derive(Default)]
@@ -1057,8 +1283,9 @@ impl LocalBasaltEngine {
             ));
         }
 
-        let canonical =
-            std::fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+        let canonical = crate::local_llama::strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf()),
+        );
         let cfg = self.config();
         let mut st = self.inner.lifecycle.lock().await;
 
@@ -1117,6 +1344,10 @@ impl LocalBasaltEngine {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        let cuda_dirs = discover_cuda_runtime_bin_dirs(&extra_dirs);
+        if !cuda_dirs.is_empty() {
+            cmd.env("PATH", prepend_dirs_to_path_env(&cuda_dirs));
+        }
         if let Some(dir) = work_dir {
             cmd.current_dir(dir);
         }
@@ -1770,8 +2001,9 @@ impl LocalSafeTensorsEngine {
             .write()
             .expect("delegated lock") = None;
 
-        let canonical =
-            std::fs::canonicalize(model_dir).unwrap_or_else(|_| model_dir.to_path_buf());
+        let canonical = crate::local_llama::strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(model_dir).unwrap_or_else(|_| model_dir.to_path_buf()),
+        );
         let cfg = self.config();
         let mut st = self.inner.lifecycle.lock().await;
 

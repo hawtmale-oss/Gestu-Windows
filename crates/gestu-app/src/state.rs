@@ -565,6 +565,10 @@ impl StreamRefreshThrottler {
         Some(self.interval.saturating_sub(elapsed))
     }
 
+    pub fn set_interval(&mut self, interval: Duration) {
+        self.interval = interval;
+    }
+
     pub fn mark_sent(&mut self, now: Instant) {
         self.last_sent = Some(now);
         self.pending = false;
@@ -2214,6 +2218,18 @@ impl AppController {
                             }
 
                             let now = Instant::now();
+                            // Adapt UI refresh cadence as streaming text grows so 3,000-word essays
+                            // stay smooth without pegging the UI thread or GPU against local inference.
+                            let active_len = this_ev.stream_text.read().expect("stext").len()
+                                + this_ev.stream_reasoning.read().expect("sreas").len();
+                            let adaptive_interval = if active_len >= 12_000 {
+                                Duration::from_millis(100)
+                            } else if active_len >= 4_000 {
+                                Duration::from_millis(60)
+                            } else {
+                                STREAM_REFRESH_INTERVAL
+                            };
+                            throttler.set_interval(adaptive_interval);
                             if immediate_refresh {
                                 throttler.mark_sent(now);
                                 flush_timer = None;

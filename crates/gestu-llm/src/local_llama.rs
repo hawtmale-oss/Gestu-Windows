@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
@@ -55,8 +55,26 @@ pub const MAX_CONTEXT_TOKENS: u32 = 131_072;
 pub const RECOMMENDED_MAX_CONTEXT_TOKENS: u32 = 49_152;
 pub const RECOMMENDED_CONTEXT_ALIGNMENT_TOKENS: u32 = 4_096;
 
-pub const DEFAULT_VRAM_HEADROOM_MB: u32 = 512;
+pub const DEFAULT_VRAM_HEADROOM_MB: u32 = 1_536;
+pub const SAFE_MODE_VRAM_HEADROOM_MB: u32 = 2_048;
 pub const MAX_VRAM_HEADROOM_MB: u32 = 16_384;
+
+/// Strips the Windows verbatim UNC prefix (`\\?\`) produced by `std::fs::canonicalize`
+/// so external C++/Python inference servers (`llama-server`, `basalt`, `mistralrs-server`)
+/// receive standard drive paths (`E:\Models\...`).
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
 
 pub const DEFAULT_CACHE_REUSE_TOKENS: u32 = 256;
 pub const MAX_CACHE_REUSE_TOKENS: u32 = 8_192;
@@ -1355,6 +1373,9 @@ struct LocalLlamaInner {
     status: StdRwLock<LocalEngineStatusSnapshot>,
     logs: StdMutex<VecDeque<LocalEngineLogLine>>,
     timings_tx: watch::Sender<Option<LocalGenerationTimings>>,
+    /// Engaged automatically after a CUDA / WDDM GPU driver reset (`nvlddmkm` 153 / `0xc0000409`)
+    /// so restarts run with `GGML_CUDA_DISABLE_GRAPHS=1`, `>= 2048 MiB` VRAM headroom, and `-ub 128`.
+    cuda_safe_mode: AtomicBool,
 }
 
 impl Drop for LocalLlamaInner {
@@ -1402,6 +1423,7 @@ impl LocalLlamaEngine {
                 status: StdRwLock::new(LocalEngineStatusSnapshot::default()),
                 logs: StdMutex::new(VecDeque::with_capacity(LOG_BUFFER_LINES)),
                 timings_tx,
+                cuda_safe_mode: AtomicBool::new(false),
             }),
         }
     }
@@ -1468,6 +1490,14 @@ impl LocalLlamaEngine {
         let ms = duration.map(|d| d.as_millis().max(1) as i64).unwrap_or(0);
         self.inner.idle_unload_override_ms.store(ms, Ordering::SeqCst);
         self
+    }
+
+    pub fn is_cuda_safe_mode(&self) -> bool {
+        self.inner.cuda_safe_mode.load(Ordering::SeqCst)
+    }
+
+    pub fn set_cuda_safe_mode(&self, enabled: bool) {
+        self.inner.cuda_safe_mode.store(enabled, Ordering::SeqCst);
     }
 
     pub fn config(&self) -> LlamaLaunchConfig {
@@ -1699,11 +1729,27 @@ impl LocalLlamaEngine {
         }
 
         // 2. Resolve the requested `.gguf` file on disk.
-        let models_dir = cfg.effective_models_dir();
-        let model_path = resolve_model_path_in(&models_dir, &cfg.extra_model_dirs, model_id_or_path)
+        let cuda_safe_mode = self.is_cuda_safe_mode();
+        let mut effective_cfg = cfg.clone();
+        if cuda_safe_mode {
+            effective_cfg.vram_headroom_mb =
+                effective_cfg.vram_headroom_mb.max(SAFE_MODE_VRAM_HEADROOM_MB);
+            let has_ub = effective_cfg.extra_args.iter().any(|a| {
+                let low = a.to_ascii_lowercase();
+                low == "-ub" || low == "--ubatch-size" || low.starts_with("-ub=") || low.starts_with("--ubatch-size=")
+            });
+            if !has_ub {
+                effective_cfg.extra_args.push("-ub".into());
+                effective_cfg.extra_args.push("128".into());
+            }
+        }
+        let models_dir = effective_cfg.effective_models_dir();
+        let model_path = resolve_model_path_in(&models_dir, &effective_cfg.extra_model_dirs, model_id_or_path)
             .ok_or_else(|| LocalLlamaError::ModelNotFound(model_id_or_path.to_string()))?;
-        let canonical_model =
-            std::fs::canonicalize(&model_path).unwrap_or_else(|_| model_path.clone());
+        let canonical_model = strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(&model_path).unwrap_or_else(|_| model_path.clone()),
+        );
+        let model_path = canonical_model.clone();
         let model_id = if model_id_or_path.trim().is_empty() {
             model_path
                 .file_stem()
@@ -1716,13 +1762,14 @@ impl LocalLlamaEngine {
 
         // Fast path: already serving this exact model & config and process is healthy.
         if state.active_model_path.as_ref() == Some(&canonical_model)
-            && state.active_config.as_ref() == Some(&cfg)
+            && state.active_config.as_ref() == Some(&effective_cfg)
             && state.child_is_alive()
             && state.base_url.is_some()
         {
             self.touch_activity();
             return Ok(self.status_snapshot());
         }
+        let cfg = effective_cfg;
 
         // Shut down any previous managed server before switching model or launch config.
         Self::shutdown_state_locked(&mut state, &self.inner.logs, true).await;
@@ -1864,6 +1911,9 @@ impl LocalLlamaEngine {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
+                if cuda_safe_mode && gpu_layers != 0 {
+                    cmd.env("GGML_CUDA_DISABLE_GRAPHS", "1");
+                }
                 if let Some(work_dir) = exe.parent().or_else(|| model_path.parent()) {
                     cmd.current_dir(work_dir);
                 }
@@ -2299,16 +2349,39 @@ impl LocalLlamaEngine {
                     }
                     return Ok(resp);
                 }
-                Err(LlmError::Connection(msg))
-                    if attempt == 0 && owns_process && !emitted_visible =>
-                {
-                    warn!(error = %msg, "managed llama-server connection dropped; restarting once");
-                    self.record_log(
-                        LocalEngineLogSource::Lifecycle,
-                        &format!("server connection lost ({msg}); attempting restart"),
-                    );
-                    self.shutdown().await;
-                    continue;
+                Err(LlmError::Connection(msg)) if owns_process => {
+                    let was_safe = self.is_cuda_safe_mode();
+                    let child_died = {
+                        let mut st = self.inner.lifecycle.lock().await;
+                        !st.child_is_alive()
+                    };
+                    if child_died && !was_safe {
+                        self.set_cuda_safe_mode(true);
+                        self.record_log(
+                            LocalEngineLogSource::Lifecycle,
+                            "managed llama-server exited abnormally (likely CUDA / WDDM GPU reset); engaging CUDA Safe Mode (GGML_CUDA_DISABLE_GRAPHS=1, headroom >= 2048 MiB, -ub 128)",
+                        );
+                    }
+                    if attempt == 0 && !emitted_visible {
+                        warn!(
+                            error = %msg,
+                            safe_mode = self.is_cuda_safe_mode(),
+                            "managed llama-server connection dropped; restarting once"
+                        );
+                        self.record_log(
+                            LocalEngineLogSource::Lifecycle,
+                            &format!("server connection lost ({msg}); attempting restart"),
+                        );
+                        self.shutdown().await;
+                        continue;
+                    }
+                    if child_died {
+                        self.shutdown().await;
+                        return Err(LlmError::Connection(format!(
+                            "Local GPU engine interrupted by a driver/CUDA reset ({msg}). Switched to CUDA Safe Mode automatically — click Retry to continue."
+                        )));
+                    }
+                    return Err(LlmError::Connection(msg));
                 }
                 Err(err) => return Err(err),
             }
@@ -3342,7 +3415,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--port", "8089"]));
         assert!(args.windows(2).any(|w| w == ["-c", "32768"]));
         assert!(args.windows(2).any(|w| w == ["-fit", "on"]));
-        assert!(args.windows(2).any(|w| w == ["-fitt", "512"]));
+        assert!(args.windows(2).any(|w| w == ["-fitt", "1536"]));
         assert!(!args.iter().any(|a| a == "-ngl"));
         assert!(args.iter().any(|a| a == "--jinja"));
         assert!(args.windows(2).any(|w| w == ["--reasoning-format", "deepseek"]));

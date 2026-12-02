@@ -166,10 +166,11 @@ pub fn render_markdown_with_ui<'a>(
     block_prefix: &str,
     ui_ctx: Option<&mut DynamicUiContext<'a>>,
 ) -> impl IntoElement {
-    // Finished messages never change, so their parse is reused; the reply still streaming
-    // changes every tick and is parsed fresh (caching it would only churn the cache).
+    // Finished messages reuse the full-document cache; the actively streaming reply
+    // caches its immutable completed-paragraph prefix so 3,000-word essays only re-parse
+    // the trailing active block on each tick instead of reparsing 20KB+ 40 times/sec.
     let blocks = if block_prefix == "streaming" {
-        parse_blocks(markdown)
+        cached_streaming_blocks(markdown)
     } else {
         cached_blocks(markdown)
     };
@@ -2273,6 +2274,136 @@ fn cached_blocks(md: &str) -> Vec<Block> {
     blocks
 }
 
+/// Finds the latest safe top-level block split byte offset in `md` (a blank line outside any
+/// open fenced code block or `$$` math block, and not immediately preceding an indented/list
+/// continuation). Everything before this offset is immutable while tokens append at the end.
+fn split_stable_markdown_prefix(md: &str) -> usize {
+    let bytes = md.as_bytes();
+    let mut in_fence: Option<u8> = None; // b'`' or b'~'
+    let mut in_math = false;
+    let mut last_safe_split = 0usize;
+    let mut i = 0usize;
+    let mut prev_was_blank = false;
+
+    while i < bytes.len() {
+        let line_start = i;
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        let line_end = i;
+        if i < bytes.len() && bytes[i] == b'\n' {
+            i += 1;
+        }
+        let raw_line = &md[line_start..line_end];
+        let trimmed = raw_line.trim();
+
+        if let Some(fence_ch) = in_fence {
+            if trimmed.len() >= 3 && trimmed.as_bytes().iter().all(|&b| b == fence_ch) {
+                in_fence = None;
+            }
+            prev_was_blank = false;
+            continue;
+        }
+        if in_math {
+            if trimmed == "$$" {
+                in_math = false;
+            }
+            prev_was_blank = false;
+            continue;
+        }
+
+        if trimmed.starts_with("```") {
+            in_fence = Some(b'`');
+            prev_was_blank = false;
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = Some(b'~');
+            prev_was_blank = false;
+            continue;
+        }
+        if trimmed == "$$" {
+            in_math = true;
+            prev_was_blank = false;
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            prev_was_blank = true;
+            continue;
+        }
+
+        if prev_was_blank {
+            let first = raw_line.as_bytes().first().copied().unwrap_or(b' ');
+            let is_indented = first == b' ' || first == b'\t';
+            let is_list_or_ref = trimmed.starts_with("- ")
+                || trimmed.starts_with("* ")
+                || trimmed.starts_with("+ ")
+                || trimmed.starts_with("> ")
+                || trimmed.starts_with('[')
+                || trimmed
+                    .split_once(". ")
+                    .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if !is_indented && !is_list_or_ref {
+                last_safe_split = line_start;
+            }
+        }
+        prev_was_blank = false;
+    }
+
+    last_safe_split
+}
+
+/// Incrementally parses an actively streaming markdown reply by caching the completed
+/// top-level prefix and only re-parsing the small active trailing block on each tick.
+fn cached_streaming_blocks(md: &str) -> Vec<Block> {
+    use std::hash::{Hash, Hasher};
+
+    struct StreamPrefixCache {
+        prefix_len: usize,
+        prefix_hash: u64,
+        blocks: Vec<Block>,
+    }
+
+    static STREAM_CACHE: Mutex<Option<StreamPrefixCache>> = Mutex::new(None);
+
+    let split = split_stable_markdown_prefix(md);
+    if split == 0 {
+        return parse_blocks(md);
+    }
+    let prefix = &md[..split];
+    let tail = &md[split..];
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prefix.hash(&mut h);
+    let prefix_hash = h.finish();
+
+    let mut prefix_blocks = {
+        let guard = STREAM_CACHE.lock().expect("stream md cache");
+        if let Some(cached) = guard.as_ref()
+            && cached.prefix_len == split
+            && cached.prefix_hash == prefix_hash
+        {
+            cached.blocks.clone()
+        } else {
+            drop(guard);
+            let parsed = parse_blocks(prefix);
+            let mut w = STREAM_CACHE.lock().expect("stream md cache");
+            *w = Some(StreamPrefixCache {
+                prefix_len: split,
+                prefix_hash,
+                blocks: parsed.clone(),
+            });
+            parsed
+        }
+    };
+
+    if !tail.trim().is_empty() {
+        prefix_blocks.extend(parse_blocks(tail));
+    }
+    prefix_blocks
+}
+
 fn parse_blocks(md: &str) -> Vec<Block> {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -2807,5 +2938,26 @@ mod tests {
             b,
             Block::Math { formatted, .. } if formatted.contains('∑') && formatted.contains("xᵢ")
         )));
+    }
+
+    #[test]
+    fn incremental_streaming_blocks_match_full_parse() {
+        let essay = "# Toronto Architecture\n\nFirst completed paragraph with **bold** and `code`.\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n## Second Section\n\n- Bullet one\n- Bullet two\n\nTrailing active paragraph still streaming tokens";
+        assert!(split_stable_markdown_prefix(essay) > 0);
+        assert_eq!(cached_streaming_blocks(essay), parse_blocks(essay));
+
+        // Append more tokens into the trailing paragraph (prefix cache hit)
+        let extended = format!("{essay} without reparsing earlier blocks.");
+        assert_eq!(
+            split_stable_markdown_prefix(essay),
+            split_stable_markdown_prefix(&extended)
+        );
+        assert_eq!(cached_streaming_blocks(&extended), parse_blocks(&extended));
+
+        // Open fenced code block must NOT split inside the fence
+        let open_fence = "Intro paragraph.\n\n```python\ndef foo():\n\n    return 1";
+        let split = split_stable_markdown_prefix(open_fence);
+        assert!(split <= "Intro paragraph.\n\n".len());
+        assert_eq!(cached_streaming_blocks(open_fence), parse_blocks(open_fence));
     }
 }
