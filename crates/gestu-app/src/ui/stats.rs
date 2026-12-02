@@ -134,6 +134,33 @@ pub fn filter_stats_newest_first(stats: &[ResponseStat], cutoff_ms: i64) -> Vec<
     filtered
 }
 
+/// Normalizes a telemetry `(service_id, model_id)` pair for UI display, stripping local file
+/// paths and `.gguf`/`.basalt` extensions via [`crate::model_picker::local_model_display_name`].
+pub fn format_model_display_name(service_id: &str, model_id: &str) -> String {
+    let trimmed = model_id.trim();
+    if !trimmed.is_empty() {
+        let lower = trimmed.to_ascii_lowercase();
+        let is_local_or_path = service_id
+            .eq_ignore_ascii_case(crate::model_picker::LOCAL_SERVICE_ID)
+            || lower.ends_with(".gguf")
+            || lower.ends_with(".basalt")
+            || trimmed.contains('\\')
+            || trimmed.contains('/');
+        if is_local_or_path {
+            let normalized = crate::model_picker::local_model_display_name(trimmed);
+            if !normalized.is_empty() && normalized != "No model selected" {
+                return normalized;
+            }
+        }
+    }
+    let label = display_model_name(service_id, trimmed);
+    if label.is_empty() {
+        "Unknown model".to_string()
+    } else {
+        label
+    }
+}
+
 /// Aggregates KPI metrics and per-model breakdown rows from filtered response stats.
 pub fn aggregate_stats(filtered: &[ResponseStat]) -> StatsSummary {
     let response_count = filtered.len();
@@ -193,12 +220,7 @@ pub fn aggregate_stats(filtered: &[ResponseStat]) -> StatsSummary {
 
     let mut by_model: HashMap<String, Vec<&ResponseStat>> = HashMap::new();
     for stat in filtered {
-        let label = display_model_name(&stat.service_id, &stat.model_id);
-        let key = if label.is_empty() {
-            "Unknown model".to_string()
-        } else {
-            label
-        };
+        let key = format_model_display_name(&stat.service_id, &stat.model_id);
         by_model.entry(key).or_default().push(stat);
     }
 
@@ -890,12 +912,15 @@ fn render_stats_dashboard(
                                 .gap(px(GestuSpacing::SM))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(8.0))
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .w(px(8.0))
                                                 .h(px(8.0))
                                                 .rounded(px(GestuRadius::PILL))
@@ -903,6 +928,9 @@ fn render_stats_dashboard(
                                         )
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_size(px(13.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(argb_to_hsla(palette.on_background))
@@ -911,6 +939,7 @@ fn render_stats_dashboard(
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .font_family("JetBrains Mono")
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -1052,7 +1081,7 @@ fn render_stats_dashboard(
                             .single()
                             .map(|dt| dt.format("%H:%M:%S").to_string())
                             .unwrap_or_else(|| "—".to_string());
-                        let model_label = display_model_name(&stat.service_id, &stat.model_id);
+                        let model_label = format_model_display_name(&stat.service_id, &stat.model_id);
                         let tot = stat.input_tokens.max(0) + stat.output_tokens.max(0);
                         let mut parts = vec![format!(
                             "{} in + {} out ({} tok)",
@@ -1106,17 +1135,17 @@ fn render_stats_dashboard(
                                         .gap(px(8.0))
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(argb_to_hsla(palette.on_background))
-                                                .child(if model_label.is_empty() {
-                                                    "Unknown model".to_string()
-                                                } else {
-                                                    model_label
-                                                }),
+                                                .child(model_label),
                                         )
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .font_family("JetBrains Mono")
                                                 .text_size(px(11.0))
                                                 .text_color(argb_to_hsla(
@@ -1313,5 +1342,48 @@ mod tests {
         let yearly_groups = build_history_groups(&stats, StatsInterval::Yearly);
         assert_eq!(yearly_groups.len(), 1);
         assert_eq!(yearly_groups[0].entries.len(), 3);
+    }
+
+    #[test]
+    fn normalizes_local_file_paths_in_model_breakdown_and_display_name() {
+        assert_eq!(
+            format_model_display_name("litert", r"E:\Models\Ternary-Bonsai-2.5-27B-Q2_0.gguf"),
+            "Ternary-Bonsai-2.5-27B-Q2_0"
+        );
+        assert_eq!(
+            format_model_display_name("litert", r"E:\Models\Inkling-2-Mini-NVFP4-q8.basalt"),
+            "Inkling-2-Mini-NVFP4-q8"
+        );
+        assert_eq!(
+            format_model_display_name("litert", r"E:\Models\Inkling-2-Mini"),
+            "Inkling-2-Mini"
+        );
+        assert_eq!(
+            format_model_display_name("openai-compatible", "/models/Qwen2.5-7B.gguf"),
+            "Qwen2.5-7B"
+        );
+        assert_eq!(
+            format_model_display_name("anthropic", "claude-sonnet-4"),
+            "claude-sonnet-4"
+        );
+        assert_eq!(
+            format_model_display_name("zai", "gestu-free"),
+            "Gestu Free"
+        );
+
+        let stats = vec![mk_stat(
+            "litert",
+            r"E:\Models\Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+            1000,
+            250,
+            0,
+            0,
+            2000,
+            Some(50.0),
+            1_700_000_000_000,
+        )];
+        let sum = aggregate_stats(&stats);
+        assert_eq!(sum.models.len(), 1);
+        assert_eq!(sum.models[0].model_name, "Ternary-Bonsai-2.5-27B-Q2_0");
     }
 }

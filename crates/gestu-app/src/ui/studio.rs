@@ -1751,19 +1751,24 @@ fn render_dashboards_mode(
         .child(
             pro_glow_card_plate(palette)
                 .w_full()
+                .min_w_0()
                 .p(px(GestuSpacing::LG))
                 .flex()
                 .flex_col()
                 .gap(px(GestuSpacing::SM))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
-                        .items_center()
+                        .items_start()
                         .justify_between()
                         .gap(px(GestuSpacing::SM))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -1771,6 +1776,8 @@ fn render_dashboards_mode(
                                 .child(row_icon_tile(palette, IconName::WandSparkles))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.0))
@@ -1791,6 +1798,8 @@ fn render_dashboards_mode(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(8.0))
                                 .py(px(3.0))
                                 .rounded(px(GestuRadius::PILL))
@@ -1843,18 +1852,24 @@ fn render_dashboards_mode(
         .child(
             card_plate(palette)
                 .w_full()
+                .min_w_0()
                 .p(px(GestuSpacing::LG))
                 .flex()
                 .flex_col()
                 .gap(px(GestuSpacing::MD))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(GestuSpacing::SM))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -1866,6 +1881,8 @@ fn render_dashboards_mode(
                                 ))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(14.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(argb_to_hsla(palette.on_background))
@@ -1874,6 +1891,8 @@ fn render_dashboards_mode(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(8.0))
                                 .py(px(2.0))
                                 .rounded(px(GestuRadius::SNUG))
@@ -1887,18 +1906,24 @@ fn render_dashboards_mode(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(12.5))
                                 .text_color(argb_to_hsla(palette.on_surface_variant))
                                 .child("Monthly Budget Target"),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -2255,12 +2280,15 @@ fn render_roleplay_mode(
         .child(
             card_plate(palette)
                 .w_full()
+                .min_w_0()
                 .p(px(GestuSpacing::LG))
                 .flex()
                 .flex_col()
                 .gap(px(GestuSpacing::MD))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -2268,6 +2296,8 @@ fn render_roleplay_mode(
                         .child(row_icon_tile(palette, IconName::BookOpen))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
@@ -2445,6 +2475,8 @@ fn render_template_grid(
                             // Top metadata row: category + badge
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -2452,6 +2484,9 @@ fn render_template_grid(
                                     .gap(px(6.0))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family("JetBrains Mono")
                                             .text_size(px(10.0))
                                             .text_color(argb_to_hsla(palette.on_surface_variant))
@@ -2459,6 +2494,8 @@ fn render_template_grid(
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .px(px(7.0))
                                             .py(px(2.0))
                                             .rounded(px(GestuRadius::SNUG))
@@ -2757,13 +2794,17 @@ fn render_customizer_panel(
         // Customizer Header
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .justify_between()
                 .gap(px(GestuSpacing::SM))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -2771,6 +2812,8 @@ fn render_customizer_panel(
                         .child(row_icon_tile(palette, tpl.icon))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
@@ -2791,6 +2834,7 @@ fn render_customizer_panel(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -3197,6 +3241,8 @@ fn render_saved_library_mode(
                             .gap(px(GestuSpacing::XS))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -3204,6 +3250,8 @@ fn render_saved_library_mode(
                                     .gap(px(6.0))
                                     .child(
                                         div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .px(px(7.0))
                                             .py(px(2.0))
                                             .rounded(px(GestuRadius::SNUG))
@@ -3223,6 +3271,8 @@ fn render_saved_library_mode(
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family("JetBrains Mono")
                                             .text_size(px(10.0))
                                             .text_color(argb_to_hsla(palette.on_surface_variant))
@@ -3457,6 +3507,8 @@ fn render_preview_pane(
                 .gap(px(GestuSpacing::SM))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -3464,12 +3516,15 @@ fn render_preview_pane(
                         .gap(px(GestuSpacing::SM))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .w(px(7.0))
                                         .h(px(7.0))
                                         .rounded(px(GestuRadius::PILL))
@@ -3477,6 +3532,8 @@ fn render_preview_pane(
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(argb_to_hsla(palette.on_background))
@@ -3486,6 +3543,8 @@ fn render_preview_pane(
                         .when_some(preview, |el, p| {
                             el.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px(px(7.0))
                                     .py(px(2.0))
                                     .rounded(px(GestuRadius::PILL))

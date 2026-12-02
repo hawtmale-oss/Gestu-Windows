@@ -168,6 +168,27 @@ fn theme_group_section(
     custom_s: &str,
     custom_b: &str,
 ) -> Div {
+    const COLUMNS: usize = 4;
+    let mut grid = div().w_full().flex().flex_col().gap(px(10.0));
+    for chunk in items.chunks(COLUMNS) {
+        let mut row = div().w_full().flex().flex_row().gap(px(10.0));
+        for item in chunk {
+            row = row.child(render_theme_tile(
+                item,
+                item.mode == selected,
+                ctrl,
+                palette,
+                custom_p,
+                custom_s,
+                custom_b,
+            ));
+        }
+        for _ in chunk.len()..COLUMNS {
+            row = row.child(div().flex_1().min_w_0());
+        }
+        grid = grid.child(row);
+    }
+
     div()
         .w_full()
         .flex()
@@ -194,25 +215,7 @@ fn theme_group_section(
                         .bg(argb_alpha(palette.outline_variant, 0.55)),
                 ),
         )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(10.0))
-                .children(items.iter().map(|item| {
-                    render_theme_tile(
-                        item,
-                        item.mode == selected,
-                        ctrl,
-                        palette,
-                        custom_p,
-                        custom_s,
-                        custom_b,
-                    )
-                })),
-        )
+        .child(grid)
 }
 
 fn render_theme_tile(
@@ -239,9 +242,8 @@ fn render_theme_tile(
     let mut tile = div()
         .id(SharedString::from(format!("theme-tile-{}", mode.as_name())))
         .cursor_pointer()
-        .w(px(196.0))
-        .min_w(px(156.0))
-        .flex_grow(1.0)
+        .flex_1()
+        .min_w_0()
         .p(px(9.0))
         .rounded(px(14.0))
         .flex()

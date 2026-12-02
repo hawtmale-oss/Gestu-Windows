@@ -1007,7 +1007,10 @@ pub fn render_harness(
     let term_has_text = !terminal_input.read(cx_app).value().trim().is_empty();
 
     div()
-        .size_full()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .bg(argb_to_hsla(palette.background))
@@ -1028,7 +1031,9 @@ pub fn render_harness(
             div()
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
                 .w_full()
+                .overflow_hidden()
                 .flex()
                 .flex_row()
                 // Left Pane: File Explorer + Instructions + Skills
@@ -1075,13 +1080,15 @@ fn render_top_bar(
 
     div()
         .w_full()
+        .min_w_0()
         .h(px(50.0))
         .px(px(14.0))
+        .overflow_hidden()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(px(10.0))
         .bg(argb_to_hsla(palette.surface_container_low))
         // Left: Brand badge + Workspace Folder + Open Folder
         .child(
@@ -1135,6 +1142,8 @@ fn render_top_bar(
                         .child(
                             div()
                                 .flex_shrink_0()
+                                .max_w(px(160.0))
+                                .truncate()
                                 .whitespace_nowrap()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1321,7 +1330,11 @@ fn render_top_bar(
                             px(13.5),
                             argb_to_hsla(palette.on_surface_variant),
                         ))
-                        .child("Inspector"),
+                        .child(if inspector_open {
+                            "Hide Inspector"
+                        } else {
+                            "Inspector"
+                        }),
                 )
                 // Exit button
                 .child(
@@ -1706,6 +1719,7 @@ fn render_center_pane(
         .flex_1()
         .min_w_0()
         .h_full()
+        .overflow_hidden()
         .flex()
         .flex_col()
         // Tab bar

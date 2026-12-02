@@ -1288,11 +1288,48 @@ fn collapse_snippet(raw: &str, max_chars: usize) -> String {
 }
 
 fn short_model_label(model_id: &str) -> String {
-    let tail = model_id.rsplit('/').next().unwrap_or(model_id);
-    if tail.chars().count() > 18 {
-        let truncated: String = tail.chars().take(17).collect();
+    let trimmed = model_id.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = if lower.ends_with(".gguf")
+        || lower.ends_with(".basalt")
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || lower.starts_with(gestu_llm::local_llama::CUSTOM_MODEL_ID_PREFIX)
+    {
+        crate::model_picker::local_model_display_name(trimmed)
+    } else {
+        trimmed.to_string()
+    };
+    if normalized.chars().count() > 28 {
+        let truncated: String = normalized.chars().take(27).collect();
         format!("{truncated}…")
     } else {
-        tail.to_string()
+        normalized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_model_label_normalizes_local_file_paths() {
+        assert_eq!(
+            short_model_label(r"E:\Models\Ternary-Bonsai-2.5-27B-Q2_0.gguf"),
+            "Ternary-Bonsai-2.5-27B-Q2_0"
+        );
+        assert_eq!(
+            short_model_label(r"E:\Models\Inkling-2-Mini-NVFP4-q8.basalt"),
+            "Inkling-2-Mini-NVFP4-q8"
+        );
+        assert_eq!(
+            short_model_label(r"E:\Models\Inkling-2-Mini"),
+            "Inkling-2-Mini"
+        );
+        assert_eq!(
+            short_model_label("anthropic/claude-sonnet-4"),
+            "claude-sonnet-4"
+        );
+        assert_eq!(short_model_label("gpt-4o-mini"), "gpt-4o-mini");
     }
 }

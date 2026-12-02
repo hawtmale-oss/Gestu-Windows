@@ -504,8 +504,8 @@ impl Render for GestuShell {
         let today_drawer_open = self.ctrl.today_drawer_open.load(Ordering::SeqCst);
         let win_width_px = f32::from(bounds.size.width);
 
-        // Auto-hide chat sidebar on Settings to prevent double-sidebar crowding.
-        let sidebar_el = if active_route == AppRoute::Settings {
+        // Auto-hide chat sidebar on Settings and Harness to prevent double-sidebar crowding.
+        let sidebar_el = if matches!(active_route, AppRoute::Settings | AppRoute::Harness) {
             None
         } else if sidebar_collapsed {
             Some(render_collapsed_sidebar(&ctrl, &palette).into_any_element())
@@ -911,7 +911,7 @@ impl Render for GestuShell {
                         }
                         "b" => {
                             let cur_route = *ctrl_kb.active_route.read().expect("r");
-                            if cur_route == AppRoute::Settings {
+                            if matches!(cur_route, AppRoute::Settings | AppRoute::Harness) {
                                 *ctrl_kb.active_route.write().expect("r") = AppRoute::Chat;
                                 ctrl_kb.sidebar_collapsed.store(false, Ordering::SeqCst);
                             } else {
@@ -937,7 +937,10 @@ impl Render for GestuShell {
                             return;
                         }
                         "k" => {
-                            if *ctrl_kb.active_route.read().expect("r") == AppRoute::Settings {
+                            if matches!(
+                                *ctrl_kb.active_route.read().expect("r"),
+                                AppRoute::Settings | AppRoute::Harness
+                            ) {
                                 *ctrl_kb.active_route.write().expect("r") = AppRoute::Chat;
                             }
                             ctrl_kb.sidebar_collapsed.store(false, Ordering::SeqCst);

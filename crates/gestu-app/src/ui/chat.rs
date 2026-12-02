@@ -3052,7 +3052,13 @@ fn render_message_bubble(
 
     // Standard Assistant Reply with 2px Ledger Rail, capped at 720px, no repetitive "Gestu" label
     let _ = ctrl_retry;
-    let md_el = render_markdown_with_ui(&msg_text, palette, &msg.id, Some(dui_ctx));
+    let is_tool_call_only = is_intermediate_tool_turn(msg);
+    let has_visible_text = !msg_text.trim().is_empty();
+    if is_tool_call_only && reasoning_text.is_none() && msg.fallback_service_name.is_none() {
+        return div().into_any_element();
+    }
+    let md_el = has_visible_text
+        .then(|| render_markdown_with_ui(&msg_text, palette, &msg.id, Some(dui_ctx)));
     div()
         .w_full()
         .max_w(px(720.0))
@@ -3175,7 +3181,7 @@ fn render_message_bubble(
                             }),
                     )
                 })
-                .child(md_el)
+                .when_some(md_el, |el, md| el.child(md))
                 // Created Files Cards
                 .when(!msg.created_files.is_empty(), |el| {
                     let mut row = div().w_full().flex().flex_row().flex_wrap().gap(px(8.0));
@@ -3188,153 +3194,168 @@ fn render_message_bubble(
                     }
                     el.child(row)
                 })
-                // Quiet Footer: Subtle Lucide icon actions + single mono telemetry line
-                .child(
-                    div()
-                        .w_full()
-                        .pt(px(2.0))
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(2.0))
-                                .child(msg_icon_action_btn(
-                                    SharedString::from(format!("act-copy-{msg_id}")),
-                                    IconName::Copy,
-                                    "Copy",
-                                    palette,
-                                    move |_, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_text.clone(),
-                                        ));
-                                    },
-                                ))
-                                .child(msg_icon_action_btn(
-                                    SharedString::from(format!("act-speak-{msg_id}")),
-                                    if is_speaking {
-                                        IconName::VolumeX
-                                    } else {
-                                        IconName::Volume2
-                                    },
-                                    if is_speaking { "Stop" } else { "Speak" },
-                                    palette,
-                                    move |_, cx| {
-                                        if is_speaking {
-                                            ctrl_speak.stop_speaking();
-                                        } else {
-                                            ctrl_speak.speak_message(
-                                                speak_id.clone(),
-                                                speak_text.clone(),
-                                            );
-                                        }
-                                        cx.refresh_windows();
-                                    },
-                                ))
-                                .child(msg_icon_action_btn(
-                                    SharedString::from(format!("act-regen-{msg_id}")),
-                                    IconName::RefreshCw,
-                                    "Regenerate",
-                                    palette,
-                                    move |_, cx| {
-                                        ctrl_regen.regenerate_assistant_message(msg_index);
-                                        cx.refresh_windows();
-                                    },
-                                ))
-                                .child(msg_icon_action_btn(
-                                    SharedString::from(format!("act-branch-{msg_id}")),
-                                    IconName::GitBranch,
-                                    "Branch",
-                                    palette,
-                                    move |_, cx| {
-                                        ctrl_branch.branch_conversation_from(msg_index);
-                                        cx.refresh_windows();
-                                    },
-                                ))
-                                .when_some(version_info, |el, (active, total)| {
-                                    el.child(
-                                        div()
-                                            .ml(px(4.0))
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(GestuRadius::SNUG))
-                                            .bg(argb_to_hsla(palette.surface_container))
-                                            .border_1()
-                                            .border_color(line)
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "ver-prev-{msg_id}"
-                                                    )))
-                                                    .cursor_pointer()
-                                                    .px(px(2.0))
-                                                    .on_click(move |_, _, cx| {
-                                                        ctrl_vprev.switch_message_version(
-                                                            msg_index,
-                                                            -1,
-                                                        );
-                                                        cx.refresh_windows();
-                                                    })
-                                                    .child(icon(
-                                                        IconName::ChevronLeft,
-                                                        px(12.0),
-                                                        argb_to_hsla(palette.on_surface_variant),
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family("JetBrains Mono")
-                                                    .text_size(px(10.5))
-                                                    .text_color(argb_to_hsla(
-                                                        palette.on_surface_variant,
-                                                    ))
-                                                    .child(format!("{active}/{total}")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "ver-next-{msg_id}"
-                                                    )))
-                                                    .cursor_pointer()
-                                                    .px(px(2.0))
-                                                    .on_click(move |_, _, cx| {
-                                                        ctrl_vnext.switch_message_version(
-                                                            msg_index,
-                                                            1,
-                                                        );
-                                                        cx.refresh_windows();
-                                                    })
-                                                    .child(icon(
-                                                        IconName::ChevronRight,
-                                                        px(12.0),
-                                                        argb_to_hsla(palette.on_surface_variant),
-                                                    )),
-                                            ),
-                                    )
-                                }),
-                        )
-                        .when_some(telemetry_line, |el, tel| {
-                            el.child(
+                // Quiet Footer: Hidden on intermediate tool-call-only assistant turns
+                .when(!is_tool_call_only, |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .pt(px(2.0))
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
                                 div()
-                                    .font_family("JetBrains Mono")
-                                    .text_size(px(10.5))
-                                    .text_color(argb_alpha(palette.on_surface_variant, 0.72))
-                                    .child(tel),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(msg_icon_action_btn(
+                                        SharedString::from(format!("act-copy-{msg_id}")),
+                                        IconName::Copy,
+                                        "Copy",
+                                        palette,
+                                        move |_, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                        },
+                                    ))
+                                    .child(msg_icon_action_btn(
+                                        SharedString::from(format!("act-speak-{msg_id}")),
+                                        if is_speaking {
+                                            IconName::VolumeX
+                                        } else {
+                                            IconName::Volume2
+                                        },
+                                        if is_speaking { "Stop" } else { "Speak" },
+                                        palette,
+                                        move |_, cx| {
+                                            if is_speaking {
+                                                ctrl_speak.stop_speaking();
+                                            } else {
+                                                ctrl_speak.speak_message(
+                                                    speak_id.clone(),
+                                                    speak_text.clone(),
+                                                );
+                                            }
+                                            cx.refresh_windows();
+                                        },
+                                    ))
+                                    .child(msg_icon_action_btn(
+                                        SharedString::from(format!("act-regen-{msg_id}")),
+                                        IconName::RefreshCw,
+                                        "Regenerate",
+                                        palette,
+                                        move |_, cx| {
+                                            ctrl_regen.regenerate_assistant_message(msg_index);
+                                            cx.refresh_windows();
+                                        },
+                                    ))
+                                    .child(msg_icon_action_btn(
+                                        SharedString::from(format!("act-branch-{msg_id}")),
+                                        IconName::GitBranch,
+                                        "Branch",
+                                        palette,
+                                        move |_, cx| {
+                                            ctrl_branch.branch_conversation_from(msg_index);
+                                            cx.refresh_windows();
+                                        },
+                                    ))
+                                    .when_some(version_info, |el, (active, total)| {
+                                        el.child(
+                                            div()
+                                                .ml(px(4.0))
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(GestuRadius::SNUG))
+                                                .bg(argb_to_hsla(palette.surface_container))
+                                                .border_1()
+                                                .border_color(line)
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "ver-prev-{msg_id}"
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .px(px(2.0))
+                                                        .on_click(move |_, _, cx| {
+                                                            ctrl_vprev.switch_message_version(
+                                                                msg_index,
+                                                                -1,
+                                                            );
+                                                            cx.refresh_windows();
+                                                        })
+                                                        .child(icon(
+                                                            IconName::ChevronLeft,
+                                                            px(12.0),
+                                                            argb_to_hsla(
+                                                                palette.on_surface_variant,
+                                                            ),
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family("JetBrains Mono")
+                                                        .text_size(px(10.5))
+                                                        .text_color(argb_to_hsla(
+                                                            palette.on_surface_variant,
+                                                        ))
+                                                        .child(format!("{active}/{total}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "ver-next-{msg_id}"
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .px(px(2.0))
+                                                        .on_click(move |_, _, cx| {
+                                                            ctrl_vnext.switch_message_version(
+                                                                msg_index,
+                                                                1,
+                                                            );
+                                                            cx.refresh_windows();
+                                                        })
+                                                        .child(icon(
+                                                            IconName::ChevronRight,
+                                                            px(12.0),
+                                                            argb_to_hsla(
+                                                                palette.on_surface_variant,
+                                                            ),
+                                                        )),
+                                                ),
+                                        )
+                                    }),
                             )
-                        }),
-                ),
+                            .when_some(telemetry_line, |el, tel| {
+                                el.child(
+                                    div()
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(10.5))
+                                        .text_color(argb_alpha(palette.on_surface_variant, 0.72))
+                                        .child(tel),
+                                )
+                            }),
+                    )
+                }),
         )
         .into_any_element()
+}
+
+/// True for intermediate assistant turns that only invoked tools (with optional thinking) and
+/// produced no visible text or created files — hides the Copy/Speak/Regenerate/Branch bar.
+fn is_intermediate_tool_turn(msg: &ChatMessage) -> bool {
+    msg.role == ChatRole::Assistant
+        && msg.text().trim().is_empty()
+        && !msg.tool_calls().is_empty()
+        && msg.created_files.is_empty()
 }
 
 fn format_telemetry_line(
@@ -3578,4 +3599,70 @@ fn msg_icon_action_btn(
             argb_alpha(palette.on_surface_variant, 0.78),
         ))
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gestu_storage::models::MessagePart;
+
+    fn mk_assistant(parts: Vec<MessagePart>, created_files: Vec<CreatedFile>) -> ChatMessage {
+        ChatMessage {
+            id: "m1".into(),
+            role: ChatRole::Assistant,
+            parts,
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 0,
+            stat: None,
+            created_files,
+        }
+    }
+
+    fn mk_tool_call() -> MessagePart {
+        MessagePart::ToolCall {
+            id: "tc1".into(),
+            name: "web_search".into(),
+            arguments: r#"{"query":"hikes"}"#.into(),
+            thought_signature: None,
+            responses_reasoning_items: None,
+        }
+    }
+
+    #[test]
+    fn intermediate_tool_turn_hides_action_bar_only_when_no_visible_answer() {
+        let thinking_and_tool = mk_assistant(
+            vec![MessagePart::Reasoning("checking web".into()), mk_tool_call()],
+            vec![],
+        );
+        assert!(is_intermediate_tool_turn(&thinking_and_tool));
+
+        let tool_only_whitespace = mk_assistant(
+            vec![MessagePart::Text("   \n".into()), mk_tool_call()],
+            vec![],
+        );
+        assert!(is_intermediate_tool_turn(&tool_only_whitespace));
+
+        let answer_with_tool = mk_assistant(
+            vec![MessagePart::Text("Here are 3 hikes:".into()), mk_tool_call()],
+            vec![],
+        );
+        assert!(!is_intermediate_tool_turn(&answer_with_tool));
+
+        let plain_answer = mk_assistant(vec![MessagePart::Text("Hello!".into())], vec![]);
+        assert!(!is_intermediate_tool_turn(&plain_answer));
+
+        let tool_with_file = mk_assistant(
+            vec![mk_tool_call()],
+            vec![CreatedFile {
+                path: "out.md".into(),
+                size_bytes: 42,
+            }],
+        );
+        assert!(!is_intermediate_tool_turn(&tool_with_file));
+    }
 }
