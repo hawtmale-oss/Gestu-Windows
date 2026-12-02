@@ -580,12 +580,16 @@ pub fn render_chat(
                                         palette,
                                         false,
                                         move |_, cx| {
-                                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                                                for p in paths {
-                                                    let _ = ctrl_attach.add_attachment_from_path(&p);
-                                                }
-                                                cx.refresh_windows();
-                                            }
+                                            let c = ctrl_attach.clone();
+                                            crate::dialogs::run(
+                                                cx,
+                                                || rfd::FileDialog::new().pick_files(),
+                                                move |paths, _| {
+                                                    for p in paths {
+                                                        let _ = c.add_attachment_from_path(&p);
+                                                    }
+                                                },
+                                            );
                                         },
                                     ))
                                     .child(crate::ui::composer::icon_button(
@@ -2130,9 +2134,15 @@ fn format_telemetry_chips(
             let tps = (s.output_tokens as f64) / (s.duration_ms as f64 / 1000.0);
             chips.push(format!("{tps:.1} tok/s"));
         }
+        // Cached tokens are summed over every request in the turn (each tool round-trip re-reads
+        // the prompt), so compare them with the turn's summed input, not the last request's.
         let cache_hit = extra_tel.map(|t| t.cache_hit_tokens).unwrap_or(0);
-        if cache_hit > 0 && s.input_tokens > 0 {
-            let pct = ((cache_hit as f64 / s.input_tokens as f64) * 100.0).round() as i64;
+        let turn_input = extra_tel
+            .map(|t| t.input_tokens)
+            .unwrap_or(0)
+            .max(s.input_tokens);
+        if cache_hit > 0 && turn_input > 0 {
+            let pct = ((cache_hit as f64 / turn_input as f64) * 100.0).round().min(100.0) as i64;
             chips.push(format!("cache {pct}%"));
         }
         let cost = extra_tel

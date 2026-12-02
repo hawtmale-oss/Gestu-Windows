@@ -803,10 +803,12 @@ fn render_general(
                             false,
                             palette,
                             move |_, cx| {
-                                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                    c_pick_folder.add_shared_folder(folder.display().to_string());
-                                    cx.refresh_windows();
-                                }
+                                let c = c_pick_folder.clone();
+                                crate::dialogs::run(
+                                    cx,
+                                    || rfd::FileDialog::new().pick_folder(),
+                                    move |folder, _| c.add_shared_folder(folder.display().to_string()),
+                                );
                             },
                         ))
                         .child(div().flex_1().min_w(px(220.0)).child(themed_input_box(
@@ -1028,10 +1030,8 @@ fn render_general(
                                     ));
                                     return;
                                 }
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name("gestu-backup.json")
-                                    .save_file()
-                                {
+                                let c_exp = c_exp.clone();
+                                crate::dialogs::run(cx, || rfd::FileDialog::new().set_file_name("gestu-backup.json").save_file(), move |path, cx| {
                                     let msg = match export_to_json(
                                         &c_exp.settings,
                                         Some(c_exp.conversations_db.as_ref()),
@@ -1049,7 +1049,7 @@ fn render_general(
                                     };
                                     let _ = c_exp.ui_tx.send(UiNotification::StatusMessage(msg));
                                     cx.refresh_windows();
-                                }
+                                });
                             },
                         ))
                         .child(action_pill(
@@ -1066,10 +1066,8 @@ fn render_general(
                                     ));
                                     return;
                                 }
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("JSON Backup", &["json"])
-                                    .pick_file()
-                                {
+                                let c_imp = c_imp.clone();
+                                crate::dialogs::run(cx, || rfd::FileDialog::new().add_filter("JSON Backup", &["json"]).pick_file(), move |path, cx| {
                                     let msg = match std::fs::read_to_string(&path)
                                         .map_err(|e| e.to_string())
                                         .and_then(|raw| {
@@ -1093,7 +1091,7 @@ fn render_general(
                                     };
                                     let _ = c_imp.ui_tx.send(UiNotification::StatusMessage(msg));
                                     cx.refresh_windows();
-                                }
+                                });
                             },
                         )),
                 ),
@@ -1866,12 +1864,10 @@ fn render_local_gguf_card(
                             false,
                             palette,
                             move |_, cx| {
-                                if let Some(dir) = rfd::FileDialog::new()
-                                    .set_title("Choose a folder with .gguf models")
-                                    .pick_folder()
-                                {
+                                let c_folder = c_folder.clone();
+                                crate::dialogs::run(cx, || rfd::FileDialog::new().set_title("Choose a folder with .gguf models").pick_folder(), move |dir, _| {
                                     c_folder.add_model_folder(&dir);
-                                }
+                                });
                                 cx.refresh_windows();
                             },
                         ))
@@ -1882,17 +1878,15 @@ fn render_local_gguf_card(
                     false,
                     palette,
                     move |_, cx| {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("GGUF Models", &["gguf"])
-                            .pick_file()
-                        {
+                        let c_import = c_import.clone();
+                        crate::dialogs::run(cx, || rfd::FileDialog::new().add_filter("GGUF Models", &["gguf"]).pick_file(), move |path, cx| {
                             let msg = match c_import.import_local_gguf(&path) {
                                 Ok(entry) => format!("Imported local model '{}'", entry.display_name),
                                 Err(e) => format!("GGUF import failed: {e}"),
                             };
                             let _ = c_import.ui_tx.send(UiNotification::StatusMessage(msg));
                             cx.refresh_windows();
-                        }
+                        });
                     },
                 )),
                 ),
@@ -3714,10 +3708,8 @@ fn render_skills(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_kit:
                     false,
                     palette,
                     move |_, cx| {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Skill Markdown", &["md"])
-                            .pick_file()
-                        {
+                        let c_install = c_install.clone();
+                        crate::dialogs::run(cx, || rfd::FileDialog::new().add_filter("Skill Markdown", &["md"]).pick_file(), move |path, cx| {
                             let msg = match std::fs::read_to_string(&path)
                                 .map_err(|e| e.to_string())
                                 .and_then(|raw| c_install.skills.install_skill(&raw))
@@ -3727,7 +3719,7 @@ fn render_skills(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_kit:
                             };
                             let _ = c_install.ui_tx.send(UiNotification::StatusMessage(msg));
                             cx.refresh_windows();
-                        }
+                        });
                     },
                 )),
         )
@@ -3895,10 +3887,8 @@ fn render_developer(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_k
                                     false,
                                     palette,
                                     move |_, cx| {
-                                        if let Some(path) = rfd::FileDialog::new()
-                                            .set_file_name("gestu-diagnostics.txt")
-                                            .save_file()
-                                        {
+                                        let c_export = c_export.clone();
+                                        crate::dialogs::run(cx, || rfd::FileDialog::new().set_file_name("gestu-diagnostics.txt").save_file(), move |path, cx| {
                                             let text = c_export.diagnostics.export_text();
                                             let msg = match std::fs::write(&path, text) {
                                                 Ok(()) => format!("Exported diagnostics to {}", path.display()),
@@ -3908,7 +3898,7 @@ fn render_developer(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_k
                                                 .ui_tx
                                                 .send(UiNotification::StatusMessage(msg));
                                             cx.refresh_windows();
-                                        }
+                                        });
                                     },
                                 ))
                                 .child(action_pill(

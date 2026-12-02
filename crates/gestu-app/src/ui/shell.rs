@@ -1068,7 +1068,7 @@ fn render_context_menu_overlay(
                 palette,
                 move |_, app| {
                     *m3.lock().expect("ctx") = None;
-                    export_conversation_with_dialog(&c3, &id3, &t3);
+                    export_conversation_with_dialog(&c3, &id3, &t3, app);
                     app.refresh_windows();
                 },
             ));

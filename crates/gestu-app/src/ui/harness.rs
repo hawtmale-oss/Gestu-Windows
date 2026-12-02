@@ -1114,10 +1114,12 @@ fn render_top_bar(
                         .text_size(px(12.0))
                         .text_color(argb_to_hsla(palette.on_background))
                         .on_click(move |_, _, cx| {
-                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                st_open.set_workspace_root(folder);
-                                cx.refresh_windows();
-                            }
+                            let st = st_open.clone();
+                            crate::dialogs::run(
+                                cx,
+                                || rfd::FileDialog::new().pick_folder(),
+                                move |folder, _| st.set_workspace_root(folder),
+                            );
                         })
                         .child("Open Folder"),
                 ),

@@ -667,11 +667,12 @@ pub fn render_sidebar(
                                         .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
                                         .text_size(px(11.5))
                                         .text_color(argb_to_hsla(palette.on_surface_variant))
-                                        .on_click(move |_, _, _| {
+                                        .on_click(move |_, _, cx| {
                                             export_conversation_with_dialog(
                                                 &ctrl_exp,
                                                 &cid_exp,
                                                 &title_for_exp,
+                                                cx,
                                             );
                                         })
                                         .child("↓"),
@@ -801,7 +802,12 @@ pub fn render_sidebar(
         )
 }
 
-pub fn export_conversation_with_dialog(ctrl: &AppController, id: &str, title: &str) {
+pub fn export_conversation_with_dialog(
+    ctrl: &std::sync::Arc<AppController>,
+    id: &str,
+    title: &str,
+    cx: &mut gpui_kit::App,
+) {
     let safe_name: String = title
         .chars()
         .map(|c| {
@@ -819,13 +825,20 @@ pub fn export_conversation_with_dialog(ctrl: &AppController, id: &str, title: &s
     } else {
         format!("{safe_name}.md")
     };
-    if let Some(path) = rfd::FileDialog::new()
-        .set_file_name(&default_name)
-        .add_filter("Markdown", &["md"])
-        .save_file()
-    {
-        let _ = ctrl.export_conversation_markdown_to_path(id, &path);
-    }
+    let ctrl = ctrl.clone();
+    let id = id.to_string();
+    crate::dialogs::run(
+        cx,
+        move || {
+            rfd::FileDialog::new()
+                .set_file_name(&default_name)
+                .add_filter("Markdown", &["md"])
+                .save_file()
+        },
+        move |path, _| {
+            let _ = ctrl.export_conversation_markdown_to_path(&id, &path);
+        },
+    );
 }
 
 fn route_tab(

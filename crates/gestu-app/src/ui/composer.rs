@@ -356,12 +356,16 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
             palette,
             move |_, cx| {
                 c_folder.set_composer_menu(None);
-                if let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Choose a folder with .gguf models")
-                    .pick_folder()
-                {
-                    c_folder.add_model_folder(&dir);
-                }
+                let c = c_folder.clone();
+                crate::dialogs::run(
+                    cx,
+                    || {
+                        rfd::FileDialog::new()
+                            .set_title("Choose a folder with .gguf models")
+                            .pick_folder()
+                    },
+                    move |dir, _| c.add_model_folder(&dir),
+                );
                 cx.refresh_windows();
             },
         ))

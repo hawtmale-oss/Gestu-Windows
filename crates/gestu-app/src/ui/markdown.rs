@@ -523,7 +523,8 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
                     if let Some(rt) = cell_rt
                         && !rt.is_blank()
                     {
-                        cell = cell.child(render_rich_text(rt, ctx));
+                        // The text takes the cell width so long cells wrap rather than run off.
+                        cell = cell.child(div().flex_1().min_w_0().child(render_rich_text(rt, ctx)));
                     }
                     hdr_row = hdr_row.child(cell);
                 }
@@ -566,7 +567,8 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
                     if let Some(rt) = cell_rt
                         && !rt.is_blank()
                     {
-                        cell = cell.child(render_rich_text(rt, ctx));
+                        // The text takes the cell width so long cells wrap rather than run off.
+                        cell = cell.child(div().flex_1().min_w_0().child(render_rich_text(rt, ctx)));
                     }
                     body_row = body_row.child(cell);
                 }
