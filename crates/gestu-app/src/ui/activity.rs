@@ -1,16 +1,75 @@
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Local, Utc};
-use gestu_storage::models::{CommitmentStatus, RunStatus};
+use gestu_storage::models::{CommitmentStatus, RunKind, RunStatus, TrustLedgerEntry};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
     FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
+use uuid::Uuid;
 
+use crate::icons::{IconName, icon};
 use crate::state::AppController;
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::ui::tokens::{
+    GestuRadius, GestuSemantics, GestuSpacing, card_plate, page_header, row_icon_tile,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivityFilter {
+    All,
+    Scheduled,
+    Heartbeat,
+    Failed,
+}
+
+impl ActivityFilter {
+    const ALL: &'static [Self] = &[Self::All, Self::Scheduled, Self::Heartbeat, Self::Failed];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Scheduled => "Scheduled",
+            Self::Heartbeat => "Heartbeat",
+            Self::Failed => "Failed",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::All => IconName::Layers,
+            Self::Scheduled => IconName::CalendarCheck,
+            Self::Heartbeat => IconName::Activity,
+            Self::Failed => IconName::TriangleAlert,
+        }
+    }
+}
+
+static ACTIVITY_FILTER: Mutex<ActivityFilter> = Mutex::new(ActivityFilter::All);
+static REVERTED_RECEIPTS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn current_filter() -> ActivityFilter {
+    *ACTIVITY_FILTER.lock().expect("activity filter")
+}
+
+fn set_filter(filter: ActivityFilter) {
+    *ACTIVITY_FILTER.lock().expect("activity filter") = filter;
+}
+
+fn is_receipt_reverted(id: &str) -> bool {
+    REVERTED_RECEIPTS
+        .lock()
+        .expect("reverted receipts")
+        .as_ref()
+        .is_some_and(|s| s.contains(id))
+}
+
+fn mark_receipt_reverted(id: String) {
+    let mut guard = REVERTED_RECEIPTS.lock().expect("reverted receipts");
+    guard.get_or_insert_with(HashSet::new).insert(id);
+}
 
 pub fn render_activity(
     ctrl: &Arc<AppController>,
@@ -18,8 +77,10 @@ pub fn render_activity(
     expanded_runs: &HashSet<String>,
     on_toggle_run: impl Fn(String) + Clone + 'static,
 ) -> impl IntoElement {
+    let filter = current_filter();
     let runs = ctrl.run_ledger.records();
     let commitments = ctrl.commitment_store.list();
+    let trust_entries = ctrl.trust_ledger.entries();
     let hb_cfg = ctrl.heartbeat_store.config();
     let hb_logs = ctrl.heartbeat_store.logs();
 
@@ -32,6 +93,25 @@ pub fn render_activity(
         .iter()
         .filter(|r| matches!(r.status, RunStatus::Failed | RunStatus::Timeout))
         .count();
+    let scheduled_count = runs.iter().filter(|r| r.kind == RunKind::Scheduled).count();
+    let heartbeat_count = runs.iter().filter(|r| r.kind == RunKind::Heartbeat).count();
+
+    let filtered_runs: Vec<_> = runs
+        .iter()
+        .filter(|r| match filter {
+            ActivityFilter::All => true,
+            ActivityFilter::Scheduled => r.kind == RunKind::Scheduled,
+            ActivityFilter::Heartbeat => r.kind == RunKind::Heartbeat,
+            ActivityFilter::Failed => matches!(r.status, RunStatus::Failed | RunStatus::Timeout),
+        })
+        .cloned()
+        .collect();
+
+    let filtered_hb_logs: Vec<_> = match filter {
+        ActivityFilter::Failed => hb_logs.into_iter().filter(|e| !e.success).collect(),
+        _ => hb_logs,
+    };
+
     let now_ms = Utc::now().timestamp_millis();
     let cutoff_24h = now_ms - 86_400_000;
     let recent_24h: Vec<_> = runs
@@ -55,6 +135,11 @@ pub fn render_activity(
         .unwrap_or_else(|| "All quiet in the last 24 hours.".into());
 
     let line = hairline(palette);
+    let sem = GestuSemantics::for_palette(palette);
+    let show_heartbeat_panel = matches!(
+        filter,
+        ActivityFilter::All | ActivityFilter::Heartbeat | ActivityFilter::Failed
+    );
 
     div()
         .flex_1()
@@ -63,431 +148,657 @@ pub fn render_activity(
         .overflow_y_scrollbar()
         .bg(argb_to_hsla(palette.background))
         .child(
+            // Outer full-width flex centering wrapper so max-w 960px centers reliably in GPUI
             div()
                 .w_full()
-                .max_w(px(860.0))
-                .mx_auto()
-                .p(px(24.0))
                 .flex()
                 .flex_col()
-                .gap(px(20.0))
-                .child(
-                    div()
-                        .text_size(px(22.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .child("Activity & Commitments"),
-                )
-                // While You Were Away Summary Card
+                .items_center()
+                .px(px(GestuSpacing::XXL))
+                .py(px(GestuSpacing::XXL))
                 .child(
                     div()
                         .w_full()
-                        .p(px(16.0))
-                        .rounded(px(14.0))
-                        .border_1()
-                        .border_color(argb_alpha(palette.primary, 0.35))
-                        .bg(argb_alpha(palette.primary_container, 0.45))
+                        .max_w(px(960.0))
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(14.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(argb_to_hsla(palette.on_background))
-                                        .child("While You Were Away"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("JetBrains Mono")
-                                        .text_size(px(11.0))
-                                        .text_color(argb_to_hsla(palette.primary))
-                                        .child(format!(
-                                            "Last 24h: {} runs ({} ok, {} failed)",
-                                            recent_24h.len(),
-                                            recent_24h_ok,
-                                            recent_24h_err
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .line_height(px(19.0))
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .child(latest_summary),
-                        ),
-                )
-                // Summary Stat Strip
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .gap(px(12.0))
-                        .child(stat_card(
-                            "Open commitments",
-                            &open_commitments.to_string(),
+                        .gap(px(GestuSpacing::XL))
+                        .child(page_header(
+                            "Activity & Commitments",
+                            "Background runs, heartbeat checks, open commitments & world action receipts",
                             palette,
                         ))
-                        .child(stat_card(
-                            "Recorded runs",
-                            &runs.len().to_string(),
-                            palette,
-                        ))
-                        .child(stat_card(
-                            "Successful",
-                            &succeeded_runs.to_string(),
-                            palette,
-                        ))
-                        .child(stat_card("Failed", &failed_runs.to_string(), palette)),
-                )
-                // Heartbeat Log / Status Panel
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .p(px(18.0))
-                        .rounded(px(14.0))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container_low))
+                        // Filter Chips Row
                         .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(argb_to_hsla(palette.on_background))
-                                        .child("Heartbeat Status & Log"),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(9.0))
-                                        .py(px(3.0))
-                                        .rounded(px(999.0))
-                                        .bg(if hb_cfg.enabled {
-                                            argb_alpha(palette.tertiary, 0.16)
-                                        } else {
-                                            argb_to_hsla(palette.surface_container_high)
-                                        })
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if hb_cfg.enabled {
-                                            argb_to_hsla(palette.tertiary)
-                                        } else {
-                                            argb_to_hsla(palette.on_surface_variant)
-                                        })
-                                        .child(if hb_cfg.enabled {
-                                            format!(
-                                                "Active · every {}m ({:02}:00–{:02}:00)",
-                                                hb_cfg.interval_minutes,
-                                                hb_cfg.active_hours_start,
-                                                hb_cfg.active_hours_end
-                                            )
-                                        } else {
-                                            "Paused".to_string()
-                                        }),
-                                ),
-                        )
-                        .when(hb_cfg.last_heartbeat_epoch_ms > 0, |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                                    .child(format!(
-                                        "Last heartbeat: {}",
-                                        format_epoch_ms(hb_cfg.last_heartbeat_epoch_ms)
-                                    )),
-                            )
-                        })
-                        .when(hb_logs.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .py(px(4.0))
-                                    .text_size(px(12.5))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                                    .child("No heartbeat executions logged yet"),
-                            )
-                        })
-                        .children(hb_logs.into_iter().take(12).map(|entry| {
-                            let dot = if entry.success {
-                                palette.tertiary
-                            } else {
-                                palette.error
-                            };
-                            let detail = entry
-                                .error
-                                .unwrap_or_else(|| "Heartbeat check completed cleanly".into());
                             div()
                                 .w_full()
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(line)
-                                .bg(argb_to_hsla(palette.surface_container))
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
-                                .child(
+                                .gap(px(GestuSpacing::SM))
+                                .children(ActivityFilter::ALL.iter().copied().map(|f| {
+                                    let active = f == filter;
+                                    let count = match f {
+                                        ActivityFilter::All => runs.len(),
+                                        ActivityFilter::Scheduled => scheduled_count,
+                                        ActivityFilter::Heartbeat => heartbeat_count,
+                                        ActivityFilter::Failed => failed_runs,
+                                    };
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
+                                        .id(SharedString::from(format!("activity-filter-{f:?}")))
+                                        .cursor_pointer()
+                                        .h(px(34.0))
+                                        .px(px(12.0))
+                                        .rounded(px(GestuRadius::PILL))
+                                        .border_1()
+                                        .border_color(if active {
+                                            argb_alpha(palette.secondary, 0.55)
+                                        } else {
+                                            argb_to_hsla(palette.outline_variant)
+                                        })
+                                        .bg(if active {
+                                            argb_to_hsla(palette.secondary_container)
+                                        } else {
+                                            argb_to_hsla(palette.surface_container)
+                                        })
+                                        .hover(|s| {
+                                            s.bg(argb_to_hsla(palette.surface_container_high))
+                                        })
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(6.0))
+                                        .on_click(move |_, _, cx| {
+                                            set_filter(f);
+                                            cx.refresh_windows();
+                                        })
+                                        .child(icon(
+                                            f.icon(),
+                                            px(13.5),
+                                            argb_to_hsla(if active {
+                                                palette.on_secondary_container
+                                            } else if f == ActivityFilter::Failed && failed_runs > 0
+                                            {
+                                                palette.error
+                                            } else {
+                                                palette.on_surface_variant
+                                            }),
+                                        ))
                                         .child(
                                             div()
-                                                .w(px(7.0))
-                                                .h(px(7.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(999.0))
-                                                .bg(argb_to_hsla(dot)),
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.5))
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(argb_to_hsla(if active {
+                                                    palette.on_secondary_container
+                                                } else {
+                                                    palette.on_background
+                                                }))
+                                                .child(f.label()),
                                         )
                                         .child(
                                             div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(12.5))
-                                                .text_color(argb_to_hsla(palette.on_background))
-                                                .child(detail),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family("JetBrains Mono")
-                                        .text_size(px(11.0))
-                                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                                        .child(format_epoch_ms(entry.timestamp_epoch_ms)),
-                                )
-                        })),
-                )
-                // Commitments section
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .p(px(18.0))
-                        .rounded(px(14.0))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container_low))
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(GestuRadius::PILL))
+                                                .bg(if active {
+                                                    argb_alpha(palette.secondary, 0.22)
+                                                } else {
+                                                    argb_to_hsla(palette.surface_container_high)
+                                                })
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(10.5))
+                                                .text_color(argb_to_hsla(if active {
+                                                    palette.on_secondary_container
+                                                } else {
+                                                    palette.on_surface_variant
+                                                }))
+                                                .child(count.to_string()),
+                                        )
+                                })),
+                        )
+                        // While You Were Away Summary Card
                         .child(
                             div()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_background))
-                                .child(format!("Commitments ({})", commitments.len())),
-                        )
-                        .when(commitments.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .py(px(8.0))
-                                    .text_size(px(13.0))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                                    .child("No commitments recorded yet"),
-                            )
-                        })
-                        .children(commitments.into_iter().take(25).map(|c| {
-                            let cid_done = c.id.clone();
-                            let cid_cancel = c.id.clone();
-                            let ctrl_d = ctrl.clone();
-                            let ctrl_c = ctrl.clone();
-                            let is_open = c.status == CommitmentStatus::Open;
-                            div()
                                 .w_full()
-                                .min_w_0()
+                                .p(px(GestuSpacing::LG))
+                                .rounded(px(GestuRadius::CARD))
+                                .border_1()
+                                .border_color(argb_alpha(palette.primary, 0.35))
+                                .bg(argb_alpha(palette.primary, if palette.dark { 0.08 } else { 0.06 }))
                                 .flex()
                                 .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .p(px(12.0))
-                                .rounded(px(10.0))
-                                .border_1()
-                                .border_color(line)
-                                .bg(argb_to_hsla(palette.surface_container))
+                                .items_start()
+                                .gap(px(GestuSpacing::MD))
+                                .child(row_icon_tile(palette, IconName::Sparkles))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(3.0))
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(argb_to_hsla(
+                                                            palette.on_background,
+                                                        ))
+                                                        .child("While You Were Away"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family("JetBrains Mono")
+                                                        .text_size(px(11.0))
+                                                        .text_color(argb_to_hsla(palette.primary))
+                                                        .child(format!(
+                                                            "Last 24h: {} runs · {} ok · {} failed",
+                                                            recent_24h.len(),
+                                                            recent_24h_ok,
+                                                            recent_24h_err
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .line_height(px(19.0))
+                                                .text_color(argb_to_hsla(
+                                                    palette.on_surface_variant,
+                                                ))
+                                                .child(latest_summary),
+                                        ),
+                                ),
+                        )
+                        // Summary Stat Strip
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap(px(GestuSpacing::MD))
+                                .child(stat_card(
+                                    "Open commitments",
+                                    &open_commitments.to_string(),
+                                    IconName::ListChecks,
+                                    palette.primary,
+                                    palette,
+                                ))
+                                .child(stat_card(
+                                    "Recorded runs",
+                                    &runs.len().to_string(),
+                                    IconName::Activity,
+                                    palette.secondary,
+                                    palette,
+                                ))
+                                .child(stat_card(
+                                    "Successful",
+                                    &succeeded_runs.to_string(),
+                                    IconName::CircleCheck,
+                                    sem.status_ok,
+                                    palette,
+                                ))
+                                .child(stat_card(
+                                    "Failed",
+                                    &failed_runs.to_string(),
+                                    IconName::TriangleAlert,
+                                    if failed_runs > 0 {
+                                        palette.error
+                                    } else {
+                                        palette.on_surface_variant
+                                    },
+                                    palette,
+                                )),
+                        )
+                        // Expandable Run Ledger section
+                        .child(
+                            card_plate(palette)
+                                .w_full()
+                                .min_w_0()
+                                .p(px(GestuSpacing::XL))
+                                .flex()
+                                .flex_col()
+                                .gap(px(GestuSpacing::MD))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(GestuSpacing::MD))
+                                                .child(row_icon_tile(palette, IconName::Clock))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(15.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(argb_to_hsla(
+                                                                    palette.on_background,
+                                                                ))
+                                                                .child(format!(
+                                                                    "Background runs ({})",
+                                                                    filtered_runs.len()
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(argb_to_hsla(
+                                                                    palette.on_surface_variant,
+                                                                ))
+                                                                .child(
+                                                                    "Click any run to inspect tokens, tools, and timing",
+                                                                ),
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                                .when(filtered_runs.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .py(px(8.0))
+                                            .text_size(px(13.0))
+                                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                                            .child(match filter {
+                                                ActivityFilter::All => {
+                                                    "No scheduled or heartbeat runs have completed yet."
+                                                }
+                                                ActivityFilter::Scheduled => {
+                                                    "No scheduled task runs recorded yet."
+                                                }
+                                                ActivityFilter::Heartbeat => {
+                                                    "No heartbeat runs recorded yet."
+                                                }
+                                                ActivityFilter::Failed => {
+                                                    "No failed or timed-out runs — everything looks healthy."
+                                                }
+                                            }),
+                                    )
+                                })
+                                .children(filtered_runs.into_iter().take(30).map(|r| {
+                                    let is_expanded = expanded_runs.contains(&r.id);
+                                    let rid = r.id.clone();
+                                    let toggle_cb = on_toggle_run.clone();
+                                    let dur_ms = (r.ended_at_epoch_ms - r.started_at_epoch_ms).max(0);
+                                    let dot_color = match r.status {
+                                        RunStatus::Ok => sem.status_ok,
+                                        RunStatus::Failed | RunStatus::Timeout => palette.error,
+                                        RunStatus::Cancelled | RunStatus::Skipped => {
+                                            palette.on_surface_variant
+                                        }
+                                    };
+                                    let preview_text =
+                                        if is_expanded || r.summary.chars().count() <= 220 {
+                                            r.summary.clone()
+                                        } else {
+                                            let head: String = r.summary.chars().take(220).collect();
+                                            format!("{head}…")
+                                        };
+                                    div()
+                                        .id(SharedString::from(format!("run-row-{}", r.id)))
+                                        .cursor_pointer()
+                                        .w_full()
+                                        .min_w_0()
+                                        .p(px(12.0))
+                                        .rounded(px(GestuRadius::CHIP))
+                                        .border_1()
+                                        .border_color(if is_expanded {
+                                            argb_alpha(palette.secondary, 0.50)
+                                        } else {
+                                            line
+                                        })
+                                        .bg(argb_to_hsla(palette.surface_container))
+                                        .hover(|s| {
+                                            s.bg(argb_to_hsla(palette.surface_container_high))
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .on_click(move |_, _, cx| {
+                                            toggle_cb(rid.clone());
+                                            cx.refresh_windows();
+                                        })
                                         .child(
                                             div()
                                                 .w_full()
                                                 .min_w_0()
-                                                .text_size(px(13.5))
-                                                .text_color(argb_to_hsla(palette.on_background))
-                                                .child(c.text),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .w(px(7.0))
+                                                                .h(px(7.0))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(GestuRadius::PILL))
+                                                                .bg(argb_to_hsla(dot_color)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(px(13.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(argb_to_hsla(
+                                                                    palette.on_background,
+                                                                ))
+                                                                .child(format!(
+                                                                    "{:?} · {}",
+                                                                    r.kind, r.task_description
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .font_family("JetBrains Mono")
+                                                                .text_size(px(11.5))
+                                                                .text_color(argb_alpha(
+                                                                    palette.on_surface_variant,
+                                                                    0.85,
+                                                                ))
+                                                                .child(format!(
+                                                                    "{:?} · {}",
+                                                                    r.status,
+                                                                    format_duration_ms(dur_ms)
+                                                                )),
+                                                        )
+                                                        .child(icon(
+                                                            if is_expanded {
+                                                                IconName::ChevronUp
+                                                            } else {
+                                                                IconName::ChevronDown
+                                                            },
+                                                            px(13.0),
+                                                            argb_to_hsla(
+                                                                palette.on_surface_variant,
+                                                            ),
+                                                        )),
+                                                ),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(argb_to_hsla(
-                                                    palette.on_surface_variant,
-                                                ))
-                                                .child(format!("Status: {:?}", c.status)),
-                                        ),
-                                )
-                                .when(is_open, |el| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .flex_row()
-                                            .gap(px(6.0))
-                                            .child(
+                                        .when(!preview_text.is_empty(), |el| {
+                                            el.child(
                                                 div()
-                                                    .id(SharedString::from(format!(
-                                                        "cdone-{}",
-                                                        c.id
-                                                    )))
-                                                    .cursor_pointer()
-                                                    .px(px(10.0))
-                                                    .py(px(5.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(argb_to_hsla(palette.primary_container))
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(argb_to_hsla(
-                                                        palette.on_primary_container,
-                                                    ))
-                                                    .on_click(move |_, _, cx| {
-                                                        ctrl_d
-                                                            .commitment_store
-                                                            .mark_done(&cid_done);
-                                                        cx.refresh_windows();
-                                                    })
-                                                    .child("Done"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "ccancel-{}",
-                                                        c.id
-                                                    )))
-                                                    .cursor_pointer()
-                                                    .px(px(10.0))
-                                                    .py(px(5.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(argb_to_hsla(
-                                                        palette.surface_container_high,
-                                                    ))
-                                                    .border_1()
-                                                    .border_color(line)
-                                                    .text_size(px(12.0))
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_size(px(12.5))
+                                                    .line_height(px(18.0))
                                                     .text_color(argb_to_hsla(
                                                         palette.on_surface_variant,
                                                     ))
-                                                    .on_click(move |_, _, cx| {
-                                                        ctrl_c
-                                                            .commitment_store
-                                                            .cancel(&cid_cancel);
-                                                        cx.refresh_windows();
+                                                    .child(preview_text),
+                                            )
+                                        })
+                                        .when(is_expanded, |el| {
+                                            let tok_info = format!(
+                                                "Started: {} · Ended: {} · Tools: {} · Tokens: {} in / {} out",
+                                                format_epoch_ms(r.started_at_epoch_ms),
+                                                format_epoch_ms(r.ended_at_epoch_ms),
+                                                r.tool_call_count,
+                                                r.input_tokens.unwrap_or(0),
+                                                r.output_tokens.unwrap_or(0),
+                                            );
+                                            el.child(
+                                                div()
+                                                    .w_full()
+                                                    .pt(px(6.0))
+                                                    .border_t_1()
+                                                    .border_color(line)
+                                                    .font_family("JetBrains Mono")
+                                                    .text_size(px(11.0))
+                                                    .text_color(argb_to_hsla(
+                                                        palette.on_surface_variant,
+                                                    ))
+                                                    .child(tok_info),
+                                            )
+                                        })
+                                })),
+                        )
+                        // World Actions & Undo Receipts section (reading ctrl.trust_ledger)
+                        .child(render_world_actions_section(ctrl, &trust_entries, palette, line, sem))
+                        // Heartbeat Log / Status Panel
+                        .when(show_heartbeat_panel, |page| {
+                            page.child(
+                                card_plate(palette)
+                                    .w_full()
+                                    .min_w_0()
+                                    .p(px(GestuSpacing::XL))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(GestuSpacing::MD))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(GestuSpacing::MD))
+                                                    .child(row_icon_tile(
+                                                        palette,
+                                                        IconName::Activity,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(15.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(argb_to_hsla(
+                                                                palette.on_background,
+                                                            ))
+                                                            .child("Heartbeat Status & Log"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(10.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(GestuRadius::PILL))
+                                                    .bg(if hb_cfg.enabled {
+                                                        argb_to_hsla(sem.status_ok_container)
+                                                    } else {
+                                                        argb_to_hsla(palette.surface_container_high)
                                                     })
-                                                    .child("Cancel"),
+                                                    .border_1()
+                                                    .border_color(if hb_cfg.enabled {
+                                                        argb_alpha(sem.status_ok, 0.40)
+                                                    } else {
+                                                        line
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if hb_cfg.enabled {
+                                                        argb_to_hsla(sem.on_status_ok_container)
+                                                    } else {
+                                                        argb_to_hsla(palette.on_surface_variant)
+                                                    })
+                                                    .child(if hb_cfg.enabled {
+                                                        format!(
+                                                            "Active · every {}m ({:02}:00–{:02}:00)",
+                                                            hb_cfg.interval_minutes,
+                                                            hb_cfg.active_hours_start,
+                                                            hb_cfg.active_hours_end
+                                                        )
+                                                    } else {
+                                                        "Paused".to_string()
+                                                    }),
                                             ),
                                     )
-                                })
-                        })),
-                )
-                // Expandable Run Ledger section
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .p(px(18.0))
-                        .rounded(px(14.0))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container_low))
-                        .child(
-                            div()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_background))
-                                .child(format!(
-                                    "Background runs ({}) · click a run for details",
-                                    runs.len()
-                                )),
-                        )
-                        .when(runs.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .py(px(8.0))
-                                    .text_size(px(13.0))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                                    .child("No scheduled or heartbeat runs have completed yet"),
+                                    .when(hb_cfg.last_heartbeat_epoch_ms > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(argb_to_hsla(
+                                                    palette.on_surface_variant,
+                                                ))
+                                                .child(format!(
+                                                    "Last heartbeat: {}",
+                                                    format_epoch_ms(hb_cfg.last_heartbeat_epoch_ms)
+                                                )),
+                                        )
+                                    })
+                                    .when(filtered_hb_logs.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .py(px(4.0))
+                                                .text_size(px(12.5))
+                                                .text_color(argb_to_hsla(
+                                                    palette.on_surface_variant,
+                                                ))
+                                                .child("No heartbeat executions logged yet."),
+                                        )
+                                    })
+                                    .children(filtered_hb_logs.into_iter().take(12).map(|entry| {
+                                        let dot = if entry.success {
+                                            sem.status_ok
+                                        } else {
+                                            palette.error
+                                        };
+                                        let detail = entry.error.unwrap_or_else(|| {
+                                            "Heartbeat check completed cleanly".into()
+                                        });
+                                        div()
+                                            .w_full()
+                                            .px(px(12.0))
+                                            .py(px(8.0))
+                                            .rounded(px(GestuRadius::CONTROL))
+                                            .border_1()
+                                            .border_color(line)
+                                            .bg(argb_to_hsla(palette.surface_container))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .w(px(7.0))
+                                                            .h(px(7.0))
+                                                            .flex_shrink_0()
+                                                            .rounded(px(GestuRadius::PILL))
+                                                            .bg(argb_to_hsla(dot)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(12.5))
+                                                            .text_color(argb_to_hsla(
+                                                                palette.on_background,
+                                                            ))
+                                                            .child(detail),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family("JetBrains Mono")
+                                                    .text_size(px(11.0))
+                                                    .text_color(argb_to_hsla(
+                                                        palette.on_surface_variant,
+                                                    ))
+                                                    .child(format_epoch_ms(
+                                                        entry.timestamp_epoch_ms,
+                                                    )),
+                                            )
+                                    })),
                             )
                         })
-                        .children(runs.into_iter().take(30).map(|r| {
-                            let is_expanded = expanded_runs.contains(&r.id);
-                            let rid = r.id.clone();
-                            let toggle_cb = on_toggle_run.clone();
-                            let dur_ms = (r.ended_at_epoch_ms - r.started_at_epoch_ms).max(0);
-                            let dot_color = match r.status {
-                                RunStatus::Ok => palette.tertiary,
-                                RunStatus::Failed | RunStatus::Timeout => palette.error,
-                                RunStatus::Cancelled | RunStatus::Skipped => {
-                                    palette.on_surface_variant
-                                }
-                            };
-                            let preview_text = if is_expanded || r.summary.chars().count() <= 220 {
-                                r.summary.clone()
-                            } else {
-                                let head: String = r.summary.chars().take(220).collect();
-                                format!("{head}...")
-                            };
-                            div()
-                                .id(SharedString::from(format!("run-row-{}", r.id)))
-                                .cursor_pointer()
+                        // Commitments section
+                        .child(
+                            card_plate(palette)
                                 .w_full()
                                 .min_w_0()
-                                .p(px(12.0))
-                                .rounded(px(10.0))
-                                .border_1()
-                                .border_color(if is_expanded {
-                                    argb_alpha(palette.primary, 0.45)
-                                } else {
-                                    line
-                                })
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                .p(px(GestuSpacing::XL))
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
-                                .on_click(move |_, _, cx| {
-                                    toggle_cb(rid.clone());
-                                    cx.refresh_windows();
-                                })
+                                .gap(px(GestuSpacing::MD))
                                 .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(GestuSpacing::MD))
+                                        .child(row_icon_tile(palette, IconName::ListChecks))
+                                        .child(
+                                            div()
+                                                .text_size(px(15.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(argb_to_hsla(palette.on_background))
+                                                .child(format!(
+                                                    "Commitments ({})",
+                                                    commitments.len()
+                                                )),
+                                        ),
+                                )
+                                .when(commitments.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .py(px(6.0))
+                                            .text_size(px(13.0))
+                                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                                            .child("No commitments recorded yet."),
+                                    )
+                                })
+                                .children(commitments.into_iter().take(25).map(|c| {
+                                    let cid_done = c.id.clone();
+                                    let cid_cancel = c.id.clone();
+                                    let ctrl_d = ctrl.clone();
+                                    let ctrl_c = ctrl.clone();
+                                    let is_open = c.status == CommitmentStatus::Open;
                                     div()
                                         .w_full()
                                         .min_w_0()
@@ -496,89 +807,359 @@ pub fn render_activity(
                                         .items_center()
                                         .justify_between()
                                         .gap(px(12.0))
+                                        .p(px(12.0))
+                                        .rounded(px(GestuRadius::CHIP))
+                                        .border_1()
+                                        .border_color(line)
+                                        .bg(argb_to_hsla(palette.surface_container))
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(8.0))
+                                                .flex_col()
+                                                .gap(px(3.0))
                                                 .child(
                                                     div()
-                                                        .w(px(7.0))
-                                                        .h(px(7.0))
-                                                        .flex_shrink_0()
-                                                        .rounded(px(999.0))
-                                                        .bg(argb_to_hsla(dot_color)),
-                                                )
-                                                .child(
-                                                    div()
+                                                        .w_full()
                                                         .min_w_0()
-                                                        .truncate()
                                                         .text_size(px(13.5))
-                                                        .font_weight(FontWeight::MEDIUM)
                                                         .text_color(argb_to_hsla(
                                                             palette.on_background,
                                                         ))
-                                                        .child(format!(
-                                                            "{:?} · {}",
-                                                            r.kind, r.task_description
-                                                        )),
+                                                        .child(c.text),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(argb_to_hsla(
+                                                            palette.on_surface_variant,
+                                                        ))
+                                                        .child(format!("Status: {:?}", c.status)),
                                                 ),
                                         )
+                                        .when(is_open, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "cdone-{}",
+                                                                c.id
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .px(px(11.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(GestuRadius::SMALL))
+                                                            .bg(argb_to_hsla(
+                                                                palette.primary_container,
+                                                            ))
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(argb_to_hsla(
+                                                                palette.on_primary_container,
+                                                            ))
+                                                            .on_click(move |_, _, cx| {
+                                                                ctrl_d
+                                                                    .commitment_store
+                                                                    .mark_done(&cid_done);
+                                                                cx.refresh_windows();
+                                                            })
+                                                            .child(icon(
+                                                                IconName::Check,
+                                                                px(12.5),
+                                                                argb_to_hsla(
+                                                                    palette.on_primary_container,
+                                                                ),
+                                                            ))
+                                                            .child("Done"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "ccancel-{}",
+                                                                c.id
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .px(px(10.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(GestuRadius::SMALL))
+                                                            .bg(argb_to_hsla(
+                                                                palette.surface_container_high,
+                                                            ))
+                                                            .border_1()
+                                                            .border_color(line)
+                                                            .text_size(px(12.0))
+                                                            .text_color(argb_to_hsla(
+                                                                palette.on_surface_variant,
+                                                            ))
+                                                            .on_click(move |_, _, cx| {
+                                                                ctrl_c
+                                                                    .commitment_store
+                                                                    .cancel(&cid_cancel);
+                                                                cx.refresh_windows();
+                                                            })
+                                                            .child("Cancel"),
+                                                    ),
+                                            )
+                                        })
+                                })),
+                        )
+                        // Quiet 90-day local retention footer
+                        .child(
+                            div()
+                                .w_full()
+                                .pt(px(GestuSpacing::SM))
+                                .pb(px(GestuSpacing::MD))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .child(icon(
+                                    IconName::Shield,
+                                    px(13.0),
+                                    argb_alpha(palette.on_surface_variant, 0.72),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(argb_alpha(palette.on_surface_variant, 0.72))
                                         .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(11.5))
-                                                .font_family("JetBrains Mono")
-                                                .text_color(argb_alpha(
-                                                    palette.on_surface_variant,
-                                                    0.85,
-                                                ))
-                                                .child(format!(
-                                                    "{:?} · {} ms {}",
-                                                    r.status,
-                                                    dur_ms,
-                                                    if is_expanded { "▴" } else { "▾" }
-                                                )),
+                                            "90-day local retention · Activity logs, commitments, and world-action receipts stay encrypted on this PC.",
                                         ),
-                                )
-                                .when(!preview_text.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .text_size(px(12.5))
-                                            .line_height(px(18.0))
-                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .child(preview_text),
-                                    )
-                                })
-                                .when(is_expanded, |el| {
-                                    let tok_info = format!(
-                                        "Started: {} · Ended: {} · Tools: {} · Tokens: {} in / {} out",
-                                        format_epoch_ms(r.started_at_epoch_ms),
-                                        format_epoch_ms(r.ended_at_epoch_ms),
-                                        r.tool_call_count,
-                                        r.input_tokens.unwrap_or(0),
-                                        r.output_tokens.unwrap_or(0),
-                                    );
-                                    el.child(
-                                        div()
-                                            .w_full()
-                                            .pt(px(6.0))
-                                            .border_t_1()
-                                            .border_color(line)
-                                            .font_family("JetBrains Mono")
-                                            .text_size(px(11.0))
-                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .child(tok_info),
-                                    )
-                                })
-                        })),
+                                ),
+                        ),
                 ),
         )
+}
+
+fn render_world_actions_section(
+    ctrl: &Arc<AppController>,
+    entries: &[TrustLedgerEntry],
+    palette: &GestuPalette,
+    line: gpui_kit::Hsla,
+    sem: GestuSemantics,
+) -> impl IntoElement {
+    card_plate(palette)
+        .w_full()
+        .min_w_0()
+        .p(px(GestuSpacing::XL))
+        .flex()
+        .flex_col()
+        .gap(px(GestuSpacing::MD))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(GestuSpacing::MD))
+                .child(row_icon_tile(palette, IconName::ShieldCheck))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_background))
+                                .child(format!("World Actions & Undo Receipts ({})", entries.len())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child("Audited tool executions, approvals, and reversible receipts from the trust ledger"),
+                        ),
+                ),
+        )
+        .when(entries.is_empty(), |el| {
+            el.child(
+                div()
+                    .py(px(6.0))
+                    .text_size(px(13.0))
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child("No world actions recorded yet. Approved external or filesystem tool actions appear here with receipts."),
+            )
+        })
+        .children(entries.iter().take(20).cloned().map(|entry| {
+            let outcome_lower = entry.outcome.to_ascii_lowercase();
+            let (badge_bg, badge_fg, dot_col) = if outcome_lower.contains("deny")
+                || outcome_lower.contains("fail")
+                || outcome_lower.contains("block")
+                || outcome_lower.contains("error")
+            {
+                (
+                    palette.error_container,
+                    palette.on_error_container,
+                    palette.error,
+                )
+            } else if outcome_lower.contains("dry")
+                || outcome_lower.contains("undo")
+                || outcome_lower.contains("revert")
+            {
+                (
+                    sem.status_warn_container,
+                    sem.on_status_warn_container,
+                    sem.status_warn,
+                )
+            } else {
+                (
+                    sem.status_ok_container,
+                    sem.on_status_ok_container,
+                    sem.status_ok,
+                )
+            };
+
+            let reverted = is_receipt_reverted(&entry.id)
+                || entry.event_type.eq_ignore_ascii_case("undo_receipt");
+            let can_undo = !reverted
+                && !outcome_lower.contains("deny")
+                && !outcome_lower.contains("fail")
+                && !outcome_lower.contains("block");
+            let ctrl_undo = ctrl.clone();
+            let entry_id = entry.id.clone();
+            let entry_label = entry.label.clone();
+            let entry_family = entry.family.clone();
+
+            div()
+                .w_full()
+                .min_w_0()
+                .p(px(12.0))
+                .rounded(px(GestuRadius::CHIP))
+                .border_1()
+                .border_color(line)
+                .bg(argb_to_hsla(palette.surface_container))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(GestuRadius::PILL))
+                                        .bg(argb_to_hsla(dot_col)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(argb_to_hsla(palette.on_background))
+                                        .child(entry.label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(GestuRadius::SNUG))
+                                        .bg(argb_to_hsla(badge_bg))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(argb_to_hsla(badge_fg))
+                                        .child(if reverted {
+                                            "Undone".to_string()
+                                        } else {
+                                            entry.outcome
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(11.0))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child(format!(
+                                    "{} · {} · {}",
+                                    entry.family,
+                                    entry.actor,
+                                    format_epoch_ms(entry.timestamp_epoch_ms)
+                                )),
+                        )
+                        .when_some(entry.detail, |col, d| {
+                            col.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(argb_alpha(palette.on_surface_variant, 0.88))
+                                    .child(d),
+                            )
+                        }),
+                )
+                .when(can_undo, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("trust-undo-{entry_id}")))
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .bg(argb_to_hsla(palette.surface_container_high))
+                            .border_1()
+                            .border_color(line)
+                            .hover(|s| s.bg(argb_to_hsla(palette.secondary_container)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(argb_to_hsla(palette.on_background))
+                            .on_click(move |_, _, cx| {
+                                mark_receipt_reverted(entry_id.clone());
+                                ctrl_undo.trust_ledger.append(TrustLedgerEntry {
+                                    id: Uuid::new_v4().to_string(),
+                                    timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                                    event_type: "undo_receipt".into(),
+                                    family: entry_family.clone(),
+                                    trigger: "user_undo".into(),
+                                    actor: "user".into(),
+                                    authority: "interactive".into(),
+                                    outcome: "reverted".into(),
+                                    label: format!("Reverted: {entry_label}"),
+                                    run_id: None,
+                                    detail: Some(format!("Undo receipt for action {entry_id}")),
+                                });
+                                cx.refresh_windows();
+                            })
+                            .child(icon(
+                                IconName::Undo2,
+                                px(12.5),
+                                argb_to_hsla(palette.on_surface_variant),
+                            ))
+                            .child("Undo"),
+                    )
+                })
+        }))
 }
 
 fn format_epoch_ms(ms: i64) -> String {
@@ -590,29 +1171,66 @@ fn format_epoch_ms(ms: i64) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn stat_card(label: &'static str, value: &str, palette: &GestuPalette) -> impl IntoElement {
-    div()
+pub(crate) fn format_duration_ms(ms: i64) -> String {
+    let ms = ms.max(0);
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+fn stat_card(
+    label: &'static str,
+    value: &str,
+    glyph: IconName,
+    accent: u32,
+    palette: &GestuPalette,
+) -> impl IntoElement {
+    card_plate(palette)
         .flex_1()
         .min_w_0()
         .p(px(14.0))
-        .rounded(px(12.0))
-        .border_1()
-        .border_color(hairline(palette))
-        .bg(argb_to_hsla(palette.surface_container_low))
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(px(6.0))
         .child(
             div()
-                .text_size(px(12.0))
-                .text_color(argb_to_hsla(palette.on_surface_variant))
-                .child(label),
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(label),
+                )
+                .child(icon(glyph, px(14.0), argb_to_hsla(accent))),
         )
         .child(
             div()
                 .text_size(px(22.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(argb_to_hsla(palette.primary))
+                .text_color(argb_to_hsla(accent))
                 .child(value.to_string()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_activity_durations_cleanly() {
+        assert_eq!(format_duration_ms(0), "0ms");
+        assert_eq!(format_duration_ms(420), "420ms");
+        assert_eq!(format_duration_ms(1420), "1.4s");
+        assert_eq!(format_duration_ms(125_000), "2m 5s");
+    }
 }

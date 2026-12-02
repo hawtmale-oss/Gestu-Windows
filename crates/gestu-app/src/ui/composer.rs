@@ -1,8 +1,8 @@
 //! The composer's controls: the model chip and its picker, the thinking chip and its picker, the
 //! local engine readout, and the icon buttons on the composer's toolbar.
 //!
-//! Both pickers open upward from their chip (the composer sits at the bottom of the window) and
-//! close on a click anywhere else; the shell draws the click-away layer while one is open.
+//! Both pickers open cleanly above the composer (clearing the textarea) or below the header pill,
+//! and close on a click anywhere else; the shell draws the click-away layer while one is open.
 
 use std::sync::Arc;
 
@@ -19,16 +19,17 @@ use crate::model_picker::{
 };
 use crate::state::{AppController, AppRoute, SettingsSection};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing};
 use gestu_llm::stream::ThinkingDepth;
 
 /// Which composer popover is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerMenu {
-    /// The model picker, opened from the composer chip (opens upward).
+    /// The model picker, opened from the composer chip (opens upward above the composer).
     Model,
     /// The model picker, opened from the header pill (opens downward).
     HeaderModel,
-    /// The thinking-level picker.
+    /// The thinking-level picker (opens upward above the composer).
     Thinking,
 }
 
@@ -60,7 +61,7 @@ pub fn icon_button(
     on_click: impl Fn(&mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let fg = if active {
-        argb_to_hsla(palette.primary)
+        argb_to_hsla(palette.on_secondary_container)
     } else {
         argb_to_hsla(palette.on_surface_variant)
     };
@@ -68,16 +69,20 @@ pub fn icon_button(
         .id(id.into())
         .cursor_pointer()
         .flex_shrink_0()
-        .w(px(32.0))
-        .h(px(32.0))
-        .rounded(px(999.0))
+        .w(px(34.0))
+        .h(px(34.0))
+        .rounded(px(GestuRadius::PILL))
         .flex()
         .items_center()
         .justify_center()
-        .when(active, |el| el.bg(argb_alpha(palette.primary, 0.14)))
-        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+        .when(active, |el| {
+            el.bg(argb_to_hsla(palette.secondary_container))
+                .border_1()
+                .border_color(argb_alpha(palette.secondary, 0.45))
+        })
+        .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
         .on_click(move |_, window, cx| on_click(window, cx))
-        .child(icon(name, px(17.0), fg))
+        .child(icon(name, px(16.5), fg))
 }
 
 /// A quiet pill chip: leading icon, label, trailing chevron.
@@ -94,36 +99,61 @@ fn chip(
         .id(id)
         .cursor_pointer()
         .flex_shrink_0()
-        .h(px(30.0))
-        .pl(px(9.0))
-        .pr(px(7.0))
-        .rounded(px(999.0))
+        .h(px(32.0))
+        .pl(px(10.0))
+        .pr(px(8.0))
+        .rounded(px(GestuRadius::PILL))
         .border_1()
-        .border_color(if open { argb_alpha(palette.primary, 0.55) } else { line })
-        .bg(if open {
-            argb_alpha(palette.primary, 0.12)
+        .border_color(if open {
+            argb_alpha(palette.secondary, 0.55)
         } else {
-            argb_to_hsla(palette.surface_container_high)
+            line
+        })
+        .bg(if open {
+            argb_to_hsla(palette.secondary_container)
+        } else {
+            argb_to_hsla(palette.surface_container)
         })
         .hover(|s| s.bg(argb_to_hsla(palette.surface_container_highest)))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .child(icon(lead, px(14.0), argb_to_hsla(palette.primary)))
+        .child(icon(
+            lead,
+            px(14.0),
+            argb_to_hsla(if open {
+                palette.on_secondary_container
+            } else {
+                palette.primary
+            }),
+        ))
         .child(
             div()
                 .max_w(px(max_label_w))
                 .truncate()
+                .whitespace_nowrap()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(argb_to_hsla(palette.on_background))
+                .text_color(argb_to_hsla(if open {
+                    palette.on_secondary_container
+                } else {
+                    palette.on_background
+                }))
                 .child(label),
         )
         .child(icon(
-            if open { IconName::ChevronUp } else { IconName::ChevronDown },
+            if open {
+                IconName::ChevronUp
+            } else {
+                IconName::ChevronDown
+            },
             px(13.0),
-            argb_to_hsla(palette.on_surface_variant),
+            argb_to_hsla(if open {
+                palette.on_secondary_container
+            } else {
+                palette.on_surface_variant
+            }),
         ))
 }
 
@@ -131,16 +161,16 @@ fn chip(
 fn popover_panel(palette: &GestuPalette, width: f32) -> gpui_kit::Div {
     div()
         .w(px(width))
-        .max_h(px(460.0))
-        .p(px(6.0))
-        .rounded(px(14.0))
+        .max_h(px(340.0))
+        .p(px(GestuSpacing::COMPACT))
+        .rounded(px(GestuRadius::CARD))
         .border_1()
         .border_color(argb_to_hsla(palette.outline_variant))
         .bg(argb_to_hsla(palette.surface_container))
         .shadow_lg()
         .flex()
         .flex_col()
-        .gap(px(1.0))
+        .gap(px(2.0))
 }
 
 fn section_label(text: &str, palette: &GestuPalette) -> gpui_kit::Div {
@@ -155,7 +185,11 @@ fn section_label(text: &str, palette: &GestuPalette) -> gpui_kit::Div {
 }
 
 fn divider(palette: &GestuPalette) -> gpui_kit::Div {
-    div().mx(px(6.0)).my(px(4.0)).h(px(1.0)).bg(hairline(palette))
+    div()
+        .mx(px(6.0))
+        .my(px(4.0))
+        .h(px(1.0))
+        .bg(hairline(palette))
 }
 
 /// One selectable menu row: icon, title, caption, and a check when it is the one in force.
@@ -171,9 +205,14 @@ fn menu_row(
     on_click: impl Fn(&mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let title_color = if selected {
-        argb_to_hsla(palette.primary)
+        argb_to_hsla(palette.on_secondary_container)
     } else {
         argb_to_hsla(palette.on_background)
+    };
+    let icon_color = if selected {
+        argb_to_hsla(palette.secondary)
+    } else {
+        argb_to_hsla(palette.on_surface_variant)
     };
     div()
         .id(id)
@@ -181,23 +220,19 @@ fn menu_row(
         .w_full()
         .px(px(10.0))
         .py(px(7.0))
-        .rounded(px(9.0))
-        .when(selected, |el| el.bg(argb_alpha(palette.primary, 0.10)))
+        .rounded(px(GestuRadius::CONTROL))
+        .when(selected, |el| {
+            el.bg(argb_to_hsla(palette.secondary_container))
+                .border_1()
+                .border_color(argb_alpha(palette.secondary, 0.42))
+        })
         .hover(|s| s.bg(argb_alpha(palette.on_background, 0.07)))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(10.0))
         .on_click(move |_, window, cx| on_click(window, cx))
-        .child(icon(
-            lead,
-            px(15.0),
-            if selected {
-                argb_to_hsla(palette.primary)
-            } else {
-                argb_to_hsla(palette.on_surface_variant)
-            },
-        ))
+        .child(icon(lead, px(15.0), icon_color))
         .child(
             div()
                 .flex_1()
@@ -209,7 +244,11 @@ fn menu_row(
                     div()
                         .truncate()
                         .text_size(px(13.0))
-                        .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
                         .text_color(title_color)
                         .child(title),
                 )
@@ -218,16 +257,28 @@ fn menu_row(
                         div()
                             .truncate()
                             .text_size(px(11.0))
-                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .text_color(argb_to_hsla(if selected {
+                                palette.on_secondary_container
+                            } else {
+                                palette.on_surface_variant
+                            }))
                             .child(cap),
                     )
                 }),
         )
         .when(trailing_busy, |el| {
-            el.child(icon(IconName::LoaderCircle, px(14.0), argb_to_hsla(palette.primary)))
+            el.child(icon(
+                IconName::LoaderCircle,
+                px(14.0),
+                argb_to_hsla(palette.primary),
+            ))
         })
         .when(selected && !trailing_busy, |el| {
-            el.child(icon(IconName::Check, px(15.0), argb_to_hsla(palette.primary)))
+            el.child(icon(
+                IconName::Check,
+                px(15.0),
+                argb_to_hsla(palette.secondary),
+            ))
         })
 }
 
@@ -246,15 +297,16 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
     let mut list = div()
         .id("model-menu-scroll")
         .w_full()
-        .max_h(px(340.0))
+        .max_h(px(210.0))
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(1.0));
+        .gap(px(2.0));
 
     let row_for = |choice: ModelChoice, idx: usize| -> AnyElement {
         let c = ctrl.clone();
-        let busy = choice.active && loading && matches!(choice.kind, ModelChoiceKind::LocalFile(_));
+        let busy =
+            choice.active && loading && matches!(choice.kind, ModelChoiceKind::LocalFile(_));
         let lead = match &choice.kind {
             ModelChoiceKind::Instance(_) => IconName::Cloud,
             ModelChoiceKind::LocalFile(_) => IconName::Cpu,
@@ -299,10 +351,7 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
                     "No local models yet. Add a folder that holds .gguf files — they run in place, nothing is copied."
                         .to_string()
                 } else {
-                    format!(
-                        "No .gguf files found in {}.",
-                        folders.join(", ")
-                    )
+                    format!("No .gguf files found in {}.", folders.join(", "))
                 }),
         );
     } else {
@@ -388,7 +437,11 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
 fn thinking_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_kit::Div {
     let menu = ctrl.thinking_menu();
     let mut panel = popover_panel(palette, 300.0).child(section_label(
-        if menu.is_local { "Thinking · local budget" } else { "Thinking" },
+        if menu.is_local {
+            "Thinking · local budget"
+        } else {
+            "Thinking"
+        },
         palette,
     ));
     if menu.locked {
@@ -400,7 +453,11 @@ fn thinking_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(icon(IconName::Lock, px(14.0), argb_to_hsla(palette.on_surface_variant)))
+                .child(icon(
+                    IconName::Lock,
+                    px(14.0),
+                    argb_to_hsla(palette.on_surface_variant),
+                ))
                 .child(
                     div()
                         .text_size(px(12.0))
@@ -435,11 +492,12 @@ fn thinking_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui
     panel
 }
 
-/// Wraps a picker body so it floats from its chip: above it for the composer, below for the
-/// header pill.
+/// Wraps a picker body so it floats cleanly above the composer card (never overlapping the
+/// textarea) when opened upward, or below the header pill when opened downward.
 fn float_from_chip(body: gpui_kit::Div, upward: bool) -> AnyElement {
     let (anchor, offset) = if upward {
-        (Anchor::BottomLeft, point(px(0.0), px(-8.0)))
+        // Clear the textarea + composer top padding cleanly above the bottom toolbar row.
+        (Anchor::BottomLeft, point(px(0.0), px(-68.0)))
     } else {
         (Anchor::TopLeft, point(px(0.0), px(38.0)))
     };
@@ -452,13 +510,8 @@ fn float_from_chip(body: gpui_kit::Div, upward: bool) -> AnyElement {
                 anchored()
                     .anchor(anchor)
                     .offset(offset)
-                    .snap_to_window_with_margin(px(8.0))
-                    .child(
-                        div()
-                            .id("composer-popover")
-                            .occlude()
-                            .child(body),
-                    ),
+                    .snap_to_window_with_margin(px(12.0))
+                    .child(div().id("composer-popover").occlude().child(body)),
             )
             .with_priority(2),
         )
@@ -469,18 +522,26 @@ fn float_from_chip(body: gpui_kit::Div, upward: bool) -> AnyElement {
 pub fn model_chip(ctrl: &Arc<AppController>, palette: &GestuPalette) -> AnyElement {
     let open = ctrl.composer_menu() == Some(ComposerMenu::Model);
     let (_, model) = ctrl.active_provider_label();
-    let lead = if ctrl.active_is_local() { IconName::Cpu } else { IconName::Sparkles };
+    let lead = if ctrl.active_is_local() {
+        IconName::Cpu
+    } else {
+        IconName::Sparkles
+    };
     let c = ctrl.clone();
     div()
         .relative()
         .flex_shrink_0()
         .child(
-            chip("composer-model-chip", lead, model, palette, open, 210.0).on_click(move |_, _, cx| {
-                c.toggle_composer_menu(ComposerMenu::Model);
-                cx.refresh_windows();
-            }),
+            chip("composer-model-chip", lead, model, palette, open, 210.0).on_click(
+                move |_, _, cx| {
+                    c.toggle_composer_menu(ComposerMenu::Model);
+                    cx.refresh_windows();
+                },
+            ),
         )
-        .when(open, |el| el.child(float_from_chip(model_menu_body(ctrl, palette), true)))
+        .when(open, |el| {
+            el.child(float_from_chip(model_menu_body(ctrl, palette), true))
+        })
         .into_any_element()
 }
 
@@ -488,7 +549,11 @@ pub fn model_chip(ctrl: &Arc<AppController>, palette: &GestuPalette) -> AnyEleme
 pub fn header_model_pill(ctrl: &Arc<AppController>, palette: &GestuPalette) -> AnyElement {
     let open = ctrl.composer_menu() == Some(ComposerMenu::HeaderModel);
     let (provider, model) = ctrl.active_provider_label();
-    let lead = if ctrl.active_is_local() { IconName::Cpu } else { IconName::Cloud };
+    let lead = if ctrl.active_is_local() {
+        IconName::Cpu
+    } else {
+        IconName::Cloud
+    };
     let c = ctrl.clone();
     div()
         .relative()
@@ -507,7 +572,9 @@ pub fn header_model_pill(ctrl: &Arc<AppController>, palette: &GestuPalette) -> A
                 cx.refresh_windows();
             }),
         )
-        .when(open, |el| el.child(float_from_chip(model_menu_body(ctrl, palette), false)))
+        .when(open, |el| {
+            el.child(float_from_chip(model_menu_body(ctrl, palette), false))
+        })
         .into_any_element()
 }
 
@@ -551,13 +618,19 @@ pub fn thinking_chip(ctrl: &Arc<AppController>, palette: &GestuPalette) -> Optio
 
 /// The local engine's readout beside the chips: loading time, speed, or the failure.
 pub fn local_engine_pill(ctrl: &Arc<AppController>, palette: &GestuPalette) -> Option<AnyElement> {
+    let sem = GestuSemantics::for_palette(palette);
     let badge = ctrl.local_engine_badge();
     let (lead, text, color, retry) = match badge {
         LocalEngineBadge::Idle => {
             if !ctrl.active_is_local() {
                 return None;
             }
-            (IconName::HardDrive, "Not loaded · click to load".to_string(), palette.on_surface_variant, true)
+            (
+                IconName::HardDrive,
+                "Not loaded · click to load".to_string(),
+                palette.on_surface_variant,
+                true,
+            )
         }
         LocalEngineBadge::Loading(secs) => (
             IconName::LoaderCircle,
@@ -571,12 +644,15 @@ pub fn local_engine_pill(ctrl: &Arc<AppController>, palette: &GestuPalette) -> O
                 Some(t) => format!("Ready · {t:.0} tok/s"),
                 None => "Ready".to_string(),
             },
-            palette.tertiary,
+            sem.status_ok,
             false,
         ),
         LocalEngineBadge::Error(e) => (
             IconName::RefreshCw,
-            format!("Load failed — retry ({})", e.chars().take(60).collect::<String>()),
+            format!(
+                "Load failed — retry ({})",
+                e.chars().take(60).collect::<String>()
+            ),
             palette.error,
             true,
         ),
@@ -587,9 +663,9 @@ pub fn local_engine_pill(ctrl: &Arc<AppController>, palette: &GestuPalette) -> O
             .id("local-engine-pill")
             .flex_shrink_1()
             .min_w_0()
-            .h(px(26.0))
-            .px(px(8.0))
-            .rounded(px(999.0))
+            .h(px(28.0))
+            .px(px(9.0))
+            .rounded(px(GestuRadius::PILL))
             .flex()
             .flex_row()
             .items_center()

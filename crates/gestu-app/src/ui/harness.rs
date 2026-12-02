@@ -22,8 +22,13 @@ use gpui_kit::{
 };
 use uuid::Uuid;
 
+use crate::icons::{IconName, icon};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::markdown::{SyntaxTokenKind, highlight_code, render_markdown};
+use crate::ui::tokens::{
+    GestuRadius, GestuSemantics, GestuSpacing, accent_rule, bar_hairline, card_plate,
+    row_icon_tile,
+};
 
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_TERMINAL_LINES: usize = 600;
@@ -1007,7 +1012,7 @@ pub fn render_harness(
         .flex_col()
         .bg(argb_to_hsla(palette.background))
         .text_color(argb_to_hsla(palette.on_background))
-        // --- Top Bar ---
+        // --- Top Bar + Gold Hairline ---
         .child(render_top_bar(
             state,
             palette,
@@ -1017,6 +1022,7 @@ pub fn render_harness(
             inspector_open,
             on_exit,
         ))
+        .child(bar_hairline(palette))
         // --- Main 3-Pane Body ---
         .child(
             div()
@@ -1060,57 +1066,109 @@ fn render_top_bar(
     let st_plan = state.clone();
     let st_insp = state.clone();
 
+    let folder_name = workspace_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| workspace_root.display().to_string());
+
     div()
         .w_full()
-        .h(px(48.0))
+        .h(px(50.0))
         .px(px(14.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
-        .border_b_1()
-        .border_color(line)
+        .gap(px(12.0))
         .bg(argb_to_hsla(palette.surface_container_low))
-        // Left: Title + Workspace Path + Open Folder
+        // Left: Brand badge + Workspace Folder + Open Folder
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
-                .min_w_0()
                 .child(
                     div()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
+                        .flex_shrink_0()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(GestuRadius::SMALL))
                         .bg(argb_to_hsla(palette.primary_container))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_primary_container))
-                        .child("Gestu Harness"),
+                        .border_1()
+                        .border_color(argb_alpha(palette.primary, 0.30))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(
+                            IconName::Terminal,
+                            px(13.0),
+                            argb_to_hsla(palette.on_primary_container),
+                        ))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_primary_container))
+                                .child("Harness"),
+                        ),
                 )
                 .child(
                     div()
-                        .max_w(px(300.0))
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_family("JetBrains Mono")
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child(workspace_root.display().to_string()),
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(
+                            IconName::FolderOpen,
+                            px(13.5),
+                            argb_to_hsla(palette.secondary),
+                        ))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_background))
+                                .child(folder_name),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_family("JetBrains Mono")
+                                .text_color(argb_alpha(palette.on_surface_variant, 0.78))
+                                .child(workspace_root.display().to_string()),
+                        ),
                 )
                 .child(
                     div()
                         .id("harness-open-folder")
                         .cursor_pointer()
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(7.0))
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(GestuRadius::SMALL))
                         .border_1()
                         .border_color(line)
                         .bg(argb_to_hsla(palette.surface_container))
                         .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .whitespace_nowrap()
                         .text_size(px(12.0))
                         .text_color(argb_to_hsla(palette.on_background))
                         .on_click(move |_, _, cx| {
@@ -1121,6 +1179,11 @@ fn render_top_bar(
                                 move |folder, _| st.set_workspace_root(folder),
                             );
                         })
+                        .child(icon(
+                            IconName::FolderPlus,
+                            px(13.0),
+                            argb_to_hsla(palette.on_surface_variant),
+                        ))
                         .child("Open Folder"),
                 ),
         )
@@ -1139,7 +1202,7 @@ fn render_top_bar(
                         .flex_row()
                         .items_center()
                         .p(px(2.0))
-                        .rounded(px(8.0))
+                        .rounded(px(GestuRadius::CONTROL))
                         .border_1()
                         .border_color(line)
                         .bg(argb_to_hsla(palette.surface_container))
@@ -1149,12 +1212,14 @@ fn render_top_bar(
                             div()
                                 .id(SharedString::from(format!("harness-sb-{mode:?}")))
                                 .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(GestuRadius::SMALL))
                                 .when(active, |el| {
-                                    el.bg(argb_to_hsla(palette.primary_container))
-                                        .text_color(argb_to_hsla(palette.on_primary_container))
+                                    el.bg(argb_to_hsla(palette.secondary_container))
+                                        .text_color(argb_to_hsla(palette.on_secondary_container))
                                         .font_weight(FontWeight::SEMIBOLD)
                                 })
                                 .when(!active, |el| {
@@ -1174,9 +1239,11 @@ fn render_top_bar(
                     div()
                         .id("harness-plan-toggle")
                         .cursor_pointer()
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(8.0))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(GestuRadius::SMALL))
                         .border_1()
                         .border_color(if plan_mode {
                             argb_alpha(palette.secondary, 0.55)
@@ -1188,6 +1255,10 @@ fn render_top_bar(
                         } else {
                             argb_to_hsla(palette.surface_container)
                         })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
                         .text_size(px(11.5))
                         .font_weight(if plan_mode {
                             FontWeight::SEMIBOLD
@@ -1203,6 +1274,15 @@ fn render_top_bar(
                             st_plan.toggle_plan_mode();
                             cx.refresh_windows();
                         })
+                        .child(icon(
+                            IconName::Compass,
+                            px(13.0),
+                            argb_to_hsla(if plan_mode {
+                                palette.on_secondary_container
+                            } else {
+                                palette.on_surface_variant
+                            }),
+                        ))
                         .child(if plan_mode { "Plan: ON" } else { "Plan Mode" }),
                 )
                 // Inspector toggle
@@ -1210,9 +1290,11 @@ fn render_top_bar(
                     div()
                         .id("harness-inspector-toggle")
                         .cursor_pointer()
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(8.0))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(GestuRadius::SMALL))
                         .border_1()
                         .border_color(line)
                         .bg(if inspector_open {
@@ -1220,36 +1302,56 @@ fn render_top_bar(
                         } else {
                             argb_to_hsla(palette.surface_container)
                         })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
                         .text_size(px(11.5))
                         .text_color(argb_to_hsla(palette.on_background))
                         .on_click(move |_, _, cx| {
                             st_insp.toggle_inspector();
                             cx.refresh_windows();
                         })
-                        .child(if inspector_open {
-                            "Hide Inspector"
-                        } else {
-                            "Inspector"
-                        }),
+                        .child(icon(
+                            if inspector_open {
+                                IconName::PanelRightClose
+                            } else {
+                                IconName::PanelRightOpen
+                            },
+                            px(13.5),
+                            argb_to_hsla(palette.on_surface_variant),
+                        ))
+                        .child("Inspector"),
                 )
                 // Exit button
                 .child(
                     div()
                         .id("harness-exit-btn")
                         .cursor_pointer()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(GestuRadius::SMALL))
                         .border_1()
                         .border_color(line)
                         .bg(argb_to_hsla(palette.surface_container))
-                        .hover(|s| s.bg(argb_to_hsla(palette.error_container)))
+                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(argb_to_hsla(palette.on_background))
                         .on_click(move |_, _, cx| {
                             on_exit(cx);
                         })
+                        .child(icon(
+                            IconName::ArrowLeft,
+                            px(13.0),
+                            argb_to_hsla(palette.on_surface_variant),
+                        ))
                         .child("Exit"),
                 ),
         )
@@ -1270,7 +1372,7 @@ fn render_left_explorer_pane(
     let st_ref = state.clone();
 
     div()
-        .w(px(250.0))
+        .w(px(252.0))
         .h_full()
         .flex_shrink_0()
         .flex()
@@ -1283,7 +1385,7 @@ fn render_left_explorer_pane(
             div()
                 .w_full()
                 .px(px(12.0))
-                .py(px(8.0))
+                .py(px(9.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1292,7 +1394,7 @@ fn render_left_explorer_pane(
                 .border_color(line)
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb_to_hsla(palette.on_surface_variant))
                         .child("WORKSPACE FILES"),
@@ -1301,38 +1403,53 @@ fn render_left_explorer_pane(
                     div()
                         .flex()
                         .flex_row()
+                        .items_center()
                         .gap(px(4.0))
                         .when(can_go_up, |el| {
                             el.child(
                                 div()
                                     .id("harness-dir-up")
                                     .cursor_pointer()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(GestuRadius::SNUG))
                                     .bg(argb_to_hsla(palette.surface_container))
-                                    .text_size(px(11.0))
+                                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .on_click(move |_, _, cx| {
                                         st_up.navigate_up();
                                         cx.refresh_windows();
                                     })
-                                    .child(".."),
+                                    .child(icon(
+                                        IconName::ArrowUp,
+                                        px(12.5),
+                                        argb_to_hsla(palette.on_surface_variant),
+                                    )),
                             )
                         })
                         .child(
                             div()
                                 .id("harness-dir-refresh")
                                 .cursor_pointer()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(GestuRadius::SNUG))
                                 .bg(argb_to_hsla(palette.surface_container))
-                                .text_size(px(11.0))
+                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .on_click(move |_, _, cx| {
                                     st_ref.reload_workspace_metadata();
                                     cx.refresh_windows();
                                 })
-                                .child("↻"),
+                                .child(icon(
+                                    IconName::RefreshCw,
+                                    px(12.5),
+                                    argb_to_hsla(palette.on_surface_variant),
+                                )),
                         ),
                 ),
         )
@@ -1346,12 +1463,35 @@ fn render_left_explorer_pane(
                 .flex()
                 .flex_col()
                 .gap(px(3.0))
+                .when(entries.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .p(px(10.0))
+                            .text_size(px(12.0))
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .child("Folder is empty. Pick a project folder with Open Folder above."),
+                    )
+                })
                 .children(entries.into_iter().take(200).enumerate().map(|(i, entry)| {
                     let st_click = state.clone();
                     let p_click = entry.path.clone();
                     let p_reveal = entry.path.clone();
                     let is_dir = entry.is_dir;
-                    let badge = if is_dir { "📁" } else { "📄" };
+                    let is_code = !is_dir && !detect_lang_for_path(&entry.path).is_empty();
+                    let file_icon = if is_dir {
+                        IconName::Folder
+                    } else if is_code {
+                        IconName::FileCode
+                    } else {
+                        IconName::FileText
+                    };
+                    let icon_tint = if is_dir {
+                        palette.primary
+                    } else if is_code {
+                        palette.secondary
+                    } else {
+                        palette.on_surface_variant
+                    };
                     let size_label = if is_dir {
                         String::new()
                     } else {
@@ -1365,8 +1505,8 @@ fn render_left_explorer_pane(
                         .justify_between()
                         .gap(px(4.0))
                         .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
+                        .py(px(5.0))
+                        .rounded(px(GestuRadius::SMALL))
                         .hover(|s| s.bg(argb_to_hsla(palette.surface_container)))
                         .child(
                             div()
@@ -1377,7 +1517,7 @@ fn render_left_explorer_pane(
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(7.0))
                                 .on_click(move |_, _, cx| {
                                     if is_dir {
                                         st_click.navigate_dir(p_click.clone());
@@ -1386,7 +1526,7 @@ fn render_left_explorer_pane(
                                     }
                                     cx.refresh_windows();
                                 })
-                                .child(div().text_size(px(11.5)).child(badge))
+                                .child(icon(file_icon, px(13.5), argb_to_hsla(icon_tint)))
                                 .child(
                                     div()
                                         .flex_1()
@@ -1401,8 +1541,9 @@ fn render_left_explorer_pane(
                             el.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(10.5))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(10.0))
+                                    .text_color(argb_alpha(palette.on_surface_variant, 0.78))
                                     .child(size_label),
                             )
                         })
@@ -1410,15 +1551,21 @@ fn render_left_explorer_pane(
                             div()
                                 .id(SharedString::from(format!("harness-reveal-{i}")))
                                 .cursor_pointer()
-                                .px(px(4.0))
-                                .rounded(px(4.0))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(GestuRadius::SNUG))
                                 .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .text_size(px(10.5))
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .on_click(move |_, _, _| {
                                     reveal_in_explorer(&p_reveal);
                                 })
-                                .child("↗"),
+                                .child(icon(
+                                    IconName::ExternalLink,
+                                    px(11.0),
+                                    argb_alpha(palette.on_surface_variant, 0.72),
+                                )),
                         )
                 }))
                 // Discovered Workspace Instructions (`GESTU.md`, `AGENTS.md`, `CLAUDE.md`)
@@ -1447,16 +1594,25 @@ fn render_left_explorer_pane(
                                     .id(SharedString::from(format!("harness-inst-{i}")))
                                     .cursor_pointer()
                                     .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
+                                    .py(px(5.0))
+                                    .rounded(px(GestuRadius::SMALL))
                                     .bg(argb_to_hsla(palette.surface_container))
                                     .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .text_size(px(11.5))
                                     .text_color(argb_to_hsla(palette.primary))
                                     .on_click(move |_, _, cx| {
                                         st_doc.open_file_preview(&doc_path);
                                         cx.refresh_windows();
                                     })
+                                    .child(icon(
+                                        IconName::BookOpen,
+                                        px(12.5),
+                                        argb_to_hsla(palette.primary),
+                                    ))
                                     .child(doc.file_name)
                             })),
                     )
@@ -1482,25 +1638,31 @@ fn render_left_explorer_pane(
                             )
                             .children(skills.into_iter().take(12).enumerate().map(|(i, sk)| {
                                 let st_sk = state.clone();
-                                let sk_summary =
-                                    format!("Skill **{}** (`/{}`): {}", sk.display_name, sk.id, sk.description);
+                                let sk_summary = format!(
+                                    "Skill **{}** (`/{}`): {}",
+                                    sk.display_name, sk.id, sk.description
+                                );
                                 div()
                                     .id(SharedString::from(format!("harness-skill-{i}")))
                                     .cursor_pointer()
                                     .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
+                                    .py(px(5.0))
+                                    .rounded(px(GestuRadius::SMALL))
                                     .hover(|s| s.bg(argb_to_hsla(palette.surface_container)))
                                     .flex()
                                     .flex_col()
                                     .gap(px(1.0))
                                     .on_click(move |_, _, cx| {
-                                        st_sk.append_transcript(HarnessEntryRole::System, sk_summary.clone());
+                                        st_sk.append_transcript(
+                                            HarnessEntryRole::System,
+                                            sk_summary.clone(),
+                                        );
                                         st_sk.set_active_tab(HarnessTab::Agent);
                                         cx.refresh_windows();
                                     })
                                     .child(
                                         div()
+                                            .font_family("JetBrains Mono")
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if sk.enabled {
@@ -1534,7 +1696,11 @@ fn render_center_pane(
     prompt_has_text: bool,
     term_has_text: bool,
 ) -> impl IntoElement {
-    let tabs = [HarnessTab::Agent, HarnessTab::PowerShell, HarnessTab::Files];
+    let tabs = [
+        (HarnessTab::Agent, IconName::Bot),
+        (HarnessTab::PowerShell, IconName::Terminal),
+        (HarnessTab::Files, IconName::FileCode),
+    ];
 
     div()
         .flex_1()
@@ -1546,7 +1712,7 @@ fn render_center_pane(
         .child(
             div()
                 .w_full()
-                .h(px(38.0))
+                .h(px(40.0))
                 .px(px(12.0))
                 .flex()
                 .flex_row()
@@ -1555,29 +1721,50 @@ fn render_center_pane(
                 .border_b_1()
                 .border_color(line)
                 .bg(argb_to_hsla(palette.surface_container_low))
-                .children(tabs.into_iter().map(|tab| {
+                .children(tabs.into_iter().map(|(tab, tab_icon)| {
                     let is_active = tab == active_tab;
                     let st_tab = state.clone();
                     div()
                         .id(SharedString::from(format!("harness-tab-{tab:?}")))
                         .cursor_pointer()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(12.0))
                         .py(px(5.0))
-                        .rounded(px(7.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .border_1()
+                        .border_color(if is_active {
+                            argb_alpha(palette.secondary, 0.45)
+                        } else {
+                            argb_alpha(palette.background, 0.0)
+                        })
                         .when(is_active, |el| {
-                            el.bg(argb_to_hsla(palette.primary_container))
-                                .text_color(argb_to_hsla(palette.on_primary_container))
+                            el.bg(argb_to_hsla(palette.secondary_container))
+                                .text_color(argb_to_hsla(palette.on_secondary_container))
                                 .font_weight(FontWeight::SEMIBOLD)
                         })
                         .when(!is_active, |el| {
                             el.text_color(argb_to_hsla(palette.on_surface_variant))
                                 .hover(|s| s.bg(argb_to_hsla(palette.surface_container)))
                         })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
                         .text_size(px(12.5))
                         .on_click(move |_, _, cx| {
                             st_tab.set_active_tab(tab);
                             cx.refresh_windows();
                         })
+                        .child(icon(
+                            tab_icon,
+                            px(13.5),
+                            argb_to_hsla(if is_active {
+                                palette.on_secondary_container
+                            } else {
+                                palette.on_surface_variant
+                            }),
+                        ))
                         .child(tab.label())
                 })),
         )
@@ -1606,6 +1793,8 @@ fn render_agent_tab(
     let goal_paused = state.goal_paused();
     let entries = state.transcript();
     let (done, total) = goal.progress();
+    let is_fresh_workspace = entries.is_empty()
+        || (entries.len() == 1 && entries[0].role == HarnessEntryRole::System);
 
     let st_pause = state.clone();
     let st_clear_goal = state.clone();
@@ -1618,7 +1807,15 @@ fn render_agent_tab(
         ("/plan", "/plan"),
         ("/todos", "/todos"),
         ("/jobs", "/jobs"),
+        ("/help", "/help"),
     ];
+
+    let workspace_name = state
+        .workspace_root()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.workspace_root().display().to_string());
 
     div()
         .flex_1()
@@ -1632,7 +1829,7 @@ fn render_agent_tab(
                 div()
                     .w_full()
                     .px(px(14.0))
-                    .py(px(8.0))
+                    .py(px(9.0))
                     .border_b_1()
                     .border_color(line)
                     .bg(argb_alpha(palette.primary_container, 0.45))
@@ -1649,8 +1846,15 @@ fn render_agent_tab(
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .child(icon(
+                                IconName::Flame,
+                                px(14.0),
+                                argb_to_hsla(palette.primary),
+                            ))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(argb_to_hsla(palette.primary))
@@ -1668,7 +1872,9 @@ fn render_agent_tab(
                             .when(total > 0, |e| {
                                 e.child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .flex_shrink_0()
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(11.0))
                                         .text_color(argb_to_hsla(palette.on_surface_variant))
                                         .child(format!("{done}/{total}")),
                                 )
@@ -1683,9 +1889,10 @@ fn render_agent_tab(
                                 div()
                                     .id("harness-goal-pause")
                                     .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
+                                    .whitespace_nowrap()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(GestuRadius::SNUG))
                                     .bg(argb_to_hsla(palette.surface_container))
                                     .text_size(px(11.5))
                                     .on_click(move |_, _, cx| {
@@ -1698,9 +1905,10 @@ fn render_agent_tab(
                                 div()
                                     .id("harness-goal-clear")
                                     .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
+                                    .whitespace_nowrap()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(GestuRadius::SNUG))
                                     .bg(argb_to_hsla(palette.surface_container))
                                     .text_size(px(11.5))
                                     .on_click(move |_, _, cx| {
@@ -1712,8 +1920,166 @@ fn render_agent_tab(
                     ),
             )
         })
-        // Scrollable Transcript
-        .child(
+        // Fresh-workspace centered starter studio OR active transcript
+        .child(if is_fresh_workspace {
+            let pi_goal = prompt_input.clone();
+            let pi_explore = prompt_input.clone();
+            let st_term = state.clone();
+            let st_plan = state.clone();
+
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .p(px(24.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(620.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(18.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .font_family("Cinzel")
+                                        .text_size(px(24.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(argb_to_hsla(palette.on_background))
+                                        .child("Gestu Harness"),
+                                )
+                                .child(accent_rule(palette, 56.0))
+                                .child(
+                                    div()
+                                        .pt(px(2.0))
+                                        .text_center()
+                                        .text_size(px(13.0))
+                                        .line_height(px(19.5))
+                                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                                        .child(format!(
+                                            "Scoped coding & automation workbench attached to {workspace_name}."
+                                        )),
+                                ),
+                        )
+                        // Non-wrapping command pill reference (fixes mid-token wrap defect #6)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .children(
+                                    [
+                                        "/goal <objective>",
+                                        "/plan",
+                                        "/todos",
+                                        "/jobs",
+                                        "/help",
+                                    ]
+                                    .into_iter()
+                                    .map(|cmd| {
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(GestuRadius::PILL))
+                                            .bg(argb_to_hsla(palette.surface_container))
+                                            .border_1()
+                                            .border_color(line)
+                                            .font_family("JetBrains Mono")
+                                            .text_size(px(11.0))
+                                            .text_color(argb_to_hsla(palette.primary))
+                                            .child(cmd)
+                                    }),
+                                ),
+                        )
+                        // 2×2 starter cards
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(10.0))
+                                        .child(harness_starter_card(
+                                            "harness-start-goal",
+                                            IconName::Flame,
+                                            "Set a Goal",
+                                            "Define an objective and track progress in the inspector checklist.",
+                                            palette,
+                                            move |win, cx| {
+                                                pi_goal.update(cx, |st, c| {
+                                                    st.set_value("/goal ", win, c);
+                                                });
+                                            },
+                                        ))
+                                        .child(harness_starter_card(
+                                            "harness-start-explore",
+                                            IconName::Search,
+                                            "Inspect Workspace",
+                                            "Summarize this folder's architecture, key files, and recent changes.",
+                                            palette,
+                                            move |win, cx| {
+                                                pi_explore.update(cx, |st, c| {
+                                                    st.set_value(
+                                                        "Inspect this workspace and summarize its structure and key entry points.",
+                                                        win,
+                                                        c,
+                                                    );
+                                                });
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(10.0))
+                                        .child(harness_starter_card(
+                                            "harness-start-ps",
+                                            IconName::Terminal,
+                                            "Open PowerShell",
+                                            "Run commands inside a persistent sandboxed PowerShell runspace.",
+                                            palette,
+                                            move |_, cx| {
+                                                st_term.set_active_tab(HarnessTab::PowerShell);
+                                                cx.refresh_windows();
+                                            },
+                                        ))
+                                        .child(harness_starter_card(
+                                            "harness-start-plan",
+                                            IconName::Compass,
+                                            "Enable Plan Mode",
+                                            "Have the agent propose a step-by-step plan before editing files.",
+                                            palette,
+                                            move |_, cx| {
+                                                st_plan.set_plan_mode(true);
+                                                cx.refresh_windows();
+                                            },
+                                        )),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        } else {
             div()
                 .flex_1()
                 .min_h_0()
@@ -1723,28 +2089,31 @@ fn render_agent_tab(
                 .flex_col()
                 .gap(px(12.0))
                 .children(entries.into_iter().map(|entry| {
-                    let (label, bg_col, border_col) = match entry.role {
+                    let (label, glyph, bg_col, border_col) = match entry.role {
                         HarnessEntryRole::User => (
                             "You",
-                            argb_to_hsla(palette.surface_container_high),
-                            argb_alpha(palette.primary, 0.25),
+                            IconName::User,
+                            argb_to_hsla(palette.secondary_container),
+                            argb_alpha(palette.secondary, 0.38),
                         ),
                         HarnessEntryRole::Assistant => (
                             "Harness Agent",
+                            IconName::Bot,
                             argb_to_hsla(palette.surface_container_low),
-                            line,
+                            argb_to_hsla(palette.outline_variant),
                         ),
                         HarnessEntryRole::System => (
                             "System",
-                            argb_alpha(palette.surface_container, 0.7),
+                            IconName::Info,
+                            argb_to_hsla(palette.surface_container),
                             line,
                         ),
                     };
                     let prefix = format!("harness-md-{}", entry.id);
                     div()
                         .w_full()
-                        .p(px(12.0))
-                        .rounded(px(10.0))
+                        .p(px(14.0))
+                        .rounded(px(GestuRadius::CARD))
                         .border_1()
                         .border_color(border_col)
                         .bg(bg_col)
@@ -1753,14 +2122,27 @@ fn render_agent_tab(
                         .gap(px(6.0))
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .child(label),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon(
+                                    glyph,
+                                    px(12.5),
+                                    argb_to_hsla(palette.on_surface_variant),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                                        .child(label),
+                                ),
                         )
                         .child(render_markdown(&entry.content, palette, &prefix))
-                })),
-        )
+                }))
+                .into_any_element()
+        })
         // Quick Slash-Command Chips + Multiline Composer
         .child(
             div()
@@ -1776,6 +2158,7 @@ fn render_agent_tab(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
                         .children(quick_chips.iter().enumerate().map(|(i, (label, insert))| {
@@ -1785,9 +2168,11 @@ fn render_agent_tab(
                             div()
                                 .id(SharedString::from(format!("harness-chip-{i}")))
                                 .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(GestuRadius::PILL))
                                 .border_1()
                                 .border_color(line)
                                 .bg(argb_to_hsla(palette.surface_container))
@@ -1811,11 +2196,15 @@ fn render_agent_tab(
                 .child(
                     div()
                         .w_full()
-                        .p(px(8.0))
-                        .rounded(px(10.0))
+                        .p(px(10.0))
+                        .rounded(px(GestuRadius::CARD))
                         .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container))
+                        .border_color(if prompt_has_text {
+                            argb_alpha(palette.primary, 0.38)
+                        } else {
+                            argb_to_hsla(palette.outline_variant)
+                        })
+                        .bg(argb_to_hsla(palette.surface_container_high))
                         .flex()
                         .flex_row()
                         .items_end()
@@ -1834,14 +2223,19 @@ fn render_agent_tab(
                             div()
                                 .id("harness-agent-send")
                                 .cursor_pointer()
+                                .flex_shrink_0()
                                 .px(px(14.0))
                                 .py(px(7.0))
-                                .rounded(px(8.0))
+                                .rounded(px(GestuRadius::PILL))
                                 .bg(if prompt_has_text {
                                     argb_to_hsla(palette.primary)
                                 } else {
-                                    argb_to_hsla(palette.surface_container_high)
+                                    argb_to_hsla(palette.surface_container)
                                 })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if prompt_has_text {
@@ -1860,8 +2254,65 @@ fn render_agent_tab(
                                     st_send.submit_agent_input(&text);
                                     cx.refresh_windows();
                                 })
+                                .child(icon(
+                                    IconName::ArrowUp,
+                                    px(13.5),
+                                    if prompt_has_text {
+                                        argb_to_hsla(palette.on_primary)
+                                    } else {
+                                        argb_to_hsla(palette.on_surface_variant)
+                                    },
+                                ))
                                 .child("Send"),
                         ),
+                ),
+        )
+}
+
+fn harness_starter_card(
+    id: &'static str,
+    glyph: IconName,
+    title: &'static str,
+    desc: &'static str,
+    palette: &GestuPalette,
+    on_click: impl Fn(&mut gpui_kit::Window, &mut App) + 'static,
+) -> impl IntoElement {
+    card_plate(palette)
+        .id(id)
+        .cursor_pointer()
+        .flex_1()
+        .min_w_0()
+        .p(px(14.0))
+        .hover(|s| s.border_color(argb_alpha(palette.primary, 0.45)))
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(GestuSpacing::MD))
+        .on_click(move |_, win, cx| {
+            on_click(win, cx);
+            cx.refresh_windows();
+        })
+        .child(row_icon_tile(palette, glyph))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(17.5))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(desc),
                 ),
         )
 }
@@ -1902,14 +2353,23 @@ fn render_powershell_tab(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(10.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .child(icon(
+                            IconName::Terminal,
+                            px(13.5),
+                            argb_to_hsla(palette.primary),
+                        ))
                         .child(
                             div()
+                                .truncate()
                                 .text_size(px(11.5))
                                 .font_family("JetBrains Mono")
                                 .text_color(argb_to_hsla(palette.on_surface_variant))
@@ -1918,20 +2378,24 @@ fn render_powershell_tab(
                         .when(running, |e| {
                             e.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_size(px(11.0))
                                     .text_color(argb_to_hsla(palette.primary))
-                                    .child("Running..."),
+                                    .child("Running…"),
                             )
                         }),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
                         .child(
                             div()
+                                .whitespace_nowrap()
                                 .text_size(px(11.0))
                                 .text_color(argb_to_hsla(palette.on_surface_variant))
                                 .child(format!("Sandbox: {}", sandbox.label())),
@@ -1940,10 +2404,12 @@ fn render_powershell_tab(
                             div()
                                 .id("harness-term-clear")
                                 .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
+                                .whitespace_nowrap()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(GestuRadius::SNUG))
                                 .bg(argb_to_hsla(palette.surface_container))
+                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
                                 .text_size(px(11.5))
                                 .on_click(move |_, _, cx| {
                                     st_clear.clear_terminal();
@@ -1953,16 +2419,17 @@ fn render_powershell_tab(
                         ),
                 ),
         )
-        // Monospace terminal output
+        // Recessed monospace terminal output (`surface_container_lowest`)
         .child(
             div()
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
                 .p(px(14.0))
-                .bg(argb_to_hsla(palette.background))
+                .bg(argb_to_hsla(palette.surface_container_lowest))
                 .font_family("JetBrains Mono")
                 .text_size(px(12.0))
+                .line_height(px(18.0))
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
@@ -1991,6 +2458,7 @@ fn render_powershell_tab(
                 .gap(px(8.0))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_size(px(12.0))
                         .font_family("JetBrains Mono")
                         .font_weight(FontWeight::SEMIBOLD)
@@ -2001,9 +2469,9 @@ fn render_powershell_tab(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(8.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(GestuRadius::CONTROL))
                         .border_1()
                         .border_color(line)
                         .bg(argb_to_hsla(palette.surface_container))
@@ -2013,14 +2481,19 @@ fn render_powershell_tab(
                     div()
                         .id("harness-term-run")
                         .cursor_pointer()
+                        .flex_shrink_0()
                         .px(px(14.0))
                         .py(px(6.0))
-                        .rounded(px(8.0))
+                        .rounded(px(GestuRadius::PILL))
                         .bg(if term_has_text {
                             argb_to_hsla(palette.primary)
                         } else {
                             argb_to_hsla(palette.surface_container_high)
                         })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if term_has_text {
@@ -2039,6 +2512,15 @@ fn render_powershell_tab(
                             st_run.run_powershell_command(cmd);
                             cx.refresh_windows();
                         })
+                        .child(icon(
+                            IconName::Play,
+                            px(12.0),
+                            if term_has_text {
+                                argb_to_hsla(palette.on_primary)
+                            } else {
+                                argb_to_hsla(palette.on_surface_variant)
+                            },
+                        ))
                         .child("Run"),
                 ),
         )
@@ -2055,12 +2537,26 @@ fn render_file_preview_tab(
         return div()
             .flex_1()
             .size_full()
+            .bg(argb_to_hsla(palette.surface_container_lowest))
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
-            .text_size(px(13.0))
-            .text_color(argb_to_hsla(palette.on_surface_variant))
-            .child("Select a file from the workspace explorer to preview it here.")
+            .gap(px(10.0))
+            .child(row_icon_tile(palette, IconName::FileCode))
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(argb_to_hsla(palette.on_background))
+                    .child("No file selected"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child("Select any file from the workspace explorer on the left to inspect it with syntax highlighting."),
+            )
             .into_any_element();
     };
 
@@ -2096,6 +2592,11 @@ fn render_file_preview_tab(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .child(icon(
+                            IconName::FileCode,
+                            px(13.5),
+                            argb_to_hsla(palette.secondary),
+                        ))
                         .child(
                             div()
                                 .truncate()
@@ -2107,9 +2608,10 @@ fn render_file_preview_tab(
                         .when(!lang.is_empty(), |el| {
                             el.child(
                                 div()
-                                    .px(px(6.0))
+                                    .flex_shrink_0()
+                                    .px(px(7.0))
                                     .py(px(2.0))
-                                    .rounded(px(5.0))
+                                    .rounded(px(GestuRadius::SNUG))
                                     .bg(argb_to_hsla(palette.surface_container_high))
                                     .text_size(px(10.5))
                                     .text_color(argb_to_hsla(palette.on_surface_variant))
@@ -2119,6 +2621,7 @@ fn render_file_preview_tab(
                         .when(truncated, |el| {
                             el.child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(10.5))
                                     .text_color(argb_to_hsla(palette.error))
                                     .child("(truncated at 256 KB)"),
@@ -2127,6 +2630,7 @@ fn render_file_preview_tab(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .gap(px(6.0))
@@ -2134,43 +2638,67 @@ fn render_file_preview_tab(
                             div()
                                 .id("harness-copy-path")
                                 .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
+                                .whitespace_nowrap()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(GestuRadius::SNUG))
                                 .bg(argb_to_hsla(palette.surface_container))
+                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
                                 .text_size(px(11.5))
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         copy_path.clone(),
                                     ));
                                 })
+                                .child(icon(
+                                    IconName::Copy,
+                                    px(12.0),
+                                    argb_to_hsla(palette.on_surface_variant),
+                                ))
                                 .child("Copy Path"),
                         )
                         .child(
                             div()
                                 .id("harness-preview-reveal")
                                 .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
+                                .whitespace_nowrap()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(GestuRadius::SNUG))
                                 .bg(argb_to_hsla(palette.surface_container))
+                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
                                 .text_size(px(11.5))
                                 .on_click(move |_, _, _| {
                                     reveal_in_explorer(&reveal_path);
                                 })
-                                .child("Reveal in Explorer"),
+                                .child(icon(
+                                    IconName::ExternalLink,
+                                    px(12.0),
+                                    argb_to_hsla(palette.on_surface_variant),
+                                ))
+                                .child("Reveal"),
                         ),
                 ),
         )
+        // Recessed code preview pane (`surface_container_lowest`)
         .child(
             div()
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
                 .p(px(16.0))
-                .bg(argb_to_hsla(palette.background))
+                .bg(argb_to_hsla(palette.surface_container_lowest))
                 .font_family("JetBrains Mono")
                 .text_size(px(12.5))
+                .line_height(px(19.0))
                 .child(render_highlighted_preview(&content, lang, palette)),
         )
         .into_any_element()
@@ -2186,9 +2714,10 @@ fn render_right_inspector_pane(
     let jobs = state.jobs.list();
     let observed = state.observed_files();
     let modified = state.modified_files();
+    let sem = GestuSemantics::for_palette(palette);
 
     div()
-        .w(px(280.0))
+        .w(px(284.0))
         .h_full()
         .flex_shrink_0()
         .border_l_1()
@@ -2198,19 +2727,19 @@ fn render_right_inspector_pane(
         .p(px(12.0))
         .flex()
         .flex_col()
-        .gap(px(14.0))
-        // Goal & Todo Checklist
+        .gap(px(12.0))
+        // Goal & Todo Checklist (16px card radius)
         .child(
             div()
                 .w_full()
-                .p(px(10.0))
-                .rounded(px(10.0))
+                .p(px(12.0))
+                .rounded(px(GestuRadius::CARD))
                 .border_1()
-                .border_color(line)
+                .border_color(argb_to_hsla(palette.outline_variant))
                 .bg(argb_to_hsla(palette.surface_container))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
@@ -2219,14 +2748,27 @@ fn render_right_inspector_pane(
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .child("GOAL & TODOS"),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon(
+                                    IconName::ListChecks,
+                                    px(13.5),
+                                    argb_to_hsla(palette.primary),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                                        .child("GOAL & TODOS"),
+                                ),
                         )
                         .when(total > 0, |e| {
                             e.child(
                                 div()
+                                    .font_family("JetBrains Mono")
                                     .text_size(px(11.0))
                                     .text_color(argb_to_hsla(palette.primary))
                                     .child(format!("{done}/{total}")),
@@ -2236,6 +2778,7 @@ fn render_right_inspector_pane(
                 .child(
                     div()
                         .text_size(px(12.0))
+                        .line_height(px(17.5))
                         .text_color(argb_to_hsla(palette.on_background))
                         .child(if goal.goal.is_empty() {
                             "No active goal (/goal <objective>)".to_string()
@@ -2246,33 +2789,28 @@ fn render_right_inspector_pane(
                 .children(goal.items.into_iter().map(|item| {
                     let st_item = state.clone();
                     let id_click = item.id.clone();
-                    let marker = match item.status {
-                        TodoStatus::Completed => "✓",
-                        TodoStatus::InProgress => "◐",
-                        TodoStatus::Blocked => "!",
-                        TodoStatus::Pending => "○",
+                    let (marker_icon, marker_col) = match item.status {
+                        TodoStatus::Completed => (IconName::CircleCheck, sem.status_ok),
+                        TodoStatus::InProgress => (IconName::LoaderCircle, palette.primary),
+                        TodoStatus::Blocked => (IconName::CircleAlert, palette.error),
+                        TodoStatus::Pending => (IconName::Circle, palette.on_surface_variant),
                     };
                     div()
                         .id(SharedString::from(format!("harness-todo-{}", item.id)))
                         .cursor_pointer()
                         .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
+                        .py(px(5.0))
+                        .rounded(px(GestuRadius::SMALL))
                         .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(7.0))
                         .on_click(move |_, _, cx| {
                             st_item.cycle_todo_status(&id_click);
                             cx.refresh_windows();
                         })
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(argb_to_hsla(palette.primary))
-                                .child(marker),
-                        )
+                        .child(icon(marker_icon, px(13.5), argb_to_hsla(marker_col)))
                         .child(
                             div()
                                 .flex_1()
@@ -2283,24 +2821,36 @@ fn render_right_inspector_pane(
                         )
                 })),
         )
-        // Background Jobs
+        // Background Jobs (16px card radius)
         .child(
             div()
                 .w_full()
-                .p(px(10.0))
-                .rounded(px(10.0))
+                .p(px(12.0))
+                .rounded(px(GestuRadius::CARD))
                 .border_1()
-                .border_color(line)
+                .border_color(argb_to_hsla(palette.outline_variant))
                 .bg(argb_to_hsla(palette.surface_container))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child(format!("BACKGROUND JOBS ({})", jobs.len())),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(
+                            IconName::Activity,
+                            px(13.5),
+                            argb_to_hsla(palette.secondary),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child(format!("BACKGROUND JOBS ({})", jobs.len())),
+                        ),
                 )
                 .when(jobs.is_empty(), |e| {
                     e.child(
@@ -2326,11 +2876,11 @@ fn render_right_inspector_pane(
                     };
                     div()
                         .w_full()
-                        .p(px(8.0))
-                        .rounded(px(7.0))
+                        .p(px(9.0))
+                        .rounded(px(GestuRadius::CONTROL))
                         .border_1()
                         .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container_low))
+                        .bg(argb_to_hsla(palette.surface_container_lowest))
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -2352,9 +2902,9 @@ fn render_right_inspector_pane(
                                         div()
                                             .id(SharedString::from(format!("harness-kill-{jid}")))
                                             .cursor_pointer()
-                                            .px(px(6.0))
+                                            .px(px(7.0))
                                             .py(px(2.0))
-                                            .rounded(px(5.0))
+                                            .rounded(px(GestuRadius::SNUG))
                                             .bg(argb_to_hsla(palette.error_container))
                                             .text_size(px(10.5))
                                             .text_color(argb_to_hsla(palette.on_error_container))
@@ -2386,28 +2936,40 @@ fn render_right_inspector_pane(
                         })
                 })),
         )
-        // Observed / Modified Files
+        // Observed / Modified Files (16px card radius)
         .child(
             div()
                 .w_full()
-                .p(px(10.0))
-                .rounded(px(10.0))
+                .p(px(12.0))
+                .rounded(px(GestuRadius::CARD))
                 .border_1()
-                .border_color(line)
+                .border_color(argb_to_hsla(palette.outline_variant))
                 .bg(argb_to_hsla(palette.surface_container))
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child(format!(
-                            "FILES ({} read · {} edited)",
-                            observed.len(),
-                            modified.len()
-                        )),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(
+                            IconName::FileCode,
+                            px(13.5),
+                            argb_to_hsla(palette.tertiary),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child(format!(
+                                    "FILES ({} read · {} edited)",
+                                    observed.len(),
+                                    modified.len()
+                                )),
+                        ),
                 )
                 .when(observed.is_empty() && modified.is_empty(), |e| {
                     e.child(
@@ -2427,14 +2989,40 @@ fn render_right_inspector_pane(
                     div()
                         .id(SharedString::from(format!("harness-mod-{i}")))
                         .cursor_pointer()
-                        .text_size(px(11.5))
-                        .font_family("JetBrains Mono")
-                        .text_color(argb_to_hsla(palette.primary))
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(GestuRadius::SNUG))
+                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
                         .on_click(move |_, _, cx| {
                             st_p.open_file_preview(&p);
                             cx.refresh_windows();
                         })
-                        .child(format!("M  {label}"))
+                        .child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(argb_to_hsla(palette.primary_container))
+                                .font_family("JetBrains Mono")
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(argb_to_hsla(palette.on_primary_container))
+                                .child("M"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_family("JetBrains Mono")
+                                .text_color(argb_to_hsla(palette.primary))
+                                .child(label),
+                        )
                 }))
                 .children(observed.into_iter().take(15).enumerate().map(|(i, p)| {
                     let st_p = state.clone();
@@ -2446,14 +3034,39 @@ fn render_right_inspector_pane(
                     div()
                         .id(SharedString::from(format!("harness-obs-{i}")))
                         .cursor_pointer()
-                        .text_size(px(11.5))
-                        .font_family("JetBrains Mono")
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(GestuRadius::SNUG))
+                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
                         .on_click(move |_, _, cx| {
                             st_p.open_file_preview(&p);
                             cx.refresh_windows();
                         })
-                        .child(format!("R  {label}"))
+                        .child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(argb_to_hsla(palette.surface_container_high))
+                                .font_family("JetBrains Mono")
+                                .text_size(px(9.5))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child("R"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_family("JetBrains Mono")
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child(label),
+                        )
                 })),
         )
 }
