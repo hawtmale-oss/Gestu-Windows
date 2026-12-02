@@ -19,17 +19,15 @@ pub const VECTOR_ART_RULES: &str = "write one <svg> with a viewBox (e.g. \"0 0 4
 /// (plus brief `gestu-widget` / `gestu-art` pointers) without burning context or triggering
 /// documentation tool-search loops.
 pub fn compact_local_ui_section(vector_art: bool) -> String {
-    let mut s = String::with_capacity(1_200);
+    let mut s = String::with_capacity(1_300);
     s.push_str("## Interactive UI & Widgets\n");
     s.push_str(UI_NO_TOOL_LOOKUP_RULE);
     s.push_str("\n\n");
-    s.push_str("- `gestu-ui` (JSON): Use for choices, forms, and cards instead of markdown tables. For decisions, use a `\"choice\"` node (2-6 `options` with `label`, `value`, `detail`); the app draws the confirm button, so never add a submit button or button row.\n");
+    s.push_str("- `gestu-ui` (JSON): When the user asks you to help choose/pick between options (e.g., hikes, restaurants, plans, activities), reply directly with a brief intro line followed by a `gestu-ui` choice card (using the exact JSON structure below) instead of a plain markdown table or bullet list. Use 2-6 `options` (`label`, `value`, `detail`); the app draws Confirm, so never add a submit button.\n");
     s.push_str("```gestu-ui\n{\"type\":\"column\",\"children\":[{\"type\":\"card\",\"children\":[{\"type\":\"text\",\"value\":\"Choose a hike\",\"style\":\"title\",\"bold\":true},{\"type\":\"choice\",\"id\":\"hike\",\"label\":\"Pick one\",\"options\":[{\"label\":\"Ridge Loop\",\"value\":\"ridge\",\"detail\":\"4 mi · Moderate\"},{\"label\":\"Creek Trail\",\"value\":\"creek\",\"detail\":\"2.5 mi · Easy\"},{\"label\":\"Summit Spur\",\"value\":\"summit\",\"detail\":\"7 mi · Hard\"}]}]}]}\n```\n");
-    s.push_str("- `gestu-widget` (HTML): For simulations, calculators, or charts, emit one offline HTML doc (inline `<style>`/`<script>`, no external URLs).\n");
-    s.push_str("  API: `Gestu.state({...}, fn)`, `data-bind`/`data-text`, `new Chart(el, cfg)`, `Gestu.send(\"...\")`.\n");
-    s.push_str("  Prefer `gestu-ui` for choices/forms; use `gestu-widget` for live controls.\n");
+    s.push_str("- `gestu-widget` (HTML): Offline single-file HTML for simulations/charts (`Gestu.state`, `data-bind`, `Chart`, `Gestu.send`).\n");
     if vector_art {
-        s.push_str("- `gestu-art` (SVG): One `<svg viewBox=\"0 0 400 240\"><title>...</title>...</svg>`, shapes/gradients only, no script/URLs, <= 8 KB.\n");
+        s.push_str("- `gestu-art` (SVG): One `<svg viewBox=\"0 0 400 240\"><title>...</title>...</svg>`, shapes/gradients, <= 8 KB.\n");
     }
     s
 }
@@ -150,5 +148,34 @@ mod tests {
         let plain = dynamic_ui_section(false);
         assert!(!plain.contains("image (drawn)"));
         assert!(vector_art_section().contains("```gestu-art"));
+    }
+
+    #[test]
+    fn compact_local_ui_has_clear_choice_card_trigger_and_valid_one_shot_json() {
+        let section = compact_local_ui_section(true);
+        assert!(
+            section.len() >= 850 && section.len() <= 1_350,
+            "compact_local_ui_section should remain ~1.0-1.3 KB, got {} bytes",
+            section.len()
+        );
+        assert!(section.contains("help choose/pick between options"));
+        assert!(section.contains("reply directly with a brief intro line followed by a `gestu-ui` choice card"));
+        assert!(section.contains("instead of a plain markdown table or bullet list"));
+
+        // Extract and validate the embedded 1-shot ```gestu-ui JSON example.
+        let start = section
+            .find("```gestu-ui\n")
+            .expect("gestu-ui fence start")
+            + "```gestu-ui\n".len();
+        let end = section[start..]
+            .find("\n```")
+            .expect("gestu-ui fence end")
+            + start;
+        let json_str = &section[start..end];
+        let parsed: serde_json::Value =
+            serde_json::from_str(json_str).expect("1-shot choice card example must be valid JSON");
+        let choice = &parsed["children"][0]["children"][1];
+        assert_eq!(choice["type"], "choice");
+        assert_eq!(choice["options"].as_array().map(|a| a.len()), Some(3));
     }
 }
