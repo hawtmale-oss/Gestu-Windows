@@ -15,8 +15,8 @@ use gestu_llm::prompt::{
 };
 use gestu_llm::stream::{ServiceCredentials, ThinkingDepth, ToolSchema};
 use gestu_storage::models::{
-    ChatMessage, ChatRole, Conversation, HeartbeatLogEntry, MessagePart, PersistedMessage, RunKind,
-    RunRecord, RunStatus, ScheduledTask, ToolCallRecord,
+    ChatMessage, ChatRole, Commitment, CommitmentStatus, Conversation, HeartbeatLogEntry,
+    MessagePart, PersistedMessage, RunKind, RunRecord, RunStatus, ScheduledTask, ToolCallRecord,
 };
 use gestu_storage::settings::AppSettings;
 use gestu_storage::{
@@ -33,6 +33,39 @@ use crate::tray::show_windows_toast;
 
 pub const HEARTBEAT_CONVERSATION_ID: &str = "gestu-heartbeat-thread";
 const MAX_HEARTBEAT_MESSAGES: usize = 100;
+
+/// Optional callback invoked whenever an overdue unnotified commitment fires in the scheduler.
+pub type CommitmentNotifyFn = Arc<dyn Fn(&Commitment) + Send + Sync>;
+
+/// Checks for due, unnotified commitments in `store`, invokes `on_due` for each, and marks them
+/// notified so they never double-fire. Returns the list of commitments that fired.
+pub fn check_due_commitments(
+    store: &CommitmentStore,
+    commitments_enabled: bool,
+    now_ms: i64,
+    mut on_due: impl FnMut(&Commitment),
+) -> Vec<Commitment> {
+    if !commitments_enabled {
+        return Vec::new();
+    }
+    let due = store.due_unnotified(now_ms);
+    for commitment in &due {
+        on_due(commitment);
+        store.mark_notified(&commitment.id, now_ms, true);
+    }
+    due
+}
+
+/// Returns the earliest `due_at_epoch_ms` among open, unnotified commitments so the scheduler
+/// wakes promptly when a commitment becomes due instead of waiting for the fallback poll interval.
+pub fn next_commitment_wake_epoch_ms(store: &CommitmentStore) -> Option<i64> {
+    store
+        .list()
+        .into_iter()
+        .filter(|c| c.status == CommitmentStatus::Open && c.notified_at_epoch_ms.is_none())
+        .map(|c| c.due_at_epoch_ms)
+        .min()
+}
 
 pub struct SchedulerDeps {
     pub settings: AppSettings,
@@ -158,6 +191,17 @@ pub fn spawn_scheduler(deps: Arc<SchedulerDeps>, shutdown: watch::Receiver<bool>
 pub fn spawn_scheduler_with_db(
     deps: Arc<SchedulerDeps>,
     conversations_db: Option<Arc<ConversationStore>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    spawn_scheduler_with_callbacks(deps, conversations_db, None, shutdown);
+}
+
+/// Same as [`spawn_scheduler_with_db`], with an optional `on_commitment_due` callback invoked
+/// alongside Windows toast delivery whenever a due unnotified commitment fires.
+pub fn spawn_scheduler_with_callbacks(
+    deps: Arc<SchedulerDeps>,
+    conversations_db: Option<Arc<ConversationStore>>,
+    on_commitment_due: Option<CommitmentNotifyFn>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
@@ -168,11 +212,18 @@ pub fn spawn_scheduler_with_db(
             }
             let now_ms = Utc::now().timestamp_millis();
 
-            // 1. Check overdue commitments
-            for c in deps.commitment_store.due_unnotified(now_ms) {
-                show_windows_toast("Gestu Reminder", &c.text);
-                deps.commitment_store.mark_notified(&c.id, now_ms, true);
-            }
+            // 1. Check due unnotified commitments (respecting commitments_enabled)
+            check_due_commitments(
+                &deps.commitment_store,
+                deps.settings.is_commitments_enabled(),
+                now_ms,
+                |c| {
+                    show_windows_toast("Gestu Reminder", &c.text);
+                    if let Some(cb) = &on_commitment_due {
+                        cb(c);
+                    }
+                },
+            );
 
             // 2. Claim & run due scheduled tasks
             let due_tasks = deps.task_store.claim_due_tasks(now_ms);
@@ -196,10 +247,18 @@ pub fn spawn_scheduler_with_db(
                 }
             }
 
-            // Sleep until earliest wake deadline or task-revision change
-            let next_wake = deps
-                .task_store
-                .next_wake_epoch_ms()
+            // Sleep until earliest task or commitment wake deadline, or task-revision change
+            let task_wake = deps.task_store.next_wake_epoch_ms();
+            let commitment_wake = if deps.settings.is_commitments_enabled() {
+                next_commitment_wake_epoch_ms(&deps.commitment_store)
+            } else {
+                None
+            };
+            let earliest = match (task_wake, commitment_wake) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let next_wake = earliest
                 .map(|t| (t - Utc::now().timestamp_millis()).clamp(250, 30_000) as u64)
                 .unwrap_or(15_000);
             tokio::select! {
@@ -239,6 +298,8 @@ pub fn persist_heartbeat_turn(
         shell_transcript: Vec::new(),
         pinned: false,
         folder_id: None,
+        archived: false,
+        pinned_notes: String::new(),
     });
 
     conv.messages.push(PersistedMessage {
@@ -594,5 +655,8 @@ fn build_unattended_system_prompt(deps: &SchedulerDeps, active: &ProviderCandida
         loaded_tools_section: loaded.as_deref(),
         pinned_notes: None,
         runtime: Some(&rt),
+        dynamic_ui: false,
+        vector_art: false,
+        ..Default::default()
     })
 }

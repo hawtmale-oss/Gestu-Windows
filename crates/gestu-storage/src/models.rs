@@ -38,7 +38,7 @@ pub struct UiSubmission {
     pub pressed_event: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResponseStat {
     #[serde(default)]
@@ -53,6 +53,12 @@ pub struct ResponseStat {
     pub duration_ms: i64,
     #[serde(default)]
     pub timestamp_epoch_ms: i64,
+    #[serde(default)]
+    pub cache_hit_tokens: i64,
+    #[serde(default)]
+    pub cache_miss_tokens: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_second: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,6 +370,10 @@ pub struct Conversation {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub pinned_notes: String,
 }
 
 fn default_conversation_type() -> String {
@@ -386,6 +396,8 @@ impl Conversation {
             shell_transcript: Vec::new(),
             pinned: false,
             folder_id: None,
+            archived: false,
+            pinned_notes: String::new(),
         }
     }
 }
@@ -418,6 +430,8 @@ pub struct LocalEngineLaunchConfig {
     #[serde(alias = "serverExecutablePath")]
     pub server_exe_path: String,
     pub idle_unload_minutes: i32,
+    /// Folders searched in place for `.gguf` models, in addition to the app's own models folder.
+    pub model_folders: Vec<String>,
 }
 
 impl LocalEngineLaunchConfig {
@@ -464,6 +478,15 @@ impl LocalEngineLaunchConfig {
             idle_unload_minutes: self
                 .idle_unload_minutes
                 .clamp(0, Self::MAX_IDLE_UNLOAD_MINUTES),
+            model_folders: {
+                let mut seen = std::collections::HashSet::new();
+                self.model_folders
+                    .iter()
+                    .map(|p| p.trim().replace('/', "\\").trim_end_matches('\\').to_string())
+                    .map(|p| if p.ends_with(':') { format!("{p}\\") } else { p })
+                    .filter(|p| !p.is_empty() && seen.insert(p.to_ascii_lowercase()))
+                    .collect()
+            },
         }
     }
 }
@@ -483,6 +506,7 @@ impl Default for LocalEngineLaunchConfig {
             external_url: String::new(),
             server_exe_path: String::new(),
             idle_unload_minutes: Self::DEFAULT_IDLE_UNLOAD_MINUTES,
+            model_folders: Vec::new(),
         }
     }
 }

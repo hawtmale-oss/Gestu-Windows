@@ -11,11 +11,12 @@ use chrono::Utc;
 use gestu_crypto::{DpapiSettings, SettingsStore, get_or_create_db_key};
 use gestu_llm::catalog::{RemoteModelInfo, ServiceDef, all_services, fetch_models, service_by_id};
 use gestu_llm::engine::{
-    ChatTurnEngine, ProviderCandidate, SteeringQueue, TurnEvent, TurnOptions, TurnParams,
+    ChatTurnEngine, ProviderCandidate, SteeringQueue, TurnEvent, TurnOptions, TurnParams, TurnStats,
 };
 use gestu_llm::local_llama::{
-    KvCacheQuant, LlamaLaunchConfig, LocalLlamaEngine, LocalModelEntry, discover_gguf_models,
+    KvCacheQuant, LlamaLaunchConfig, LocalLlamaEngine, LocalModelEntry,
 };
+use gestu_llm::local_models::LocalModelFormat;
 use gestu_llm::pricing::estimate_cost_usd;
 use gestu_llm::pro::{FreeManagedCloudManager, ProKeyProvisioner, ProManager};
 use gestu_llm::prompt::{
@@ -25,8 +26,8 @@ use gestu_llm::stream::{LlmError, ServiceCredentials};
 use gestu_storage::email::EmailAccountStore;
 use gestu_storage::models::{
     Attachment, ChatMessage, ChatRole, Conversation, ConversationFolder, CreatedFile,
-    LocalEngineLaunchConfig, McpServerConfig, MemoryCategory, MessagePart, ServiceInstance,
-    SharedFolderConfig, ThemeMode,
+    LocalEngineLaunchConfig, McpServerConfig, MemoryCategory, MessagePart, ResponseStat,
+    ServiceInstance, SharedFolderConfig, ThemeMode,
 };
 use gestu_storage::settings::AppSettings;
 use gestu_storage::{
@@ -64,8 +65,11 @@ use crate::ui::onboarding::OnboardingDraft;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppRoute {
     Chat,
-    Activity,
+    Today,
+    Studio,
     Harness,
+    Activity,
+    Stats,
     Settings,
 }
 
@@ -73,8 +77,11 @@ impl AppRoute {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
-            Self::Activity => "activity",
+            Self::Today => "today",
+            Self::Studio => "studio",
             Self::Harness => "harness",
+            Self::Activity => "activity",
+            Self::Stats => "stats",
             Self::Settings => "settings",
         }
     }
@@ -82,8 +89,11 @@ impl AppRoute {
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "chat" => Some(Self::Chat),
-            "activity" => Some(Self::Activity),
+            "today" => Some(Self::Today),
+            "studio" => Some(Self::Studio),
             "harness" => Some(Self::Harness),
+            "activity" => Some(Self::Activity),
+            "stats" => Some(Self::Stats),
             "settings" => Some(Self::Settings),
             _ => None,
         }
@@ -128,6 +138,8 @@ pub enum UiNotification {
     Quit,
     StatusMessage(String),
     DictationText(String),
+    #[allow(dead_code)]
+    PrefillDraft(String),
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +179,7 @@ pub fn local_llama_config_from_settings(
         server_executable_path: norm.server_exe_path,
         external_server_url: norm.external_url,
         models_dir: Some(data_dir.join("models")),
+        extra_model_dirs: norm.model_folders.iter().map(PathBuf::from).collect(),
         extra_args: Vec::new(),
         reuse_existing_server: true,
     }
@@ -182,6 +195,146 @@ pub fn extract_created_file_from_tool_output(content: &str) -> Option<CreatedFil
     }
     let size_bytes = cf.get("size_bytes").and_then(Value::as_i64).unwrap_or(0);
     Some(CreatedFile { path, size_bytes })
+}
+
+/// Resolves Gestu's workspace directory, honoring `GESTU_WORKSPACE` first so isolated test runs
+/// never touch `%USERPROFILE%\Documents\Gestu`.
+pub fn resolved_gestu_workspace() -> PathBuf {
+    resolve_gestu_workspace_with_override(std::env::var_os("GESTU_WORKSPACE").as_deref())
+}
+
+fn resolve_gestu_workspace_with_override(override_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(raw) = override_dir {
+        let path = PathBuf::from(raw);
+        if !path.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(&path);
+            return path;
+        }
+    }
+    default_documents_gestu_workspace()
+}
+
+/// Builds a [`ResponseStat`] from a completed turn's aggregated [`TurnStats`].
+pub fn response_stat_from_turn(
+    used_service_id: &str,
+    used_model_id: &str,
+    stats: &TurnStats,
+    timestamp_epoch_ms: i64,
+) -> ResponseStat {
+    ResponseStat {
+        service_id: used_service_id.to_string(),
+        model_id: used_model_id.to_string(),
+        input_tokens: stats.input_tokens,
+        output_tokens: stats.output_tokens,
+        duration_ms: stats.total_elapsed_ms,
+        timestamp_epoch_ms,
+        cache_hit_tokens: stats.cache_hit_tokens,
+        cache_miss_tokens: stats.cache_miss_tokens,
+        tokens_per_second: (stats.tok_per_sec > 0.0).then_some(stats.tok_per_sec),
+    }
+}
+
+/// Persists the in-memory `pinned_notes` mutex into SQLCipher for `conv_id`.
+pub fn persist_pinned_notes(
+    db: &ConversationStore,
+    conv_id: &str,
+    notes_slot: &Mutex<String>,
+) {
+    if conv_id.trim().is_empty() {
+        return;
+    }
+    let notes = notes_slot.lock().expect("notes").clone();
+    let _ = db.set_pinned_notes(conv_id, &notes);
+}
+
+/// Persists `prev_conv_id`'s pinned notes (if any) and loads `next_conv_id`'s notes from SQLCipher
+/// into `notes_slot`, guaranteeing per-conversation scratchpad isolation.
+pub fn sync_pinned_notes_on_switch(
+    db: &ConversationStore,
+    notes_slot: &Mutex<String>,
+    prev_conv_id: Option<&str>,
+    next_conv_id: &str,
+) {
+    if let Some(prev) = prev_conv_id
+        && !prev.trim().is_empty()
+        && prev != next_conv_id
+    {
+        persist_pinned_notes(db, prev, notes_slot);
+    }
+    let loaded = db.get_pinned_notes(next_conv_id).unwrap_or_default();
+    *notes_slot.lock().expect("notes") = loaded;
+}
+
+/// Extracts fenced code blocks matching `target_lang` (case-insensitive) from markdown text.
+pub fn extract_fenced_blocks(markdown: &str, target_lang: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut in_target = false;
+    let mut fence_ch = '`';
+    let mut fence_len = 0usize;
+    let mut buf = String::new();
+
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if in_target {
+            let close_count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if close_count >= fence_len && trimmed[close_count..].trim().is_empty() {
+                blocks.push(std::mem::take(&mut buf));
+                in_target = false;
+            } else {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        } else if let Some(ch) = trimmed.chars().next()
+            && (ch == '`' || ch == '~')
+        {
+            let count = trimmed.chars().take_while(|&c| c == ch).count();
+            if count >= 3 {
+                let info = trimmed[count..].trim();
+                let lang = info.split_whitespace().next().unwrap_or("");
+                if lang.eq_ignore_ascii_case(target_lang) {
+                    in_target = true;
+                    fence_ch = ch;
+                    fence_len = count;
+                    buf.clear();
+                }
+            }
+        }
+    }
+    blocks
+}
+
+fn append_feedback_slot(slot: &RwLock<Option<String>>, entry: &str) {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut guard = slot.write().expect("feedback slot");
+    match guard.as_mut() {
+        Some(existing) => {
+            if !existing.contains(trimmed) {
+                existing.push('\n');
+                existing.push_str(trimmed);
+                if existing.len() > 2_000 {
+                    let mut cut = 2_000;
+                    while !existing.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    existing.truncate(cut);
+                }
+            }
+        }
+        None => {
+            let mut s = trimmed.to_string();
+            if s.len() > 2_000 {
+                let mut cut = 2_000;
+                while !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                s.truncate(cut);
+            }
+            *guard = Some(s);
+        }
+    }
 }
 
 pub const GEOMETRY_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -294,6 +447,8 @@ pub fn build_branched_conversation(
         shell_transcript: Vec::new(),
         pinned: false,
         folder_id: None,
+        archived: false,
+        pinned_notes: String::new(),
     })
 }
 
@@ -463,6 +618,8 @@ pub struct AppController {
 
     // Live UI/Chat State
     pub active_route: RwLock<AppRoute>,
+    pub today_drawer_open: AtomicBool,
+    pub sidebar_collapsed: AtomicBool,
     pub active_settings_section: RwLock<SettingsSection>,
     pub current_conversation_id: RwLock<String>,
     pub selected_folder_id: RwLock<Option<String>>,
@@ -478,8 +635,16 @@ pub struct AppController {
     pub pending_steering_count: AtomicUsize,
     pub quota_lockout: RwLock<Option<QuotaLockoutInfo>>,
     pub is_dictating: AtomicBool,
+    /// Hands-free voice conversation in progress (see `voice.rs`).
+    pub voice_mode: AtomicBool,
+    /// Consecutive silent STT restarts in hands-free voice mode (capped at 3).
+    pub voice_silent_restarts: AtomicUsize,
     pub dictation_partial: RwLock<String>,
     pub is_speaking_msg_id: RwLock<Option<String>>,
+    /// Parse/validation issues from the previous assistant `gestu-ui` layout (consumed next turn).
+    pub last_ui_issues: RwLock<Option<String>>,
+    /// Sanitizer findings or runtime script errors from the previous live widget (consumed next turn).
+    pub last_widget_report: RwLock<Option<String>>,
     tts_voices_cache: Arc<RwLock<Vec<String>>>,
     pub fetched_models_cache: RwLock<HashMap<String, Vec<RemoteModelInfo>>>,
     pub mcp_statuses: Arc<RwLock<HashMap<String, McpServerStatus>>>,
@@ -492,6 +657,7 @@ pub struct AppController {
     pub dynamic_ui_store: Arc<Mutex<DynamicUiStore>>,
     image_cache: Mutex<HashMap<u64, Arc<gpui_kit::Image>>>,
     pinned_notes: Arc<std::sync::Mutex<String>>,
+    pub composer_menu: RwLock<Option<crate::ui::composer::ComposerMenu>>,
     pub start_minimized: bool,
 }
 
@@ -555,12 +721,15 @@ impl AppController {
 
         let http_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(600))
+            // Keep reqwest's socket read_timeout >= 300s so it never shadows per-request TTFB
+            // timeouts (180s remote / 300s local); per-chunk 150s stall detection runs inside
+            // gestu-llm's SSE stream loops.
+            .read_timeout(Duration::from_secs(300))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
         let pinned_notes = Arc::new(std::sync::Mutex::new(String::new()));
-        let workspace_dir = default_documents_gestu_workspace();
+        let workspace_dir = resolved_gestu_workspace();
         let tool_ctx = Arc::new(ToolContext {
             settings: settings.clone(),
             data_dir: data_dir.clone(),
@@ -595,6 +764,8 @@ impl AppController {
         if let Some(job_cb) = attach_job.clone() {
             local_llama_engine = local_llama_engine.with_child_pid_callback(job_cb);
         }
+        local_llama_engine.set_basalt_exe_path(settings.basalt_exe_path());
+        local_llama_engine.set_safetensors_runtime_cmd(settings.safetensors_runtime_cmd());
         let local_llama = Arc::new(local_llama_engine);
         let engine = Arc::new(
             ChatTurnEngine::new(http_client, Some(pro_manager.clone()))
@@ -652,12 +823,17 @@ impl AppController {
                 shell_transcript: Vec::new(),
                 pinned: false,
                 folder_id: None,
+                archived: false,
+                pinned_notes: String::new(),
             };
             let _ = conversations_db.upsert_conversation(&fresh);
             settings.set_current_conversation_id(&fresh.id);
             let id = fresh.id.clone();
             (id, Vec::new(), vec![fresh])
         };
+        *pinned_notes.lock().expect("notes") = conversations_db
+            .get_pinned_notes(&current_id)
+            .unwrap_or_default();
 
         // Tray + Hotkey (disabled only if headless or fail-safe; non-fatal if missing)
         let icon_png = include_bytes!("../../../assets/icons/gestu-icon.png");
@@ -699,6 +875,8 @@ impl AppController {
             ui_tx: ui_tx.clone(),
             ui_rx: Mutex::new(Some(ui_rx)),
             active_route: RwLock::new(AppRoute::Chat),
+            today_drawer_open: AtomicBool::new(false),
+            sidebar_collapsed: AtomicBool::new(false),
             active_settings_section: RwLock::new(SettingsSection::General),
             current_conversation_id: RwLock::new(current_id),
             selected_folder_id: RwLock::new(None),
@@ -714,8 +892,12 @@ impl AppController {
             pending_steering_count: AtomicUsize::new(0),
             quota_lockout: RwLock::new(None),
             is_dictating: AtomicBool::new(false),
+            voice_mode: AtomicBool::new(false),
+            voice_silent_restarts: AtomicUsize::new(0),
             dictation_partial: RwLock::new(String::new()),
             is_speaking_msg_id: RwLock::new(None),
+            last_ui_issues: RwLock::new(None),
+            last_widget_report: RwLock::new(None),
             tts_voices_cache: Arc::new(RwLock::new(Vec::new())),
             fetched_models_cache: RwLock::new(HashMap::new()),
             mcp_statuses: Arc::new(RwLock::new(HashMap::new())),
@@ -728,6 +910,7 @@ impl AppController {
             dynamic_ui_store: Arc::new(Mutex::new(DynamicUiStore::default())),
             image_cache: Mutex::new(HashMap::new()),
             pinned_notes,
+            composer_menu: RwLock::new(None),
             start_minimized,
         };
 
@@ -841,6 +1024,18 @@ impl AppController {
             });
         }
 
+        crate::model_picker::start_model_folder_suggestions(
+            arc_ctrl.local_llama.clone(),
+            arc_ctrl.ui_tx.clone(),
+        );
+        // A local model in force starts loading now, so the first message does not wait for it.
+        if arc_ctrl.active_is_local()
+            && !arc_ctrl.start_minimized
+            && std::env::var("GESTU_NO_WARMUP").as_deref() != Ok("1")
+        {
+            arc_ctrl.warm_up_local_model();
+        }
+
         Ok(Some(arc_ctrl))
     }
 
@@ -916,6 +1111,12 @@ impl AppController {
 
     pub fn active_provider_label(&self) -> (String, String) {
         if let Some(inst) = self.active_service_instance() {
+            if service_by_id(&inst.service_id).is_on_device {
+                return (
+                    "On this PC".into(),
+                    crate::model_picker::local_model_display_name(&self.selected_local_model()),
+                );
+            }
             let pname = self.pro_manager.display_name_for_instance(&inst);
             let model = self
                 .pro_manager
@@ -933,11 +1134,12 @@ impl AppController {
                 });
             (pname, model)
         } else {
-            ("No Provider Configured".into(), "Add in Settings".into())
+            ("No model yet".into(), "Choose a model".into())
         }
     }
 
     pub fn new_conversation(&self) {
+        let prev_id = self.current_conversation_id.read().expect("conv id").clone();
         let now = Utc::now().timestamp_millis();
         let fresh = Conversation {
             id: Uuid::new_v4().to_string(),
@@ -949,8 +1151,18 @@ impl AppController {
             shell_transcript: Vec::new(),
             pinned: false,
             folder_id: None,
+            archived: false,
+            pinned_notes: String::new(),
         };
         let _ = self.conversations_db.upsert_conversation(&fresh);
+        sync_pinned_notes_on_switch(
+            &self.conversations_db,
+            &self.pinned_notes,
+            Some(&prev_id),
+            &fresh.id,
+        );
+        *self.last_ui_issues.write().expect("ui_issues") = None;
+        *self.last_widget_report.write().expect("widget_report") = None;
         self.settings.set_current_conversation_id(&fresh.id);
         *self.current_conversation_id.write().expect("conv id") = fresh.id;
         *self.chat_messages.write().expect("msgs") = Arc::new(Vec::new());
@@ -962,6 +1174,15 @@ impl AppController {
 
     pub fn select_conversation(&self, id: &str) {
         if let Ok(Some(conv)) = self.conversations_db.get_conversation(id) {
+            let prev_id = self.current_conversation_id.read().expect("conv id").clone();
+            sync_pinned_notes_on_switch(
+                &self.conversations_db,
+                &self.pinned_notes,
+                Some(&prev_id),
+                id,
+            );
+            *self.last_ui_issues.write().expect("ui_issues") = None;
+            *self.last_widget_report.write().expect("widget_report") = None;
             self.settings.set_current_conversation_id(id);
             *self.current_conversation_id.write().expect("conv id") = id.to_string();
             *self.chat_messages.write().expect("msgs") =
@@ -969,6 +1190,39 @@ impl AppController {
             *self.active_route.write().expect("route") = AppRoute::Chat;
             let _ = self.ui_tx.send(UiNotification::Refresh);
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_conversation_archived(&self, conv_id: &str, archived: bool) {
+        let _ = self
+            .conversations_db
+            .set_conversation_archived(conv_id, archived);
+        *self.saved_conversations.write().expect("convs") =
+            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    #[allow(dead_code)]
+    pub fn current_pinned_notes(&self) -> String {
+        self.pinned_notes.lock().expect("notes").clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_current_pinned_notes(&self, notes: &str) {
+        let conv_id = self.current_conversation_id.read().expect("conv id").clone();
+        *self.pinned_notes.lock().expect("notes") = notes.to_string();
+        let _ = self.conversations_db.set_pinned_notes(&conv_id, notes);
+        *self.saved_conversations.write().expect("convs") =
+            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    pub fn record_ui_issue(&self, issue: impl Into<String>) {
+        append_feedback_slot(&self.last_ui_issues, &issue.into());
+    }
+
+    pub fn record_widget_report(&self, report: impl Into<String>) {
+        append_feedback_slot(&self.last_widget_report, &report.into());
     }
 
     pub fn rename_conversation(&self, id: &str, new_title: &str) {
@@ -1053,12 +1307,16 @@ impl AppController {
             &self.data_dir,
         );
         self.local_llama.update_config(cfg);
+        self.local_llama
+            .set_basalt_exe_path(self.settings.basalt_exe_path());
+        self.local_llama
+            .set_safetensors_runtime_cmd(self.settings.safetensors_runtime_cmd());
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
     pub fn speak_message(self: &Arc<Self>, msg_id: String, text: String) {
-        let trimmed = text.trim().to_string();
-        if trimmed.is_empty() {
+        let sanitized = gestu_win::tts::sanitize_for_speech(&text);
+        if sanitized.trim().is_empty() {
             return;
         }
         let voice = {
@@ -1074,25 +1332,38 @@ impl AppController {
         self.runtime.spawn(async move {
             let res = this
                 .tts
-                .speak(&trimmed, voice.as_deref(), speed, pitch)
+                .speak(&sanitized, voice.as_deref(), speed, pitch)
                 .await;
             if res.is_err() {
-                let mut g = this.is_speaking_msg_id.write().expect("spk");
-                if g.as_deref() == Some(msg_id.as_str()) {
-                    *g = None;
+                {
+                    let mut g = this.is_speaking_msg_id.write().expect("spk");
+                    if g.as_deref() == Some(msg_id.as_str()) {
+                        *g = None;
+                    }
                 }
                 let _ = this.ui_tx.send(UiNotification::Refresh);
+                // Always hand the floor back in hands-free voice mode so a TTS error never deadlocks it.
+                this.resume_voice_listening();
+                return;
+            }
+            // Re-check immediately after spawn in case speech was cancelled or superseded while spawning.
+            if this.is_speaking_msg_id.read().expect("spk").as_deref() != Some(msg_id.as_str()) {
+                this.tts.stop();
                 return;
             }
             // Wait until speech finishes or another message replaces it
             loop {
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 if !this.tts.is_speaking() {
-                    let mut g = this.is_speaking_msg_id.write().expect("spk");
-                    if g.as_deref() == Some(msg_id.as_str()) {
-                        *g = None;
+                    {
+                        let mut g = this.is_speaking_msg_id.write().expect("spk");
+                        if g.as_deref() == Some(msg_id.as_str()) {
+                            *g = None;
+                        }
                     }
                     let _ = this.ui_tx.send(UiNotification::Refresh);
+                    // In a voice conversation the reply has been heard: listen for the next turn.
+                    this.resume_voice_listening();
                     break;
                 }
                 if this.is_speaking_msg_id.read().expect("spk").as_deref()
@@ -1131,32 +1402,23 @@ impl AppController {
                 let _ = this.ui_tx.send(UiNotification::Refresh);
             }
             SttEvent::Final(text) => {
+                this.voice_silent_restarts.store(0, Ordering::SeqCst);
                 *this.dictation_partial.write().expect("dp") = String::new();
-                if !text.trim().is_empty() {
+                if !text.trim().is_empty() && !this.voice_take_utterance(&text) {
                     let _ = this.ui_tx.send(UiNotification::DictationText(text));
                 }
                 let _ = this.ui_tx.send(UiNotification::Refresh);
             }
             SttEvent::Error(err) => {
-                this.is_dictating.store(false, Ordering::SeqCst);
-                *this.dictation_partial.write().expect("dp") = String::new();
-                let _ = this
-                    .ui_tx
-                    .send(UiNotification::StatusMessage(format!("Dictation: {err}")));
+                this.handle_stt_error(&err);
             }
             SttEvent::Stopped => {
-                this.is_dictating.store(false, Ordering::SeqCst);
-                *this.dictation_partial.write().expect("dp") = String::new();
-                let _ = this.ui_tx.send(UiNotification::Refresh);
+                this.handle_stt_stopped();
             }
         }));
 
         if let Err(err) = res {
-            self.is_dictating.store(false, Ordering::SeqCst);
-            *self.dictation_partial.write().expect("dp") = String::new();
-            let _ = self
-                .ui_tx
-                .send(UiNotification::StatusMessage(format!("Dictation error: {err}")));
+            self.handle_stt_error(&err);
         }
     }
 
@@ -1280,7 +1542,7 @@ impl AppController {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Conversation not found".to_string())?;
         let md = ConversationStore::export_markdown(&conv);
-        let out_dir = default_documents_gestu_workspace();
+        let out_dir = resolved_gestu_workspace();
         let out_path = out_dir.join(format!("gestu-chat-{}.md", &conv.id[..8.min(conv.id.len())]));
         std::fs::write(&out_path, md).map_err(|e| e.to_string())?;
         Ok(out_path)
@@ -1655,6 +1917,14 @@ impl AppController {
         let branched = build_branched_conversation(&source_title, &msgs, msg_index)?;
         let new_id = branched.id.clone();
         let _ = self.conversations_db.upsert_conversation(&branched);
+        sync_pinned_notes_on_switch(
+            &self.conversations_db,
+            &self.pinned_notes,
+            Some(&cur_id),
+            &new_id,
+        );
+        *self.last_ui_issues.write().expect("ui_issues") = None;
+        *self.last_widget_report.write().expect("widget_report") = None;
         self.settings.set_current_conversation_id(&new_id);
         *self.current_conversation_id.write().expect("conv id") = new_id.clone();
         *self.chat_messages.write().expect("msgs") = Arc::new(
@@ -1701,7 +1971,7 @@ impl AppController {
             let candidates = this.build_candidates();
             let sys_prompt = candidates
                 .first()
-                .map(|c| this.build_system_prompt_for(c));
+                .map(|c| this.build_system_prompt_for(c, true));
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
             let this_ev = this.clone();
@@ -1709,6 +1979,7 @@ impl AppController {
                 let mut throttler = StreamRefreshThrottler::new(STREAM_REFRESH_INTERVAL);
                 let mut flush_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
                 let mut pending_created_files: Vec<CreatedFile> = Vec::new();
+                let mut last_assistant_entry: Option<(usize, ChatMessage)> = None;
 
                 loop {
                     tokio::select! {
@@ -1749,13 +2020,24 @@ impl AppController {
                                         immediate_refresh = true;
                                     }
                                     TurnEvent::ToolCallFinished {
-                                        content, succeeded, ..
+                                        name,
+                                        content,
+                                        succeeded,
+                                        ..
                                     } => {
-                                        if succeeded
-                                            && let Some(cf) =
+                                        if succeeded {
+                                            if name == "set_pinned_notes" {
+                                                persist_pinned_notes(
+                                                    &this_ev.conversations_db,
+                                                    &conv_id,
+                                                    &this_ev.pinned_notes,
+                                                );
+                                            }
+                                            if let Some(cf) =
                                                 extract_created_file_from_tool_output(&content)
-                                        {
-                                            pending_created_files.push(cf);
+                                            {
+                                                pending_created_files.push(cf);
+                                            }
                                         }
                                         immediate_refresh = true;
                                     }
@@ -1788,14 +2070,40 @@ impl AppController {
                                         {
                                             msg.created_files.append(&mut pending_created_files);
                                         }
-                                        let auto_speak = msg.role == ChatRole::Assistant
+                                        let is_final_assistant = msg.role == ChatRole::Assistant
                                             && !msg.status_note
-                                            && this_ev.settings.read_replies_aloud();
-                                        let speak_payload = if auto_speak {
-                                            Some((msg.id.clone(), msg.text()))
-                                        } else {
-                                            None
-                                        };
+                                            && msg.tool_calls().is_empty();
+                                        if is_final_assistant {
+                                            let body = msg.text();
+                                            for ui_code in extract_fenced_blocks(&body, "gestu-ui") {
+                                                if crate::ui::dynamic_ui::parse_gestu_ui(&ui_code)
+                                                    .is_none()
+                                                {
+                                                    this_ev.record_ui_issue(
+                                                        "- A `gestu-ui` block failed to parse as valid JSON/NDJSON UI layout.",
+                                                    );
+                                                }
+                                            }
+                                            for widget_code in
+                                                extract_fenced_blocks(&body, "gestu-widget")
+                                            {
+                                                let sanitized =
+                                                    crate::live_widget::sanitize(&widget_code);
+                                                if let Some(report) =
+                                                    crate::live_widget::format_findings_report(
+                                                        &sanitized.findings,
+                                                    )
+                                                {
+                                                    this_ev.record_widget_report(report);
+                                                }
+                                            }
+                                        }
+                                        let speak_payload = crate::voice::should_auto_speak_message(
+                                            &msg,
+                                            this_ev.settings.read_replies_aloud(),
+                                            this_ev.voice_mode(),
+                                        )
+                                        .map(|sanitized| (msg.id.clone(), sanitized));
                                         let idx = {
                                             let mut guard =
                                                 this_ev.chat_messages.write().expect("msgs");
@@ -1804,6 +2112,9 @@ impl AppController {
                                             list.push((*msg).clone());
                                             idx
                                         };
+                                        if msg.role == ChatRole::Assistant && !msg.status_note {
+                                            last_assistant_entry = Some((idx, (*msg).clone()));
+                                        }
                                         if let Some(slot_idx) = version_slot
                                             && idx == slot_idx
                                             && msg.role == ChatRole::Assistant
@@ -1826,6 +2137,44 @@ impl AppController {
                                         if let Some((mid, mtxt)) = speak_payload {
                                             this_ev.speak_message(mid, mtxt);
                                         }
+                                        immediate_refresh = true;
+                                    }
+                                    TurnEvent::Completed {
+                                        used_service_id,
+                                        used_model_id,
+                                        stats,
+                                        ..
+                                    } => {
+                                        let stat = response_stat_from_turn(
+                                            &used_service_id,
+                                            &used_model_id,
+                                            &stats,
+                                            Utc::now().timestamp_millis(),
+                                        );
+                                        this_ev.settings.append_response_stat(stat.clone());
+                                        if let Some((idx, mut msg)) = last_assistant_entry.take() {
+                                            msg.stat = Some(stat.clone());
+                                            let _ = this_ev.conversations_db.upsert_message(
+                                                &conv_id,
+                                                idx as i64,
+                                                &msg.to_persisted(),
+                                            );
+                                            if *this_ev.current_conversation_id.read().expect("cid")
+                                                == conv_id
+                                            {
+                                                let mut guard =
+                                                    this_ev.chat_messages.write().expect("msgs");
+                                                let list = Arc::make_mut(&mut *guard);
+                                                if idx < list.len() && list[idx].id == msg.id {
+                                                    list[idx].stat = Some(stat);
+                                                }
+                                            }
+                                        }
+                                        persist_pinned_notes(
+                                            &this_ev.conversations_db,
+                                            &conv_id,
+                                            &this_ev.pinned_notes,
+                                        );
                                         immediate_refresh = true;
                                     }
                                     TurnEvent::Failed(err_msg) => {
@@ -1860,7 +2209,6 @@ impl AppController {
                                         );
                                         immediate_refresh = true;
                                     }
-                                    _ => {}
                                 }
                                 next_ev = ev_rx.try_recv().ok();
                             }
@@ -1945,6 +2293,8 @@ impl AppController {
             *this.saved_conversations.write().expect("convs") =
                 Arc::new(this.conversations_db.list_conversations().unwrap_or_default());
             let _ = this.ui_tx.send(UiNotification::Refresh);
+            // A turn that ended with nothing to read aloud still hands the floor back.
+            this.resume_voice_listening();
         });
     }
 
@@ -1965,16 +2315,9 @@ impl AppController {
         }
 
         let has_local = ordered.iter().any(|i| service_by_id(&i.service_id).is_on_device);
-        let local_cfg = self.settings.local_engine_launch_config();
-        let local_selected = if !local_cfg.selected_local_model_id.trim().is_empty() {
-            local_cfg.selected_local_model_id.clone()
-        } else {
-            discover_gguf_models(&self.data_dir.join("models"))
-                .into_iter()
-                .next()
-                .map(|m| m.file_name)
-                .unwrap_or_default()
-        };
+        // One local model is "the" local model: the picker's selection (a full path), else the
+        // first file found in any model folder.
+        let local_selected = self.selected_local_model();
 
         if total_privacy && !has_local && !local_selected.is_empty() {
             ordered.insert(
@@ -1996,11 +2339,20 @@ impl AppController {
                     .is_free_managed_route(&inst.instance_id, &inst.service_id, &raw_base);
 
                 if svc.is_on_device {
+                    // The global selection wins over the instance's own model id: an older build
+                    // stored `custom-<stem>` ids there that no longer resolve once a file lives in
+                    // a model folder rather than the imports folder.
                     let m = self.settings.instance_effective_model_id(&inst.instance_id);
-                    let model_id = if !m.is_empty() {
-                        m
-                    } else {
+                    let model_id = if !local_selected.is_empty() {
                         local_selected.clone()
+                    } else {
+                        m
+                    };
+                    let local_label = match LocalModelFormat::detect_from_path(Path::new(&model_id))
+                    {
+                        Some(LocalModelFormat::Basalt) => "Local Basalt",
+                        Some(LocalModelFormat::SafeTensors) => "Local SafeTensors",
+                        _ => "Local GGUF",
                     };
                     return ProviderCandidate {
                         instance_id: inst.instance_id.clone(),
@@ -2013,7 +2365,7 @@ impl AppController {
                             is_managed_route: false,
                             is_free_managed_route: false,
                         },
-                        fallback_display_name: Some("Local GGUF".to_string()),
+                        fallback_display_name: Some(local_label.to_string()),
                     };
                 }
 
@@ -2069,7 +2421,7 @@ impl AppController {
             .collect()
     }
 
-    fn build_system_prompt_for(&self, active: &ProviderCandidate) -> String {
+    fn build_system_prompt_for(&self, active: &ProviderCandidate, chat_ui: bool) -> String {
         let all_mem = self.memory_store.get_all_memories();
         let (mut general, mut pref, mut learn, mut err) = (vec![], vec![], vec![], vec![]);
         for m in all_mem {
@@ -2089,13 +2441,35 @@ impl AppController {
             .collect();
         let (cat, loaded) = self.registry.catalog_sections();
         let notes = self.pinned_notes.lock().expect("notes").clone();
+        let email_accounts: Vec<String> = self
+            .email_store
+            .list()
+            .into_iter()
+            .map(|a| a.email)
+            .filter(|e| !e.trim().is_empty())
+            .collect();
+        let last_ui_issues = if chat_ui {
+            self.last_ui_issues.write().expect("ui_issues").take()
+        } else {
+            None
+        };
+        let last_widget_report = if chat_ui {
+            self.last_widget_report.write().expect("widget_report").take()
+        } else {
+            None
+        };
         let rt = ChatPromptRuntimeContext {
             platform: "Windows".into(),
             model_id: active.credentials.model_id.clone(),
             provider_name: active.service.display_name.to_string(),
         };
+        let variant = if active.service.is_on_device {
+            SystemPromptVariant::ChatLocal
+        } else {
+            SystemPromptVariant::ChatRemote
+        };
         build_chat_system_prompt(&ChatSystemPromptParams {
-            variant: Some(SystemPromptVariant::ChatRemote),
+            variant: Some(variant),
             soul: &self.settings.soul_text(),
             has_tools: true,
             memory_enabled: self.settings.is_memory_enabled(),
@@ -2112,6 +2486,11 @@ impl AppController {
             loaded_tools_section: loaded.as_deref(),
             pinned_notes: (!notes.trim().is_empty()).then_some(notes.as_str()),
             runtime: Some(&rt),
+            dynamic_ui: chat_ui,
+            vector_art: chat_ui && self.settings.vector_art_enabled(),
+            email_accounts,
+            last_ui_issues,
+            last_widget_report,
         })
     }
 
@@ -2177,8 +2556,10 @@ impl AppController {
         });
     }
 
+    /// Local `.gguf` models across all model folders, from a short-lived cache: the UI asks every
+    /// frame and a large library on a spinning disk is not free to walk.
     pub fn list_local_gguf_models(&self) -> Vec<LocalModelEntry> {
-        self.local_llama.discover_model_entries()
+        crate::model_picker::cached_local_models(&self.local_llama)
     }
 
     pub fn import_local_gguf(&self, src: &Path) -> Result<LocalModelEntry, String> {
@@ -2186,6 +2567,7 @@ impl AppController {
             .local_llama
             .import_model(src)
             .map_err(|e| e.to_string())?;
+        crate::model_picker::invalidate_model_scan();
         let entry = self
             .local_llama
             .discover_model_entries()
@@ -2226,6 +2608,7 @@ impl AppController {
         self.local_llama
             .delete_model(id)
             .map_err(|e| e.to_string())?;
+        crate::model_picker::invalidate_model_scan();
         let mut cfg = self.settings.local_engine_launch_config();
         if cfg.selected_local_model_id == id {
             cfg.selected_local_model_id.clear();
@@ -2368,7 +2751,7 @@ impl AppController {
         let plan_mode = self.harness.plan_mode();
         let instructions = self.harness.instructions();
 
-        let mut sys_prompt = self.build_system_prompt_for(&candidates[0]);
+        let mut sys_prompt = self.build_system_prompt_for(&candidates[0], false);
         sys_prompt.push_str("\n\n## Gestu Harness Coding Workspace\n");
         sys_prompt.push_str(&format!(
             "- Active workspace directory: {}\n- Sandbox mode: {}\n- Plan mode: {}\n",
@@ -2655,6 +3038,8 @@ impl DebugBridge for ControllerDebugBridge {
                 "totalPrivacyMode": c.settings.total_privacy_mode(),
                 "dryRunMode": c.settings.dry_run_mode(),
                 "availableToolsCount": c.registry.builtin_ids().len(),
+                "voiceMode": c.voice_mode(),
+                "voicePhase": format!("{:?}", c.voice_phase()),
             })
         })
         .unwrap_or_else(|| json!({ "ok": false }))
@@ -2667,7 +3052,7 @@ impl DebugBridge for ControllerDebugBridge {
 
     fn navigate(&self, route: &str) -> Result<(), String> {
         let parsed = AppRoute::from_str(route).ok_or_else(|| {
-            format!("Unknown route: '{route}' (expected chat|activity|harness|settings)")
+            format!("Unknown route: '{route}' (expected chat|today|studio|harness|activity|stats|settings)")
         })?;
         self.with_ctrl(|c| {
             *c.active_route.write().expect("r") = parsed;
@@ -2730,6 +3115,11 @@ impl DebugBridge for ControllerDebugBridge {
         let _ = self.with_ctrl(|c| {
             let _ = c.ui_tx.send(UiNotification::Quit);
         });
+    }
+
+    fn ui_action(&self, action: &str, args: Value) -> Value {
+        self.with_ctrl(|c| crate::model_picker::debug_ui_action(c, action, &args))
+            .unwrap_or_else(|| json!({ "ok": false, "error": "Controller unavailable" }))
     }
 }
 
@@ -2895,6 +3285,7 @@ mod tests {
             external_url: String::new(),
             server_exe_path: String::new(),
             idle_unload_minutes: 10,
+            model_folders: vec![r"E:\Models".into()],
         };
         let mapped = local_llama_config_from_settings(&storage_cfg, Path::new("C:\\GestuData"));
         assert_eq!(mapped.context_tokens, 16_384);
@@ -2904,5 +3295,132 @@ mod tests {
         assert!(mapped.vision_projector_enabled);
         assert_eq!(mapped.kv_cache_quant, KvCacheQuant::Q8_0);
         assert_eq!(mapped.models_dir, Some(PathBuf::from("C:\\GestuData\\models")));
+    }
+
+    #[test]
+    fn per_conversation_pinned_notes_persist_and_isolate_across_switches() {
+        let tmp = std::env::temp_dir().join(format!("gestu-notes-test-{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let db_path = tmp.join("conversations.db");
+        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let db = ConversationStore::open(&db_path, hex_key).expect("open sqlcipher db");
+
+        let now = Utc::now().timestamp_millis();
+        let make_conv = |id: &str, notes: &str| Conversation {
+            id: id.into(),
+            messages: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            title: id.into(),
+            r#type: Conversation::TYPE_CHAT.into(),
+            shell_transcript: Vec::new(),
+            pinned: false,
+            folder_id: None,
+            archived: false,
+            pinned_notes: notes.into(),
+        };
+        db.upsert_conversation(&make_conv("conv-a", "Alpha initial")).expect("upsert a");
+        db.upsert_conversation(&make_conv("conv-b", "Beta initial")).expect("upsert b");
+
+        let slot = Mutex::new(db.get_pinned_notes("conv-a").expect("load a"));
+        assert_eq!(*slot.lock().unwrap(), "Alpha initial");
+
+        // Mutate in-memory notes (as `set_pinned_notes` tool does) and switch to conv-b
+        *slot.lock().unwrap() = "Alpha updated".into();
+        sync_pinned_notes_on_switch(&db, &slot, Some("conv-a"), "conv-b");
+        assert_eq!(*slot.lock().unwrap(), "Beta initial");
+        assert_eq!(db.get_pinned_notes("conv-a").expect("a persisted"), "Alpha updated");
+
+        // Mutate conv-b and switch back to conv-a
+        *slot.lock().unwrap() = "Beta scratchpad".into();
+        sync_pinned_notes_on_switch(&db, &slot, Some("conv-b"), "conv-a");
+        assert_eq!(*slot.lock().unwrap(), "Alpha updated");
+        assert_eq!(db.get_pinned_notes("conv-b").expect("b persisted"), "Beta scratchpad");
+
+        // Archive toggle also persists cleanly
+        db.set_conversation_archived("conv-b", true).expect("archive b");
+        assert!(db.get_conversation("conv-b").expect("get b").unwrap().archived);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn response_stat_maps_turn_telemetry_fields() {
+        let ts = TurnStats {
+            input_tokens: 1200,
+            output_tokens: 350,
+            cache_hit_tokens: 900,
+            cache_miss_tokens: 300,
+            tok_per_sec: 42.5,
+            decode_elapsed_ms: 8235,
+            total_elapsed_ms: 9100,
+            estimated_cost_usd: Some(0.012),
+        };
+        let stat = response_stat_from_turn("litert", "Inkling-2-Mini", &ts, 1_700_000_000_000);
+        assert_eq!(stat.service_id, "litert");
+        assert_eq!(stat.model_id, "Inkling-2-Mini");
+        assert_eq!(stat.input_tokens, 1200);
+        assert_eq!(stat.output_tokens, 350);
+        assert_eq!(stat.cache_hit_tokens, 900);
+        assert_eq!(stat.cache_miss_tokens, 300);
+        assert_eq!(stat.duration_ms, 9100);
+        assert_eq!(stat.tokens_per_second, Some(42.5));
+
+        let zero_tps = TurnStats {
+            tok_per_sec: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            response_stat_from_turn("openai", "gpt-5", &zero_tps, 0).tokens_per_second,
+            None
+        );
+    }
+
+    #[test]
+    fn debug_routes_and_workspace_override_work() {
+        for (raw, expected) in [
+            ("chat", AppRoute::Chat),
+            ("today", AppRoute::Today),
+            ("studio", AppRoute::Studio),
+            ("harness", AppRoute::Harness),
+            ("activity", AppRoute::Activity),
+            ("stats", AppRoute::Stats),
+            ("settings", AppRoute::Settings),
+        ] {
+            let parsed = AppRoute::from_str(raw).expect(raw);
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), raw);
+        }
+        assert_eq!(AppRoute::from_str("unknown"), None);
+
+        let tmp = std::env::temp_dir().join(format!("gestu-ws-override-{}", Uuid::new_v4()));
+        let resolved = resolve_gestu_workspace_with_override(Some(tmp.as_os_str()));
+        assert_eq!(resolved, tmp);
+        assert!(resolved.is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extracts_gestu_ui_and_widget_fences_and_accumulates_feedback() {
+        let md = "Intro\n```gestu-ui\n{bad json\n```\nMiddle\n```gestu-widget\n<script>fetch('x')</script>\n```\n";
+        let uis = extract_fenced_blocks(md, "gestu-ui");
+        assert_eq!(uis.len(), 1);
+        assert!(crate::ui::dynamic_ui::parse_gestu_ui(&uis[0]).is_none());
+
+        let widgets = extract_fenced_blocks(md, "gestu-widget");
+        assert_eq!(widgets.len(), 1);
+        let sanitized = crate::live_widget::sanitize(&widgets[0]);
+        assert!(crate::live_widget::format_findings_report(&sanitized.findings).is_some());
+
+        let slot = RwLock::new(None);
+        append_feedback_slot(&slot, "- Issue A");
+        append_feedback_slot(&slot, "- Issue A");
+        append_feedback_slot(&slot, "- Issue B");
+        assert_eq!(
+            slot.write().unwrap().take().as_deref(),
+            Some("- Issue A\n- Issue B")
+        );
+        assert_eq!(slot.read().unwrap().as_deref(), None);
     }
 }

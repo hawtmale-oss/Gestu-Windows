@@ -23,50 +23,99 @@ pub enum ReasoningRequestMode {
     ReasoningContent,
 }
 
+/// Model-id prefixes whose provider remaps `reasoning_effort` (DeepSeek V4 family): medium folds
+/// onto high and the deepest tier is `max`. Mirrors Android's `DEEPSEEK_EFFORT_REMAP_MODEL_PREFIXES`.
+pub const DEEPSEEK_EFFORT_REMAP_MODEL_PREFIXES: &[&str] = &["deepseek-v4", "deepseek-flash"];
+
+fn model_key(model_id: &str) -> String {
+    model_id
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_id)
+        .to_ascii_lowercase()
+}
+
+/// Whether the provider remaps the effort it is asked for (see [`DEEPSEEK_EFFORT_REMAP_MODEL_PREFIXES`]).
+pub fn remaps_thinking_effort(model_id: &str) -> bool {
+    let key = model_key(model_id);
+    DEEPSEEK_EFFORT_REMAP_MODEL_PREFIXES
+        .iter()
+        .any(|p| key.starts_with(p))
+}
+
+/// The wire tokens a provider or model family accepts for each reasoning level, ported from
+/// Android's `ReasoningEffortScale`. A `None` max means the family has no tier beyond high, so
+/// Max omits the field rather than sending a token the provider may refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReasoningEffortScale {
+    /// low / medium / high; no deeper tier.
     #[default]
     Default,
+    /// xAI Grok: low / medium / high / xhigh.
     XaiGrok,
+    /// DeepSeek V4: low / high / max (medium folds onto high).
     DeepSeekV4,
+    /// Z.AI GLM-5.3: low / high / max; always thinks and refuses medium.
+    Glm53,
+    /// Meta Muse Spark 1.3, Wonder, Ember and the Gestu managed aliases: low / medium / high / max.
+    MetaMuseSpark13,
 }
 
 impl ReasoningEffortScale {
     pub fn for_service_and_model(service_id: &str, model_id: &str) -> Self {
-        let lower = model_id.to_ascii_lowercase();
-        if service_id == "xai" || lower.contains("grok") {
-            return Self::XaiGrok;
-        }
-        if service_id == "deepseek" || lower.contains("deepseek-v4") || lower.contains("deepseek-flash")
-        {
+        if remaps_thinking_effort(model_id) {
             return Self::DeepSeekV4;
+        }
+        let key = model_key(model_id);
+        if matches!(
+            key.as_str(),
+            "muse-spark-1.3"
+                | "muse-wonder-1.0"
+                | "muse-ember-1.0"
+                | crate::pro::MANAGED_MODEL_ALIAS
+                | crate::pro::LITE_MANAGED_MODEL_ALIAS
+        ) {
+            return Self::MetaMuseSpark13;
+        }
+        if key.starts_with("muse-spark") || key.starts_with("muse-wonder") || key.starts_with("muse-ember")
+        {
+            return Self::Default;
+        }
+        if key.starts_with("glm-5.3") {
+            return Self::Glm53;
+        }
+        if service_id == "xai" {
+            return Self::XaiGrok;
         }
         Self::Default
     }
 
     pub fn low(&self) -> &'static str {
-        match self {
-            Self::Default | Self::XaiGrok | Self::DeepSeekV4 => "low",
-        }
+        "low"
     }
 
     pub fn medium(&self) -> &'static str {
         match self {
-            Self::Default | Self::XaiGrok | Self::DeepSeekV4 => "medium",
+            Self::DeepSeekV4 | Self::Glm53 => "high",
+            Self::Default | Self::XaiGrok | Self::MetaMuseSpark13 => "medium",
         }
     }
 
     pub fn high(&self) -> &'static str {
-        match self {
-            Self::Default | Self::XaiGrok | Self::DeepSeekV4 => "high",
-        }
+        "high"
     }
 
     pub fn max(&self) -> Option<&'static str> {
         match self {
-            Self::Default => Some("xhigh"),
-            Self::XaiGrok | Self::DeepSeekV4 => Some("high"),
+            Self::Default => None,
+            Self::XaiGrok => Some("xhigh"),
+            Self::DeepSeekV4 | Self::Glm53 | Self::MetaMuseSpark13 => Some("max"),
         }
+    }
+
+    /// Whether Medium is a tier of its own here, rather than folded onto High.
+    pub fn has_distinct_medium(&self) -> bool {
+        self.medium() != self.high()
     }
 }
 
@@ -990,13 +1039,9 @@ pub fn responses_endpoint(service: &ServiceDef, credentials: &ServiceCredentials
 }
 
 pub fn accepts_thinking_disable_toggle(service_id: &str, model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    matches!(
-        service_id,
-        "deepseek" | "zai" | "zai-coding-plan" | "moonshot" | "minimax" | "openrouter"
-    ) || lower.contains("deepseek")
-        || lower.contains("glm-")
-        || lower.contains("kimi")
+    // DeepSeek's `thinking: disabled` switch is its own control on its own endpoint, so it only
+    // rides on a request DeepSeek itself answers for a model that understands it (Android parity).
+    service_id == "deepseek" && remaps_thinking_effort(model_id)
 }
 
 /// Fetches available model IDs from a provider, falling back to pinned `default_models` on failure or missing URL.

@@ -13,6 +13,20 @@ use crate::single_instance::constant_time_eq;
 
 pub const DEBUG_PORT_FILENAME: &str = "debug.port";
 
+/// Valid top-level desktop navigation routes accepted by `POST /navigate`.
+pub const VALID_DEBUG_ROUTES: &[&str] = &[
+    "chat", "today", "studio", "harness", "activity", "stats", "settings",
+];
+
+/// Normalizes a debug `/navigate` route name against [`VALID_DEBUG_ROUTES`].
+pub fn normalize_debug_route(route: &str) -> Option<&'static str> {
+    let trimmed = route.trim();
+    VALID_DEBUG_ROUTES
+        .iter()
+        .copied()
+        .find(|valid| valid.eq_ignore_ascii_case(trimmed))
+}
+
 pub trait DebugBridge: Send + Sync {
     fn snapshot_state(&self) -> Value;
     fn active_route(&self) -> String;
@@ -21,6 +35,11 @@ pub trait DebugBridge: Send + Sync {
     fn list_conversations(&self) -> Value;
     fn invoke_tool(&self, name: &str, args: Value) -> Value;
     fn request_quit(&self);
+    /// Drives a named UI action (open a picker, pick a model, send a message…) for automated
+    /// end-to-end checks of the running app.
+    fn ui_action(&self, action: &str, _args: Value) -> Value {
+        json!({ "ok": false, "error": format!("Unsupported UI action: {action}") })
+    }
 }
 
 pub struct DesktopDebugServer {
@@ -190,12 +209,25 @@ fn handle_connection(
                 .get("route")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            match bridge.navigate(route) {
-                Ok(()) => (
-                    200,
-                    json!({ "ok": true, "activeRoute": bridge.active_route() }).to_string(),
+            match normalize_debug_route(route) {
+                Some(canonical) => match bridge.navigate(canonical) {
+                    Ok(()) => (
+                        200,
+                        json!({ "ok": true, "activeRoute": bridge.active_route() }).to_string(),
+                    ),
+                    Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
+                },
+                None => (
+                    400,
+                    json!({
+                        "ok": false,
+                        "error": format!(
+                            "Unknown route: '{route}' (expected {})",
+                            VALID_DEBUG_ROUTES.join("|")
+                        )
+                    })
+                    .to_string(),
                 ),
-                Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
             }
         }
         ("POST", "/theme") => {
@@ -231,6 +263,14 @@ fn handle_connection(
                 let res = bridge.invoke_tool(name, args);
                 (200, res.to_string())
             }
+        }
+        ("POST", "/ui/action") => {
+            let action = body_json
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args = body_json.get("args").cloned().unwrap_or_else(|| json!({}));
+            (200, bridge.ui_action(action, args).to_string())
         }
         ("POST", "/quit") | ("POST", "/app/quit") => {
             bridge.request_quit();

@@ -1,5 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dialogs;
+mod icons;
+mod live_widget;
+mod model_picker;
+mod svg_art;
+mod voice;
 mod state;
 mod theme;
 mod ui;
@@ -78,9 +84,12 @@ fn main() {
     let mut geom = ctrl.load_geometry();
     geom.width = geom.width.max(900.0);
     geom.height = geom.height.max(620.0);
+    crate::live_widget::set_controller(Arc::clone(&ctrl));
     let ctrl_run = Arc::clone(&ctrl);
 
-    gpui_kit::application().run(move |cx| {
+    gpui_kit::application()
+        .with_assets(crate::icons::GestuAssets)
+        .run(move |cx| {
         gpui_kit::init(cx);
         register_bundled_fonts(cx);
         let sys_dark = matches!(

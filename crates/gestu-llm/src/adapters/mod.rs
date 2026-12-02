@@ -28,6 +28,49 @@ pub struct StreamRequest<'a> {
     pub request_timeout: Option<Duration>,
 }
 
+/// Default time-to-first-byte timeout for remote cloud providers (180s).
+pub const DEFAULT_REMOTE_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Minimum time-to-first-byte timeout for local/on-device models (300s) so long prompt prefill
+/// or initial reasoning on large local weights never times out prematurely.
+pub const DEFAULT_LOCAL_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Maximum idle gap between consecutive SSE chunks before treating the stream as stalled (150s).
+pub const DEFAULT_SSE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Resolves the effective TTFB timeout: local models always get at least 300s, remote models
+/// default to 180s (or the caller's explicit override).
+pub fn effective_first_byte_timeout(is_on_device: bool, requested: Option<Duration>) -> Duration {
+    if is_on_device {
+        requested
+            .map(|d| d.max(DEFAULT_LOCAL_FIRST_BYTE_TIMEOUT))
+            .unwrap_or(DEFAULT_LOCAL_FIRST_BYTE_TIMEOUT)
+    } else {
+        requested.unwrap_or(DEFAULT_REMOTE_FIRST_BYTE_TIMEOUT)
+    }
+}
+
+/// Sends a streaming request, bounding only the wait for the response to begin.
+///
+/// A whole-request timeout on a streaming body cuts a long answer off mid-sentence (a local
+/// model thinking for minutes, a 5,000-word essay). The wait for the first response is bounded
+/// here; a body that goes silent is caught by the per-chunk idle timeout inside the SSE reader.
+pub async fn send_with_first_byte_timeout(
+    req: reqwest::RequestBuilder,
+    first_byte: Option<Duration>,
+) -> Result<reqwest::Response, LlmError> {
+    match first_byte {
+        Some(t) => match tokio::time::timeout(t, req.send()).await {
+            Ok(res) => Ok(res?),
+            Err(_) => Err(LlmError::Connection(format!(
+                "No response within {}s",
+                t.as_secs()
+            ))),
+        },
+        None => Ok(req.send().await?),
+    }
+}
+
 pub async fn stream_chat<F>(
     client: &Client,
     req: StreamRequest<'_>,
@@ -83,6 +126,7 @@ where
                     req.messages,
                     req.system_prompt,
                     req.tools,
+                    crate::stream::ThinkingDepth::from_wire(&req.credentials.thinking_effort),
                     req.request_timeout,
                     cancel_rx,
                     on_event,

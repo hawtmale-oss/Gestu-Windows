@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use uuid::Uuid;
 
 use crate::adapters::{StreamRequest, stream_chat_with_local_llama};
 use crate::catalog::ServiceDef;
-use crate::compaction::PromptBudgetArbitrator;
+use crate::compaction::{PromptBudgetArbitrator, ToolResultPruner};
 use crate::local_llama::LocalLlamaEngine;
 use crate::pricing::estimate_cost_usd;
 use crate::pro::{FreeManagedCloudManager, ProManager};
@@ -26,8 +27,154 @@ use crate::stream::{
 
 pub const MAX_TOOL_ITERATIONS: usize = 35;
 pub const MAX_API_RETRIES: usize = 2;
+pub const MAX_OVERFLOW_RECOVERY_RETRIES: usize = 2;
 pub const MAX_REPEATED_TOOL_BATCHES: usize = 3;
 pub const MAX_SAME_TOOL_STREAK: usize = 6;
+pub const MAX_EMPTY_SEARCH_STREAK: usize = 4;
+
+/// Returns `true` when `err` indicates the local or remote provider rejected the request
+/// because the prompt exceeded the model's context window (`exceed_context_size_error`,
+/// `context_length_exceeded`, `maximum context length`, `prompt is too long`, etc.).
+pub fn is_context_overflow_error(err: &LlmError) -> bool {
+    let msg = match err {
+        LlmError::BadRequest { message, .. } => message.as_str(),
+        LlmError::Generic(message) => message.as_str(),
+        _ => return false,
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("exceed_context_size_error")
+        || lower.contains("exceeds the available context size")
+        || lower.contains("exceeds context")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("maximum number of tokens")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("too many tokens")
+        || (lower.contains("context window")
+            && (lower.contains("exceed")
+                || lower.contains("overflow")
+                || lower.contains("too long")
+                || lower.contains("limit")))
+        || (lower.contains("token limit")
+            && (lower.contains("exceed") || lower.contains("reached")))
+        || (lower.contains("n_ctx") && (lower.contains("exceed") || lower.contains("overflow")))
+}
+
+/// Returns `true` when `tool_name` is a search, discovery, or directory/list lookup tool whose
+/// empty or repeated results should be treated as non-progressing by the loop guard.
+pub fn is_search_or_list_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("search")
+        || lower.contains("find")
+        || lower.contains("list")
+        || lower.contains("grep")
+        || lower.contains("glob")
+        || lower.contains("lookup")
+        || lower.contains("query")
+        || lower.ends_with("_ls")
+        || lower == "ls"
+}
+
+/// Returns `true` when a search/list tool output carries zero matches (`"count":0`, `"matches":[]`,
+/// `"results":[]`, `"entries":[]`, `"items":[]`, `"files":[]`, `"tools":[]`, or empty payload).
+pub fn is_empty_search_result(tool_name: &str, content: &str) -> bool {
+    if !is_search_or_list_tool(tool_name) {
+        return false;
+    }
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed == "[]" || trimmed == "{}" {
+        return true;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        match val {
+            Value::Array(arr) => return arr.is_empty(),
+            Value::Object(map) => {
+                if let Some(count) = map
+                    .get("count")
+                    .or_else(|| map.get("total"))
+                    .and_then(|v| v.as_u64())
+                {
+                    if count == 0 {
+                        return true;
+                    }
+                }
+                let list_keys = [
+                    "matches", "results", "entries", "items", "files", "tools", "emails",
+                    "memories",
+                ];
+                let mut saw_list_key = false;
+                let mut any_non_empty = false;
+                for key in list_keys {
+                    if let Some(Value::Array(arr)) = map.get(key) {
+                        saw_list_key = true;
+                        if !arr.is_empty() {
+                            any_non_empty = true;
+                        }
+                    }
+                }
+                if saw_list_key && !any_non_empty {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Fast substring fallback for non-standard or truncated JSON payloads.
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("\"count\":0")
+        || compact.contains("\"matches\":[]")
+        || compact.contains("\"results\":[]")
+        || compact.contains("\"entries\":[]")
+}
+
+fn search_output_hash(tool_name: &str, content: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    tool_name.to_ascii_lowercase().hash(&mut h);
+    content.trim().hash(&mut h);
+    h.finish()
+}
+
+/// Computes weighted decode-only tokens/sec across all iterations of a turn:
+/// 1. When local/timings reports `(predicted_tokens, predicted_ms)`, uses weighted sum `sum(n) / sum(ms)`.
+/// 2. Otherwise falls back to any reported `tok/s`, or decode-only `output_tokens / decode_secs`
+///    (excluding TTFT/prefill, retries, and tool execution time).
+pub fn compute_weighted_tok_per_sec(
+    timings_predicted_tokens: f64,
+    timings_predicted_ms: f64,
+    fallback_reported_tok_per_sec: Option<f64>,
+    total_output_tokens: i64,
+    total_decode_ms: f64,
+) -> f64 {
+    if timings_predicted_tokens > 0.0 && timings_predicted_ms > 0.0 {
+        return timings_predicted_tokens / (timings_predicted_ms / 1000.0);
+    }
+    if let Some(tps) = fallback_reported_tok_per_sec
+        && tps > 0.0
+    {
+        return tps;
+    }
+    if total_output_tokens > 0 && total_decode_ms > 0.0 {
+        return (total_output_tokens as f64) / (total_decode_ms / 1000.0);
+    }
+    0.0
+}
+
+/// Aggregated per-turn telemetry surfaced on [`TurnEvent::Completed`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TurnStats {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_hit_tokens: i64,
+    pub cache_miss_tokens: i64,
+    pub tok_per_sec: f64,
+    pub decode_elapsed_ms: i64,
+    pub total_elapsed_ms: i64,
+    pub estimated_cost_usd: Option<f64>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ToolExecutionOutput {
@@ -194,6 +341,7 @@ pub enum TurnEvent {
         used_service_id: String,
         used_model_id: String,
         fallback_service_name: Option<String>,
+        stats: TurnStats,
     },
     Failed(String),
 }
@@ -336,15 +484,24 @@ impl ChatTurnEngine {
         let mut last_single_tool: Option<String> = None;
         let mut same_tool_streak = 0usize;
         let mut last_batch_progressed = true;
+        let mut empty_search_streak = 0usize;
+        let mut search_stop_injected = false;
+        let mut seen_search_output_hashes: HashSet<u64> = HashSet::new();
 
         let mut active_candidate_idx = 0usize;
 
         let mut total_input_tokens = 0i64;
         let mut total_output_tokens = 0i64;
         let mut total_cache_hit_tokens = 0i64;
+        let mut total_cache_miss_tokens = 0i64;
+        let mut total_decode_ms = 0.0f64;
+        let mut timings_predicted_tokens = 0.0f64;
+        let mut timings_predicted_ms = 0.0f64;
         let mut last_reported_tok_per_sec: Option<f64> = None;
 
-        for _iteration in 0..MAX_TOOL_ITERATIONS {
+        let mut overflow_recovery_attempts = 0usize;
+
+        for iteration in 0..MAX_TOOL_ITERATIONS {
             if cancel_rx.is_some_and(|c| *c.borrow()) {
                 return Err(LlmError::Cancelled);
             }
@@ -403,48 +560,104 @@ impl ChatTurnEngine {
             let effective_system_prompt = compaction.system_prompt;
 
             let iter_start = Instant::now();
-            let prev_response_id = last_assistant_response_id(&request_history);
-            let stream_resp = self
-                .call_with_fallback(
-                    &remote_candidates,
-                    &mut active_candidate_idx,
-                    &request_history,
-                    effective_system_prompt.as_deref(),
-                    &schemas,
-                    prev_response_id.as_deref(),
-                    params.request_timeout,
-                    events_tx,
-                    cancel_rx,
-                )
-                .await;
+            let (resp, iter_decode_elapsed) = loop {
+                let prev_response_id = last_assistant_response_id(&request_history);
+                let allow_overflow_return =
+                    overflow_recovery_attempts < MAX_OVERFLOW_RECOVERY_RETRIES;
+                let stream_resp = self
+                    .call_with_fallback(
+                        &remote_candidates,
+                        &mut active_candidate_idx,
+                        &request_history,
+                        effective_system_prompt.as_deref(),
+                        &schemas,
+                        prev_response_id.as_deref(),
+                        params.request_timeout,
+                        allow_overflow_return,
+                        events_tx,
+                        cancel_rx,
+                    )
+                    .await;
 
-            let resp = match stream_resp {
-                Ok(r) => r,
-                Err(e) => {
-                    if let LlmError::QuotaExceeded {
-                        is_free_tier,
-                        ref quota,
-                        ref message,
-                        ..
-                    } = e
+                match stream_resp {
+                    Ok(r) => break r,
+                    Err((e, false))
+                        if is_context_overflow_error(&e)
+                            && overflow_recovery_attempts < MAX_OVERFLOW_RECOVERY_RETRIES =>
                     {
-                        if is_free_tier
-                            && let Some(free) = &self.free_cloud
+                        overflow_recovery_attempts += 1;
+                        let target_ratio = if overflow_recovery_attempts == 1 {
+                            0.50
+                        } else {
+                            0.35
+                        };
+                        let active_cand = &remote_candidates[active_candidate_idx];
+                        let active_ctx = options.context_window_override.unwrap_or_else(|| {
+                            PromptBudgetArbitrator::resolve_context_window(
+                                &active_cand.service,
+                                &active_cand.credentials,
+                                local_ctx,
+                            )
+                        });
+                        let recovery = PromptBudgetArbitrator::compact_for_context_overflow(
+                            &request_history,
+                            effective_system_prompt.as_deref(),
+                            &schemas,
+                            active_ctx,
+                            target_ratio,
+                        );
+                        if !recovery.compacted
+                            && recovery.estimated_tokens_after >= recovery.estimated_tokens_before
                         {
-                            free.note_quota_exhausted(
-                                quota.as_deref(),
-                                Some(message.as_str()),
-                                Utc::now().timestamp_millis(),
-                            );
+                            emit(events_tx, TurnEvent::Failed(e.to_string()));
+                            return Err(e);
                         }
-                        if let Some(q) = quota.as_deref()
-                            && let Some(pro) = &self.pro
-                        {
-                            pro.update_quota_from_response(is_free_tier, q);
+                        warn!(
+                            attempt = overflow_recovery_attempts,
+                            before = recovery.estimated_tokens_before,
+                            after = recovery.estimated_tokens_after,
+                            pruned_tools = recovery.pruned_tool_results,
+                            dropped = recovery.dropped_messages,
+                            "context overflow detected; aggressively compacted history and retrying"
+                        );
+                        emit(
+                            events_tx,
+                            TurnEvent::Status(
+                                "Context full — compacting and retrying...".to_string(),
+                            ),
+                        );
+                        request_history = recovery.messages;
+                        for msg in &mut request_history {
+                            msg.responses_id = None;
                         }
+                        continue;
                     }
-                    emit(events_tx, TurnEvent::Failed(e.to_string()));
-                    return Err(e);
+                    Err((e, _)) => {
+                        if let LlmError::QuotaExceeded {
+                            is_free_tier,
+                            ref quota,
+                            ref message,
+                            ..
+                        } = e
+                        {
+                            if is_free_tier
+                                && let Some(free) = &self.free_cloud
+                            {
+                                free.note_quota_exhausted(
+                                    quota.as_deref(),
+                                    Some(message.as_str()),
+                                    Utc::now().timestamp_millis(),
+                                );
+                            }
+                            if let Some(q) = quota.as_deref()
+                                && let Some(pro) = &self.pro
+                            {
+                                pro.update_quota_from_response(is_free_tier, q);
+                            }
+                        }
+                        emit(events_tx, TurnEvent::Failed(e.to_string()));
+                        return Err(e);
+                    }
                 }
             };
 
@@ -452,13 +665,41 @@ impl ChatTurnEngine {
             let iter_in = resp.usage.input_tokens.unwrap_or(0).max(0);
             let iter_out = resp.usage.output_tokens.unwrap_or(0).max(0);
             let iter_cache_hit = resp.usage.cache_hit_tokens.unwrap_or(0).max(0);
+            let iter_cache_miss = resp
+                .usage
+                .cache_miss_tokens
+                .unwrap_or_else(|| {
+                    if resp.usage.cache_hit_tokens.is_some() {
+                        (iter_in - iter_cache_hit).max(0)
+                    } else {
+                        0
+                    }
+                })
+                .max(0);
             total_input_tokens = total_input_tokens.saturating_add(iter_in);
             total_output_tokens = total_output_tokens.saturating_add(iter_out);
             total_cache_hit_tokens = total_cache_hit_tokens.saturating_add(iter_cache_hit);
-            if let Some(t) = &resp.timings
-                && t.tokens_per_second > 0.0
-            {
-                last_reported_tok_per_sec = Some(t.tokens_per_second);
+            total_cache_miss_tokens = total_cache_miss_tokens.saturating_add(iter_cache_miss);
+            if iter_out > 0 || !resp.text.is_empty() || resp.reasoning.is_some() {
+                total_decode_ms += iter_decode_elapsed.as_secs_f64() * 1000.0;
+            }
+            if let Some(t) = &resp.timings {
+                if t.generated_tokens > 0 {
+                    let pred_ms = if t.predicted_ms > 0.0 {
+                        t.predicted_ms
+                    } else if t.tokens_per_second > 0.0 {
+                        (t.generated_tokens as f64 / t.tokens_per_second) * 1000.0
+                    } else {
+                        0.0
+                    };
+                    if pred_ms > 0.0 {
+                        timings_predicted_tokens += t.generated_tokens as f64;
+                        timings_predicted_ms += pred_ms;
+                    }
+                }
+                if t.tokens_per_second > 0.0 {
+                    last_reported_tok_per_sec = Some(t.tokens_per_second);
+                }
             }
 
             if active.credentials.is_managed_route || active.credentials.is_free_managed_route {
@@ -502,6 +743,7 @@ impl ChatTurnEngine {
                 output_tokens: iter_out,
                 duration_ms: iter_start.elapsed().as_millis() as i64,
                 timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                ..Default::default()
             });
 
             let fallback_label = if active_candidate_idx > 0 {
@@ -543,13 +785,17 @@ impl ChatTurnEngine {
                     continue;
                 }
 
-                emit_turn_telemetry(
+                let stats = emit_turn_telemetry(
                     events_tx,
                     active,
                     total_input_tokens,
                     total_output_tokens,
                     total_cache_hit_tokens,
+                    total_cache_miss_tokens,
+                    timings_predicted_tokens,
+                    timings_predicted_ms,
                     last_reported_tok_per_sec,
+                    total_decode_ms,
                     turn_start.elapsed(),
                 );
                 emit(
@@ -559,6 +805,7 @@ impl ChatTurnEngine {
                         used_service_id: active.service.id.to_string(),
                         used_model_id: active.credentials.model_id.clone(),
                         fallback_service_name: fallback_label,
+                        stats,
                     },
                 );
                 return Ok(working_history);
@@ -566,6 +813,37 @@ impl ChatTurnEngine {
 
             let exec = executor.expect("checked above");
             let calls = resp.tool_calls;
+
+            // 0. If we already injected a hard stop-searching instruction after 4 consecutive
+            //    empty/repeating search batches and the model still tries to call search/list tools,
+            //    terminate cleanly immediately without running another futile lookup.
+            if search_stop_injected && calls.iter().all(|c| is_search_or_list_tool(&c.name)) {
+                warn!("aborting tool loop: model continued searching after empty-search stop instruction");
+                let stats = emit_turn_telemetry(
+                    events_tx,
+                    active,
+                    total_input_tokens,
+                    total_output_tokens,
+                    total_cache_hit_tokens,
+                    total_cache_miss_tokens,
+                    timings_predicted_tokens,
+                    timings_predicted_ms,
+                    last_reported_tok_per_sec,
+                    total_decode_ms,
+                    turn_start.elapsed(),
+                );
+                return self
+                    .finish_loop_limit(
+                        &calls,
+                        "Stopped repeated empty search loop after 4 non-progressing search calls; answer directly with the information already available.",
+                        &mut working_history,
+                        active,
+                        fallback_label,
+                        stats,
+                        events_tx,
+                    )
+                    .await;
+            }
 
             // 1. Consecutive identical batch signature guard (max 3).
             let batch_sig = calls
@@ -582,13 +860,17 @@ impl ChatTurnEngine {
 
             if repeated_batch_count >= MAX_REPEATED_TOOL_BATCHES {
                 warn!("aborting tool loop due to repeated identical tool batch");
-                emit_turn_telemetry(
+                let stats = emit_turn_telemetry(
                     events_tx,
                     active,
                     total_input_tokens,
                     total_output_tokens,
                     total_cache_hit_tokens,
+                    total_cache_miss_tokens,
+                    timings_predicted_tokens,
+                    timings_predicted_ms,
                     last_reported_tok_per_sec,
+                    total_decode_ms,
                     turn_start.elapsed(),
                 );
                 return self
@@ -598,6 +880,7 @@ impl ChatTurnEngine {
                         &mut working_history,
                         active,
                         fallback_label,
+                        stats,
                         events_tx,
                     )
                     .await;
@@ -620,13 +903,17 @@ impl ChatTurnEngine {
 
             if same_tool_streak >= MAX_SAME_TOOL_STREAK {
                 warn!("aborting tool loop due to non-progressing same-tool streak");
-                emit_turn_telemetry(
+                let stats = emit_turn_telemetry(
                     events_tx,
                     active,
                     total_input_tokens,
                     total_output_tokens,
                     total_cache_hit_tokens,
+                    total_cache_miss_tokens,
+                    timings_predicted_tokens,
+                    timings_predicted_ms,
                     last_reported_tok_per_sec,
+                    total_decode_ms,
                     turn_start.elapsed(),
                 );
                 return self
@@ -636,6 +923,7 @@ impl ChatTurnEngine {
                         &mut working_history,
                         active,
                         fallback_label,
+                        stats,
                         events_tx,
                     )
                     .await;
@@ -674,7 +962,8 @@ impl ChatTurnEngine {
                 exec_indices.push(idx);
             }
 
-            let mut any_succeeded = false;
+            let mut any_progressed = false;
+            let all_calls_are_search = calls.iter().all(|c| is_search_or_list_tool(&c.name));
 
             // Intercept write tools in dry-run mode without side effects.
             for &idx in &dry_run_indices {
@@ -707,7 +996,7 @@ impl ChatTurnEngine {
                     succeeded: true,
                     duration_ms: 0,
                 };
-                any_succeeded = true;
+                any_progressed = true;
                 emit(
                     events_tx,
                     TurnEvent::ToolCallFinished {
@@ -740,7 +1029,13 @@ impl ChatTurnEngine {
             for (pos, output) in exec_indices.iter().zip(results) {
                 let idx = *pos;
                 if output.succeeded {
-                    any_succeeded = true;
+                    let non_progressing_search = is_search_or_list_tool(&output.tool_name)
+                        && (is_empty_search_result(&output.tool_name, &output.content)
+                            || !seen_search_output_hashes
+                                .insert(search_output_hash(&output.tool_name, &output.content)));
+                    if !non_progressing_search {
+                        any_progressed = true;
+                    }
                 }
                 if exec.is_write_tool(&output.tool_name) && output.succeeded {
                     let key = format!("{}\0{}", calls[idx].name, calls[idx].arguments);
@@ -758,13 +1053,12 @@ impl ChatTurnEngine {
                 );
                 planned_outputs[idx] = Some(output);
             }
-            last_batch_progressed = any_succeeded;
+            last_batch_progressed = any_progressed;
 
             for idx in 0..calls.len() {
                 if let Some(orig) = reuse_from_batch[idx]
                     && let Some(orig_out) = &planned_outputs[orig]
                 {
-                    last_batch_progressed |= orig_out.succeeded;
                     planned_outputs[idx] = Some(ToolExecutionOutput {
                         tool_call_id: calls[idx].id.clone(),
                         tool_name: calls[idx].name.clone(),
@@ -776,12 +1070,17 @@ impl ChatTurnEngine {
                 let out = planned_outputs[idx]
                     .take()
                     .expect("every planned slot populated");
+                let request_content = if active.service.is_on_device {
+                    ToolResultPruner::cap_local_tool_result(&out.tool_name, &out.content, iteration)
+                } else {
+                    out.content.clone()
+                };
                 let tool_msg = ChatMessage {
                     id: Uuid::new_v4().to_string(),
                     role: ChatRole::Tool,
                     parts: vec![MessagePart::ToolResult {
-                        tool_call_id: Some(out.tool_call_id),
-                        tool_name: Some(out.tool_name),
+                        tool_call_id: Some(out.tool_call_id.clone()),
+                        tool_name: Some(out.tool_name.clone()),
                         content: out.content,
                         duration_ms: Some(out.duration_ms),
                     }],
@@ -795,9 +1094,50 @@ impl ChatTurnEngine {
                     stat: None,
                     created_files: Vec::new(),
                 };
+                let mut request_tool_msg = tool_msg.clone();
+                if active.service.is_on_device {
+                    request_tool_msg.parts = vec![MessagePart::ToolResult {
+                        tool_call_id: Some(out.tool_call_id),
+                        tool_name: Some(out.tool_name),
+                        content: request_content,
+                        duration_ms: Some(out.duration_ms),
+                    }];
+                }
                 working_history.push(tool_msg.clone());
-                request_history.push(tool_msg.clone());
+                request_history.push(request_tool_msg);
                 emit(events_tx, TurnEvent::MessageAppended(Box::new(tool_msg)));
+            }
+
+            // Track consecutive empty / non-progressing search streaks (capped at 4).
+            if all_calls_are_search && !any_progressed {
+                empty_search_streak += 1;
+                if empty_search_streak >= MAX_EMPTY_SEARCH_STREAK && !search_stop_injected {
+                    warn!(
+                        streak = empty_search_streak,
+                        "empty/non-progressing search streak hit limit; injecting stop-searching instruction"
+                    );
+                    search_stop_injected = true;
+                    let stop_instruction = ChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: ChatRole::User,
+                        parts: vec![MessagePart::Text(
+                            "STOP SEARCHING: Your last 4 search/list tool calls returned no new results. Do NOT call any more search, list, or lookup tools. Answer the user's request directly right now using what you already know and the formats defined in your system prompt.".to_string(),
+                        )],
+                        attachments: Vec::new(),
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: true,
+                        responses_id: None,
+                        timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                        stat: None,
+                        created_files: Vec::new(),
+                    };
+                    request_history.push(stop_instruction);
+                }
+            } else {
+                empty_search_streak = 0;
+                search_stop_injected = false;
             }
         }
 
@@ -821,13 +1161,17 @@ impl ChatTurnEngine {
         };
         working_history.push(stop_msg.clone());
         emit(events_tx, TurnEvent::MessageAppended(Box::new(stop_msg)));
-        emit_turn_telemetry(
+        let stats = emit_turn_telemetry(
             events_tx,
             active,
             total_input_tokens,
             total_output_tokens,
             total_cache_hit_tokens,
+            total_cache_miss_tokens,
+            timings_predicted_tokens,
+            timings_predicted_ms,
             last_reported_tok_per_sec,
+            total_decode_ms,
             turn_start.elapsed(),
         );
         emit(
@@ -837,11 +1181,13 @@ impl ChatTurnEngine {
                 used_service_id: active.service.id.to_string(),
                 used_model_id: active.credentials.model_id.clone(),
                 fallback_service_name: None,
+                stats,
             },
         );
         Ok(working_history)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_loop_limit(
         &self,
         calls: &[ToolCallRecord],
@@ -849,6 +1195,7 @@ impl ChatTurnEngine {
         history: &mut Vec<ChatMessage>,
         active: &ProviderCandidate,
         fallback_label: Option<String>,
+        stats: TurnStats,
         events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
     ) -> Result<Vec<ChatMessage>, LlmError> {
         for call in calls {
@@ -902,6 +1249,7 @@ impl ChatTurnEngine {
                 used_service_id: active.service.id.to_string(),
                 used_model_id: active.credentials.model_id.clone(),
                 fallback_service_name: fallback_label,
+                stats,
             },
         );
         Ok(history.clone())
@@ -917,9 +1265,10 @@ impl ChatTurnEngine {
         tools: &[ToolSchema],
         previous_response_id: Option<&str>,
         request_timeout: Option<Duration>,
+        allow_overflow_return: bool,
         events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
         cancel_rx: Option<&watch::Receiver<bool>>,
-    ) -> Result<StreamingChatResponse, LlmError> {
+    ) -> Result<(StreamingChatResponse, Duration), (LlmError, bool)> {
         let mut last_error: Option<LlmError> = None;
 
         for (idx, cand) in candidates.iter().enumerate().skip(*active_idx) {
@@ -939,6 +1288,7 @@ impl ChatTurnEngine {
             loop {
                 attempt += 1;
                 let mut emitted_visible_token = false;
+                let mut first_decode_token_at: Option<Instant> = None;
                 let req = StreamRequest {
                     service: &cand.service,
                     credentials: &cand.credentials,
@@ -962,14 +1312,29 @@ impl ChatTurnEngine {
                         StreamEvent::Text(t) => {
                             if !t.is_empty() {
                                 emitted_visible_token = true;
+                                first_decode_token_at.get_or_insert_with(Instant::now);
                             }
                             emit(events_tx, TurnEvent::TextDelta(t.clone()));
                         }
                         StreamEvent::Reasoning(r) => {
+                            if !r.is_empty() {
+                                first_decode_token_at.get_or_insert_with(Instant::now);
+                            }
                             emit(events_tx, TurnEvent::ReasoningDelta(r.clone()));
                         }
-                        StreamEvent::ToolCallDelta { name: Some(_), .. } => {
-                            emitted_visible_token = true;
+                        StreamEvent::ToolCallDelta {
+                            name,
+                            arguments_delta,
+                            ..
+                        } => {
+                            if name.is_some() {
+                                emitted_visible_token = true;
+                            }
+                            if name.is_some()
+                                || arguments_delta.as_ref().is_some_and(|s| !s.is_empty())
+                            {
+                                first_decode_token_at.get_or_insert_with(Instant::now);
+                            }
                         }
                         _ => {}
                     },
@@ -978,24 +1343,31 @@ impl ChatTurnEngine {
 
                 match res {
                     Ok(ok) => {
+                        let decode_elapsed = first_decode_token_at
+                            .map(|t| t.elapsed())
+                            .unwrap_or(Duration::ZERO);
                         *active_idx = idx;
-                        return Ok(ok);
+                        return Ok((ok, decode_elapsed));
                     }
                     Err(err) => {
                         // Crucial invariant: NEVER retry or fall back once visible output has streamed.
                         if emitted_visible_token {
                             debug!("stream failed after emitting output; aborting without fallback");
-                            return Err(err);
+                            return Err((err, true));
                         }
                         if matches!(err, LlmError::Cancelled) {
-                            return Err(err);
+                            return Err((err, false));
+                        }
+                        if allow_overflow_return && is_context_overflow_error(&err) {
+                            *active_idx = idx;
+                            return Err((err, false));
                         }
                         if err.is_retryable() && attempt <= MAX_API_RETRIES {
                             tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
                             continue;
                         }
                         if !err.is_fallback_eligible() {
-                            return Err(err);
+                            return Err((err, false));
                         }
                         last_error = Some(err);
                         break;
@@ -1004,8 +1376,11 @@ impl ChatTurnEngine {
             }
         }
 
-        Err(last_error
-            .unwrap_or_else(|| LlmError::Generic("All configured services failed".to_string())))
+        Err((
+            last_error
+                .unwrap_or_else(|| LlmError::Generic("All configured services failed".to_string())),
+            false,
+        ))
     }
 }
 
@@ -1061,23 +1436,33 @@ fn inject_steering_notes(
     count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_turn_telemetry(
     events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
     active: &ProviderCandidate,
     input_tokens: i64,
     output_tokens: i64,
     cache_hit_tokens: i64,
+    cache_miss_tokens: i64,
+    timings_predicted_tokens: f64,
+    timings_predicted_ms: f64,
     reported_tok_per_sec: Option<f64>,
+    decode_ms: f64,
     elapsed: Duration,
-) {
+) -> TurnStats {
     let elapsed_ms = elapsed.as_millis() as i64;
-    let tok_per_sec = reported_tok_per_sec.unwrap_or_else(|| {
-        if elapsed_ms > 0 && output_tokens > 0 {
-            (output_tokens as f64) / ((elapsed_ms as f64) / 1000.0)
-        } else {
-            0.0
-        }
-    });
+    let decode_elapsed_ms = if timings_predicted_ms > 0.0 {
+        timings_predicted_ms.round() as i64
+    } else {
+        decode_ms.round() as i64
+    };
+    let tok_per_sec = compute_weighted_tok_per_sec(
+        timings_predicted_tokens,
+        timings_predicted_ms,
+        reported_tok_per_sec,
+        output_tokens,
+        decode_ms,
+    );
     let estimated_cost_usd = estimate_cost_usd(
         active.service.id,
         &active.credentials.model_id,
@@ -1096,6 +1481,16 @@ fn emit_turn_telemetry(
             estimated_cost_usd,
         },
     );
+    TurnStats {
+        input_tokens,
+        output_tokens,
+        cache_hit_tokens,
+        cache_miss_tokens,
+        tok_per_sec,
+        decode_elapsed_ms,
+        total_elapsed_ms: elapsed_ms,
+        estimated_cost_usd,
+    }
 }
 
 fn emit(tx: Option<&mpsc::UnboundedSender<TurnEvent>>, ev: TurnEvent) {
@@ -1110,4 +1505,210 @@ fn last_assistant_response_id(messages: &[ChatMessage]) -> Option<String> {
         .rev()
         .find(|m| m.role == ChatRole::Assistant)
         .and_then(|m| m.responses_id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::service_by_id;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn context_overflow_error_detection_matches_local_and_remote_providers() {
+        assert!(is_context_overflow_error(&LlmError::BadRequest {
+            status: 400,
+            message: r#"{"error":{"type":"exceed_context_size_error","message":"request (34411 tokens) exceeds the available context size (32768 tokens)"}}"#.into(),
+        }));
+        assert!(is_context_overflow_error(&LlmError::BadRequest {
+            status: 400,
+            message: "This model's maximum context length is 32768 tokens (context_length_exceeded)".into(),
+        }));
+        assert!(is_context_overflow_error(&LlmError::BadRequest {
+            status: 400,
+            message: "prompt is too long: 210000 tokens > 200000 maximum".into(),
+        }));
+        assert!(!is_context_overflow_error(&LlmError::BadRequest {
+            status: 400,
+            message: "invalid JSON in request body".into(),
+        }));
+        assert!(!is_context_overflow_error(&LlmError::InvalidApiKey("bad key".into())));
+        assert!(!is_context_overflow_error(&LlmError::RateLimited("429".into())));
+    }
+
+    #[tokio::test]
+    async fn engine_compacts_and_retries_cleanly_on_context_overflow() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let captured_srv = captured.clone();
+
+        let overflow_body = r#"{"error":{"type":"exceed_context_size_error","message":"request (34411 tokens) exceeds the available context size (32768 tokens)"}}"#;
+        let round1 = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            overflow_body.len(),
+            overflow_body
+        );
+        let round2 = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Here are 3 hikes near Toronto.\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+
+        tokio::spawn(async move {
+            for resp in [round1, round2] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 262_144];
+                let mut read_total = 0usize;
+                loop {
+                    let n = stream.read(&mut buf[read_total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    read_total += n;
+                    let text = String::from_utf8_lossy(&buf[..read_total]);
+                    if let Some(hdr_end) = text.find("\r\n\r\n") {
+                        let headers = &text[..hdr_end];
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if read_total >= hdr_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                    if read_total >= buf.len() {
+                        break;
+                    }
+                }
+                captured_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..read_total]).to_string());
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        // Tool-heavy single-turn history (~12K tokens — below proactive 87% of 32K, so the mock
+        // server triggers HTTP 400 exceed_context_size_error on request #1, proving recovery!).
+        let mut history = vec![ChatMessage {
+            id: "u0".into(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text(
+                "Help me pick a weekend hike near Toronto.".into(),
+            )],
+            attachments: vec![],
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 1_700_000_000_000,
+            stat: None,
+            created_files: vec![],
+        }];
+        for i in 0..4 {
+            history.push(ChatMessage {
+                id: format!("a{i}"),
+                role: ChatRole::Assistant,
+                parts: vec![
+                    MessagePart::Reasoning(format!("Thinking {i}: {}", "ponder ".repeat(80))),
+                    MessagePart::ToolCall {
+                        id: format!("c{i}"),
+                        name: "web_fetch".into(),
+                        arguments: format!(r#"{{"url":"https://example.com/{i}"}}"#),
+                        thought_signature: None,
+                        responses_reasoning_items: None,
+                    },
+                ],
+                attachments: vec![],
+                ui_submission: None,
+                pending: false,
+                fallback_service_name: None,
+                status_note: false,
+                responses_id: None,
+                timestamp_epoch_ms: 1_700_000_000_001 + i as i64,
+                stat: None,
+                created_files: vec![],
+            });
+            history.push(ChatMessage {
+                id: format!("t{i}"),
+                role: ChatRole::Tool,
+                parts: vec![MessagePart::ToolResult {
+                    tool_call_id: Some(format!("c{i}")),
+                    tool_name: Some("web_fetch".into()),
+                    content: format!("HIKE_PAGE_{i}: {}", "trail description html ".repeat(260)),
+                    duration_ms: Some(10),
+                }],
+                attachments: vec![],
+                ui_submission: None,
+                pending: false,
+                fallback_service_name: None,
+                status_note: false,
+                responses_id: None,
+                timestamp_epoch_ms: 1_700_000_000_010 + i as i64,
+                stat: None,
+                created_files: vec![],
+            });
+        }
+
+        let engine = ChatTurnEngine::new(reqwest::Client::new(), None);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let result = engine
+            .run_turn_with_options(
+                TurnParams {
+                    candidates: vec![ProviderCandidate {
+                        instance_id: "local-test".into(),
+                        service: service_by_id("openai-compatible"),
+                        credentials: ServiceCredentials {
+                            api_key: "sk-local".into(),
+                            base_url: format!("http://{addr}"),
+                            model_id: "bonsai-27b".into(),
+                            ..Default::default()
+                        },
+                        fallback_display_name: None,
+                    }],
+                    history,
+                    system_prompt: Some("You are Gestu.".into()),
+                    request_timeout: None,
+                    allow_tools: false,
+                },
+                None,
+                Some(&ev_tx),
+                None,
+                TurnOptions {
+                    context_window_override: Some(32_768),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("overflow recovery retry should succeed");
+
+        assert_eq!(result.last().unwrap().text(), "Here are 3 hikes near Toronto.");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "expected 1 overflow failure + 1 compacted retry");
+        assert!(
+            reqs[1].len() < reqs[0].len(),
+            "retried request ({} bytes) must be strictly smaller than initial ({} bytes)",
+            reqs[1].len(),
+            reqs[0].len()
+        );
+
+        let mut saw_recovery_status = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let TurnEvent::Status(s) = ev
+                && s.contains("compacting and retrying")
+            {
+                saw_recovery_status = true;
+            }
+        }
+        assert!(saw_recovery_status, "expected overflow recovery status event");
+    }
 }

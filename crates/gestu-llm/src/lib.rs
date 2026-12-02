@@ -2,11 +2,14 @@ pub mod adapters;
 pub mod catalog;
 pub mod compaction;
 pub mod engine;
+pub mod local_engines;
 pub mod local_llama;
+pub mod local_models;
 pub mod messages;
 pub mod pricing;
 pub mod pro;
 pub mod prompt;
+pub mod prompt_ui;
 pub mod sse;
 pub mod stream;
 
@@ -997,6 +1000,7 @@ mod tests {
         let mut saw_compacting = false;
         let mut saw_steering = false;
         let mut telemetry = None;
+        let mut completed_stats = None;
         while let Ok(ev) = ev_rx.try_recv() {
             match ev {
                 TurnEvent::Status(s) if s == "Compacting context..." => saw_compacting = true,
@@ -1015,6 +1019,9 @@ mod tests {
                         estimated_cost_usd,
                     ));
                 }
+                TurnEvent::Completed { stats, .. } => {
+                    completed_stats = Some(stats);
+                }
                 _ => {}
             }
         }
@@ -1025,5 +1032,425 @@ mod tests {
         assert_eq!(out_tok, 80);
         assert_eq!(cache_tok, 600);
         assert!(cost.expect("deepseek cost estimated") > 0.0);
+        let stats = completed_stats.expect("completed event with stats");
+        assert_eq!(stats.cache_hit_tokens, 600);
+        assert_eq!(stats.cache_miss_tokens, 1_600);
+    }
+
+    #[test]
+    fn prompt_local_vs_remote_has_compact_choice_card_anti_lookup_and_android_parity() {
+        use crate::prompt::{
+            DEFAULT_STRUCTURED_LEARNING_SECTION, DEFAULT_TOOL_USE_SECTION,
+            REMOTE_MEMORY_BUDGET_CHARS,
+        };
+        use crate::prompt_ui::{UI_NO_TOOL_LOOKUP_RULE, compact_local_ui_section};
+        use gestu_storage::models::{MemoryCategory, MemoryEntry};
+
+        assert_eq!(REMOTE_MEMORY_BUDGET_CHARS, 8_000);
+        assert!(DEFAULT_TOOL_USE_SECTION.contains("NEVER call file, web, memory, or tool-search"));
+        assert!(DEFAULT_STRUCTURED_LEARNING_SECTION.contains("memory_store"));
+        assert!(DEFAULT_STRUCTURED_LEARNING_SECTION.contains("memory_log"));
+        assert!(DEFAULT_STRUCTURED_LEARNING_SECTION.contains("memory_search"));
+
+        let compact_with_art = compact_local_ui_section(true);
+        assert!(
+            compact_with_art.len() >= 850 && compact_with_art.len() <= 1_350,
+            "expected compact local UI ~1.0-1.2 KB, got {} bytes",
+            compact_with_art.len()
+        );
+        assert!(compact_with_art.contains(UI_NO_TOOL_LOOKUP_RULE));
+        assert!(compact_with_art.contains("```gestu-ui"));
+        assert!(compact_with_art.contains("\"type\":\"choice\""));
+        assert!(compact_with_art.contains("\"detail\""));
+        assert!(compact_with_art.contains("gestu-widget"));
+        assert!(compact_with_art.contains("- `gestu-art` (SVG)"));
+        assert!(!compact_local_ui_section(false).contains("- `gestu-art` (SVG)"));
+
+        let mem = MemoryEntry {
+            key: "fav_trail".into(),
+            content: "Prefers moderate loop hikes".into(),
+            created_at: 1_735_689_600_000, // 2025-01-01T00:00:00Z
+            updated_at: 1_735_689_600_000,
+            category: MemoryCategory::Preference,
+            hit_count: 1,
+            source: None,
+        };
+
+        let local_prompt = build_chat_system_prompt(&ChatSystemPromptParams {
+            variant: Some(SystemPromptVariant::ChatLocal),
+            soul: "You are Gestu.",
+            has_tools: true,
+            dynamic_ui: true,
+            vector_art: true,
+            preference_memories: std::slice::from_ref(&mem),
+            ..Default::default()
+        });
+        assert!(local_prompt.contains("## Interactive UI & Widgets"));
+        assert!(!local_prompt.contains("## Dynamic UI\n"));
+        assert!(local_prompt.contains("[2025-01-01] **fav_trail**"));
+
+        let remote_prompt = build_chat_system_prompt(&ChatSystemPromptParams {
+            variant: Some(SystemPromptVariant::ChatRemote),
+            soul: "You are Gestu.",
+            has_tools: true,
+            memory_enabled: true,
+            dynamic_ui: true,
+            vector_art: true,
+            email_accounts: vec!["alice@example.com".into()],
+            last_ui_issues: Some("Unknown node type 'tabs_v2'").map(str::to_string),
+            last_widget_report: Some("Blocked external script URL").map(str::to_string),
+            preference_memories: std::slice::from_ref(&mem),
+            ..Default::default()
+        });
+        assert!(remote_prompt.contains("## Dynamic UI"));
+        assert!(remote_prompt.contains(UI_NO_TOOL_LOOKUP_RULE));
+        assert!(remote_prompt.contains("## Email Accounts"));
+        assert!(remote_prompt.contains("alice@example.com"));
+        assert!(remote_prompt.contains("Sending policy"));
+        assert!(remote_prompt.contains("## UI Issues In Your Last Layout"));
+        assert!(remote_prompt.contains("Unknown node type 'tabs_v2'"));
+        assert!(remote_prompt.contains("## Live Widget Report For Your Last Answer"));
+        assert!(remote_prompt.contains("Blocked external script URL"));
+        assert!(remote_prompt.contains("[2025-01-01] **fav_trail**"));
+    }
+
+    #[test]
+    fn tool_call_id_normalization_is_consistent_across_providers() {
+        use crate::messages::{MAX_TOOL_CALL_ID_LEN, normalize_tool_call_id};
+
+        let messy_id = format!("call:gemini/tool.v1#{}", "x".repeat(80));
+        let norm = normalize_tool_call_id(&messy_id, 1);
+        assert!(norm.len() <= MAX_TOOL_CALL_ID_LEN);
+        assert!(
+            norm.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        );
+        // Two long IDs sharing a 70-char prefix must remain distinct after normalization.
+        let messy_id_2 = format!("call:gemini/tool.v1#{}y", "x".repeat(80));
+        assert_ne!(norm, normalize_tool_call_id(&messy_id_2, 2));
+
+        let msgs = vec![
+            OpenAIMessage {
+                role: "user".into(),
+                content: Some(serde_json::json!("Check files")),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            OpenAIMessage {
+                role: "assistant".into(),
+                content: None,
+                tool_calls: Some(vec![crate::messages::OpenAIToolCall {
+                    id: messy_id.clone(),
+                    kind: "function".into(),
+                    function: crate::messages::OpenAIFunctionCall {
+                        name: "fs_list".into(),
+                        arguments: "{}".into(),
+                    },
+                    responses_reasoning_items: None,
+                }]),
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            OpenAIMessage {
+                role: "tool".into(),
+                content: Some(serde_json::json!("[]")),
+                tool_calls: None,
+                tool_call_id: Some(messy_id.clone()),
+                reasoning_content: None,
+            },
+        ];
+
+        let sanitized = sanitize_tool_messages(&msgs, false);
+        let assistant_id = &sanitized[1].tool_calls.as_ref().unwrap()[0].id;
+        let tool_id = sanitized[2].tool_call_id.as_deref().unwrap();
+        assert_eq!(assistant_id, tool_id);
+        assert!(assistant_id.len() <= MAX_TOOL_CALL_ID_LEN);
+        assert!(
+            assistant_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        );
+
+        // Anthropic builder also normalizes matching tool_use / tool_result IDs.
+        let chat_msgs = vec![
+            ChatMessage {
+                id: "u1".into(),
+                role: ChatRole::User,
+                parts: vec![MessagePart::Text("go".into())],
+                attachments: vec![],
+                ui_submission: None,
+                pending: false,
+                fallback_service_name: None,
+                status_note: false,
+                responses_id: None,
+                timestamp_epoch_ms: 1,
+                stat: None,
+                created_files: vec![],
+            },
+            ChatMessage {
+                id: "a1".into(),
+                role: ChatRole::Assistant,
+                parts: vec![MessagePart::ToolCall {
+                    id: messy_id.clone(),
+                    name: "fs_list".into(),
+                    arguments: "{}".into(),
+                    thought_signature: None,
+                    responses_reasoning_items: None,
+                }],
+                attachments: vec![],
+                ui_submission: None,
+                pending: false,
+                fallback_service_name: None,
+                status_note: false,
+                responses_id: None,
+                timestamp_epoch_ms: 2,
+                stat: None,
+                created_files: vec![],
+            },
+            ChatMessage {
+                id: "t1".into(),
+                role: ChatRole::Tool,
+                parts: vec![MessagePart::ToolResult {
+                    tool_call_id: Some(messy_id),
+                    tool_name: Some("fs_list".into()),
+                    content: "ok".into(),
+                    duration_ms: Some(1),
+                }],
+                attachments: vec![],
+                ui_submission: None,
+                pending: false,
+                fallback_service_name: None,
+                status_note: false,
+                responses_id: None,
+                timestamp_epoch_ms: 3,
+                stat: None,
+                created_files: vec![],
+            },
+        ];
+        let ant = build_anthropic_messages(&chat_msgs);
+        let use_id = ant[1].content[0]["id"].as_str().unwrap();
+        let res_id = ant[2].content[0]["tool_use_id"].as_str().unwrap();
+        assert_eq!(use_id, res_id);
+        assert!(use_id.len() <= MAX_TOOL_CALL_ID_LEN);
+        assert!(
+            use_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_search_loop_guard_injects_stop_and_terminates_cleanly() {
+        use crate::engine::{is_empty_search_result, is_search_or_list_tool};
+
+        assert!(is_search_or_list_tool("fs_search"));
+        assert!(is_search_or_list_tool("memory_search"));
+        assert!(is_search_or_list_tool("find_tools"));
+        assert!(!is_search_or_list_tool("fs_write"));
+
+        assert!(is_empty_search_result("fs_search", r#"{"count":0,"matches":[]}"#));
+        assert!(is_empty_search_result("memory_search", r#"{"results":[]}"#));
+        assert!(is_empty_search_result("fs_list", r#"{"entries":[]}"#));
+        assert!(!is_empty_search_result("fs_search", r#"{"count":1,"matches":["a.txt"]}"#));
+
+        struct EmptySearchExecutor {
+            calls: AtomicUsize,
+        }
+        impl ToolExecutor for EmptySearchExecutor {
+            fn tool_schemas(&self) -> Vec<ToolSchema> {
+                vec![ToolSchema {
+                    name: "fs_search".into(),
+                    description: "Search files".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                }]
+            }
+            fn is_write_tool(&self, _name: &str) -> bool {
+                false
+            }
+            fn execute_tool<'a>(
+                &'a self,
+                call: &'a ToolCallRecord,
+            ) -> Pin<Box<dyn Future<Output = ToolExecutionOutput> + Send + 'a>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let id = call.id.clone();
+                let name = call.name.clone();
+                Box::pin(async move {
+                    ToolExecutionOutput {
+                        tool_call_id: id,
+                        tool_name: name,
+                        content: r#"{"count":0,"matches":[]}"#.into(),
+                        succeeded: true,
+                        duration_ms: 1,
+                    }
+                })
+            }
+        }
+
+        // Stubborn model varies query arguments on every iteration trying to find docs.
+        let responses: Vec<String> = (1..=8)
+            .map(|i| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"s{i}\",\"function\":{{\"name\":\"fs_search\",\"arguments\":\"{{\\\"query\\\":\\\"gestu-ui-{i}\\\"}}\"}}}}]}}}}]}}\n\n\
+data: [DONE]\n\n"
+                )
+            })
+            .collect();
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = captured.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for body in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 32768];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                captured_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = stream.write_all(body.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let exec = EmptySearchExecutor {
+            calls: AtomicUsize::new(0),
+        };
+        let engine = ChatTurnEngine::new(reqwest::Client::new(), None);
+        let history = vec![ChatMessage {
+            id: "u1".into(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text("Show me a choice card".into())],
+            attachments: vec![],
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 1,
+            stat: None,
+            created_files: vec![],
+        }];
+
+        let out = engine
+            .run_turn(
+                TurnParams {
+                    candidates: vec![ProviderCandidate {
+                        instance_id: "local".into(),
+                        service: service_by_id("openai-compatible"),
+                        credentials: ServiceCredentials {
+                            base_url: format!("http://{addr}"),
+                            model_id: "local-test".into(),
+                            ..Default::default()
+                        },
+                        fallback_display_name: None,
+                    }],
+                    history,
+                    system_prompt: Some("You are Gestu.".into()),
+                    request_timeout: None,
+                    allow_tools: true,
+                },
+                Some(&exec),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Exactly 4 empty searches executed; iteration 5 saw STOP SEARCHING and aborted cleanly
+        // without executing a 5th search!
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 4);
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        assert!(reqs[4].contains("STOP SEARCHING"));
+        assert!(out.last().unwrap().text().contains("4 non-progressing search"));
+    }
+
+    #[test]
+    fn weighted_tok_per_sec_timeouts_and_local_thinking_budget() {
+        use crate::adapters::{
+            DEFAULT_LOCAL_FIRST_BYTE_TIMEOUT, DEFAULT_REMOTE_FIRST_BYTE_TIMEOUT,
+            effective_first_byte_timeout,
+        };
+        use crate::engine::compute_weighted_tok_per_sec;
+        use crate::local_llama::apply_local_thinking;
+        use crate::stream::ThinkingDepth;
+        use std::time::Duration;
+
+        // Weighted local tok/s: 200 tokens over 5000ms (40 tok/s) + 10 tokens over 2000ms (5 tok/s)
+        // = 210 / 7.0s = 30.0 tok/s (not overwritten by final 5 tok/s iteration!).
+        let weighted = compute_weighted_tok_per_sec(210.0, 7_000.0, Some(5.0), 210, 7_000.0);
+        assert!((weighted - 30.0).abs() < 1e-6);
+
+        // Remote decode-only tok/s: 120 tokens in 3000ms decode = 40.0 tok/s.
+        let decode_only = compute_weighted_tok_per_sec(0.0, 0.0, None, 120, 3_000.0);
+        assert!((decode_only - 40.0).abs() < 1e-6);
+
+        // TTFB timeout floor: local models always get >= 300s even if 180s requested.
+        assert_eq!(
+            effective_first_byte_timeout(true, Some(Duration::from_secs(180))),
+            DEFAULT_LOCAL_FIRST_BYTE_TIMEOUT
+        );
+        assert_eq!(
+            effective_first_byte_timeout(true, Some(Duration::from_secs(420))),
+            Duration::from_secs(420)
+        );
+        assert_eq!(
+            effective_first_byte_timeout(false, None),
+            DEFAULT_REMOTE_FIRST_BYTE_TIMEOUT
+        );
+
+        // Local llama-server thinking budget sends BOTH reasoning_budget and thinking_budget_tokens.
+        let mut off = serde_json::json!({});
+        apply_local_thinking(&mut off, ThinkingDepth::Off);
+        assert_eq!(off["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(off["reasoning_budget"], 0);
+        assert_eq!(off["thinking_budget_tokens"], 0);
+
+        let mut med = serde_json::json!({});
+        apply_local_thinking(&mut med, ThinkingDepth::Medium);
+        assert_eq!(med["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(med["reasoning_budget"], 2048);
+        assert_eq!(med["thinking_budget_tokens"], 2048);
+
+        let mut max = serde_json::json!({});
+        apply_local_thinking(&mut max, ThinkingDepth::Max);
+        assert_eq!(max["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(max["reasoning_budget"], -1);
+    }
+
+    #[tokio::test]
+    async fn sse_chunk_idle_timeout_detects_stalled_stream() {
+        use crate::sse::read_response_sse_with_idle_timeout;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"ok\":1}\n\n")
+                .await;
+            // Intentionally stall without closing the socket.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_response_sse_with_idle_timeout(resp, Duration::from_millis(80), |_| Ok(()))
+            .await
+            .err()
+            .expect("stalled stream must error");
+        assert!(err.to_string().contains("Stream stalled"), "got: {err}");
     }
 }

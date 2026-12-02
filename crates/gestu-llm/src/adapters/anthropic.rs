@@ -157,16 +157,18 @@ where
         )
     };
 
-    let mut http_req = client
+    let http_req = client
         .post(&url)
         .header("x-api-key", key)
         .header("anthropic-version", "2023-06-01")
         .json(&body);
-    if let Some(t) = req.request_timeout {
-        http_req = http_req.timeout(t);
-    }
 
-    let resp = http_req.send().await?;
+
+    let first_byte_timeout = crate::adapters::effective_first_byte_timeout(
+        req.service.is_on_device,
+        req.request_timeout,
+    );
+    let resp = crate::adapters::send_with_first_byte_timeout(http_req, Some(first_byte_timeout)).await?;
     let status = resp.status();
     if !status.is_success() {
         let code = status.as_u16();

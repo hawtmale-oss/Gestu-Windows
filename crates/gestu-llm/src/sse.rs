@@ -1,7 +1,9 @@
 use futures::StreamExt;
 use reqwest::Response;
 use std::collections::HashSet;
+use std::time::Duration;
 
+use crate::adapters::DEFAULT_SSE_CHUNK_IDLE_TIMEOUT;
 use crate::stream::LlmError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,9 +70,23 @@ pub enum SseOrBody {
     WholeBody(String),
 }
 
-/// Streams a `reqwest::Response`, handling multi-byte UTF-8 boundaries safely across TCP chunks.
+/// Streams a `reqwest::Response`, handling multi-byte UTF-8 boundaries safely across TCP chunks
+/// and enforcing a 150s per-chunk idle timeout so stalled streams fail cleanly without shortening
+/// the initial TTFB window.
 /// If the server did not return `text/event-stream`, buffers the whole body and returns `SseOrBody::WholeBody`.
-pub async fn read_response_sse<F>(response: Response, mut on_event: F) -> Result<SseOrBody, LlmError>
+pub async fn read_response_sse<F>(response: Response, on_event: F) -> Result<SseOrBody, LlmError>
+where
+    F: FnMut(SseEvent) -> Result<(), LlmError>,
+{
+    read_response_sse_with_idle_timeout(response, DEFAULT_SSE_CHUNK_IDLE_TIMEOUT, on_event).await
+}
+
+/// Like [`read_response_sse`] with a configurable per-chunk idle timeout.
+pub async fn read_response_sse_with_idle_timeout<F>(
+    response: Response,
+    chunk_idle_timeout: Duration,
+    mut on_event: F,
+) -> Result<SseOrBody, LlmError>
 where
     F: FnMut(SseEvent) -> Result<(), LlmError>,
 {
@@ -82,7 +98,15 @@ where
         .to_ascii_lowercase();
 
     if !content_type.contains("text/event-stream") {
-        let text = response.text().await?;
+        let text = match tokio::time::timeout(chunk_idle_timeout, response.text()).await {
+            Ok(res) => res?,
+            Err(_) => {
+                return Err(LlmError::Connection(format!(
+                    "Stream stalled: response body idle for {}s",
+                    chunk_idle_timeout.as_secs()
+                )));
+            }
+        };
         return Ok(SseOrBody::WholeBody(text));
     }
 
@@ -90,7 +114,19 @@ where
     let mut buffer: Vec<u8> = Vec::with_capacity(4096);
     let mut decoder = SseDecoder::new();
 
-    while let Some(chunk_res) = byte_stream.next().await {
+    loop {
+        let next_chunk = match tokio::time::timeout(chunk_idle_timeout, byte_stream.next()).await {
+            Ok(item) => item,
+            Err(_) => {
+                return Err(LlmError::Connection(format!(
+                    "Stream stalled: no data received for {}s",
+                    chunk_idle_timeout.as_secs()
+                )));
+            }
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
         let chunk = chunk_res?;
         buffer.extend_from_slice(&chunk);
 

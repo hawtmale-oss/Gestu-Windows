@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use crate::icons::{IconName, icon};
 use crate::state::{AppController, AppRoute, QuotaLockoutInfo, SettingsSection, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline, sync_gpui_theme};
 use crate::ui::activity::render_activity;
@@ -23,8 +24,13 @@ use crate::ui::onboarding::{
 };
 use crate::ui::settings::{SettingsInputs, render_settings};
 use crate::ui::sidebar::{
-    SidebarCallbacks, StartRenameFn, export_conversation_with_dialog, render_sidebar,
+    SidebarCallbacks, StartRenameFn, export_conversation_with_dialog, render_collapsed_sidebar,
+    render_sidebar,
 };
+use crate::ui::stats::render_stats;
+use crate::ui::studio::render_studio;
+use crate::ui::today::{render_today, render_today_drawer};
+use crate::ui::tokens::{GestuRadius, GestuSpacing, bar_hairline};
 
 type EditingSlot = Arc<Mutex<Option<(usize, Entity<InputState>)>>>;
 type RenamingSlot = Arc<Mutex<Option<(String, Entity<InputState>)>>>;
@@ -72,6 +78,9 @@ pub struct GestuShell {
     lightbox_image: LightboxSlot,
     context_menu: Arc<Mutex<Option<ActiveContextMenu>>>,
     status_banner: Option<String>,
+    transcript_scroll: gpui_kit::ScrollHandle,
+    scroll_memo: std::rc::Rc<std::cell::RefCell<(String, usize, bool)>>,
+    follow_lock: std::rc::Rc<std::cell::Cell<bool>>,
     _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
@@ -252,6 +261,14 @@ impl GestuShell {
                                         comp.update(app, |st, c| st.set_value(next, win, c));
                                     });
                                 }
+                                UiNotification::PrefillDraft(draft) => {
+                                    *this.ctrl.active_route.write().expect("r") = AppRoute::Chat;
+                                    let comp = this.composer.clone();
+                                    let draft_owned = draft.clone();
+                                    let _ = cx_view.update_window(win_handle, |_, win, app| {
+                                        comp.update(app, |st, c| st.set_value(draft_owned, win, c));
+                                    });
+                                }
                                 UiNotification::ThemeChanged => {
                                     let _ = cx_view.update_window(win_handle, |_, win, app| {
                                         let pal = sync_dwm_to_window(&this.ctrl, win);
@@ -300,6 +317,9 @@ impl GestuShell {
             lightbox_image: Arc::new(Mutex::new(None)),
             context_menu: Arc::new(Mutex::new(None)),
             status_banner: None,
+            transcript_scroll: gpui_kit::ScrollHandle::new(),
+            scroll_memo: Default::default(),
+            follow_lock: std::rc::Rc::new(std::cell::Cell::new(true)),
             _subscriptions: vec![enter_sub, hp_sub, ht_sub, search_sub, s_search_sub],
         }
     }
@@ -467,6 +487,9 @@ impl Render for GestuShell {
                 });
                 app.refresh_windows();
             }),
+            transcript_scroll: self.transcript_scroll.clone(),
+            scroll_memo: self.scroll_memo.clone(),
+            follow_lock: self.follow_lock.clone(),
         };
 
         // Keyboard shortcut handler state clones
@@ -477,16 +500,30 @@ impl Render for GestuShell {
         let edit_kb = self.editing_message.clone();
         let ren_kb = self.renaming_conversation.clone();
 
-        let sidebar_el = render_sidebar(
-            &ctrl,
-            &palette,
-            &sidebar_search,
-            &new_folder_input,
-            folders_expanded,
-            renaming_snapshot.as_ref(),
-            &sidebar_callbacks,
-            cx,
-        );
+        let sidebar_collapsed = self.ctrl.sidebar_collapsed.load(Ordering::SeqCst);
+        let today_drawer_open = self.ctrl.today_drawer_open.load(Ordering::SeqCst);
+        let win_width_px = f32::from(bounds.size.width);
+
+        // Auto-hide chat sidebar on Settings and Harness to prevent double-sidebar crowding.
+        let sidebar_el = if matches!(active_route, AppRoute::Settings | AppRoute::Harness) {
+            None
+        } else if sidebar_collapsed {
+            Some(render_collapsed_sidebar(&ctrl, &palette).into_any_element())
+        } else {
+            Some(
+                render_sidebar(
+                    &ctrl,
+                    &palette,
+                    &sidebar_search,
+                    &new_folder_input,
+                    folders_expanded,
+                    renaming_snapshot.as_ref(),
+                    &sidebar_callbacks,
+                    cx,
+                )
+                .into_any_element(),
+            )
+        };
 
         let main_el = match active_route {
             AppRoute::Chat => render_chat(
@@ -501,6 +538,8 @@ impl Render for GestuShell {
                 cx,
             )
             .into_any_element(),
+            AppRoute::Today => render_today(&ctrl, &palette, cx).into_any_element(),
+            AppRoute::Studio => render_studio(&ctrl, &palette, cx).into_any_element(),
             AppRoute::Harness => {
                 let ctrl_exit = ctrl.clone();
                 render_harness(
@@ -528,14 +567,123 @@ impl Render for GestuShell {
                 },
             )
             .into_any_element(),
-            AppRoute::Settings => render_settings(
-                &ctrl,
-                &palette,
-                &self.settings_inputs,
-                status_banner.as_deref(),
-                cx,
-            )
-            .into_any_element(),
+            AppRoute::Stats => render_stats(&ctrl, &palette, cx).into_any_element(),
+            AppRoute::Settings => {
+                let ctrl_back = ctrl.clone();
+                let ctrl_jump_today = ctrl.clone();
+                let ctrl_jump_studio = ctrl.clone();
+                let ctrl_jump_stats = ctrl.clone();
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(argb_to_hsla(palette.background))
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(GestuSpacing::LG))
+                            .py(px(GestuSpacing::CONTROL))
+                            .bg(argb_to_hsla(palette.surface_container_low))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(GestuSpacing::MD))
+                            .child(
+                                div()
+                                    .id("settings-back-to-chat")
+                                    .cursor_pointer()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .bg(argb_to_hsla(palette.secondary_container))
+                                    .border_1()
+                                    .border_color(argb_alpha(palette.secondary, 0.45))
+                                    .hover(|s| s.opacity(0.90))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(argb_to_hsla(palette.on_secondary_container))
+                                    .on_click(move |_, _, app| {
+                                        *ctrl_back.active_route.write().expect("r") =
+                                            AppRoute::Chat;
+                                        app.refresh_windows();
+                                    })
+                                    .child(icon(
+                                        IconName::ArrowLeft,
+                                        px(14.0),
+                                        argb_to_hsla(palette.on_secondary_container),
+                                    ))
+                                    .child("Back to Chat"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(settings_topbar_link(
+                                        "settings-jump-today",
+                                        "Today",
+                                        IconName::CalendarDays,
+                                        &palette,
+                                        move |app| {
+                                            *ctrl_jump_today.active_route.write().expect("r") =
+                                                AppRoute::Today;
+                                            app.refresh_windows();
+                                        },
+                                    ))
+                                    .child(settings_topbar_link(
+                                        "settings-jump-studio",
+                                        "Studio",
+                                        IconName::Sparkles,
+                                        &palette,
+                                        move |app| {
+                                            *ctrl_jump_studio.active_route.write().expect("r") =
+                                                AppRoute::Studio;
+                                            app.refresh_windows();
+                                        },
+                                    ))
+                                    .child(settings_topbar_link(
+                                        "settings-jump-stats",
+                                        "Stats",
+                                        IconName::ChartColumn,
+                                        &palette,
+                                        move |app| {
+                                            *ctrl_jump_stats.active_route.write().expect("r") =
+                                                AppRoute::Stats;
+                                            app.refresh_windows();
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(bar_hairline(&palette))
+                    .child(
+                        div().flex_1().min_h_0().w_full().flex().child(render_settings(
+                            &ctrl,
+                            &palette,
+                            &self.settings_inputs,
+                            status_banner.as_deref(),
+                            cx,
+                        )),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        // Today right-side drawer when on Chat and window width >= 1180px
+        let today_drawer_el = if active_route == AppRoute::Chat
+            && today_drawer_open
+            && win_width_px >= 1180.0
+        {
+            Some(render_today_drawer(&ctrl, &palette, cx))
+        } else {
+            None
         };
 
         // FirstNight Onboarding Overlay
@@ -696,8 +844,92 @@ impl Render for GestuShell {
                 let shift_mod = ev.keystroke.modifiers.shift;
                 let alt_mod = ev.keystroke.modifiers.alt;
 
+                if ctrl_mod && shift_mod && !alt_mod {
+                    match key.to_ascii_lowercase().as_str() {
+                        "t" => {
+                            let cur_route = *ctrl_kb.active_route.read().expect("r");
+                            let cur_width = f32::from(window.bounds().size.width);
+                            if cur_route == AppRoute::Chat && cur_width >= 1180.0 {
+                                let prev = ctrl_kb.today_drawer_open.load(Ordering::SeqCst);
+                                ctrl_kb.today_drawer_open.store(!prev, Ordering::SeqCst);
+                            } else if cur_route == AppRoute::Today {
+                                *ctrl_kb.active_route.write().expect("r") = AppRoute::Chat;
+                            } else {
+                                *ctrl_kb.active_route.write().expect("r") = AppRoute::Today;
+                            }
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        "v" => {
+                            ctrl_kb.toggle_voice_mode();
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
                 if ctrl_mod && !alt_mod && !shift_mod {
                     match key {
+                        "1" => {
+                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Chat;
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        "2" => {
+                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Today;
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        "3" => {
+                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Studio;
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        "4" => {
+                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Harness;
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        "5" => {
+                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Activity;
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        "6" => {
+                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Stats;
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        "b" => {
+                            let cur_route = *ctrl_kb.active_route.read().expect("r");
+                            if matches!(cur_route, AppRoute::Settings | AppRoute::Harness) {
+                                *ctrl_kb.active_route.write().expect("r") = AppRoute::Chat;
+                                ctrl_kb.sidebar_collapsed.store(false, Ordering::SeqCst);
+                            } else {
+                                let prev = ctrl_kb.sidebar_collapsed.load(Ordering::SeqCst);
+                                ctrl_kb.sidebar_collapsed.store(!prev, Ordering::SeqCst);
+                            }
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        "." => {
+                            if ctrl_kb.is_streaming.load(Ordering::SeqCst) {
+                                ctrl_kb.stop_streaming();
+                                app.refresh_windows();
+                                app.stop_propagation();
+                            }
+                            return;
+                        }
                         "n" => {
                             ctrl_kb.new_conversation();
                             app.refresh_windows();
@@ -705,6 +937,13 @@ impl Render for GestuShell {
                             return;
                         }
                         "k" => {
+                            if matches!(
+                                *ctrl_kb.active_route.read().expect("r"),
+                                AppRoute::Settings | AppRoute::Harness
+                            ) {
+                                *ctrl_kb.active_route.write().expect("r") = AppRoute::Chat;
+                            }
+                            ctrl_kb.sidebar_collapsed.store(false, Ordering::SeqCst);
                             let fh = search_kb.read(app).focus_handle(app);
                             fh.focus(window, app);
                             app.refresh_windows();
@@ -768,6 +1007,10 @@ impl Render for GestuShell {
                         ctrl_kb.dismiss_quota_lockout();
                         app.refresh_windows();
                         app.stop_propagation();
+                    } else if ctrl_kb.composer_menu().is_some() {
+                        ctrl_kb.set_composer_menu(None);
+                        app.refresh_windows();
+                        app.stop_propagation();
                     } else if lb_kb.lock().expect("lb").take().is_some()
                         || ctx_kb.lock().expect("ctx").take().is_some()
                         || edit_kb.lock().expect("edit").take().is_some()
@@ -782,8 +1025,23 @@ impl Render for GestuShell {
                     }
                 }
             })
-            .child(sidebar_el)
+            .when_some(sidebar_el, |el, sb| el.child(sb))
             .child(main_el)
+            .when_some(today_drawer_el, |el, drawer| el.child(drawer))
+            // Click-away layer for the composer pickers; the picker itself floats above it.
+            .when(ctrl.composer_menu().is_some(), |el| {
+                let c_close = ctrl.clone();
+                el.child(
+                    div()
+                        .id("composer-menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(MouseButton::Left, move |_, _, app| {
+                            c_close.set_composer_menu(None);
+                            app.refresh_windows();
+                        }),
+                )
+            })
             .when_some(ctx_menu_el, |el, menu| el.child(menu))
             .when_some(quota_modal_el, |el, modal| el.child(modal))
             .when_some(lightbox_el, |el, modal| el.child(modal))
@@ -1041,7 +1299,7 @@ fn render_context_menu_overlay(
                 palette,
                 move |_, app| {
                     *m3.lock().expect("ctx") = None;
-                    export_conversation_with_dialog(&c3, &id3, &t3);
+                    export_conversation_with_dialog(&c3, &id3, &t3, app);
                     app.refresh_windows();
                 },
             ));
@@ -1182,5 +1440,33 @@ fn ctx_menu_item_owned(
         .text_size(px(12.5))
         .text_color(fg)
         .on_click(move |_, window, app| on_click(window, app))
+        .child(label)
+}
+
+fn settings_topbar_link(
+    id: &'static str,
+    label: &'static str,
+    ic: IconName,
+    palette: &GestuPalette,
+    on_press: impl Fn(&mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(GestuRadius::SMALL))
+        .bg(argb_to_hsla(palette.surface_container))
+        .border_1()
+        .border_color(hairline(palette))
+        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(12.0))
+        .text_color(argb_to_hsla(palette.on_surface_variant))
+        .on_click(move |_, _, app| on_press(app))
+        .child(icon(ic, px(13.0), argb_to_hsla(palette.on_surface_variant)))
         .child(label)
 }
