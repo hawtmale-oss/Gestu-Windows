@@ -22,6 +22,112 @@ pub enum ToolEffect {
     World,
 }
 
+/// Outcome of evaluating [`ToolPolicy`] before dispatching a tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolPolicyDecision {
+    Allow,
+    Deny(String),
+}
+
+impl ToolPolicyDecision {
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
+/// Centralized safety and unattended-execution policy (mirrors Android `ToolPolicy.kt`).
+///
+/// Enforced upfront in [`ToolRegistry::invoke_by_name_with_id`] so background/unattended runs
+/// fail fast with an explicit policy error instead of blocking for 120s waiting on an interactive
+/// confirmation banner nobody is present to answer.
+pub struct ToolPolicy;
+
+impl ToolPolicy {
+    /// Returns `true` when unattended runs have elevated host/destructive permission via
+    /// `full_access_mode` or (`root_access_enabled` && `unattended_root_allowed`).
+    pub fn is_elevated_unattended_allowed(settings: &AppSettings) -> bool {
+        settings.is_full_access_mode()
+            || (settings.is_root_access_enabled() && settings.is_unattended_root_allowed())
+    }
+
+    /// Evaluates whether a built-in tool call may execute under the current attended/unattended
+    /// context and settings.
+    pub fn evaluate_builtin(
+        tool_id: &str,
+        effect: ToolEffect,
+        settings: &AppSettings,
+        unattended: bool,
+    ) -> ToolPolicyDecision {
+        if !unattended {
+            return ToolPolicyDecision::Allow;
+        }
+
+        let canonical = resolve_tool_alias(tool_id);
+
+        // Desktop GUI control & screen automation always require interactive presence unless
+        // full_access_mode is explicitly enabled.
+        if canonical.starts_with("desktop_") {
+            if settings.is_full_access_mode() {
+                return ToolPolicyDecision::Allow;
+            }
+            return ToolPolicyDecision::Deny(format!(
+                "Blocked by unattended ToolPolicy: desktop GUI tool '{canonical}' requires interactive approval (or full_access_mode)."
+            ));
+        }
+
+        // External email send / delete / account mutation require explicit full_access_mode when unattended.
+        if matches!(canonical, "send_email" | "delete_email" | "setup_email") {
+            if settings.is_full_access_mode() {
+                return ToolPolicyDecision::Allow;
+            }
+            return ToolPolicyDecision::Deny(format!(
+                "Blocked by unattended ToolPolicy: email mutation tool '{canonical}' requires interactive approval (or full_access_mode)."
+            ));
+        }
+
+        // Explicitly safe unattended world tools (user reminders, commitments, task scheduling).
+        if matches!(
+            canonical,
+            "send_notification" | "schedule_task" | "create_commitment" | "complete_commitment"
+        ) {
+            return ToolPolicyDecision::Allow;
+        }
+
+        // Destructive local/world operations require unattended elevation (full_access_mode or
+        // root_access_enabled + unattended_root_allowed).
+        let is_destructive = effect == ToolEffect::World || canonical == "memory_forget";
+        if is_destructive {
+            if Self::is_elevated_unattended_allowed(settings) {
+                return ToolPolicyDecision::Allow;
+            }
+            return ToolPolicyDecision::Deny(format!(
+                "Blocked by unattended ToolPolicy: '{canonical}' is a destructive/world tool and requires full_access_mode or unattended_root_allowed."
+            ));
+        }
+
+        ToolPolicyDecision::Allow
+    }
+
+    /// Evaluates whether a dynamic MCP tool may execute under the current attended/unattended
+    /// context and settings.
+    pub fn evaluate_mcp(
+        tool: &DynamicTool,
+        settings: &AppSettings,
+        unattended: bool,
+    ) -> ToolPolicyDecision {
+        if !unattended || !tool.require_confirmation {
+            return ToolPolicyDecision::Allow;
+        }
+        if settings.is_full_access_mode() {
+            return ToolPolicyDecision::Allow;
+        }
+        ToolPolicyDecision::Deny(format!(
+            "Blocked by unattended ToolPolicy: MCP write tool '{}' (server '{}') requires interactive confirmation (or full_access_mode).",
+            tool.id, tool.server_name
+        ))
+    }
+}
+
 pub type AttachToJobFn = Arc<dyn Fn(u32) + Send + Sync>;
 
 pub struct ToolContext {
@@ -241,6 +347,26 @@ impl ToolRegistry {
                     duration_ms: 0,
                 };
             }
+            if let ToolPolicyDecision::Deny(reason) = ToolPolicy::evaluate_builtin(
+                resolved_name,
+                tool.effect(),
+                &self.context.settings,
+                self.context.unattended,
+            ) {
+                self.record_trust(resolved_name, false);
+                return ToolExecutionOutput {
+                    tool_call_id: call_id.to_string(),
+                    tool_name: name.to_string(),
+                    content: json!({
+                        "success": false,
+                        "policy_denied": true,
+                        "error": reason,
+                    })
+                    .to_string(),
+                    succeeded: false,
+                    duration_ms: 0,
+                };
+            }
             let out_val = tool.execute(args, &self.context).await;
             let raw_content = match &out_val {
                 Value::String(s) => s.clone(),
@@ -275,6 +401,25 @@ impl ToolRegistry {
         };
 
         if let Some(mcp) = dyn_tool {
+            if let ToolPolicyDecision::Deny(reason) = ToolPolicy::evaluate_mcp(
+                &mcp,
+                &self.context.settings,
+                self.context.unattended,
+            ) {
+                self.record_trust(resolved_name, false);
+                return ToolExecutionOutput {
+                    tool_call_id: call_id.to_string(),
+                    tool_name: name.to_string(),
+                    content: json!({
+                        "success": false,
+                        "policy_denied": true,
+                        "error": reason,
+                    })
+                    .to_string(),
+                    succeeded: false,
+                    duration_ms: 0,
+                };
+            }
             if mcp.require_confirmation
                 && let Some(gates) = &self.context.gates
                 && !gates
@@ -351,13 +496,29 @@ impl ToolExecutor for ToolRegistry {
         let mut schemas: Vec<ToolSchema> = self
             .builtin
             .iter()
-            .filter(|t| self.is_tool_enabled(t.id()))
+            .filter(|t| {
+                self.is_tool_enabled(t.id())
+                    && ToolPolicy::evaluate_builtin(
+                        t.id(),
+                        t.effect(),
+                        &self.context.settings,
+                        self.context.unattended,
+                    )
+                    .is_allowed()
+            })
             .map(|t| t.schema())
             .collect();
 
         let mcp = self.mcp_tools.read().expect("mcp tools lock poisoned");
+        let allowed_mcp: Vec<&Arc<DynamicTool>> = mcp
+            .iter()
+            .filter(|t| {
+                ToolPolicy::evaluate_mcp(t, &self.context.settings, self.context.unattended)
+                    .is_allowed()
+            })
+            .collect();
         let loaded = self.loaded_mcp_names.read().expect("loaded mcp lock poisoned");
-        if mcp.len() > 8 {
+        if allowed_mcp.len() > 8 {
             schemas.push(ToolSchema {
                 name: "find_tools".into(),
                 description: "Search available MCP and built-in tools by keyword to discover deferred tool names before loading them.".into(),
@@ -379,13 +540,13 @@ impl ToolExecutor for ToolRegistry {
                     "required": ["names"]
                 }),
             });
-            for t in mcp.iter() {
+            for t in allowed_mcp {
                 if loaded.contains(&t.id) {
                     schemas.push(t.schema.clone());
                 }
             }
         } else {
-            if !mcp.is_empty() {
+            if !allowed_mcp.is_empty() {
                 schemas.push(ToolSchema {
                     name: "find_tools".into(),
                     description: "Search available MCP and built-in tools by keyword.".into(),
@@ -397,7 +558,7 @@ impl ToolExecutor for ToolRegistry {
                     }),
                 });
             }
-            for t in mcp.iter() {
+            for t in allowed_mcp {
                 schemas.push(t.schema.clone());
             }
         }

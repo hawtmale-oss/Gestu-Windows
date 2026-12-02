@@ -502,6 +502,7 @@ impl ChatTurnEngine {
                 output_tokens: iter_out,
                 duration_ms: iter_start.elapsed().as_millis() as i64,
                 timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                ..Default::default()
             });
 
             let fallback_label = if active_candidate_idx > 0 {

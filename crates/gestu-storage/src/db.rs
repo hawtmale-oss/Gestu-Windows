@@ -64,7 +64,7 @@ impl ConversationStore {
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, DbError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId
+            "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId, archived, pinnedNotes
              FROM conversationEntity
              ORDER BY pinned DESC, updatedAt DESC, createdAt DESC, id ASC",
         )?;
@@ -78,13 +78,25 @@ impl ConversationStore {
                 row.get::<_, String>(5)?,
                 row.get::<_, i64>(6)?,
                 row.get::<_, Option<String>>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, String>(9)?,
             ))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (id, title, conv_type, created_at, updated_at, transcript_json, pinned_int, folder_id) =
-                row?;
+            let (
+                id,
+                title,
+                conv_type,
+                created_at,
+                updated_at,
+                transcript_json,
+                pinned_int,
+                folder_id,
+                archived_int,
+                pinned_notes,
+            ) = row?;
             let shell_transcript: Vec<TerminalLine> =
                 serde_json::from_str(&transcript_json).unwrap_or_default();
             let messages = load_messages_for_id(&conn, &id)?;
@@ -98,6 +110,8 @@ impl ConversationStore {
                 shell_transcript,
                 pinned: pinned_int != 0,
                 folder_id: folder_id.filter(|s| !s.trim().is_empty()),
+                archived: archived_int != 0,
+                pinned_notes,
             });
         }
         Ok(out)
@@ -106,7 +120,7 @@ impl ConversationStore {
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, DbError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId
+            "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId, archived, pinnedNotes
              FROM conversationEntity WHERE id = ?",
         )?;
         let mut rows = stmt.query([id])?;
@@ -121,6 +135,8 @@ impl ConversationStore {
         let transcript_json: String = row.get(5)?;
         let pinned_int: i64 = row.get(6)?;
         let folder_id: Option<String> = row.get(7)?;
+        let archived_int: i64 = row.get(8)?;
+        let pinned_notes: String = row.get(9)?;
         let shell_transcript: Vec<TerminalLine> =
             serde_json::from_str(&transcript_json).unwrap_or_default();
         let messages = load_messages_for_id(&conn, &conv_id)?;
@@ -134,6 +150,8 @@ impl ConversationStore {
             shell_transcript,
             pinned: pinned_int != 0,
             folder_id: folder_id.filter(|s| !s.trim().is_empty()),
+            archived: archived_int != 0,
+            pinned_notes,
         }))
     }
 
@@ -142,14 +160,15 @@ impl ConversationStore {
         let tx = conn.transaction()?;
         let transcript_json = serde_json::to_string(&conv.shell_transcript)?;
         let pinned_int = if conv.pinned { 1i64 } else { 0i64 };
+        let archived_int = if conv.archived { 1i64 } else { 0i64 };
         let folder_id = conv
             .folder_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         tx.execute(
-            "INSERT OR REPLACE INTO conversationEntity (id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR REPLACE INTO conversationEntity (id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId, archived, pinnedNotes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 conv.id,
                 conv.title,
@@ -159,6 +178,8 @@ impl ConversationStore {
                 transcript_json,
                 pinned_int,
                 folder_id,
+                archived_int,
+                conv.pinned_notes,
             ],
         )?;
         tx.execute("DELETE FROM messageEntity WHERE conversationId = ?1", params![conv.id])?;
@@ -243,6 +264,37 @@ impl ConversationStore {
         conn.execute(
             "UPDATE conversationEntity SET folderId = ?1 WHERE id = ?2",
             params![cleaned, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_conversation_archived(&self, id: &str, archived: bool) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let archived_int = if archived { 1i64 } else { 0i64 };
+        conn.execute(
+            "UPDATE conversationEntity SET archived = ?1 WHERE id = ?2",
+            params![archived_int, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_pinned_notes(&self, id: &str) -> Result<String, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT pinnedNotes FROM conversationEntity WHERE id = ?1")?;
+        let mut rows = stmt.query([id])?;
+        if let Some(row) = rows.next()? {
+            Ok(row.get::<_, String>(0)?)
+        } else {
+            Ok(String::new())
+        }
+    }
+
+    pub fn set_pinned_notes(&self, id: &str, notes: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE conversationEntity SET pinnedNotes = ?1 WHERE id = ?2",
+            params![notes, id],
         )?;
         Ok(())
     }
@@ -364,7 +416,9 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             updatedAt INTEGER NOT NULL,
             shellTranscriptJson TEXT NOT NULL,
             pinned INTEGER NOT NULL DEFAULT 0,
-            folderId TEXT
+            folderId TEXT,
+            archived INTEGER NOT NULL DEFAULT 0,
+            pinnedNotes TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS messageEntity (
             conversationId TEXT NOT NULL,
@@ -374,7 +428,7 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
         );",
     )?;
 
-    // Safe, idempotent migration for existing `user_version = 2` databases.
+    // Safe, idempotent migration for existing `user_version = 2` / `3` databases.
     let existing_cols: Vec<String> = {
         let mut stmt = conn.prepare("PRAGMA table_info(conversationEntity)")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -392,8 +446,26 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
     {
         conn.execute("ALTER TABLE conversationEntity ADD COLUMN folderId TEXT", [])?;
     }
+    if !existing_cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("archived"))
+    {
+        conn.execute(
+            "ALTER TABLE conversationEntity ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !existing_cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("pinnedNotes"))
+    {
+        conn.execute(
+            "ALTER TABLE conversationEntity ADD COLUMN pinnedNotes TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
 
-    conn.execute_batch("PRAGMA user_version = 3;")?;
+    conn.execute_batch("PRAGMA user_version = 4;")?;
     Ok(())
 }
 

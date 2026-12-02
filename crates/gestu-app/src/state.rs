@@ -295,6 +295,8 @@ pub fn build_branched_conversation(
         shell_transcript: Vec::new(),
         pinned: false,
         folder_id: None,
+        archived: false,
+        pinned_notes: String::new(),
     })
 }
 
@@ -658,6 +660,8 @@ impl AppController {
                 shell_transcript: Vec::new(),
                 pinned: false,
                 folder_id: None,
+                archived: false,
+                pinned_notes: String::new(),
             };
             let _ = conversations_db.upsert_conversation(&fresh);
             settings.set_current_conversation_id(&fresh.id);
@@ -975,6 +979,8 @@ impl AppController {
             shell_transcript: Vec::new(),
             pinned: false,
             folder_id: None,
+            archived: false,
+            pinned_notes: String::new(),
         };
         let _ = self.conversations_db.upsert_conversation(&fresh);
         self.settings.set_current_conversation_id(&fresh.id);

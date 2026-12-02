@@ -1,16 +1,22 @@
 pub mod commitments;
 pub mod cron;
+pub mod daily_focus;
 pub mod db;
 pub mod email;
 pub mod import_export;
 pub mod ledgers;
 pub mod memory;
 pub mod models;
+pub mod saved_apps;
 pub mod settings;
 pub mod tasks;
 
 pub use commitments::CommitmentStore;
 pub use cron::{CronError, CronExpression};
+pub use daily_focus::{
+    DailyFocusError, DailyFocusItem, DailyFocusStore, MAX_DAILY_FOCUS_TEXT_LEN,
+    MAX_UNFINISHED_DAILY_FOCUS,
+};
 pub use db::{ConversationStore, DbError};
 pub use email::{
     EmailAccountConfig, EmailAccountStore, EmailAccountSummary, EmailProviderPreset,
@@ -25,6 +31,7 @@ pub use memory::{
     UserTextOrigin, UserTurnContext, fold_for_match,
 };
 pub use models::*;
+pub use saved_apps::{MAX_SAVED_INTERACTIVE_APPS, SavedAppsStore, SavedInteractiveApp};
 pub use settings::AppSettings;
 pub use tasks::{AddTaskResult, STALE_RUN_CLAIM_MS, TaskStore};
 
@@ -579,5 +586,308 @@ mod tests {
         assert!(!settings.is_skill_enabled("code-review"));
         settings.set_skill_enabled("code-review", true);
         assert!(settings.is_skill_enabled("code-review"));
+    }
+
+    #[test]
+    fn daily_focus_store_enforces_rules_caps_and_completed_today() {
+        use chrono::{Local, TimeZone};
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = DailyFocusStore::new(settings.clone());
+
+        // Blank and whitespace-only rejected
+        assert_eq!(store.add("   \n\t "), Err(DailyFocusError::BlankText));
+
+        // Text length > 180 rejected; exact 180 (including multi-byte Unicode) accepted
+        let too_long = "a".repeat(MAX_DAILY_FOCUS_TEXT_LEN + 1);
+        assert_eq!(
+            store.add(&too_long),
+            Err(DailyFocusError::TextTooLong {
+                max: MAX_DAILY_FOCUS_TEXT_LEN,
+                actual: MAX_DAILY_FOCUS_TEXT_LEN + 1,
+            })
+        );
+        let exact_180 = format!("  {}  ", "é".repeat(MAX_DAILY_FOCUS_TEXT_LEN));
+        let added_180 = store.add_at(&exact_180, 1_700_000_000_000).expect("180 chars ok");
+        assert_eq!(added_180.text.chars().count(), MAX_DAILY_FOCUS_TEXT_LEN);
+        assert!(store.remove(&added_180.id));
+        assert!(!store.remove("nonexistent-id"));
+
+        // Local calendar dates (yesterday vs today) — no auto-reset at midnight!
+        let day1_ms = 1_710_000_000_000i64;
+        let day2_early_ms = day1_ms + 86_400_000;
+        let day2_late_ms = day2_early_ms + 3_600_000;
+        let day1_ymd = Local
+            .timestamp_millis_opt(day1_ms)
+            .single()
+            .unwrap()
+            .format("%Y-%m-%d")
+            .to_string();
+        let day2_ymd = Local
+            .timestamp_millis_opt(day2_early_ms)
+            .single()
+            .unwrap()
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_ne!(day1_ymd, day2_ymd);
+
+        let a = store.add_at("  Ship wave 1  ", day1_ms).unwrap();
+        let b = store.add_at("Write tests", day1_ms + 1000).unwrap();
+        let c = store.add_at("Carry-over open item", day1_ms + 2000).unwrap();
+        assert_eq!(a.text, "Ship wave 1");
+
+        // Toggle `a` completed on day1, `b` completed on day2 early, plus a 3rd item completed day2 late
+        let d = store.add_at("Late day2 item", day2_early_ms).unwrap();
+        let a_done = store.toggle_at(&a.id, day1_ms + 5000).unwrap().unwrap();
+        assert!(a_done.completed);
+        assert_eq!(a_done.completed_at_ms, Some(day1_ms + 5000));
+
+        store.toggle_at(&b.id, day2_early_ms).unwrap().unwrap();
+        store.toggle_at(&d.id, day2_late_ms).unwrap().unwrap();
+
+        // Carry-over open item from day1 is still open on day2 (no midnight reset)
+        let open = store.open_items();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, c.id);
+
+        // completed_today filters by local date and sorts newest-first
+        let done_day2 = store.completed_today(&day2_ymd);
+        assert_eq!(done_day2.len(), 2);
+        assert_eq!(done_day2[0].id, d.id);
+        assert_eq!(done_day2[1].id, b.id);
+        assert_eq!(store.completed_today(&day1_ymd).len(), 1);
+
+        // Clear completed removes only completed items
+        assert_eq!(store.clear_completed(), 3);
+        assert_eq!(store.list_all().len(), 1);
+        assert_eq!(store.open_items().len(), 1);
+
+        // Fill up to 50 unfinished items
+        for i in 1..MAX_UNFINISHED_DAILY_FOCUS {
+            store
+                .add_at(&format!("Task {i}"), day2_late_ms + i as i64)
+                .expect("within 50 open limit");
+        }
+        assert_eq!(store.open_items().len(), MAX_UNFINISHED_DAILY_FOCUS);
+
+        // 51st unfinished item is rejected
+        assert_eq!(
+            store.add_at("Overflow", day2_late_ms + 999),
+            Err(DailyFocusError::UnfinishedLimitReached {
+                max: MAX_UNFINISHED_DAILY_FOCUS
+            })
+        );
+
+        // Completing one allows adding one, and then re-opening the completed one hits the cap!
+        store.toggle_at(&c.id, day2_late_ms + 1000).unwrap();
+        let replacement = store.add_at("Replacement", day2_late_ms + 1001).unwrap();
+        assert_eq!(store.open_items().len(), MAX_UNFINISHED_DAILY_FOCUS);
+        assert_eq!(
+            store.toggle_at(&c.id, day2_late_ms + 1002),
+            Err(DailyFocusError::UnfinishedLimitReached {
+                max: MAX_UNFINISHED_DAILY_FOCUS
+            })
+        );
+        // Removing replacement lets us re-open `c`
+        assert!(store.remove(&replacement.id));
+        let reopened = store.toggle_at(&c.id, day2_late_ms + 1003).unwrap().unwrap();
+        assert!(!reopened.completed);
+        assert_eq!(reopened.completed_at_ms, None);
+
+        // Android JSON alias compatibility
+        settings.put_string(
+            settings::KEY_DAILY_FOCUS_ITEMS,
+            r#"[{"id":"k1","text":"From Android","createdAtEpochMs":100,"isCompleted":true,"completedAtEpochMs":200}]"#,
+        );
+        let parsed = store.list_all();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "k1");
+        assert!(parsed[0].completed);
+        assert_eq!(parsed[0].created_at_ms, 100);
+        assert_eq!(parsed[0].completed_at_ms, Some(200));
+    }
+
+    #[test]
+    fn saved_apps_store_newest_first_update_and_30_cap() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = SavedAppsStore::new(settings);
+
+        assert!(store.list().is_empty());
+
+        let first = store.save_or_update(SavedInteractiveApp {
+            id: String::new(),
+            title: "  ".into(),
+            category: " ".into(),
+            description: "  Demo desc ".into(),
+            node_json: r#"{"type":"text","content":"hi"}"#.into(),
+            widget_html: Some("<div>Hello</div>".into()),
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+        });
+        assert!(first.id.starts_with("app_"));
+        assert_eq!(first.title, "Interactive App");
+        assert_eq!(first.category, "App");
+        assert_eq!(first.description, "Demo desc");
+        assert_eq!(store.get(&first.id), Some(first.clone()));
+
+        // Insert 35 apps -> cap at 30, newest-first
+        for i in 1..=35 {
+            store.save_or_update(SavedInteractiveApp {
+                id: format!("id-{i}"),
+                title: format!("App {i}"),
+                category: "Tools".into(),
+                description: String::new(),
+                node_json: "{}".into(),
+                widget_html: None,
+                created_at_ms: 2000 + i,
+                updated_at_ms: 2000 + i,
+            });
+        }
+        let all = store.list();
+        assert_eq!(all.len(), MAX_SAVED_INTERACTIVE_APPS);
+        assert_eq!(all[0].id, "id-35");
+        assert_eq!(all.last().unwrap().id, "id-6");
+        assert!(store.get(&first.id).is_none(), "oldest app must be evicted past cap");
+
+        // Updating an existing item moves it to front and preserves created_at_ms when omitted (0)
+        let updated = store.save_or_update(SavedInteractiveApp {
+            id: "id-10".into(),
+            title: "App 10 v2".into(),
+            category: "Dashboards".into(),
+            description: "Updated".into(),
+            node_json: r#"{"v":2}"#.into(),
+            widget_html: None,
+            created_at_ms: 0,
+            updated_at_ms: 9999,
+        });
+        assert_eq!(updated.created_at_ms, 2010);
+        assert_eq!(updated.updated_at_ms, 9999);
+        assert_eq!(store.list()[0].id, "id-10");
+        assert_eq!(store.list().len(), MAX_SAVED_INTERACTIVE_APPS);
+
+        assert!(store.remove("id-10"));
+        assert!(!store.remove("id-10"));
+        assert_eq!(store.list().len(), MAX_SAVED_INTERACTIVE_APPS - 1);
+    }
+
+    #[test]
+    fn response_stat_backward_compat_ring_buffer_and_local_runtime_settings() {
+        // Legacy JSON missing cache_hit_tokens, cache_miss_tokens, tokens_per_second
+        let legacy_json = r#"{"serviceId":"openai","modelId":"gpt-4o","inputTokens":120,"outputTokens":45,"durationMs":900,"timestampEpochMs":1700000000000}"#;
+        let legacy: ResponseStat = serde_json::from_str(legacy_json).expect("legacy stat parses");
+        assert_eq!(legacy.cache_hit_tokens, 0);
+        assert_eq!(legacy.cache_miss_tokens, 0);
+        assert_eq!(legacy.tokens_per_second, None);
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        assert!(settings.response_stats().is_empty());
+
+        for i in 0..215i64 {
+            settings.append_response_stat(ResponseStat {
+                service_id: "local".into(),
+                model_id: format!("model-{i}"),
+                input_tokens: 100 + i,
+                output_tokens: 50 + i,
+                duration_ms: 500,
+                timestamp_epoch_ms: 1_700_000_000_000 + i,
+                cache_hit_tokens: 40,
+                cache_miss_tokens: 60,
+                tokens_per_second: Some(42.5),
+            });
+        }
+        let stats = settings.response_stats();
+        assert_eq!(stats.len(), settings::MAX_RESPONSE_STATS);
+        assert_eq!(stats[0].model_id, "model-214", "newest stat must be first");
+        assert_eq!(stats[0].cache_hit_tokens, 40);
+        assert_eq!(stats[0].cache_miss_tokens, 60);
+        assert_eq!(stats[0].tokens_per_second, Some(42.5));
+        assert_eq!(stats.last().unwrap().model_id, "model-15");
+
+        settings.clear_response_stats();
+        assert!(settings.response_stats().is_empty());
+
+        // Local runtime path helpers
+        assert!(settings.basalt_exe_path().is_empty());
+        settings.set_basalt_exe_path(r"  C:\adamant\bin\basalt.exe  ");
+        assert_eq!(settings.basalt_exe_path(), r"C:\adamant\bin\basalt.exe");
+
+        assert!(settings.safetensors_runtime_cmd().is_empty());
+        settings.set_safetensors_runtime_cmd("  mistralrs-server.exe --port {port} plain -m {model} ");
+        assert_eq!(
+            settings.safetensors_runtime_cmd(),
+            "mistralrs-server.exe --port {port} plain -m {model}"
+        );
+    }
+
+    #[test]
+    fn db_migrates_v3_to_v4_and_persists_archived_and_pinned_notes() {
+        let dir = temp_dir("gestu-v3-to-v4");
+        let db_path = dir.join("conversations.db");
+        let hex_key = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+
+        // Build an encrypted v3 database (with pinned & folderId, without archived & pinnedNotes)
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA key = \"x'{hex_key}'\";
+                 PRAGMA cipher_compatibility = 4;
+                 CREATE TABLE conversationEntity (
+                     id TEXT NOT NULL PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     type TEXT NOT NULL,
+                     createdAt INTEGER NOT NULL,
+                     updatedAt INTEGER NOT NULL,
+                     shellTranscriptJson TEXT NOT NULL,
+                     pinned INTEGER NOT NULL DEFAULT 0,
+                     folderId TEXT
+                 );
+                 CREATE TABLE messageEntity (
+                     conversationId TEXT NOT NULL,
+                     orderIndex INTEGER NOT NULL,
+                     messageJson TEXT NOT NULL,
+                     PRIMARY KEY (conversationId, orderIndex)
+                 );
+                 PRAGMA user_version = 3;"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversationEntity (id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params!["c1", "Existing V3 Chat", "chat", 100i64, 200i64, "[]", 1i64, "f1"],
+            )
+            .unwrap();
+        }
+
+        let store = ConversationStore::open(&db_path, hex_key).expect("open & migrate v3->v4");
+        let c1 = store.get_conversation("c1").unwrap().expect("c1 exists");
+        assert!(c1.pinned);
+        assert_eq!(c1.folder_id.as_deref(), Some("f1"));
+        assert!(!c1.archived);
+        assert_eq!(c1.pinned_notes, "");
+
+        store.set_conversation_archived("c1", true).unwrap();
+        store
+            .set_pinned_notes("c1", "Remember: deploy on Friday")
+            .unwrap();
+        assert_eq!(
+            store.get_pinned_notes("c1").unwrap(),
+            "Remember: deploy on Friday"
+        );
+        assert_eq!(store.get_pinned_notes("missing").unwrap(), "");
+
+        let list = store.list_conversations().unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].archived);
+        assert_eq!(list[0].pinned_notes, "Remember: deploy on Friday");
+
+        // Re-opening is idempotent and preserves values
+        drop(store);
+        let reopened = ConversationStore::open(&db_path, hex_key).expect("reopen v4");
+        let c1_again = reopened.get_conversation("c1").unwrap().unwrap();
+        assert!(c1_again.archived);
+        assert_eq!(c1_again.pinned_notes, "Remember: deploy on Friday");
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

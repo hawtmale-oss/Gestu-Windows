@@ -23,12 +23,16 @@ pub type SttCallback = Arc<dyn Fn(SttEvent) + Send + Sync>;
 
 struct ActiveDictation {
     child: Child,
-    _stdin: Option<ChildStdin>,
+    stdin: Option<ChildStdin>,
     tasks: Vec<JoinHandle<()>>,
     on_event: SttCallback,
 }
 
 /// Native Windows Speech-to-Text dictation helper backed by `System.Speech.Recognition.SpeechRecognitionEngine`.
+///
+/// Uses an inline C# `Add-Type` callback bridge that writes `PARTIAL:`, `FINAL:`, `ERROR:`, and
+/// `STOPPED` directly to stdout from .NET event handlers (avoiding Windows PowerShell
+/// `Register-ObjectEvent` runspace starvation under synchronous `[Console]::In.ReadLine()`).
 /// Gracefully reports an informative `SttEvent::Error` if Windows Speech Recognition or a default
 /// microphone is unavailable rather than panicking.
 pub struct WindowsStt {
@@ -111,7 +115,18 @@ impl WindowsStt {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(ev) = parse_stt_stdout_line(&line) {
-                    cb_out(ev);
+                    match ev {
+                        SttEvent::Stopped => {
+                            if listening_out.swap(false, Ordering::SeqCst) {
+                                cb_out(SttEvent::Stopped);
+                            }
+                        }
+                        SttEvent::Error(msg) => {
+                            listening_out.store(false, Ordering::SeqCst);
+                            cb_out(SttEvent::Error(msg));
+                        }
+                        other => cb_out(other),
+                    }
                 }
             }
             if listening_out.swap(false, Ordering::SeqCst) {
@@ -130,8 +145,10 @@ impl WindowsStt {
                     collected.push(trimmed.to_string());
                 }
             }
-            if !collected.is_empty() && let Some(msg) = classify_stt_stderr(&collected.join("\n")) {
-                listening_err.store(false, Ordering::SeqCst);
+            if !collected.is_empty()
+                && listening_err.swap(false, Ordering::SeqCst)
+                && let Some(msg) = classify_stt_stderr(&collected.join("\n"))
+            {
                 cb_err(SttEvent::Error(msg));
             }
         });
@@ -139,7 +156,7 @@ impl WindowsStt {
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(ActiveDictation {
             child,
-            _stdin: stdin,
+            stdin,
             tasks: vec![stdout_task, stderr_task],
             on_event,
         });
@@ -155,7 +172,8 @@ impl WindowsStt {
             guard.take()
         };
         if let Some(mut session) = active {
-            drop(session._stdin.take());
+            // Dropping stdin signals EOF to the C# reader thread so recognition cancels cleanly.
+            drop(session.stdin.take());
             let _ = session.child.start_kill();
             for handle in session.tasks.drain(..) {
                 handle.abort();
@@ -175,6 +193,9 @@ impl Drop for WindowsStt {
 
 pub(crate) fn parse_stt_stdout_line(line: &str) -> Option<SttEvent> {
     let trimmed = line.trim();
+    if trimmed == "STOPPED" {
+        return Some(SttEvent::Stopped);
+    }
     if let Some(rest) = trimmed.strip_prefix("PARTIAL:") {
         let text = rest.trim();
         if !text.is_empty() {
@@ -199,6 +220,14 @@ pub(crate) fn classify_stt_stderr(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    // PowerShell 5.1 emits harmless `#< CLIXML` progress bars on stderr unless silenced.
+    if trimmed.starts_with("#< CLIXML")
+        && trimmed.contains("S=\"progress\"")
+        && !trimmed.contains("STT_UNAVAILABLE:")
+        && !trimmed.contains("S=\"Error\"")
+    {
+        return None;
+    }
     if let Some(rest) = trimmed.strip_prefix("STT_UNAVAILABLE:") {
         let detail = rest.trim();
         return Some(format!(
@@ -218,30 +247,82 @@ pub(crate) fn classify_stt_stderr(raw: &str) -> Option<String> {
     Some(format!("Windows speech dictation error: {trimmed}"))
 }
 
+/// Builds the PowerShell STT helper script using an inline C# `Add-Type` callback bridge so
+/// recognition events flush directly to `[Console]::Out` without being starved by PowerShell's
+/// `Register-ObjectEvent` runspace queue while waiting for `STOP` / EOF on stdin.
 pub(crate) fn build_stt_dictation_script() -> &'static str {
-    "try { \
-       Add-Type -AssemblyName System.Speech; \
-       $rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine; \
-       $rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); \
-       $rec.SetInputToDefaultAudioDevice(); \
-       $null = Register-ObjectEvent -InputObject $rec -EventName SpeechHypothesized -Action { \
-         if ($EventArgs.Result -and $EventArgs.Result.Text) { \
-           [Console]::Out.WriteLine('PARTIAL:' + $EventArgs.Result.Text); \
-           [Console]::Out.Flush(); \
-         } \
-       }; \
-       $null = Register-ObjectEvent -InputObject $rec -EventName SpeechRecognized -Action { \
-         if ($EventArgs.Result -and $EventArgs.Result.Text) { \
-           [Console]::Out.WriteLine('FINAL:' + $EventArgs.Result.Text); \
-           [Console]::Out.Flush(); \
-         } \
-       }; \
-       $rec.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple); \
-       while ($null -ne [Console]::In.ReadLine()) { Start-Sleep -Milliseconds 50 }; \
-       $rec.RecognizeAsyncCancel(); \
-       $rec.Dispose(); \
-     } catch { \
-       [Console]::Error.WriteLine('STT_UNAVAILABLE: ' + $_.Exception.Message); \
-       exit 2; \
-     }"
+    r#"$ProgressPreference = 'SilentlyContinue'
+try {
+  Add-Type -AssemblyName System.Speech
+  $src = @'
+using System;
+using System.Speech.Recognition;
+using System.Threading;
+
+public static class GestuSttBridge {
+    private static readonly object OutLock = new object();
+
+    private static void Emit(string line) {
+        lock (OutLock) {
+            Console.Out.WriteLine(line);
+            Console.Out.Flush();
+        }
+    }
+
+    public static void Run() {
+        using (var done = new ManualResetEventSlim(false))
+        using (var rec = new SpeechRecognitionEngine()) {
+            rec.LoadGrammar(new DictationGrammar());
+            rec.SetInputToDefaultAudioDevice();
+            rec.SpeechHypothesized += (s, e) => {
+                if (e.Result != null && !string.IsNullOrEmpty(e.Result.Text)) {
+                    Emit("PARTIAL:" + e.Result.Text);
+                }
+            };
+            rec.SpeechRecognized += (s, e) => {
+                if (e.Result != null && !string.IsNullOrEmpty(e.Result.Text)) {
+                    Emit("FINAL:" + e.Result.Text);
+                }
+            };
+            rec.RecognizeCompleted += (s, e) => {
+                if (e.Error != null) {
+                    Emit("ERROR:" + e.Error.Message);
+                }
+                done.Set();
+            };
+
+            var stdinThread = new Thread(() => {
+                try {
+                    string line;
+                    while ((line = Console.In.ReadLine()) != null) {
+                        if (string.Equals(line.Trim(), "STOP", StringComparison.OrdinalIgnoreCase)) {
+                            break;
+                        }
+                    }
+                } catch { }
+                try { rec.RecognizeAsyncCancel(); } catch { }
+                done.Set();
+            });
+            stdinThread.IsBackground = true;
+            stdinThread.Start();
+
+            rec.RecognizeAsync(RecognizeMode.Multiple);
+            done.Wait();
+            try { rec.RecognizeAsyncCancel(); } catch { }
+        }
+        Emit("STOPPED");
+    }
+}
+'@
+  Add-Type -TypeDefinition $src -ReferencedAssemblies System.Speech
+  [GestuSttBridge]::Run()
+} catch {
+  $msg = $_.Exception.Message
+  if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
+  [Console]::Error.WriteLine('STT_UNAVAILABLE: ' + $msg)
+  [Console]::Out.WriteLine('ERROR:' + $msg)
+  [Console]::Out.WriteLine('STOPPED')
+  [Console]::Out.Flush()
+  exit 2
+}"#
 }
