@@ -160,7 +160,13 @@ pub fn render_markdown_with_ui<'a>(
     block_prefix: &str,
     ui_ctx: Option<&mut DynamicUiContext<'a>>,
 ) -> impl IntoElement {
-    let blocks = parse_blocks(markdown);
+    // Finished messages never change, so their parse is reused; the reply still streaming
+    // changes every tick and is parsed fresh (caching it would only churn the cache).
+    let blocks = if block_prefix == "streaming" {
+        parse_blocks(markdown)
+    } else {
+        cached_blocks(markdown)
+    };
     let mut ctx = RenderCtx {
         palette,
         prefix: block_prefix,
@@ -1257,8 +1263,32 @@ fn render_art_card(code: &str, palette: &GestuPalette, line: gpui_kit::Hsla) -> 
         .into_any_element()
 }
 
-fn render_highlighted_code(code: &str, lang: &str, palette: &GestuPalette) -> AnyElement {
+/// Highlight spans by (language, code), so a finished code block is tokenised once rather than on
+/// every streaming frame.
+fn cached_highlight(code: &str, lang: &str) -> Vec<SyntaxSpan> {
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<u64, Vec<SyntaxSpan>>>> = Mutex::new(None);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    lang.hash(&mut h);
+    code.hash(&mut h);
+    let key = h.finish();
+    if let Some(hit) = CACHE.lock().expect("hl cache").as_ref().and_then(|m| m.get(&key)) {
+        return hit.clone();
+    }
     let spans = highlight_code(code, lang);
+    let mut guard = CACHE.lock().expect("hl cache");
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= 256 {
+        map.clear();
+    }
+    map.insert(key, spans.clone());
+    spans
+}
+
+fn render_highlighted_code(code: &str, lang: &str, palette: &GestuPalette) -> AnyElement {
+    let spans = cached_highlight(code, lang);
     if spans.is_empty() {
         return StyledText::new(code.to_string()).into_any_element();
     }
@@ -1767,6 +1797,37 @@ fn append_inline(stack: &mut [Container], text: &str, style: &InlineStyle) {
         }
         _ => {}
     }
+}
+
+/// Parsed blocks by markdown text. The transcript is redrawn up to 40 times a second while a
+/// reply streams; re-parsing every earlier message on each of those frames is what made long
+/// chats stall.
+fn cached_blocks(md: &str) -> Vec<Block> {
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<u64, Vec<Block>>>> = Mutex::new(None);
+    const CAPACITY: usize = 512;
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    md.hash(&mut h);
+    let key = h.finish();
+    if let Some(hit) = CACHE
+        .lock()
+        .expect("md cache")
+        .as_ref()
+        .and_then(|m| m.get(&key))
+    {
+        return hit.clone();
+    }
+    let blocks = parse_blocks(md);
+    let mut guard = CACHE.lock().expect("md cache");
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= CAPACITY {
+        map.clear();
+    }
+    map.insert(key, blocks.clone());
+    blocks
 }
 
 fn parse_blocks(md: &str) -> Vec<Block> {
