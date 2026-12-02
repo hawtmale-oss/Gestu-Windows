@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::state::{AppController, UiNotification};
+use crate::state::{AppController, AppRoute, UiNotification};
 use crate::theme::GestuPalette;
 
 const RUNTIME_JS: &str = include_str!("../assets/widget/runtime.js");
@@ -560,9 +560,43 @@ pub fn open_from_card(source: &str, palette: &GestuPalette) {
     }
 }
 
+/// Formats sanitizer findings into a concise report for the next turn's
+/// `## Live Widget Report For Your Last Answer` system prompt section.
+pub fn format_findings_report(findings: &BTreeSet<WidgetFinding>) -> Option<String> {
+    if findings.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = findings.iter().map(|f| format!("- {}", f.note())).collect();
+    Some(lines.join("\n"))
+}
+
+/// Formats a runtime JavaScript error reported by the widget shell for the next turn's prompt.
+pub fn format_runtime_error_report(error: &str) -> Option<String> {
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clipped: String = trimmed.chars().take(400).collect();
+    Some(format!("- Runtime script error: {clipped}"))
+}
+
+/// Formats a concise user-facing status banner message when a live widget throws a script error.
+pub fn format_widget_status_banner(error: &str) -> String {
+    let first_line = error.lines().next().unwrap_or("").trim();
+    let clipped: String = first_line.chars().take(160).collect();
+    if clipped.is_empty() {
+        "Live widget encountered a script error.".to_string()
+    } else {
+        format!("Widget error: {clipped}")
+    }
+}
+
 /// Opens the widget in its own window. `Gestu.send` from the widget becomes the user's next message.
 pub fn open_widget_window(ctrl: &Arc<AppController>, source: &str, palette: &GestuPalette) {
     let widget = sanitize(source);
+    if let Some(report) = format_findings_report(&widget.findings) {
+        ctrl.record_widget_report(report);
+    }
     let theme = WidgetTheme::from_palette(palette);
     let title = widget.title.clone().unwrap_or_else(|| "Live widget".to_string());
     let token = uuid::Uuid::new_v4().simple().to_string();
@@ -602,11 +636,23 @@ fn run_widget_window(
         .build(&event_loop)
         .map_err(|e| e.to_string())?;
 
+    // CRITICAL MSI FIX: Store WebView2's user data folder under writable `data_dir/webview2`
+    // rather than next to `Gestu.exe` (which fails with Access Denied under `C:\Program Files\Gestu\`).
+    let webview_data_dir = ctrl.data_dir.join("webview2");
+    if let Err(err) = std::fs::create_dir_all(&webview_data_dir) {
+        tracing::warn!(
+            error = %err,
+            dir = %webview_data_dir.display(),
+            "failed to create webview2 data directory"
+        );
+    }
+    let mut web_ctx = wry::WebContext::new(Some(webview_data_dir));
+
     let init = format!(
         "window.{BRIDGE_NAME}={{post:function(t,j){{try{{window.ipc.postMessage(String(t)+'\\n'+String(j));}}catch(e){{}}}}}};"
     );
     let ipc_ctrl = ctrl.clone();
-    let webview = wry::WebViewBuilder::new()
+    let webview = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
         .with_html(page)
         .with_initialization_script(init)
         .with_devtools(false)
@@ -624,13 +670,22 @@ fn run_widget_window(
                     if let Some(text) = msg.get("v").and_then(|v| v.as_str())
                         && !text.trim().is_empty()
                     {
+                        *ipc_ctrl.active_route.write().expect("route") = AppRoute::Chat;
+                        let _ = ipc_ctrl.ui_tx.send(UiNotification::Navigate(AppRoute::Chat));
                         let _ = ipc_ctrl.ui_tx.send(UiNotification::WindowActivate);
                         ipc_ctrl.send_user_message(text.to_string());
+                        let _ = ipc_ctrl.ui_tx.send(UiNotification::Refresh);
                     }
                 }
                 Some("e") => {
                     if let Some(err) = msg.get("v").and_then(|v| v.as_str()) {
                         tracing::info!(error = err, "widget script error");
+                        if let Some(report) = format_runtime_error_report(err) {
+                            ipc_ctrl.record_widget_report(report);
+                        }
+                        let _ = ipc_ctrl.ui_tx.send(UiNotification::StatusMessage(
+                            format_widget_status_banner(err),
+                        ));
                     }
                 }
                 _ => {}
@@ -641,7 +696,7 @@ fn run_widget_window(
 
     event_loop.run_return(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        let _keep = &webview;
+        let _keep = (&webview, &web_ctx);
         if let Event::WindowEvent {
             event: WindowEvent::CloseRequested,
             ..
@@ -717,5 +772,30 @@ mod tests {
         let shell = host_shell(&d, "tok", "#000000");
         assert!(!shell.contains("__WIDGET__") && !shell.contains("__TOKEN__"));
         assert!(shell.contains("sandbox=\"allow-scripts allow-forms\""));
+    }
+
+    #[test]
+    fn formats_widget_findings_and_runtime_errors_cleanly() {
+        let clean = sanitize("<p>hello</p>");
+        assert_eq!(format_findings_report(&clean.findings), None);
+
+        let dirty = sanitize("<script>fetch('https://example.com'); localStorage.setItem('a','b');</script>");
+        let report = format_findings_report(&dirty.findings).expect("findings report");
+        assert!(report.contains("network"));
+        assert!(report.contains("storage"));
+
+        assert_eq!(format_runtime_error_report("   "), None);
+        let err_report =
+            format_runtime_error_report("ReferenceError: Chart is not defined").expect("err");
+        assert!(err_report.contains("Runtime script error: ReferenceError: Chart is not defined"));
+
+        assert_eq!(
+            format_widget_status_banner("TypeError: foo is null\n  at line 12"),
+            "Widget error: TypeError: foo is null"
+        );
+        assert_eq!(
+            format_widget_status_banner("   "),
+            "Live widget encountered a script error."
+        );
     }
 }
