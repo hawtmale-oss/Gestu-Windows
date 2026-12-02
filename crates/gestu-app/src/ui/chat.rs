@@ -2,23 +2,31 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::Timelike as _;
+use chrono::{DateTime, Local, Timelike as _};
 use gestu_llm::pricing::{estimate_cost_usd, format_cost_usd};
-use gestu_storage::models::{ChatMessage, ChatRole, CreatedFile, MessagePart, ThemeMode};
+use gestu_storage::DailyFocusStore;
+use gestu_storage::models::{
+    ChatMessage, ChatRole, CommitmentStatus, CreatedFile, RunStatus, TaskStatus, ThemeMode,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    ClipboardItem, Entity, FontWeight, ImageSource, InteractiveElement, IntoElement, MouseButton,
-    ObjectFit, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
+    ClipboardItem, Entity, Focusable as _, FontWeight, ImageSource, InteractiveElement,
+    IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, Window, div, img, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px,
 };
 
-use crate::state::AppController;
+use crate::icons::icon;
+use crate::state::{AppController, AppRoute, SettingsSection, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::ui::composer::ComposerMenu;
 use crate::ui::dynamic_ui::DynamicUiContext;
 use crate::ui::markdown::render_markdown_with_ui;
+use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing, GestuStroke, bar_hairline};
 
 pub type StartEditFn = Arc<dyn Fn(usize, String, &mut Window, &mut gpui_kit::App) + 'static>;
 pub type OpenImagePreviewFn =
@@ -74,14 +82,22 @@ pub fn render_chat(
     let is_dictating = ctrl.is_dictating.load(Ordering::SeqCst);
     let voice_on = ctrl.voice_mode();
     let voice_phase = ctrl.voice_phase();
+    let today_drawer_open = ctrl.today_drawer_open.load(Ordering::SeqCst);
+    let win_width_px = f32::from(window.bounds().size.width);
+    let open_focus_count = DailyFocusStore::new(ctrl.settings.clone()).open_items().len();
     let dictation_partial = if is_dictating {
         ctrl.dictation_partial.read().expect("dp").clone()
     } else {
         String::new()
     };
 
+    if voice_on {
+        window.request_animation_frame();
+    }
+
     // `/skill` autocomplete suggestions when composer starts with `/`
     let composer_draft = composer.read(cx_app).value().to_string();
+    let composer_focused = composer.read(cx_app).focus_handle(cx_app).is_focused(window);
     let skill_matches: Vec<(String, String, String)> = if let Some(rest) =
         composer_draft.strip_prefix('/')
         && !rest.contains('\n')
@@ -143,6 +159,7 @@ pub fn render_chat(
     let ctrl_theme = ctrl.clone();
     let ctrl_full_access = ctrl.clone();
     let ctrl_dry_run = ctrl.clone();
+    let ctrl_today_top = ctrl.clone();
     let ctrl_attach = ctrl.clone();
     let ctrl_mic = ctrl.clone();
     let ctrl_send = ctrl.clone();
@@ -154,6 +171,7 @@ pub fn render_chat(
     let comp_for_steer = composer.clone();
     let comp_for_steer_clear = composer.clone();
     let line = hairline(palette);
+    let sem = GestuSemantics::for_palette(palette);
 
     let on_dui_callback: crate::ui::dynamic_ui::UiCallbackFn = Arc::new(move |event, fields| {
         ctrl_dui.submit_ui_callback(event, fields);
@@ -171,33 +189,52 @@ pub fn render_chat(
         .iter()
         .rposition(|m| m.role == ChatRole::Assistant && !m.status_note);
 
-    let rendered_messages: Vec<gpui_kit::AnyElement> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| show_tool_runs || m.role != ChatRole::Tool)
-        .map(|(idx, msg)| {
-            let extra_tel = if Some(idx) == last_assistant_idx {
-                last_telemetry.as_ref()
-            } else {
-                None
-            };
-            render_message_bubble(
-                ctrl,
-                idx,
-                msg,
-                palette,
-                expanded_reasoning.contains(&msg.id),
-                show_thinking,
-                show_tool_runs,
-                show_stats,
-                speaking_id.as_deref() == Some(msg.id.as_str()),
-                extra_tel,
-                editing_message,
-                callbacks,
-                &mut dui_ctx,
-            )
-        })
-        .collect();
+    // Group consecutive ChatRole::Tool messages into a single sleek collapsible ToolsRibbon per turn.
+    let mut rendered_messages: Vec<gpui_kit::AnyElement> = Vec::with_capacity(messages.len());
+    let mut i = 0;
+    while i < messages.len() {
+        if messages[i].role == ChatRole::Tool {
+            let start = i;
+            while i < messages.len() && messages[i].role == ChatRole::Tool {
+                i += 1;
+            }
+            if show_tool_runs {
+                let slice = &messages[start..i];
+                let ribbon_key = format!("__tools_ribbon_{}", slice[0].id);
+                let is_open = expanded_reasoning.contains(&ribbon_key);
+                rendered_messages.push(render_tools_ribbon(
+                    slice,
+                    ribbon_key,
+                    is_open,
+                    palette,
+                    callbacks.on_toggle_reasoning.clone(),
+                ));
+            }
+            continue;
+        }
+        let idx = i;
+        let msg = &messages[idx];
+        let extra_tel = if Some(idx) == last_assistant_idx {
+            last_telemetry.as_ref()
+        } else {
+            None
+        };
+        rendered_messages.push(render_message_bubble(
+            ctrl,
+            idx,
+            msg,
+            palette,
+            expanded_reasoning.contains(&msg.id),
+            show_thinking,
+            show_stats,
+            speaking_id.as_deref() == Some(msg.id.as_str()),
+            extra_tel,
+            editing_message,
+            callbacks,
+            &mut dui_ctx,
+        ));
+        i += 1;
+    }
 
     let rendered_stream_markdown = if is_streaming && !stream_text.is_empty() {
         Some(
@@ -208,12 +245,7 @@ pub fn render_chat(
         None
     };
 
-    // The composer and its keyboard hint, as one block placed either under the transcript or,
-    // on Home, on the Horizon waterline.
-    // Follow-lock (Android's follow-reply lock). Locked, the view stays on the newest text while
-    // an answer streams; scrolling up to read opens the lock; "Jump to latest" or the lock button
-    // brings the reader back down and locks again. Sending a message or switching chats always
-    // lands at the bottom.
+    // Follow-lock scroll management.
     let transcript_scroll = callbacks.transcript_scroll.clone();
     let follow_lock = callbacks.follow_lock.clone();
     let near_bottom = {
@@ -231,8 +263,6 @@ pub fn render_chat(
             follow_lock.set(true);
             transcript_scroll.scroll_to_bottom();
         } else if follow_lock.get() {
-            // While locked the view is kept at the bottom every frame, so any distance from it
-            // now is the reader scrolling up: that opens the lock.
             if !near_bottom && memo.2 {
                 follow_lock.set(false);
             } else if is_streaming || grew {
@@ -243,46 +273,52 @@ pub fn render_chat(
     }
     let locked = follow_lock.get();
     let show_jump = !near_bottom && !messages.is_empty();
-    let show_lock = !messages.is_empty();
+    let show_following_pill = is_streaming && locked && near_bottom && !messages.is_empty();
     let jump_scroll = transcript_scroll.clone();
     let jump_lock = follow_lock.clone();
-    let lock_scroll = transcript_scroll.clone();
-    let lock_toggle = follow_lock.clone();
+    let follow_pause_lock = follow_lock.clone();
+
+    let has_draft = !composer_draft.trim().is_empty() || pending_attachment_count > 0;
+    let composer_border = if composer_focused || has_draft {
+        argb_alpha(palette.primary, 0.34)
+    } else {
+        argb_to_hsla(palette.outline_variant)
+    };
 
     let composer_block = div()
         .w_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
-        // Floating over the bottom of the transcript: "Jump to latest" while scrolled up, and the
-        // follow-lock at the right.
-        .when(show_jump || show_lock, |el| {
+        // Sleek bottom-right scroll-follow pill above the composer (no lonely padlock!).
+        .when(show_jump || show_following_pill, |el| {
             el.child(
                 div()
                     .relative()
                     .w_full()
                     .h(px(0.0))
-                    .when(show_jump, |row| {
-                        row.child(
-                            div()
-                                .absolute()
-                                .bottom(px(8.0))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(8.0))
+                            .right(px(28.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(show_jump, |row| {
+                                row.child(
                                     div()
                                         .id("jump-to-latest")
                                         .cursor_pointer()
-                                        .h(px(30.0))
-                                        .px(px(12.0))
-                                        .rounded(px(999.0))
+                                        .h(px(32.0))
+                                        .px(px(13.0))
+                                        .rounded(px(GestuRadius::PILL))
                                         .border_1()
-                                        .border_color(argb_to_hsla(palette.outline_variant))
-                                        .bg(argb_to_hsla(palette.surface_container_high))
+                                        .border_color(argb_alpha(palette.secondary, 0.45))
+                                        .bg(argb_to_hsla(palette.secondary_container))
                                         .shadow_md()
-                                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_highest)))
+                                        .hover(|s| s.opacity(0.92))
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -292,532 +328,542 @@ pub fn render_chat(
                                             jump_scroll.scroll_to_bottom();
                                             cx.refresh_windows();
                                         })
-                                        .child(crate::icons::icon(
+                                        .child(icon(
                                             IconName::ArrowDown,
                                             px(14.0),
-                                            argb_to_hsla(palette.primary),
+                                            argb_to_hsla(palette.on_secondary_container),
                                         ))
                                         .child(
                                             div()
+                                                .whitespace_nowrap()
                                                 .text_size(px(12.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(argb_to_hsla(palette.on_background))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(argb_to_hsla(
+                                                    palette.on_secondary_container,
+                                                ))
                                                 .child(if is_streaming {
-                                                    "Follow the reply"
+                                                    "Follow reply"
                                                 } else {
                                                     "Jump to latest"
                                                 }),
                                         ),
-                                ),
-                        )
-                    })
-                    .when(show_lock, |row| {
-                        row.child(
-                            div()
-                                .absolute()
-                                .bottom(px(8.0))
-                                .right(px(28.0))
-                                .child(
+                                )
+                            })
+                            .when(show_following_pill, |row| {
+                                row.child(
                                     div()
                                         .id("follow-lock")
                                         .cursor_pointer()
-                                        .w(px(32.0))
-                                        .h(px(32.0))
-                                        .rounded(px(999.0))
+                                        .h(px(28.0))
+                                        .px(px(11.0))
+                                        .rounded(px(GestuRadius::PILL))
                                         .border_1()
-                                        .border_color(if locked {
-                                            argb_alpha(palette.primary, 0.55)
-                                        } else {
-                                            argb_to_hsla(palette.outline_variant)
-                                        })
+                                        .border_color(argb_alpha(palette.primary, 0.35))
                                         .bg(argb_to_hsla(palette.surface_container_high))
-                                        .shadow_md()
-                                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_highest)))
+                                        .shadow_sm()
+                                        .hover(|s| {
+                                            s.bg(argb_to_hsla(palette.surface_container_highest))
+                                        })
                                         .flex()
+                                        .flex_row()
                                         .items_center()
-                                        .justify_center()
+                                        .gap(px(6.0))
                                         .on_click(move |_, _, cx| {
-                                            let next = !lock_toggle.get();
-                                            lock_toggle.set(next);
-                                            if next {
-                                                lock_scroll.scroll_to_bottom();
-                                            }
+                                            follow_pause_lock.set(false);
                                             cx.refresh_windows();
                                         })
-                                        .child(crate::icons::icon(
-                                            if locked { IconName::Lock } else { IconName::LockOpen },
-                                            px(15.0),
-                                            if locked {
-                                                argb_to_hsla(palette.primary)
-                                            } else {
-                                                argb_to_hsla(palette.on_surface_variant)
-                                            },
-                                        )),
-                                ),
-                        )
-                    }),
+                                        .child(
+                                            div()
+                                                .w(px(6.5))
+                                                .h(px(6.5))
+                                                .rounded(px(GestuRadius::PILL))
+                                                .bg(argb_to_hsla(palette.primary)),
+                                        )
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                                .child("Following"),
+                                        ),
+                                )
+                            }),
+                    ),
             )
         })
         .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(20.0))
-                    .pb(px(18.0))
-                    .pt(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    // `/skill` Autocomplete Popup
-                    .when(!skill_matches.is_empty(), |el| {
-                        let mut popup = div()
-                            .w_full()
-                            .max_w(px(820.0))
-                            .mx_auto()
-                            .p(px(6.0))
-                            .rounded(px(12.0))
-                            .bg(argb_to_hsla(palette.surface_container_high))
-                            .border_1()
-                            .border_color(line)
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0));
-                        for (sid, sname, sdesc) in skill_matches {
-                            let comp_pick = composer.clone();
-                            let insert_text = format!("Use the `{sid}` skill: ");
-                            popup = popup.child(
-                                div()
-                                    .id(SharedString::from(format!("skill-ac-{sid}")))
-                                    .cursor_pointer()
-                                    .w_full()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(10.0))
-                                    .on_click(move |_, window, cx| {
-                                        comp_pick.update(cx, |st, cx_in| {
-                                            st.set_value(insert_text.clone(), window, cx_in);
-                                        });
-                                        cx.refresh_windows();
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .font_family("JetBrains Mono")
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(argb_to_hsla(palette.primary))
-                                                    .child(format!("/{sid}")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .text_color(argb_to_hsla(palette.on_background))
-                                                    .child(sname),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_right()
-                                            .text_size(px(11.5))
-                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .child(sdesc),
-                                    ),
-                            );
-                        }
-                        el.child(popup)
-                    })
-                    // Voice conversation strip: where the conversation is, what was heard, End.
-                    .when(voice_on, |el| {
-                        let c_end = ctrl.clone();
-                        let (phase_label, phase_icon) = match voice_phase {
-                            crate::voice::VoicePhase::Listening => ("Listening", IconName::Mic),
-                            crate::voice::VoicePhase::Thinking => ("Thinking", IconName::Brain),
-                            crate::voice::VoicePhase::Speaking => ("Speaking", IconName::Volume2),
-                            crate::voice::VoicePhase::Off => ("", IconName::Mic),
-                        };
-                        let heard = if is_dictating && dictation_partial != "Listening..." {
-                            dictation_partial.clone()
-                        } else {
-                            String::new()
-                        };
-                        el.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.0))
+                .pb(px(18.0))
+                .pt(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                // `/skill` Autocomplete Popup
+                .when(!skill_matches.is_empty(), |el| {
+                    let mut popup = div()
+                        .w_full()
+                        .max_w(px(780.0))
+                        .mx_auto()
+                        .p(px(6.0))
+                        .rounded(px(GestuRadius::CARD))
+                        .bg(argb_to_hsla(palette.surface_container_high))
+                        .border_1()
+                        .border_color(argb_to_hsla(palette.outline_variant))
+                        .shadow_md()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+                    for (sid, sname, sdesc) in skill_matches {
+                        let comp_pick = composer.clone();
+                        let insert_text = format!("Use the `{sid}` skill: ");
+                        popup = popup.child(
                             div()
+                                .id(SharedString::from(format!("skill-ac-{sid}")))
+                                .cursor_pointer()
                                 .w_full()
-                                .max_w(px(820.0))
-                                .mx_auto()
-                                .px(px(12.0))
+                                .px(px(10.0))
                                 .py(px(7.0))
-                                .rounded(px(12.0))
-                                .bg(argb_alpha(palette.primary, 0.10))
-                                .border_1()
-                                .border_color(argb_alpha(palette.primary, 0.4))
+                                .rounded(px(GestuRadius::CONTROL))
+                                .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
                                 .flex()
                                 .flex_row()
                                 .items_center()
+                                .justify_between()
                                 .gap(px(10.0))
-                                .child(crate::icons::icon(phase_icon, px(16.0), argb_to_hsla(palette.primary)))
+                                .on_click(move |_, window, cx| {
+                                    comp_pick.update(cx, |st, cx_in| {
+                                        st.set_value(insert_text.clone(), window, cx_in);
+                                    });
+                                    cx.refresh_windows();
+                                })
                                 .child(
                                     div()
-                                        .flex_shrink_0()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(argb_to_hsla(palette.primary))
-                                        .child(format!("Voice conversation · {phase_label}")),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(argb_to_hsla(palette.primary))
+                                                .child(format!("/{sid}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(argb_to_hsla(palette.on_background))
+                                                .child(sname),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(12.5))
-                                        .italic()
+                                        .text_right()
+                                        .text_size(px(11.5))
                                         .text_color(argb_to_hsla(palette.on_surface_variant))
-                                        .child(heard),
-                                )
-                                .child(
-                                    div()
-                                        .id("voice-end-btn")
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(999.0))
-                                        .bg(argb_to_hsla(palette.error_container))
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(argb_to_hsla(palette.on_error_container))
-                                        .on_click(move |_, _, cx| {
-                                            c_end.toggle_voice_mode();
-                                            cx.refresh_windows();
-                                        })
-                                        .child("End"),
+                                        .child(sdesc),
                                 ),
-                        )
-                    })
-                    // Live Dictation Partial Preview
-                    .when(!voice_on && is_dictating && !dictation_partial.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .max_w(px(820.0))
-                                .mx_auto()
-                                .px(px(12.0))
-                                .py(px(5.0))
-                                .rounded(px(10.0))
-                                .bg(argb_alpha(palette.primary_container, 0.7))
-                                .border_1()
-                                .border_color(argb_alpha(palette.primary, 0.4))
-                                .text_size(px(12.0))
-                                .text_color(argb_to_hsla(palette.on_primary_container))
-                                .child(format!("🎙 {dictation_partial}")),
-                        )
-                    })
-                    .child(
+                        );
+                    }
+                    el.child(popup)
+                })
+                // Elevated Hands-Free Voice Card (frost-bordered, pulsing orb, 12-bar meter)
+                .when(voice_on, |el| {
+                    el.child(render_voice_card(
+                        ctrl,
+                        palette,
+                        voice_phase,
+                        is_dictating,
+                        &dictation_partial,
+                    ))
+                })
+                // Live Dictation Partial Preview
+                .when(!voice_on && is_dictating && !dictation_partial.is_empty(), |el| {
+                    el.child(
                         div()
                             .w_full()
-                            .max_w(px(820.0))
+                            .max_w(px(780.0))
                             .mx_auto()
-                            .rounded(px(22.0))
-                            .bg(argb_to_hsla(palette.surface_container))
-                            .border_1()
-                            .border_color(line)
                             .px(px(14.0))
-                            .py(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(GestuRadius::CHIP))
+                            .bg(argb_to_hsla(palette.secondary_container))
+                            .border_1()
+                            .border_color(argb_alpha(palette.secondary, 0.42))
                             .flex()
-                            .flex_col()
+                            .flex_row()
+                            .items_center()
                             .gap(px(8.0))
-                            .when(!pending_views.is_empty(), |el| {
-                                let mut row = div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(8.0));
-                                for att in pending_views {
-                                    let i = att.index;
-                                    let c_rem = ctrl.clone();
-                                    if let Some(img_handle) = att.image {
-                                        let preview_cb = callbacks.on_open_image_preview.clone();
-                                        let preview_img = Arc::clone(&img_handle);
-                                        let preview_lbl = att.label.clone();
-                                        row = row.child(
-                                            div()
-                                                .relative()
-                                                .w(px(58.0))
-                                                .h(px(58.0))
-                                                .rounded(px(10.0))
-                                                .border_1()
-                                                .border_color(line)
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!("att-prev-{i}")))
-                                                        .cursor_pointer()
-                                                        .size_full()
-                                                        .on_click(move |_, _, cx| {
-                                                            preview_cb(
-                                                                preview_lbl.clone(),
-                                                                Arc::clone(&preview_img),
-                                                                cx,
-                                                            );
-                                                        })
-                                                        .child(
-                                                            img(ImageSource::Image(img_handle))
-                                                                .size_full()
-                                                                .object_fit(ObjectFit::Cover),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!("att-rem-{i}")))
-                                                        .cursor_pointer()
-                                                        .absolute()
-                                                        .top(px(2.0))
-                                                        .right(px(2.0))
-                                                        .w(px(18.0))
-                                                        .h(px(18.0))
-                                                        .rounded(px(999.0))
-                                                        .bg(argb_alpha(palette.background, 0.85))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_size(px(11.0))
-                                                        .text_color(argb_to_hsla(palette.on_background))
-                                                        .on_click(move |_, _, cx| {
-                                                            c_rem.remove_pending_attachment(i);
-                                                            cx.refresh_windows();
-                                                        })
-                                                        .child("×"),
-                                                ),
-                                        );
-                                    } else {
-                                        row = row.child(
-                                            div()
-                                                .id(SharedString::from(format!("att-rem-{i}")))
-                                                .cursor_pointer()
-                                                .px(px(10.0))
-                                                .py(px(4.0))
-                                                .rounded(px(8.0))
-                                                .bg(argb_to_hsla(palette.surface_container_high))
-                                                .border_1()
-                                                .border_color(line)
-                                                .text_size(px(12.0))
-                                                .text_color(argb_to_hsla(palette.on_background))
-                                                .on_click(move |_, _, cx| {
-                                                    c_rem.remove_pending_attachment(i);
-                                                    cx.refresh_windows();
-                                                })
-                                                .child(format!("{} ×", att.label)),
-                                        );
-                                    }
-                                }
-                                el.child(row)
-                            })
+                            .child(icon(
+                                IconName::Mic,
+                                px(14.0),
+                                argb_to_hsla(palette.on_secondary_container),
+                            ))
                             .child(
-                                div().w_full().min_w_0().child(
-                                    Textarea::new(composer)
-                                        .appearance(false)
-                                        .bordered(false),
-                                ),
-                            )
-                            .child({
-                                // Toolbar: attach + mic on the left, then the model and thinking chips
-                                // and the local engine readout; send/stop on the right.
-                                let mut left = div()
+                                div()
                                     .flex_1()
                                     .min_w_0()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(crate::ui::composer::icon_button(
-                                        "attach-file-btn",
-                                        IconName::Paperclip,
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(argb_to_hsla(palette.on_secondary_container))
+                                    .child(dictation_partial.clone()),
+                            ),
+                    )
+                })
+                // Main Composer Dock (28px radius, surface_container_high, primary@34% focus border)
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(780.0))
+                        .mx_auto()
+                        .rounded(px(28.0))
+                        .bg(argb_to_hsla(palette.surface_container_high))
+                        .border_1()
+                        .border_color(composer_border)
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .when(!pending_views.is_empty(), |el| {
+                            let mut row = div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0));
+                            for att in pending_views {
+                                let i = att.index;
+                                let c_rem = ctrl.clone();
+                                if let Some(img_handle) = att.image {
+                                    let preview_cb = callbacks.on_open_image_preview.clone();
+                                    let preview_img = Arc::clone(&img_handle);
+                                    let preview_lbl = att.label.clone();
+                                    row = row.child(
+                                        div()
+                                            .relative()
+                                            .w(px(58.0))
+                                            .h(px(58.0))
+                                            .rounded(px(GestuRadius::CONTROL))
+                                            .border_1()
+                                            .border_color(line)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "att-prev-{i}"
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .size_full()
+                                                    .on_click(move |_, _, cx| {
+                                                        preview_cb(
+                                                            preview_lbl.clone(),
+                                                            Arc::clone(&preview_img),
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .child(
+                                                        img(ImageSource::Image(img_handle))
+                                                            .size_full()
+                                                            .object_fit(ObjectFit::Cover),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("att-rem-{i}")))
+                                                    .cursor_pointer()
+                                                    .absolute()
+                                                    .top(px(3.0))
+                                                    .right(px(3.0))
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .rounded(px(GestuRadius::PILL))
+                                                    .bg(argb_alpha(palette.background, 0.85))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_click(move |_, _, cx| {
+                                                        c_rem.remove_pending_attachment(i);
+                                                        cx.refresh_windows();
+                                                    })
+                                                    .child(icon(
+                                                        IconName::X,
+                                                        px(11.0),
+                                                        argb_to_hsla(palette.on_background),
+                                                    )),
+                                            ),
+                                    );
+                                } else {
+                                    row = row.child(
+                                        div()
+                                            .id(SharedString::from(format!("att-rem-{i}")))
+                                            .cursor_pointer()
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(GestuRadius::SMALL))
+                                            .bg(argb_to_hsla(palette.surface_container))
+                                            .border_1()
+                                            .border_color(line)
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(12.0))
+                                            .text_color(argb_to_hsla(palette.on_background))
+                                            .on_click(move |_, _, cx| {
+                                                c_rem.remove_pending_attachment(i);
+                                                cx.refresh_windows();
+                                            })
+                                            .child(icon(
+                                                IconName::FileText,
+                                                px(13.0),
+                                                argb_to_hsla(palette.on_surface_variant),
+                                            ))
+                                            .child(att.label)
+                                            .child(icon(
+                                                IconName::X,
+                                                px(12.0),
+                                                argb_to_hsla(palette.on_surface_variant),
+                                            )),
+                                    );
+                                }
+                            }
+                            el.child(row)
+                        })
+                        .child(
+                            div().w_full().min_w_0().child(
+                                Textarea::new(composer)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
+                        )
+                        .child({
+                            let mut left = div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(crate::ui::composer::icon_button(
+                                    "attach-file-btn",
+                                    IconName::Paperclip,
+                                    palette,
+                                    false,
+                                    move |_, cx| {
+                                        let c = ctrl_attach.clone();
+                                        crate::dialogs::run(
+                                            cx,
+                                            || rfd::FileDialog::new().pick_files(),
+                                            move |paths, _| {
+                                                for p in paths {
+                                                    let _ = c.add_attachment_from_path(&p);
+                                                }
+                                            },
+                                        );
+                                    },
+                                ))
+                                .child(crate::ui::composer::icon_button(
+                                    "mic-dictate-btn",
+                                    if is_dictating {
+                                        IconName::AudioLines
+                                    } else {
+                                        IconName::Mic
+                                    },
+                                    palette,
+                                    is_dictating,
+                                    move |_, cx| {
+                                        ctrl_mic.toggle_dictation();
+                                        cx.refresh_windows();
+                                    },
+                                ))
+                                .child({
+                                    let c_voice = ctrl.clone();
+                                    crate::ui::composer::icon_button(
+                                        "voice-mode-btn",
+                                        IconName::AudioLines,
                                         palette,
-                                        false,
+                                        voice_on,
                                         move |_, cx| {
-                                            let c = ctrl_attach.clone();
-                                            crate::dialogs::run(
-                                                cx,
-                                                || rfd::FileDialog::new().pick_files(),
-                                                move |paths, _| {
-                                                    for p in paths {
-                                                        let _ = c.add_attachment_from_path(&p);
-                                                    }
-                                                },
-                                            );
-                                        },
-                                    ))
-                                    .child(crate::ui::composer::icon_button(
-                                        "mic-dictate-btn",
-                                        if is_dictating { IconName::AudioLines } else { IconName::Mic },
-                                        palette,
-                                        is_dictating,
-                                        move |_, cx| {
-                                            ctrl_mic.toggle_dictation();
+                                            c_voice.toggle_voice_mode();
                                             cx.refresh_windows();
                                         },
-                                    ))
-                                    .child({
-                                        let c_voice = ctrl.clone();
-                                        crate::ui::composer::icon_button(
-                                            "voice-mode-btn",
-                                            IconName::AudioLines,
-                                            palette,
-                                            voice_on,
-                                            move |_, cx| {
-                                                c_voice.toggle_voice_mode();
-                                                cx.refresh_windows();
-                                            },
-                                        )
-                                    })
-                                    .child(div().w(px(4.0)))
-                                    .child(crate::ui::composer::model_chip(ctrl, palette));
-                                if let Some(th) = crate::ui::composer::thinking_chip(ctrl, palette) {
-                                    left = left.child(th);
-                                }
-                                if let Some(pill) = crate::ui::composer::local_engine_pill(ctrl, palette) {
-                                    left = left.child(pill);
-                                }
-                                let has_draft = !composer_draft.trim().is_empty()
-                                    || pending_attachment_count > 0;
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(left)
-                                    .when(is_streaming, |el| {
-                                        el.child(
-                                            div()
-                                                .id("steer-msg-btn")
-                                                .cursor_pointer()
-                                                .flex_shrink_0()
-                                                .h(px(32.0))
-                                                .px(px(12.0))
-                                                .rounded(px(999.0))
-                                                .flex()
-                                                .items_center()
-                                                .bg(argb_to_hsla(palette.secondary_container))
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(argb_to_hsla(palette.on_secondary_container))
-                                                .on_click(move |_, window, cx| {
-                                                    let text = comp_for_steer.read(cx).value().to_string();
-                                                    if !text.trim().is_empty() {
-                                                        comp_for_steer_clear.update(cx, |st, cx_in| {
+                                    )
+                                })
+                                .child(div().w(px(4.0)))
+                                .child(crate::ui::composer::model_chip(ctrl, palette));
+                            if let Some(th) = crate::ui::composer::thinking_chip(ctrl, palette) {
+                                left = left.child(th);
+                            }
+                            if let Some(pill) = crate::ui::composer::local_engine_pill(ctrl, palette)
+                            {
+                                left = left.child(pill);
+                            }
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(left)
+                                .when(is_streaming, |el| {
+                                    el.child(
+                                        div()
+                                            .id("steer-msg-btn")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .h(px(34.0))
+                                            .px(px(13.0))
+                                            .rounded(px(GestuRadius::PILL))
+                                            .flex()
+                                            .items_center()
+                                            .bg(argb_to_hsla(palette.secondary_container))
+                                            .border_1()
+                                            .border_color(argb_alpha(palette.secondary, 0.40))
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(argb_to_hsla(
+                                                palette.on_secondary_container,
+                                            ))
+                                            .on_click(move |_, window, cx| {
+                                                let text =
+                                                    comp_for_steer.read(cx).value().to_string();
+                                                if !text.trim().is_empty() {
+                                                    comp_for_steer_clear.update(
+                                                        cx,
+                                                        |st, cx_in| {
                                                             st.set_value("", window, cx_in);
-                                                        });
-                                                        ctrl_steer.send_user_message(text);
-                                                    }
+                                                        },
+                                                    );
+                                                    ctrl_steer.send_user_message(text);
+                                                }
+                                            })
+                                            .child("Steer"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("stop-stream-btn")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .w(px(40.0))
+                                            .h(px(40.0))
+                                            .rounded(px(GestuRadius::PILL))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(argb_to_hsla(palette.error_container))
+                                            .border_1()
+                                            .border_color(argb_alpha(palette.error, 0.45))
+                                            .hover(|s| s.bg(argb_alpha(palette.error, 0.35)))
+                                            .on_click(move |_, _, _| {
+                                                ctrl_stop.stop_streaming();
+                                            })
+                                            .child(icon(
+                                                IconName::Square,
+                                                px(15.0),
+                                                argb_to_hsla(palette.on_error_container),
+                                            )),
+                                    )
+                                })
+                                .when(!is_streaming, |el| {
+                                    el.child(
+                                        div()
+                                            .id("send-msg-btn")
+                                            .flex_shrink_0()
+                                            .w(px(40.0))
+                                            .h(px(40.0))
+                                            .rounded(px(GestuRadius::PILL))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(if has_draft {
+                                                argb_to_hsla(palette.primary)
+                                            } else {
+                                                argb_alpha(palette.on_surface_variant, 0.16)
+                                            })
+                                            .when(has_draft, |b| {
+                                                b.cursor_pointer().hover(|s| {
+                                                    s.bg(argb_alpha(palette.primary, 0.88))
                                                 })
-                                                .child("Steer"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("stop-stream-btn")
-                                                .cursor_pointer()
-                                                .flex_shrink_0()
-                                                .w(px(34.0))
-                                                .h(px(34.0))
-                                                .rounded(px(999.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(argb_to_hsla(palette.error_container))
-                                                .hover(|s| s.bg(argb_alpha(palette.error, 0.35)))
-                                                .on_click(move |_, _, _| {
-                                                    ctrl_stop.stop_streaming();
-                                                })
-                                                .child(crate::icons::icon(
-                                                    IconName::Square,
-                                                    px(14.0),
-                                                    argb_to_hsla(palette.on_error_container),
-                                                )),
-                                        )
-                                    })
-                                    .when(!is_streaming, |el| {
-                                        el.child(
-                                            div()
-                                                .id("send-msg-btn")
-                                                .flex_shrink_0()
-                                                .w(px(34.0))
-                                                .h(px(34.0))
-                                                .rounded(px(999.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(if has_draft {
-                                                    argb_to_hsla(palette.primary)
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                let text =
+                                                    comp_for_send.read(cx).value().to_string();
+                                                if text.trim().is_empty()
+                                                    && pending_attachment_count == 0
+                                                {
+                                                    return;
+                                                }
+                                                comp_for_clear.update(cx, |st, cx_in| {
+                                                    st.set_value("", window, cx_in);
+                                                });
+                                                ctrl_send.send_user_message(text);
+                                            })
+                                            .child(icon(
+                                                IconName::ArrowUp,
+                                                px(18.0),
+                                                if has_draft {
+                                                    argb_to_hsla(palette.on_primary)
                                                 } else {
-                                                    argb_alpha(palette.on_surface_variant, 0.18)
-                                                })
-                                                .when(has_draft, |b| {
-                                                    b.cursor_pointer()
-                                                        .hover(|s| s.bg(argb_alpha(palette.primary, 0.86)))
-                                                })
-                                                .on_click(move |_, window, cx| {
-                                                    let text = comp_for_send.read(cx).value().to_string();
-                                                    comp_for_clear.update(cx, |st, cx_in| {
-                                                        st.set_value("", window, cx_in);
-                                                    });
-                                                    ctrl_send.send_user_message(text);
-                                                })
-                                                .child(crate::icons::icon(
-                                                    IconName::ArrowUp,
-                                                    px(17.0),
-                                                    if has_draft {
-                                                        argb_to_hsla(palette.on_primary)
-                                                    } else {
-                                                        argb_alpha(palette.on_surface_variant, 0.7)
-                                                    },
-                                                )),
-                                        )
-                                    })
-                            }),
-                    ),
-        )
-        .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .pb(px(8.0))
-                    .mt(px(-12.0))
-                    .flex()
-                    .justify_center()
-                    .text_size(px(10.5))
-                    .text_color(argb_alpha(palette.on_surface_variant, 0.6))
-                    .child(if is_streaming {
-                        "Enter steers the reply · Esc stops"
-                    } else {
-                        "Enter to send · Shift+Enter new line · / for skills · Ctrl+V pastes images"
-                    }),
+                                                    argb_alpha(palette.on_surface_variant, 0.55)
+                                                },
+                                            )),
+                                    )
+                                })
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .text_color(argb_alpha(palette.on_surface_variant, 0.62))
+                        .child(if is_streaming {
+                            "Enter steers the reply · Esc stops"
+                        } else {
+                            "/ for skills · Ctrl+V pastes images · Ctrl+Shift+T opens Today"
+                        }),
+                ),
         );
 
     let show_horizon = messages.is_empty() && !is_streaming;
     let (home_el, bottom_dock) = if show_horizon {
         (
-            Some(render_horizon_home(ctrl, palette, composer_block, window).into_any_element()),
+            Some(
+                render_horizon_home(ctrl, palette, composer_block, open_focus_count, window)
+                    .into_any_element(),
+            ),
             None,
         )
     } else {
         crate::ui::horizon::home_hidden();
         (None, Some(composer_block))
+    };
+
+    // Streaming live pill text for top bar
+    let streaming_topbar_label = if is_streaming {
+        let tps = last_telemetry
+            .as_ref()
+            .map(|t| t.tok_per_sec)
+            .filter(|v| *v > 0.0);
+        if let Some(rate) = tps {
+            Some(format!("Answering · {rate:.1} tok/s"))
+        } else if let Some(elap) = stream_elapsed {
+            Some(format!("Answering · {elap:.1}s"))
+        } else {
+            Some("Answering…".to_string())
+        }
+    } else {
+        None
     };
 
     div()
@@ -827,139 +873,329 @@ pub fn render_chat(
         .flex()
         .flex_col()
         .bg(argb_to_hsla(palette.background))
-        // Quiet Header Bar (52px)
+        // Quiet Header Bar (52px) + gold-to-frost hairline below
         .child(
             div()
                 .w_full()
-                .h(px(52.0))
                 .flex_shrink_0()
-                .px(px(20.0))
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .border_b_1()
-                .border_color(line)
+                .flex_col()
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .w_full()
+                        .h(px(52.0))
+                        .px(px(20.0))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
-                        .child(crate::ui::composer::header_model_pill(ctrl, palette))
-                        .when(total_privacy, |el| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(999.0))
-                                    .bg(argb_alpha(palette.tertiary, 0.16))
-                                    .border_1()
-                                    .border_color(argb_alpha(palette.tertiary, 0.45))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.tertiary))
-                                    .child("Total Privacy"),
-                            )
-                        })
-                        .when(full_access, |el| {
-                            el.child(
-                                div()
-                                    .id("header-full-access-pill")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(999.0))
-                                    .bg(argb_to_hsla(palette.error_container))
-                                    .border_1()
-                                    .border_color(argb_alpha(palette.error, 0.55))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(argb_to_hsla(palette.on_error_container))
-                                    .on_click(move |_, _, cx| {
-                                        ctrl_full_access.disable_full_access();
-                                        cx.refresh_windows();
-                                    })
-                                    .child("Full Access ×"),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
+                        .justify_between()
+                        .gap(px(10.0))
                         .child(
                             div()
-                                .id("header-dry-run-toggle")
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(999.0))
-                                .bg(if dry_run {
-                                    argb_to_hsla(palette.primary_container)
-                                } else {
-                                    argb_to_hsla(palette.surface_container)
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                // Only show header model pill on active chat (on Home the composer chip is the single model selector)
+                                .when(!show_horizon, |el| {
+                                    el.child(crate::ui::composer::header_model_pill(ctrl, palette))
                                 })
-                                .border_1()
-                                .border_color(if dry_run {
-                                    argb_alpha(palette.primary, 0.5)
-                                } else {
-                                    line
+                                .when(show_horizon, |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(
+                                                div()
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded(px(GestuRadius::PILL))
+                                                    .bg(argb_to_hsla(palette.primary)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("Cinzel")
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(argb_alpha(
+                                                        palette.on_background,
+                                                        0.82,
+                                                    ))
+                                                    .child("HORIZON"),
+                                            ),
+                                    )
                                 })
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .text_size(px(11.5))
-                                .font_weight(if dry_run {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
+                                .when_some(streaming_topbar_label, |el, label| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(GestuRadius::PILL))
+                                            .bg(argb_alpha(palette.primary, 0.14))
+                                            .border_1()
+                                            .border_color(argb_alpha(palette.primary, 0.42))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .w(px(6.5))
+                                                    .h(px(6.5))
+                                                    .rounded(px(GestuRadius::PILL))
+                                                    .bg(argb_to_hsla(palette.primary)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .font_family("JetBrains Mono")
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(argb_to_hsla(palette.primary))
+                                                    .child(label),
+                                            ),
+                                    )
                                 })
-                                .text_color(if dry_run {
-                                    argb_to_hsla(palette.on_primary_container)
-                                } else {
-                                    argb_to_hsla(palette.on_surface_variant)
+                                .when(total_privacy, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(GestuRadius::PILL))
+                                            .bg(argb_to_hsla(sem.status_ok_container))
+                                            .border_1()
+                                            .border_color(argb_alpha(sem.status_ok, 0.45))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(icon(
+                                                IconName::ShieldCheck,
+                                                px(12.5),
+                                                argb_to_hsla(sem.on_status_ok_container),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(argb_to_hsla(
+                                                        sem.on_status_ok_container,
+                                                    ))
+                                                    .child("Total Privacy"),
+                                            ),
+                                    )
                                 })
-                                .on_click(move |_, _, cx| {
-                                    ctrl_dry_run.toggle_dry_run();
-                                    cx.refresh_windows();
-                                })
-                                .child(if dry_run { "Dry-Run: ON" } else { "Dry-Run" }),
+                                .when(full_access, |el| {
+                                    el.child(
+                                        div()
+                                            .id("header-full-access-pill")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(GestuRadius::PILL))
+                                            .bg(argb_to_hsla(palette.error_container))
+                                            .border_1()
+                                            .border_color(argb_alpha(palette.error, 0.55))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(argb_to_hsla(palette.on_error_container))
+                                            .on_click(move |_, _, cx| {
+                                                ctrl_full_access.disable_full_access();
+                                                cx.refresh_windows();
+                                            })
+                                            .child("Full Access")
+                                            .child(icon(
+                                                IconName::X,
+                                                px(11.5),
+                                                argb_to_hsla(palette.on_error_container),
+                                            )),
+                                    )
+                                }),
                         )
                         .child(
                             div()
-                                .id("header-theme-toggle")
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(5.0))
-                                .rounded(px(999.0))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .border_1()
-                                .border_color(line)
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .whitespace_nowrap()
-                                .text_size(px(12.0))
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .on_click(move |_, _, cx| {
-                                    let all = ThemeMode::ALL;
-                                    let cur = ctrl_theme.settings.theme_mode();
-                                    let idx = all.iter().position(|&m| m == cur).unwrap_or(0);
-                                    let next = all[(idx + 1) % all.len()];
-                                    ctrl_theme.settings.set_theme_mode(next);
-                                    let _ = ctrl_theme
-                                        .ui_tx
-                                        .send(crate::state::UiNotification::ThemeChanged);
-                                    cx.refresh_windows();
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                // Dry-Run pill shown ONLY when enabled
+                                .when(dry_run, |row| {
+                                    row.child(
+                                        div()
+                                            .id("header-dry-run-toggle")
+                                            .cursor_pointer()
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(GestuRadius::PILL))
+                                            .bg(argb_to_hsla(sem.status_warn_container))
+                                            .border_1()
+                                            .border_color(argb_alpha(sem.status_warn, 0.55))
+                                            .hover(|s| s.opacity(0.90))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(argb_to_hsla(sem.on_status_warn_container))
+                                            .on_click(move |_, _, cx| {
+                                                ctrl_dry_run.toggle_dry_run();
+                                                cx.refresh_windows();
+                                            })
+                                            .child("Dry-Run: ON")
+                                            .child(icon(
+                                                IconName::X,
+                                                px(11.5),
+                                                argb_to_hsla(sem.on_status_warn_container),
+                                            )),
+                                    )
                                 })
-                                .child(ctrl.settings.theme_mode().display_name()),
+                                // Compact Today pill with open-item badge
+                                .child(
+                                    div()
+                                        .id("header-today-pill")
+                                        .cursor_pointer()
+                                        .h(px(30.0))
+                                        .px(px(11.0))
+                                        .rounded(px(GestuRadius::PILL))
+                                        .bg(if today_drawer_open && win_width_px >= 1180.0 {
+                                            argb_to_hsla(palette.secondary_container)
+                                        } else {
+                                            argb_to_hsla(palette.surface_container)
+                                        })
+                                        .border_1()
+                                        .border_color(
+                                            if today_drawer_open && win_width_px >= 1180.0 {
+                                                argb_alpha(palette.secondary, 0.55)
+                                            } else {
+                                                line
+                                            },
+                                        )
+                                        .hover(|s| {
+                                            s.bg(argb_to_hsla(palette.surface_container_high))
+                                        })
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .on_click(move |_, win, cx| {
+                                            let w = f32::from(win.bounds().size.width);
+                                            if w >= 1180.0 {
+                                                let prev = ctrl_today_top
+                                                    .today_drawer_open
+                                                    .load(Ordering::SeqCst);
+                                                ctrl_today_top
+                                                    .today_drawer_open
+                                                    .store(!prev, Ordering::SeqCst);
+                                            } else {
+                                                *ctrl_today_top.active_route.write().expect("r") =
+                                                    AppRoute::Today;
+                                            }
+                                            cx.refresh_windows();
+                                        })
+                                        .child(icon(
+                                            IconName::CalendarDays,
+                                            px(13.5),
+                                            argb_to_hsla(
+                                                if today_drawer_open && win_width_px >= 1180.0 {
+                                                    palette.on_secondary_container
+                                                } else {
+                                                    palette.secondary
+                                                },
+                                            ),
+                                        ))
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(argb_to_hsla(
+                                                    if today_drawer_open && win_width_px >= 1180.0 {
+                                                        palette.on_secondary_container
+                                                    } else {
+                                                        palette.on_background
+                                                    },
+                                                ))
+                                                .child("Today"),
+                                        )
+                                        .when(open_focus_count > 0, |pill| {
+                                            pill.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(GestuRadius::PILL))
+                                                    .bg(argb_to_hsla(palette.primary_container))
+                                                    .font_family("JetBrains Mono")
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(argb_to_hsla(
+                                                        palette.on_primary_container,
+                                                    ))
+                                                    .child(open_focus_count.to_string()),
+                                            )
+                                        }),
+                                )
+                                // Theme quick-cycle pill
+                                .child(
+                                    div()
+                                        .id("header-theme-toggle")
+                                        .cursor_pointer()
+                                        .h(px(30.0))
+                                        .px(px(11.0))
+                                        .rounded(px(GestuRadius::PILL))
+                                        .bg(argb_to_hsla(palette.surface_container))
+                                        .border_1()
+                                        .border_color(line)
+                                        .hover(|s| {
+                                            s.bg(argb_to_hsla(palette.surface_container_high))
+                                        })
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .on_click(move |_, _, cx| {
+                                            let all = ThemeMode::ALL;
+                                            let cur = ctrl_theme.settings.theme_mode();
+                                            let idx =
+                                                all.iter().position(|&m| m == cur).unwrap_or(0);
+                                            let next = all[(idx + 1) % all.len()];
+                                            ctrl_theme.settings.set_theme_mode(next);
+                                            let _ = ctrl_theme
+                                                .ui_tx
+                                                .send(UiNotification::ThemeChanged);
+                                            cx.refresh_windows();
+                                        })
+                                        .child(icon(
+                                            IconName::Palette,
+                                            px(13.0),
+                                            argb_to_hsla(palette.on_surface_variant),
+                                        ))
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.0))
+                                                .text_color(argb_to_hsla(
+                                                    palette.on_surface_variant,
+                                                ))
+                                                .child(ctrl.settings.theme_mode().display_name()),
+                                        ),
+                                ),
                         ),
-                ),
+                )
+                .child(bar_hairline(palette)),
         )
         // Global 5-Gate Approval Banner Area
         .when_some(action_req, |el, req| {
@@ -1059,234 +1295,582 @@ pub fn render_chat(
             ))
         })
         .when_some(home_el, |el, home| el.child(home))
-        // Scrollable Transcript / Horizon Home
-        .when(!show_horizon, |el| el.child(
-            div()
-                .id("chat-transcript")
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .w_full()
-                .overflow_y_scroll()
-                .track_scroll(&transcript_scroll)
-                .vertical_scrollbar(&transcript_scroll)
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(820.0))
-                        .mx_auto()
-                        .px(px(24.0))
-                        .py(px(24.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(20.0))
-                        .children(rendered_messages)
-                        .when(is_streaming, |el| {
-                            let status_label = if stream_status.is_empty() {
-                                "Generating...".to_string()
-                            } else {
-                                stream_status.clone()
-                            };
-                            let elapsed_pill = stream_elapsed.map(|s| format!("{s:.1}s"));
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(argb_to_hsla(palette.primary))
-                                                    .child("Gestu"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(8.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(argb_to_hsla(palette.surface_container))
-                                                    .border_1()
-                                                    .border_color(line)
-                                                    .text_size(px(11.5))
-                                                    .text_color(argb_to_hsla(
-                                                        palette.on_surface_variant,
-                                                    ))
-                                                    .child(status_label),
-                                            )
-                                            .when_some(elapsed_pill, |row, elap| {
-                                                row.child(
-                                                    div()
-                                                        .font_family("JetBrains Mono")
-                                                        .text_size(px(11.0))
-                                                        .text_color(argb_alpha(
-                                                            palette.on_surface_variant,
-                                                            0.75,
-                                                        ))
-                                                        .child(elap),
-                                                )
-                                            })
-                                            .when(pending_steer_count > 0, |row| {
-                                                row.child(
-                                                    div()
-                                                        .px(px(7.0))
-                                                        .py(px(2.0))
-                                                        .rounded(px(999.0))
-                                                        .bg(argb_to_hsla(
-                                                            palette.secondary_container,
-                                                        ))
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(argb_to_hsla(
-                                                            palette.on_secondary_container,
-                                                        ))
-                                                        .child(format!(
-                                                            "Steering queued ({pending_steer_count})"
-                                                        )),
-                                                )
-                                            }),
-                                    )
-                                    .when(show_thinking && !stream_reasoning.is_empty(), |inner| {
-                                        // The live trace sits folded in a pill with its latest
-                                        // line; a click opens the whole trace, another folds it.
-                                        let open = live_reasoning_open;
-                                        let toggle = callbacks.on_toggle_reasoning.clone();
-                                        let words = stream_reasoning.split_whitespace().count();
-                                        let latest: String = {
-                                            let last = stream_reasoning
-                                                .trim_end()
-                                                .rsplit('\n')
-                                                .find(|l| !l.trim().is_empty())
-                                                .unwrap_or("")
-                                                .trim();
-                                            let chars: Vec<char> = last.chars().collect();
-                                            if chars.len() > 140 {
-                                                format!("…{}", chars[chars.len() - 140..].iter().collect::<String>())
-                                            } else {
-                                                last.to_string()
-                                            }
-                                        };
-                                        inner.child(
+        // Scrollable Transcript
+        .when(!show_horizon, |el| {
+            el.child(
+                div()
+                    .id("chat-transcript")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&transcript_scroll)
+                    .vertical_scrollbar(&transcript_scroll)
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(780.0))
+                            .mx_auto()
+                            .px(px(24.0))
+                            .py(px(24.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(22.0))
+                            .children(rendered_messages)
+                            .when(is_streaming, |el| {
+                                let status_label = if stream_status.is_empty() {
+                                    "Answering…".to_string()
+                                } else {
+                                    stream_status.clone()
+                                };
+                                let elapsed_pill = stream_elapsed.map(|s| format!("{s:.1}s"));
+                                let rail = assistant_ledger_rail(palette, false);
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(720.0))
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_stretch()
+                                        .child(rail)
+                                        .child(
                                             div()
-                                                .w_full()
+                                                .flex_1()
                                                 .min_w_0()
+                                                .pl(px(GestuSpacing::MD))
                                                 .flex()
                                                 .flex_col()
-                                                .gap(px(6.0))
+                                                .gap(px(8.0))
                                                 .child(
                                                     div()
-                                                        .id("live-reasoning-toggle")
-                                                        .cursor_pointer()
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .px(px(10.0))
-                                                        .py(px(6.0))
-                                                        .rounded(px(10.0))
-                                                        .bg(argb_alpha(palette.primary, 0.07))
-                                                        .hover(|s| s.bg(argb_alpha(palette.primary, 0.12)))
                                                         .flex()
                                                         .flex_row()
+                                                        .flex_wrap()
                                                         .items_center()
                                                         .gap(px(8.0))
-                                                        .on_click(move |_, _, cx| {
-                                                            toggle(LIVE_REASONING_KEY.to_string());
-                                                            cx.refresh_windows();
-                                                        })
-                                                        .child(crate::icons::icon(
-                                                            IconName::Brain,
-                                                            px(14.0),
-                                                            argb_to_hsla(palette.primary),
-                                                        ))
                                                         .child(
                                                             div()
-                                                                .flex_shrink_0()
-                                                                .text_size(px(12.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(argb_to_hsla(palette.primary))
-                                                                .child(format!("Thinking · {words} words")),
+                                                                .px(px(9.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(GestuRadius::PILL))
+                                                                .bg(argb_alpha(
+                                                                    palette.primary,
+                                                                    0.10,
+                                                                ))
+                                                                .border_1()
+                                                                .border_color(argb_alpha(
+                                                                    palette.primary,
+                                                                    0.28,
+                                                                ))
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(6.0))
+                                                                .child(icon(
+                                                                    IconName::Sparkles,
+                                                                    px(12.5),
+                                                                    argb_to_hsla(palette.primary),
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.5))
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(argb_to_hsla(
+                                                                            palette.primary,
+                                                                        ))
+                                                                        .child(status_label),
+                                                                ),
                                                         )
-                                                        .when(!open, |row| {
+                                                        .when_some(elapsed_pill, |row, elap| {
                                                             row.child(
                                                                 div()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .truncate()
-                                                                    .text_size(px(12.0))
-                                                                    .italic()
-                                                                    .text_color(argb_alpha(palette.on_surface_variant, 0.8))
-                                                                    .child(latest),
+                                                                    .font_family("JetBrains Mono")
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(argb_alpha(
+                                                                        palette.on_surface_variant,
+                                                                        0.75,
+                                                                    ))
+                                                                    .child(elap),
                                                             )
                                                         })
-                                                        .when(open, |row| row.child(div().flex_1()))
-                                                        .child(crate::icons::icon(
-                                                            if open { IconName::ChevronUp } else { IconName::ChevronDown },
-                                                            px(13.0),
-                                                            argb_to_hsla(palette.on_surface_variant),
-                                                        )),
+                                                        .when(pending_steer_count > 0, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .px(px(8.0))
+                                                                    .py(px(2.0))
+                                                                    .rounded(px(GestuRadius::PILL))
+                                                                    .bg(argb_to_hsla(
+                                                                        palette.secondary_container,
+                                                                    ))
+                                                                    .text_size(px(11.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(argb_to_hsla(
+                                                                        palette
+                                                                            .on_secondary_container,
+                                                                    ))
+                                                                    .child(format!(
+                                                                        "Steering queued ({pending_steer_count})"
+                                                                    )),
+                                                            )
+                                                        }),
                                                 )
-                                                .when(open, |col| {
-                                                    col.child(
-                                                        div()
-                                                            .w_full()
-                                                            .min_w_0()
-                                                            .pl(px(12.0))
-                                                            .border_l_2()
-                                                            .border_color(argb_alpha(palette.primary, 0.45))
-                                                            .text_size(px(13.0))
-                                                            .line_height(px(20.0))
-                                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                                            .child(stream_reasoning.clone()),
-                                                    )
-                                                }),
-                                        )
-                                    })
-                                    .when_some(rendered_stream_markdown, |inner, md_el| {
-                                        inner.child(md_el)
-                                    }),
-                            )
-                        }),
-                ),
-        ))
+                                                .when(
+                                                    show_thinking && !stream_reasoning.is_empty(),
+                                                    |inner| {
+                                                        let open = live_reasoning_open;
+                                                        let toggle =
+                                                            callbacks.on_toggle_reasoning.clone();
+                                                        let words = stream_reasoning
+                                                            .split_whitespace()
+                                                            .count();
+                                                        let latest: String = {
+                                                            let last = stream_reasoning
+                                                                .trim_end()
+                                                                .rsplit('\n')
+                                                                .find(|l| !l.trim().is_empty())
+                                                                .unwrap_or("")
+                                                                .trim();
+                                                            let chars: Vec<char> =
+                                                                last.chars().collect();
+                                                            if chars.len() > 140 {
+                                                                format!(
+                                                                    "…{}",
+                                                                    chars[chars.len() - 140..]
+                                                                        .iter()
+                                                                        .collect::<String>()
+                                                                )
+                                                            } else {
+                                                                last.to_string()
+                                                            }
+                                                        };
+                                                        inner.child(
+                                                            div()
+                                                                .w_full()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(6.0))
+                                                                .child(
+                                                                    div()
+                                                                        .id("live-reasoning-toggle")
+                                                                        .cursor_pointer()
+                                                                        .w_full()
+                                                                        .min_w_0()
+                                                                        .px(px(11.0))
+                                                                        .py(px(6.0))
+                                                                        .rounded(px(
+                                                                            GestuRadius::CHIP,
+                                                                        ))
+                                                                        .bg(argb_alpha(
+                                                                            palette.primary,
+                                                                            0.08,
+                                                                        ))
+                                                                        .border_1()
+                                                                        .border_color(argb_alpha(
+                                                                            palette.primary,
+                                                                            0.24,
+                                                                        ))
+                                                                        .hover(|s| {
+                                                                            s.bg(argb_alpha(
+                                                                                palette.primary,
+                                                                                0.13,
+                                                                            ))
+                                                                        })
+                                                                        .flex()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .gap(px(8.0))
+                                                                        .on_click(
+                                                                            move |_, _, cx| {
+                                                                                toggle(
+                                                                                    LIVE_REASONING_KEY
+                                                                                        .to_string(),
+                                                                                );
+                                                                                cx.refresh_windows(
+                                                                                );
+                                                                            },
+                                                                        )
+                                                                        .child(icon(
+                                                                            IconName::Brain,
+                                                                            px(14.0),
+                                                                            argb_to_hsla(
+                                                                                palette.primary,
+                                                                            ),
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .text_size(px(
+                                                                                    12.0,
+                                                                                ))
+                                                                                .font_weight(
+                                                                                    FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    argb_to_hsla(
+                                                                                        palette
+                                                                                            .primary,
+                                                                                    ),
+                                                                                )
+                                                                                .child(format!(
+                                                                                    "Thinking · {words} words"
+                                                                                )),
+                                                                        )
+                                                                        .when(!open, |row| {
+                                                                            row.child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .truncate()
+                                                                                    .text_size(px(
+                                                                                        12.0,
+                                                                                    ))
+                                                                                    .italic()
+                                                                                    .text_color(
+                                                                                        argb_alpha(
+                                                                                            palette
+                                                                                                .on_surface_variant,
+                                                                                            0.8,
+                                                                                        ),
+                                                                                    )
+                                                                                    .child(latest),
+                                                                            )
+                                                                        })
+                                                                        .when(open, |row| {
+                                                                            row.child(
+                                                                                div().flex_1(),
+                                                                            )
+                                                                        })
+                                                                        .child(icon(
+                                                                            if open {
+                                                                                IconName::ChevronUp
+                                                                            } else {
+                                                                                IconName::ChevronDown
+                                                                            },
+                                                                            px(13.0),
+                                                                            argb_to_hsla(
+                                                                                palette
+                                                                                    .on_surface_variant,
+                                                                            ),
+                                                                        )),
+                                                                )
+                                                                .when(open, |col| {
+                                                                    col.child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .min_w_0()
+                                                                            .pl(px(12.0))
+                                                                            .py(px(4.0))
+                                                                            .border_l_2()
+                                                                            .border_color(
+                                                                                argb_alpha(
+                                                                                    palette.primary,
+                                                                                    0.40,
+                                                                                ),
+                                                                            )
+                                                                            .text_size(px(13.0))
+                                                                            .line_height(px(20.0))
+                                                                            .text_color(
+                                                                                argb_to_hsla(
+                                                                                    palette
+                                                                                        .on_surface_variant,
+                                                                                ),
+                                                                            )
+                                                                            .child(
+                                                                                stream_reasoning
+                                                                                    .clone(),
+                                                                            ),
+                                                                    )
+                                                                }),
+                                                        )
+                                                    },
+                                                )
+                                                .when_some(
+                                                    rendered_stream_markdown,
+                                                    |inner, md_el| inner.child(md_el),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+        })
         // Composer docked under the transcript (on Home it sits on the waterline instead)
         .when_some(bottom_dock, |el, dock| el.child(dock))
 }
 
-/// The greeting's two lines for the hour (Android `PartOfDay`).
-fn horizon_greeting_for_hour(hour: u32) -> (&'static str, &'static str) {
-    match hour {
-        5..=11 => ("Good morning.", "A clear sky. Where shall we start?"),
-        12..=16 => ("Good afternoon.", "The day is in full light. What's next?"),
-        17..=21 => ("Good evening.", "The day is settling. What's next?"),
-        _ => ("Still up?", "Quiet hours. What's on your mind?"),
+/// Elevated frost-bordered hands-free voice card with pulsing orb, status pill, 12-bar level
+/// visualizer, live transcript preview, and End button.
+fn render_voice_card(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    voice_phase: crate::voice::VoicePhase,
+    is_dictating: bool,
+    dictation_partial: &str,
+) -> impl IntoElement {
+    let c_end = ctrl.clone();
+    let (phase_label, phase_icon, is_active_audio) = match voice_phase {
+        crate::voice::VoicePhase::Listening => ("Listening", IconName::Mic, true),
+        crate::voice::VoicePhase::Thinking => ("Thinking", IconName::Brain, false),
+        crate::voice::VoicePhase::Speaking => ("Speaking", IconName::Volume2, true),
+        crate::voice::VoicePhase::Off => ("Idle", IconName::Mic, false),
+    };
+    let heard = if is_dictating && dictation_partial != "Listening..." && !dictation_partial.is_empty()
+    {
+        dictation_partial.to_string()
+    } else if voice_phase == crate::voice::VoicePhase::Listening {
+        "Speak naturally — I'll respond when you pause".to_string()
+    } else if voice_phase == crate::voice::VoicePhase::Thinking {
+        "Composing reply…".to_string()
+    } else {
+        "Speaking reply aloud…".to_string()
+    };
+
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f32())
+        .unwrap_or(0.0);
+    let pulse = (t * 3.8).sin() * 0.5 + 0.5;
+    let orb_ring_alpha = 0.14 + 0.20 * pulse;
+
+    let bars = (0..12).map(|i| {
+        let h = if is_active_audio {
+            let phase = t * 6.5 + i as f32 * 0.62;
+            let env = 1.0 - ((i as f32 - 5.5).abs() / 6.5);
+            let wave = (phase.sin() * 0.5 + 0.5) * 0.65 + ((phase * 1.7).cos() * 0.5 + 0.5) * 0.35;
+            (5.0 + 18.0 * wave * (0.45 + 0.55 * env)).round()
+        } else {
+            let gentle = ((t * 2.2 + i as f32 * 0.45).sin() * 0.5 + 0.5) * 4.0;
+            (5.0 + gentle).round()
+        };
+        let col = if voice_phase == crate::voice::VoicePhase::Speaking {
+            palette.primary
+        } else {
+            palette.secondary
+        };
+        div()
+            .w(px(3.0))
+            .h(px(h))
+            .rounded(px(GestuRadius::PILL))
+            .bg(argb_alpha(col, if is_active_audio { 0.88 } else { 0.45 }))
+    });
+
+    div()
+        .w_full()
+        .max_w(px(780.0))
+        .mx_auto()
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(GestuRadius::CARD))
+        .bg(argb_to_hsla(palette.surface_container_high))
+        .border_1()
+        .border_color(argb_alpha(palette.secondary, 0.38))
+        .shadow_md()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        // Pulsing frost orb
+        .child(
+            div()
+                .w(px(36.0))
+                .h(px(36.0))
+                .flex_shrink_0()
+                .rounded(px(GestuRadius::PILL))
+                .bg(argb_alpha(palette.secondary, orb_ring_alpha))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(argb_to_hsla(palette.secondary_container))
+                        .border_1()
+                        .border_color(argb_alpha(palette.secondary, 0.55))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(
+                            phase_icon,
+                            px(13.5),
+                            argb_to_hsla(palette.on_secondary_container),
+                        )),
+                ),
+        )
+        // Status pill + partial transcript
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .bg(argb_to_hsla(palette.secondary_container))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_secondary_container))
+                                .child(phase_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child("Hands-free voice"),
+                        ),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .italic()
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .child(heard),
+                ),
+        )
+        // 12-bar audio level visual
+        .child(
+            div()
+                .flex_shrink_0()
+                .h(px(26.0))
+                .px(px(4.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(3.0))
+                .children(bars),
+        )
+        // End button
+        .child(
+            div()
+                .id("voice-end-btn")
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(GestuRadius::PILL))
+                .bg(argb_to_hsla(palette.error_container))
+                .border_1()
+                .border_color(argb_alpha(palette.error, 0.40))
+                .hover(|s| s.opacity(0.90))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb_to_hsla(palette.on_error_container))
+                .on_click(move |_, _, cx| {
+                    c_end.toggle_voice_mode();
+                    cx.refresh_windows();
+                })
+                .child(icon(
+                    IconName::MicOff,
+                    px(13.0),
+                    argb_to_hsla(palette.on_error_container),
+                ))
+                .child("End"),
+        )
+}
+
+/// Optional short user display name for personalized Horizon greeting.
+fn resolve_user_display_name(ctrl: &AppController) -> Option<String> {
+    for key in ["user_display_name", "user_name", "display_name"] {
+        if let Some(raw) = ctrl.settings.get_string(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed.chars().count() <= 24 {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    for mem in ctrl.memory_store.get_all_memories() {
+        let k = mem.key.trim().to_ascii_lowercase();
+        if matches!(k.as_str(), "user_name" | "display_name" | "name") {
+            let v = mem.content.trim();
+            if !v.is_empty() && v.chars().count() <= 20 && v.split_whitespace().count() <= 2 {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The greeting's two lines for the hour (Android `PartOfDay`), optionally personalized.
+fn horizon_greeting_for_hour(hour: u32, name: Option<&str>) -> (String, &'static str) {
+    match (hour, name) {
+        (5..=11, Some(n)) => (format!("Good morning, {n}."), "A clear sky. Where shall we start?"),
+        (5..=11, None) => ("Good morning.".into(), "A clear sky. Where shall we start?"),
+        (12..=16, Some(n)) => (
+            format!("Good afternoon, {n}."),
+            "The day is in full light. What's next?",
+        ),
+        (12..=16, None) => ("Good afternoon.".into(), "The day is in full light. What's next?"),
+        (17..=21, Some(n)) => (
+            format!("Good evening, {n}."),
+            "The day is settling. What's next?",
+        ),
+        (17..=21, None) => ("Good evening.".into(), "The day is settling. What's next?"),
+        (_, Some(n)) => (format!("Still up, {n}?"), "Quiet hours. What's on your mind?"),
+        (_, None) => ("Still up?".into(), "Quiet hours. What's on your mind?"),
     }
 }
 
-/// Home, in the Horizon design: the greeting, the Horizon scene, the composer on the waterline
-/// under it, four shortcuts, and the Recent chats bar along the bottom. Nothing else.
+/// Home, in the Horizon design: personalized greeting, Horizon sunrise scene, composer on the
+/// waterline, five action shortcuts with live badges, and Recent chats bar.
 fn render_horizon_home(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
     composer_block: gpui_kit::Div,
+    open_focus_count: usize,
     window: &mut Window,
 ) -> impl IntoElement {
     let hour = chrono::Local::now().hour();
-    let (greeting, line) = horizon_greeting_for_hour(hour);
+    let display_name = resolve_user_display_name(ctrl);
+    let (greeting, line) = horizon_greeting_for_hour(hour, display_name.as_deref());
     let frame = crate::ui::horizon::scene_frame(palette);
     if frame.animating {
         window.request_animation_frame();
     }
     let scene = frame.image;
-    // Every entrance frame drawn invisibly, so each is decoded before its turn.
     let preload = frame.preload;
+
+    // Unread / attention badge count for Activity: pending tasks + failed runs + open commitments.
+    let pending_tasks = ctrl
+        .task_store
+        .list_tasks()
+        .into_iter()
+        .filter(|t| !t.is_hidden && t.status == TaskStatus::Pending)
+        .count();
+    let failed_runs = ctrl
+        .run_ledger
+        .records()
+        .into_iter()
+        .filter(|r| matches!(r.status, RunStatus::Failed | RunStatus::Timeout))
+        .count();
+    let open_commitments = ctrl
+        .commitment_store
+        .list()
+        .into_iter()
+        .filter(|c| c.status == CommitmentStatus::Open)
+        .count();
+    let activity_badge = pending_tasks + failed_runs + open_commitments;
+
     let cur_id = ctrl.current_conversation_id.read().expect("cid").clone();
     let recent: Vec<(String, String)> = ctrl
         .saved_conversations
@@ -1305,6 +1889,7 @@ fn render_horizon_home(
         })
         .collect();
 
+    let c_today = ctrl.clone();
     let c_brief = ctrl.clone();
     let c_studio = ctrl.clone();
     let c_harness = ctrl.clone();
@@ -1312,21 +1897,44 @@ fn render_horizon_home(
 
     let shortcuts = div()
         .w_full()
-        .max_w(px(crate::ui::horizon::SCENE_MAX_WIDTH))
-        .pt(px(22.0))
+        .max_w(px(580.0))
+        .pt(px(18.0))
         .flex()
         .flex_row()
         .gap(px(10.0))
+        .child(horizon_shortcut(
+            "home-today",
+            IconName::CalendarDays,
+            "Today",
+            palette.secondary,
+            if open_focus_count > 0 {
+                Some(open_focus_count)
+            } else {
+                None
+            },
+            palette,
+            move |win| {
+                let w = f32::from(win.bounds().size.width);
+                if w >= 1180.0 {
+                    let prev = c_today.today_drawer_open.load(Ordering::SeqCst);
+                    c_today.today_drawer_open.store(!prev, Ordering::SeqCst);
+                } else {
+                    *c_today.active_route.write().expect("r") = AppRoute::Today;
+                }
+            },
+        ))
         .child(horizon_shortcut(
             "home-briefing",
             IconName::Sun,
             "Briefing",
             palette.primary,
+            None,
             palette,
-            move || {
-                c_brief.send_user_message(
-                    "Give me a daily briefing of my calendar, tasks, and alerts.".into(),
-                )
+            move |_| {
+                let _ = c_brief.ui_tx.send(UiNotification::PrefillDraft(
+                    "Give me a morning briefing of my daily focus, upcoming tasks, and open commitments."
+                        .into(),
+                ));
             },
         ))
         .child(horizon_shortcut(
@@ -1334,32 +1942,36 @@ fn render_horizon_home(
             IconName::Sparkles,
             "Studio",
             palette.secondary,
+            None,
             palette,
-            move || {
-                c_studio.send_user_message(
-                    "Open an interactive gestu-ui card that helps me plan my top three priorities today."
-                        .into(),
-                )
+            move |_| {
+                *c_studio.active_route.write().expect("r") = AppRoute::Studio;
             },
         ))
         .child(horizon_shortcut(
             "home-harness",
-            IconName::SquarePen,
+            IconName::Terminal,
             "Harness",
             palette.tertiary,
+            None,
             palette,
-            move || {
-                *c_harness.active_route.write().expect("r") = crate::state::AppRoute::Harness;
+            move |_| {
+                *c_harness.active_route.write().expect("r") = AppRoute::Harness;
             },
         ))
         .child(horizon_shortcut(
             "home-activity",
-            IconName::Gauge,
+            IconName::Activity,
             "Activity",
             palette.on_surface_variant,
+            if activity_badge > 0 {
+                Some(activity_badge)
+            } else {
+                None
+            },
             palette,
-            move || {
-                *c_activity.active_route.write().expect("r") = crate::state::AppRoute::Activity;
+            move |_| {
+                *c_activity.active_route.write().expect("r") = AppRoute::Activity;
             },
         ));
 
@@ -1398,7 +2010,7 @@ fn render_horizon_home(
                     .max_w(px(190.0))
                     .px(px(11.0))
                     .py(px(6.0))
-                    .rounded(px(999.0))
+                    .rounded(px(GestuRadius::PILL))
                     .bg(argb_to_hsla(palette.surface_container))
                     .border_1()
                     .border_color(line_col)
@@ -1425,7 +2037,7 @@ fn render_horizon_home(
         .flex()
         .flex_col()
         .items_center()
-        .child(div().flex_1().min_h(px(24.0)))
+        .child(div().flex_1().min_h(px(20.0)))
         .child(
             div()
                 .px(px(24.0))
@@ -1435,14 +2047,14 @@ fn render_horizon_home(
                 .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(px(26.0))
+                        .text_size(px(27.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb_to_hsla(palette.on_background))
                         .child(greeting),
                 )
                 .child(
                     div()
-                        .text_size(px(15.0))
+                        .text_size(px(14.5))
                         .text_color(argb_to_hsla(palette.on_surface_variant))
                         .child(line),
                 ),
@@ -1453,7 +2065,7 @@ fn render_horizon_home(
                 .w_full()
                 .max_w(px(crate::ui::horizon::SCENE_MAX_WIDTH))
                 .px(px(12.0))
-                .pt(px(30.0))
+                .pt(px(22.0))
                 .children(preload.into_iter().map(|f| {
                     div()
                         .absolute()
@@ -1466,32 +2078,34 @@ fn render_horizon_home(
                 .child(
                     img(ImageSource::Image(scene))
                         .w_full()
-                        .h(px(crate::ui::horizon::SCENE_MAX_WIDTH * crate::ui::horizon::scene_aspect()))
+                        .h(px(crate::ui::horizon::SCENE_MAX_WIDTH
+                            * crate::ui::horizon::scene_aspect()))
                         .object_fit(ObjectFit::Contain),
                 ),
         )
         // The composer on the waterline, directly under the scene.
-        .child(div().w_full().max_w(px(860.0)).pt(px(4.0)).child(composer_block))
+        .child(div().w_full().max_w(px(820.0)).pt(px(4.0)).child(composer_block))
         .child(div().w_full().flex().justify_center().px(px(24.0)).child(shortcuts))
         .child(div().flex_1().min_h(px(16.0)))
         .when_some(recents, |el, r| el.child(r))
 }
 
-/// One Home shortcut: an embossed iron plate with a coloured glyph, and its name under it.
+/// One Home shortcut: an embossed plate with a coloured glyph, optional live count badge, and name.
 fn horizon_shortcut(
     id: &'static str,
     glyph: IconName,
     label: &'static str,
     tint: u32,
+    badge: Option<usize>,
     palette: &GestuPalette,
-    on_click: impl Fn() + 'static,
+    on_click: impl Fn(&mut Window) + 'static,
 ) -> impl IntoElement {
-    use gpui_kit::{linear_color_stop, linear_gradient};
     let face = linear_gradient(
         180.0,
         linear_color_stop(argb_to_hsla(palette.surface_container_highest), 0.0),
         linear_color_stop(argb_to_hsla(palette.surface_container_low), 1.0),
     );
+    let badge_text = badge.map(|n| if n > 99 { "99+".to_string() } else { n.to_string() });
     div()
         .id(id)
         .cursor_pointer()
@@ -1501,39 +2115,70 @@ fn horizon_shortcut(
         .flex_col()
         .items_center()
         .gap(px(7.0))
-        .on_click(move |_, _, cx| {
-            on_click();
+        .on_click(move |_, win, cx| {
+            on_click(win);
             cx.refresh_windows();
         })
         .child(
             div()
-                .w(px(48.0))
-                .h(px(48.0))
-                .rounded(px(13.0))
+                .relative()
+                .w(px(50.0))
+                .h(px(50.0))
+                .rounded(px(14.0))
                 .bg(face)
                 .border_1()
-                .border_color(argb_alpha(0xFF00_0000, 0.45))
-                .border_t_1()
+                .border_color(if palette.dark {
+                    argb_alpha(0xFF00_0000, 0.45)
+                } else {
+                    argb_to_hsla(palette.outline_variant)
+                })
                 .flex()
                 .items_center()
                 .justify_center()
-                .hover(|s| s.border_color(argb_alpha(tint, 0.6)))
+                .hover(|s| s.border_color(argb_alpha(tint, 0.65)))
                 .child(
                     div()
                         .w_full()
                         .h_full()
-                        .rounded(px(12.0))
+                        .rounded(px(13.0))
                         .border_t_1()
                         .border_b_2()
-                        .border_color(argb_alpha(0xFFFF_FFFF, 0.06))
+                        .border_color(argb_alpha(
+                            if palette.dark { 0xFFFF_FFFF } else { 0xFF00_0000 },
+                            0.06,
+                        ))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(crate::icons::icon(glyph, px(22.0), argb_to_hsla(tint))),
-                ),
+                        .child(icon(glyph, px(21.0), argb_to_hsla(tint))),
+                )
+                .when_some(badge_text, |el, b| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(-5.0))
+                            .right(px(-6.0))
+                            .min_w(px(19.0))
+                            .h(px(19.0))
+                            .px(px(5.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .bg(argb_to_hsla(palette.primary))
+                            .border_1()
+                            .border_color(argb_to_hsla(palette.background))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(argb_to_hsla(palette.on_primary))
+                            .child(b),
+                    )
+                }),
         )
         .child(
             div()
+                .whitespace_nowrap()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(argb_to_hsla(palette.on_surface_variant))
@@ -1551,7 +2196,7 @@ fn approval_banner(
 ) -> impl IntoElement {
     div()
         .w_full()
-        .max_w(px(820.0))
+        .max_w(px(780.0))
         .mx_auto()
         .px(px(24.0))
         .pt(px(12.0))
@@ -1559,7 +2204,7 @@ fn approval_banner(
             div()
                 .w_full()
                 .p(px(14.0))
-                .rounded(px(12.0))
+                .rounded(px(GestuRadius::CARD))
                 .border_1()
                 .border_color(argb_alpha(palette.primary, 0.45))
                 .bg(argb_to_hsla(palette.primary_container))
@@ -1601,7 +2246,7 @@ fn approval_banner(
                                 .cursor_pointer()
                                 .px(px(12.0))
                                 .py(px(6.0))
-                                .rounded(px(8.0))
+                                .rounded(px(GestuRadius::SMALL))
                                 .bg(argb_to_hsla(palette.primary))
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1618,7 +2263,7 @@ fn approval_banner(
                                 .cursor_pointer()
                                 .px(px(12.0))
                                 .py(px(6.0))
-                                .rounded(px(8.0))
+                                .rounded(px(GestuRadius::SMALL))
                                 .bg(argb_to_hsla(palette.error_container))
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
@@ -1633,6 +2278,328 @@ fn approval_banner(
         )
 }
 
+/// Vertical 2px gold-to-frost ledger rail for assistant replies.
+fn assistant_ledger_rail(palette: &GestuPalette, is_error: bool) -> gpui_kit::Div {
+    if is_error {
+        div()
+            .w(px(GestuStroke::LEDGER))
+            .flex_shrink_0()
+            .rounded(px(GestuRadius::PILL))
+            .bg(argb_alpha(palette.error, 0.72))
+    } else {
+        div()
+            .w(px(GestuStroke::LEDGER))
+            .flex_shrink_0()
+            .rounded(px(GestuRadius::PILL))
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(argb_alpha(palette.primary, 0.72), 0.0),
+                linear_color_stop(argb_alpha(palette.secondary, 0.35), 1.0),
+            ))
+    }
+}
+
+/// Groups consecutive `ChatRole::Tool` messages into a single sleek collapsible 34px `ToolsRibbon`.
+fn render_tools_ribbon(
+    tool_msgs: &[ChatMessage],
+    ribbon_key: String,
+    expanded: bool,
+    palette: &GestuPalette,
+    on_toggle: Arc<dyn Fn(String) + 'static>,
+) -> gpui_kit::AnyElement {
+    let sem = GestuSemantics::for_palette(palette);
+    let line = hairline(palette);
+    let count = tool_msgs.len();
+
+    let mut names: Vec<String> = Vec::with_capacity(count);
+    let mut total_ms: i64 = 0;
+    let mut any_error = false;
+    let mut any_pending = false;
+
+    for m in tool_msgs {
+        if m.pending {
+            any_pending = true;
+        }
+        if let Some((_, tool_name, content, dur)) = m.tool_result() {
+            let n = tool_name.as_deref().unwrap_or("tool").to_string();
+            if !names.contains(&n) {
+                names.push(n);
+            }
+            if let Some(d) = dur {
+                total_ms += d.max(0);
+            }
+            if tool_output_is_error(content) {
+                any_error = true;
+            }
+        }
+    }
+
+    let dot_col = if any_pending {
+        palette.primary
+    } else if any_error {
+        palette.error
+    } else {
+        sem.status_ok
+    };
+
+    let preview_names = if names.is_empty() {
+        "tool".to_string()
+    } else if names.len() <= 2 {
+        names.join(", ")
+    } else {
+        format!("{}, {} +{}", names[0], names[1], names.len() - 2)
+    };
+    let dur_suffix = if total_ms > 0 {
+        format!(" · {}", format_duration_ms(total_ms))
+    } else {
+        String::new()
+    };
+    let summary = if count == 1 {
+        format!("Tools · 1 call ({preview_names}){dur_suffix}")
+    } else {
+        format!("Tools · {count} calls ({preview_names}){dur_suffix}")
+    };
+
+    let toggle_key = ribbon_key.clone();
+    div()
+        .w_full()
+        .max_w(px(720.0))
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div().flex().flex_row().child(
+                div()
+                    .id(SharedString::from(format!("tools-ribbon-{ribbon_key}")))
+                    .cursor_pointer()
+                    .h(px(34.0))
+                    .px(px(12.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .bg(argb_to_hsla(palette.surface_container))
+                    .border_1()
+                    .border_color(if expanded {
+                        argb_alpha(palette.secondary, 0.45)
+                    } else {
+                        argb_to_hsla(palette.outline_variant)
+                    })
+                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_click(move |_, _, cx| {
+                        on_toggle(toggle_key.clone());
+                        cx.refresh_windows();
+                    })
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .flex_shrink_0()
+                            .rounded(px(GestuRadius::PILL))
+                            .bg(argb_to_hsla(dot_col)),
+                    )
+                    .child(icon(
+                        IconName::Wrench,
+                        px(13.5),
+                        argb_to_hsla(palette.on_surface_variant),
+                    ))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(argb_to_hsla(palette.on_background))
+                            .child(summary),
+                    )
+                    .child(icon(
+                        if expanded {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        },
+                        px(13.5),
+                        argb_to_hsla(palette.on_surface_variant),
+                    )),
+            ),
+        )
+        .when(expanded, |col| {
+            let mut cards = div()
+                .w_full()
+                .pl(px(10.0))
+                .border_l_2()
+                .border_color(argb_alpha(palette.outline_variant, 0.8))
+                .flex()
+                .flex_col()
+                .gap(px(8.0));
+            for m in tool_msgs {
+                let (_, tool_name, content, dur) =
+                    m.tool_result().unwrap_or((&None, &None, "", None));
+                let name = tool_name.as_deref().unwrap_or("tool").to_string();
+                let is_err = tool_output_is_error(content);
+                let dur_text = dur.map(format_duration_ms).unwrap_or_else(|| "—".into());
+                let preview = humanize_tool_output(content);
+
+                cards = cards.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(12.0))
+                        .rounded(px(GestuRadius::CHIP))
+                        .border_1()
+                        .border_color(if is_err {
+                            argb_alpha(palette.error, 0.42)
+                        } else {
+                            line
+                        })
+                        .bg(argb_to_hsla(palette.surface_container_low))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(
+                                            div()
+                                                .w(px(6.5))
+                                                .h(px(6.5))
+                                                .rounded(px(GestuRadius::PILL))
+                                                .bg(argb_to_hsla(if is_err {
+                                                    palette.error
+                                                } else {
+                                                    sem.status_ok
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(argb_to_hsla(palette.on_background))
+                                                .child(name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(GestuRadius::SNUG))
+                                        .bg(argb_to_hsla(palette.surface_container))
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(10.5))
+                                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                                        .child(dur_text),
+                                ),
+                        )
+                        .when(!preview.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p(px(9.0))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .bg(argb_to_hsla(palette.surface_container_lowest))
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.0))
+                                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                                    .child(preview),
+                            )
+                        }),
+                );
+            }
+            col.child(cards)
+        })
+        .into_any_element()
+}
+
+fn tool_output_is_error(content: &str) -> bool {
+    let t = content.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(t) {
+        if val.get("ok") == Some(&serde_json::Value::Bool(false)) {
+            return true;
+        }
+        if val.get("error").is_some_and(|e| !e.is_null()) {
+            return true;
+        }
+    }
+    t.starts_with("Error:") || t.starts_with("Failed:")
+}
+
+fn humanize_tool_output(content: &str) -> String {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(obj) = val.as_object()
+    {
+        if let Some(err) = obj.get("error").and_then(|v| v.as_str()) {
+            return format!("Error: {err}");
+        }
+        if let Some(summary) = obj
+            .get("summary")
+            .or_else(|| obj.get("message"))
+            .or_else(|| obj.get("output"))
+            .and_then(|v| v.as_str())
+        {
+            let head: String = summary.chars().take(420).collect();
+            return if summary.chars().count() > 420 {
+                format!("{head}…")
+            } else {
+                head
+            };
+        }
+        if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+            let head: String = pretty.chars().take(420).collect();
+            return if pretty.chars().count() > 420 {
+                format!("{head}…")
+            } else {
+                head
+            };
+        }
+    }
+    let head: String = trimmed.chars().take(420).collect();
+    if trimmed.chars().count() > 420 {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn format_duration_ms(ms: i64) -> String {
+    let ms = ms.max(0);
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+fn format_hh_mm(epoch_ms: i64) -> Option<String> {
+    if epoch_ms <= 0 {
+        return None;
+    }
+    DateTime::from_timestamp_millis(epoch_ms).map(|dt| {
+        let local: DateTime<Local> = dt.into();
+        local.format("%H:%M").to_string()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_message_bubble(
     ctrl: &Arc<AppController>,
@@ -1641,7 +2608,6 @@ fn render_message_bubble(
     palette: &GestuPalette,
     reasoning_expanded: bool,
     show_thinking: bool,
-    show_tool_runs: bool,
     show_stats: bool,
     is_speaking: bool,
     extra_telemetry: Option<&crate::state::TelemetrySnapshot>,
@@ -1650,49 +2616,7 @@ fn render_message_bubble(
     dui_ctx: &mut DynamicUiContext<'_>,
 ) -> gpui_kit::AnyElement {
     let is_user = msg.role == ChatRole::User;
-    let is_tool = msg.role == ChatRole::Tool;
     let line = hairline(palette);
-
-    if is_tool {
-        let (_, tool_name, content, dur) =
-            msg.tool_result().unwrap_or((&None, &None, "", None));
-        let label = format!(
-            "{} · {} ms",
-            tool_name.as_deref().unwrap_or("tool"),
-            dur.unwrap_or(0)
-        );
-        return div()
-            .w_full()
-            .min_w_0()
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(line)
-            .bg(argb_to_hsla(palette.surface_container_low))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_family("JetBrains Mono")
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(argb_to_hsla(palette.primary))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(12.0))
-                    .font_family("JetBrains Mono")
-                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                    .child(content.chars().take(600).collect::<String>()),
-            )
-            .into_any_element();
-    }
-
     let msg_text = msg.text();
     let msg_id = msg.id.clone();
 
@@ -1712,11 +2636,11 @@ fn render_message_bubble(
                     div()
                         .w_full()
                         .max_w(px(600.0))
-                        .p(px(12.0))
-                        .rounded(px(16.0))
+                        .p(px(14.0))
+                        .rounded(px(GestuRadius::CARD))
                         .bg(argb_to_hsla(palette.surface_container))
                         .border_1()
-                        .border_color(argb_to_hsla(palette.primary))
+                        .border_color(argb_to_hsla(palette.secondary))
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
@@ -1739,7 +2663,7 @@ fn render_message_bubble(
                                         .cursor_pointer()
                                         .px(px(10.0))
                                         .py(px(5.0))
-                                        .rounded(px(8.0))
+                                        .rounded(px(GestuRadius::SMALL))
                                         .text_size(px(12.0))
                                         .text_color(argb_to_hsla(palette.on_surface_variant))
                                         .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
@@ -1752,7 +2676,7 @@ fn render_message_bubble(
                                         .cursor_pointer()
                                         .px(px(12.0))
                                         .py(px(5.0))
-                                        .rounded(px(8.0))
+                                        .rounded(px(GestuRadius::SMALL))
                                         .bg(argb_to_hsla(palette.primary))
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -1792,7 +2716,7 @@ fn render_message_bubble(
             .flex()
             .flex_col()
             .items_end()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 on_ctx(
                     ev.position,
@@ -1817,7 +2741,7 @@ fn render_message_bubble(
                                 .cursor_pointer()
                                 .w(px(120.0))
                                 .h(px(120.0))
-                                .rounded(px(12.0))
+                                .rounded(px(GestuRadius::CHIP))
                                 .border_1()
                                 .border_color(line)
                                 .overflow_hidden()
@@ -1835,7 +2759,7 @@ fn render_message_bubble(
                             div()
                                 .px(px(8.0))
                                 .py(px(4.0))
-                                .rounded(px(8.0))
+                                .rounded(px(GestuRadius::SMALL))
                                 .bg(argb_to_hsla(palette.surface_container))
                                 .border_1()
                                 .border_color(line)
@@ -1847,44 +2771,61 @@ fn render_message_bubble(
                 }
                 el.child(row)
             })
+            // CRITICAL two-tone fix: User bubble uses FROST (secondary_container + secondary@38% border)
             .child(
                 div()
                     .max_w(px(580.0))
                     .min_w_0()
                     .px(px(16.0))
                     .py(px(11.0))
-                    .rounded(px(20.0))
-                    .rounded_br(px(6.0))
-                    .bg(argb_to_hsla(palette.primary_container))
+                    .rounded(px(GestuRadius::BUBBLE))
+                    .rounded_br(px(GestuRadius::BUBBLE_TAIL))
+                    .bg(argb_to_hsla(palette.secondary_container))
+                    .border_1()
+                    .border_color(argb_alpha(palette.secondary, 0.38))
                     .text_size(px(14.5))
                     .line_height(px(22.0))
-                    .text_color(argb_to_hsla(palette.on_primary_container))
+                    .text_color(argb_to_hsla(palette.on_secondary_container))
                     .child(msg_text),
             )
+            // Quiet icon action strip
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.0))
-                    .child(msg_action_btn(
+                    .gap(px(2.0))
+                    .when_some(format_hh_mm(msg.timestamp_epoch_ms), |row, ts| {
+                        row.child(
+                            div()
+                                .pr(px(4.0))
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.5))
+                                .text_color(argb_alpha(palette.on_surface_variant, 0.58))
+                                .child(ts),
+                        )
+                    })
+                    .child(msg_icon_action_btn(
                         SharedString::from(format!("act-copy-{msg_id}")),
+                        IconName::Copy,
                         "Copy",
                         palette,
                         move |_, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                         },
                     ))
-                    .child(msg_action_btn(
+                    .child(msg_icon_action_btn(
                         SharedString::from(format!("act-edit-{msg_id}")),
+                        IconName::Pencil,
                         "Edit",
                         palette,
                         move |window, cx| {
                             on_edit(msg_index, edit_text.clone(), window, cx);
                         },
                     ))
-                    .child(msg_action_btn(
+                    .child(msg_icon_action_btn(
                         SharedString::from(format!("act-branch-{msg_id}")),
+                        IconName::GitBranch,
                         "Branch",
                         palette,
                         move |_, cx| {
@@ -1898,15 +2839,20 @@ fn render_message_bubble(
 
     // Assistant message
     let reasoning_text = if show_thinking { msg.reasoning() } else { None };
-    let is_error = msg.status_note || msg_text.starts_with("Error:");
+    let lower_text = msg_text.to_ascii_lowercase();
+    let is_model_unconfigured = lower_text.contains("no model")
+        || lower_text.contains("no service")
+        || lower_text.contains("not configured")
+        || lower_text.contains("choose a model")
+        || lower_text.contains("configure a");
+    let is_error = msg.status_note || msg_text.starts_with("Error:") || is_model_unconfigured;
     let version_info = ctrl.message_version_info(msg_index);
-    let telemetry_chips = if show_stats {
-        format_telemetry_chips(msg, extra_telemetry)
+    let telemetry_line = if show_stats {
+        format_telemetry_line(msg, extra_telemetry)
     } else {
-        Vec::new()
+        format_hh_mm(msg.timestamp_epoch_ms)
     };
 
-    let md_el = render_markdown_with_ui(&msg_text, palette, &msg.id, Some(dui_ctx));
     let on_toggle_reas = callbacks.on_toggle_reasoning.clone();
     let on_ctx = callbacks.on_open_context_menu.clone();
     let copy_text = msg_text.clone();
@@ -1920,13 +2866,200 @@ fn render_message_bubble(
     let ctrl_branch = ctrl.clone();
     let ctrl_vprev = ctrl.clone();
     let ctrl_vnext = ctrl.clone();
+    let ctrl_pick_model = ctrl.clone();
+    let ctrl_open_settings = ctrl.clone();
+    let ctrl_err_retry = ctrl.clone();
 
+    let reasoning_duration_secs = msg
+        .stat
+        .as_ref()
+        .map(|s| s.duration_ms)
+        .filter(|&d| d > 0)
+        .map(|d| d as f64 / 1000.0);
+
+    // Structured error card for provider / no-model errors (fixes baseline defect #4)
+    if is_error {
+        return div()
+            .w_full()
+            .max_w(px(720.0))
+            .min_w_0()
+            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                on_ctx(
+                    ev.position,
+                    msg_index,
+                    ctx_id.clone(),
+                    ChatRole::Assistant,
+                    ctx_text.clone(),
+                    true,
+                    cx,
+                );
+            })
+            .child(
+                div()
+                    .w_full()
+                    .p(px(16.0))
+                    .rounded(px(GestuRadius::CARD))
+                    .bg(argb_alpha(palette.error_container, 0.55))
+                    .border_1()
+                    .border_color(argb_alpha(palette.error, 0.45))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(10.0))
+                                    .bg(argb_alpha(palette.error, 0.16))
+                                    .border_1()
+                                    .border_color(argb_alpha(palette.error, 0.32))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(
+                                        IconName::TriangleAlert,
+                                        px(16.0),
+                                        argb_to_hsla(palette.error),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(argb_to_hsla(palette.on_error_container))
+                                    .child(if is_model_unconfigured {
+                                        "No model service configured"
+                                    } else {
+                                        "Couldn't complete reply"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .line_height(px(19.5))
+                            .text_color(argb_to_hsla(palette.on_error_container))
+                            .child(msg_text),
+                    )
+                    .child(
+                        div()
+                            .pt(px(2.0))
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("err-choose-model-{msg_id}")))
+                                    .cursor_pointer()
+                                    .px(px(13.0))
+                                    .py(px(6.0))
+                                    .rounded(px(GestuRadius::PILL))
+                                    .bg(argb_to_hsla(palette.primary))
+                                    .hover(|s| s.opacity(0.90))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(argb_to_hsla(palette.on_primary))
+                                    .on_click(move |_, _, cx| {
+                                        ctrl_pick_model.set_composer_menu(Some(ComposerMenu::Model));
+                                        cx.refresh_windows();
+                                    })
+                                    .child(icon(
+                                        IconName::Sparkles,
+                                        px(13.0),
+                                        argb_to_hsla(palette.on_primary),
+                                    ))
+                                    .child("Choose a model"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("err-open-settings-{msg_id}")))
+                                    .cursor_pointer()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(GestuRadius::PILL))
+                                    .bg(argb_to_hsla(palette.surface_container))
+                                    .border_1()
+                                    .border_color(argb_to_hsla(palette.outline_variant))
+                                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(argb_to_hsla(palette.on_background))
+                                    .on_click(move |_, _, cx| {
+                                        *ctrl_open_settings
+                                            .active_settings_section
+                                            .write()
+                                            .expect("sec") = SettingsSection::Services;
+                                        *ctrl_open_settings.active_route.write().expect("r") =
+                                            AppRoute::Settings;
+                                        cx.refresh_windows();
+                                    })
+                                    .child(icon(
+                                        IconName::Settings2,
+                                        px(13.0),
+                                        argb_to_hsla(palette.on_surface_variant),
+                                    ))
+                                    .child("Open Settings"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("act-retry-{msg_id}")))
+                                    .cursor_pointer()
+                                    .px(px(11.0))
+                                    .py(px(6.0))
+                                    .rounded(px(GestuRadius::PILL))
+                                    .bg(argb_to_hsla(palette.surface_container))
+                                    .border_1()
+                                    .border_color(argb_to_hsla(palette.outline_variant))
+                                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(12.0))
+                                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                                    .on_click(move |_, _, cx| {
+                                        ctrl_err_retry.retry_failed_message(msg_index);
+                                        cx.refresh_windows();
+                                    })
+                                    .child(icon(
+                                        IconName::RotateCcw,
+                                        px(12.5),
+                                        argb_to_hsla(palette.on_surface_variant),
+                                    ))
+                                    .child("Retry"),
+                            ),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    // Standard Assistant Reply with 2px Ledger Rail, capped at 720px, no repetitive "Gestu" label
+    let _ = ctrl_retry;
+    let md_el = render_markdown_with_ui(&msg_text, palette, &msg.id, Some(dui_ctx));
     div()
         .w_full()
+        .max_w(px(720.0))
         .min_w_0()
         .flex()
-        .flex_col()
-        .gap(px(8.0))
+        .flex_row()
+        .items_stretch()
         .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
             on_ctx(
                 ev.position,
@@ -1934,299 +3067,314 @@ fn render_message_bubble(
                 ctx_id.clone(),
                 ChatRole::Assistant,
                 ctx_text.clone(),
-                is_error,
+                false,
                 cx,
             );
         })
+        .child(assistant_ledger_rail(palette, false))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .pl(px(GestuSpacing::MD))
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(if is_error {
-                            palette.error
-                        } else {
-                            palette.primary
-                        }))
-                        .child(if is_error { "Gestu · Error" } else { "Gestu" }),
-                )
+                .flex_col()
+                .gap(px(8.0))
                 .when_some(msg.fallback_service_name.clone(), |el, fb| {
                     el.child(
                         div()
-                            .text_size(px(11.5))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.0))
                             .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .child(icon(
+                                IconName::Info,
+                                px(12.0),
+                                argb_to_hsla(palette.on_surface_variant),
+                            ))
                             .child(format!("Fallback: {fb}")),
                     )
-                }),
-        )
-        .when_some(reasoning_text, |el, r| {
-            let toggle_id = SharedString::from(format!("reas-{}", msg.id));
-            let mid = msg_id.clone();
-            el.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div().flex().flex_row().child(
-                            div()
-                                .id(toggle_id)
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(8.0))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .border_1()
-                                .border_color(line)
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                .text_size(px(11.5))
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .on_click(move |_, _, cx| {
-                                    on_toggle_reas(mid.clone());
-                                    cx.refresh_windows();
-                                })
-                                .child(if reasoning_expanded {
-                                    "Hide reasoning ▴"
-                                } else {
-                                    "Show reasoning ▾"
-                                }),
-                        ),
-                    )
-                    .when(reasoning_expanded, |inner| {
-                        inner.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .pl(px(12.0))
-                                .py(px(4.0))
-                                .border_l_2()
-                                .border_color(argb_alpha(palette.primary, 0.45))
-                                .text_size(px(13.0))
-                                .line_height(px(20.0))
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .child(r),
-                        )
-                    }),
-            )
-        })
-        .child(md_el)
-        // Created Files Cards
-        .when(!msg.created_files.is_empty(), |el| {
-            let mut row = div().w_full().flex().flex_row().flex_wrap().gap(px(8.0));
-            for (fi, cf) in msg.created_files.iter().enumerate() {
-                row = row.child(render_created_file_card(
-                    &format!("{msg_id}-cf-{fi}"),
-                    cf,
-                    palette,
-                ));
-            }
-            el.child(row)
-        })
-        .when(show_tool_runs && !msg.tool_calls().is_empty(), |el| {
-            let names: Vec<String> = msg
-                .tool_calls()
-                .into_iter()
-                .filter_map(|p| {
-                    if let MessagePart::ToolCall { name, .. } = p {
-                        Some(name.clone())
-                    } else {
-                        None
-                    }
                 })
-                .collect();
-            el.child(
-                div()
-                    .text_size(px(11.5))
-                    .font_family("JetBrains Mono")
-                    .text_color(argb_to_hsla(palette.tertiary))
-                    .child(format!("Tools used: {}", names.join(", "))),
-            )
-        })
-        // Assistant Footer: Actions + Speak/Stop + Version Switcher + Telemetry Chips
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
+                // Polished settled thinking pill
+                .when_some(reasoning_text, |el, r| {
+                    let toggle_id = SharedString::from(format!("reas-{}", msg.id));
+                    let mid = msg_id.clone();
+                    let words = r.split_whitespace().count();
+                    let label = match reasoning_duration_secs {
+                        Some(secs) if secs >= 0.5 => {
+                            format!("Thought for {secs:.1}s · {words} words")
+                        }
+                        _ => format!("Thought · {words} words"),
+                    };
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div().flex().flex_row().child(
+                                    div()
+                                        .id(toggle_id)
+                                        .cursor_pointer()
+                                        .px(px(11.0))
+                                        .py(px(5.0))
+                                        .rounded(px(GestuRadius::CHIP))
+                                        .bg(argb_alpha(palette.primary, 0.08))
+                                        .border_1()
+                                        .border_color(argb_alpha(palette.primary, 0.24))
+                                        .hover(|s| s.bg(argb_alpha(palette.primary, 0.14)))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .on_click(move |_, _, cx| {
+                                            on_toggle_reas(mid.clone());
+                                            cx.refresh_windows();
+                                        })
+                                        .child(icon(
+                                            IconName::Sparkles,
+                                            px(13.5),
+                                            argb_to_hsla(palette.primary),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(argb_to_hsla(palette.primary))
+                                                .child(label),
+                                        )
+                                        .child(icon(
+                                            if reasoning_expanded {
+                                                IconName::ChevronUp
+                                            } else {
+                                                IconName::ChevronDown
+                                            },
+                                            px(13.0),
+                                            argb_to_hsla(palette.on_surface_variant),
+                                        )),
+                                ),
+                            )
+                            .when(reasoning_expanded, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .pl(px(12.0))
+                                        .py(px(6.0))
+                                        .border_l_2()
+                                        .border_color(argb_alpha(palette.primary, 0.35))
+                                        .text_size(px(12.5))
+                                        .line_height(px(19.5))
+                                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                                        .child(r),
+                                )
+                            }),
+                    )
+                })
+                .child(md_el)
+                // Created Files Cards
+                .when(!msg.created_files.is_empty(), |el| {
+                    let mut row = div().w_full().flex().flex_row().flex_wrap().gap(px(8.0));
+                    for (fi, cf) in msg.created_files.iter().enumerate() {
+                        row = row.child(render_created_file_card(
+                            &format!("{msg_id}-cf-{fi}"),
+                            cf,
+                            palette,
+                        ));
+                    }
+                    el.child(row)
+                })
+                // Quiet Footer: Subtle Lucide icon actions + single mono telemetry line
                 .child(
                     div()
+                        .w_full()
+                        .pt(px(2.0))
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(4.0))
-                        .child(msg_action_btn(
-                            SharedString::from(format!("act-copy-{msg_id}")),
-                            "Copy",
-                            palette,
-                            move |_, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_text.clone(),
-                                ));
-                            },
-                        ))
-                        .when(!is_error, |el| {
-                            el.child(msg_action_btn(
-                                SharedString::from(format!("act-speak-{msg_id}")),
-                                if is_speaking { "Stop TTS" } else { "Speak" },
-                                palette,
-                                move |_, cx| {
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(msg_icon_action_btn(
+                                    SharedString::from(format!("act-copy-{msg_id}")),
+                                    IconName::Copy,
+                                    "Copy",
+                                    palette,
+                                    move |_, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text.clone(),
+                                        ));
+                                    },
+                                ))
+                                .child(msg_icon_action_btn(
+                                    SharedString::from(format!("act-speak-{msg_id}")),
                                     if is_speaking {
-                                        ctrl_speak.stop_speaking();
+                                        IconName::VolumeX
                                     } else {
-                                        ctrl_speak
-                                            .speak_message(speak_id.clone(), speak_text.clone());
-                                    }
-                                    cx.refresh_windows();
-                                },
-                            ))
-                        })
-                        .when(!is_error, |el| {
-                            el.child(msg_action_btn(
-                                SharedString::from(format!("act-regen-{msg_id}")),
-                                "Regenerate",
-                                palette,
-                                move |_, cx| {
-                                    ctrl_regen.regenerate_assistant_message(msg_index);
-                                    cx.refresh_windows();
-                                },
-                            ))
-                        })
-                        .when(is_error, |el| {
-                            el.child(msg_action_btn(
-                                SharedString::from(format!("act-retry-{msg_id}")),
-                                "Retry",
-                                palette,
-                                move |_, cx| {
-                                    ctrl_retry.retry_failed_message(msg_index);
-                                    cx.refresh_windows();
-                                },
-                            ))
-                        })
-                        .child(msg_action_btn(
-                            SharedString::from(format!("act-branch-{msg_id}")),
-                            "Branch",
-                            palette,
-                            move |_, cx| {
-                                ctrl_branch.branch_conversation_from(msg_index);
-                                cx.refresh_windows();
-                            },
-                        ))
-                        .when_some(version_info, |el, (active, total)| {
+                                        IconName::Volume2
+                                    },
+                                    if is_speaking { "Stop" } else { "Speak" },
+                                    palette,
+                                    move |_, cx| {
+                                        if is_speaking {
+                                            ctrl_speak.stop_speaking();
+                                        } else {
+                                            ctrl_speak.speak_message(
+                                                speak_id.clone(),
+                                                speak_text.clone(),
+                                            );
+                                        }
+                                        cx.refresh_windows();
+                                    },
+                                ))
+                                .child(msg_icon_action_btn(
+                                    SharedString::from(format!("act-regen-{msg_id}")),
+                                    IconName::RefreshCw,
+                                    "Regenerate",
+                                    palette,
+                                    move |_, cx| {
+                                        ctrl_regen.regenerate_assistant_message(msg_index);
+                                        cx.refresh_windows();
+                                    },
+                                ))
+                                .child(msg_icon_action_btn(
+                                    SharedString::from(format!("act-branch-{msg_id}")),
+                                    IconName::GitBranch,
+                                    "Branch",
+                                    palette,
+                                    move |_, cx| {
+                                        ctrl_branch.branch_conversation_from(msg_index);
+                                        cx.refresh_windows();
+                                    },
+                                ))
+                                .when_some(version_info, |el, (active, total)| {
+                                    el.child(
+                                        div()
+                                            .ml(px(4.0))
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(GestuRadius::SNUG))
+                                            .bg(argb_to_hsla(palette.surface_container))
+                                            .border_1()
+                                            .border_color(line)
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ver-prev-{msg_id}"
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .px(px(2.0))
+                                                    .on_click(move |_, _, cx| {
+                                                        ctrl_vprev.switch_message_version(
+                                                            msg_index,
+                                                            -1,
+                                                        );
+                                                        cx.refresh_windows();
+                                                    })
+                                                    .child(icon(
+                                                        IconName::ChevronLeft,
+                                                        px(12.0),
+                                                        argb_to_hsla(palette.on_surface_variant),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("JetBrains Mono")
+                                                    .text_size(px(10.5))
+                                                    .text_color(argb_to_hsla(
+                                                        palette.on_surface_variant,
+                                                    ))
+                                                    .child(format!("{active}/{total}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ver-next-{msg_id}"
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .px(px(2.0))
+                                                    .on_click(move |_, _, cx| {
+                                                        ctrl_vnext.switch_message_version(
+                                                            msg_index,
+                                                            1,
+                                                        );
+                                                        cx.refresh_windows();
+                                                    })
+                                                    .child(icon(
+                                                        IconName::ChevronRight,
+                                                        px(12.0),
+                                                        argb_to_hsla(palette.on_surface_variant),
+                                                    )),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .when_some(telemetry_line, |el, tel| {
                             el.child(
                                 div()
-                                    .ml(px(4.0))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(7.0))
-                                    .bg(argb_to_hsla(palette.surface_container))
-                                    .border_1()
-                                    .border_color(line)
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("ver-prev-{msg_id}")))
-                                            .cursor_pointer()
-                                            .px(px(4.0))
-                                            .text_size(px(11.5))
-                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .hover(|s| s.text_color(argb_to_hsla(palette.primary)))
-                                            .on_click(move |_, _, cx| {
-                                                ctrl_vprev.switch_message_version(msg_index, -1);
-                                                cx.refresh_windows();
-                                            })
-                                            .child("‹"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family("JetBrains Mono")
-                                            .text_size(px(11.0))
-                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .child(format!("{active}/{total}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("ver-next-{msg_id}")))
-                                            .cursor_pointer()
-                                            .px(px(4.0))
-                                            .text_size(px(11.5))
-                                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                                            .hover(|s| s.text_color(argb_to_hsla(palette.primary)))
-                                            .on_click(move |_, _, cx| {
-                                                ctrl_vnext.switch_message_version(msg_index, 1);
-                                                cx.refresh_windows();
-                                            })
-                                            .child("›"),
-                                    ),
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(10.5))
+                                    .text_color(argb_alpha(palette.on_surface_variant, 0.72))
+                                    .child(tel),
                             )
                         }),
-                )
-                .when(!telemetry_chips.is_empty(), |el| {
-                    let mut strip = div().flex().flex_row().flex_wrap().gap(px(4.0));
-                    for chip in telemetry_chips {
-                        strip = strip.child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(argb_to_hsla(palette.surface_container))
-                                .border_1()
-                                .border_color(line)
-                                .font_family("JetBrains Mono")
-                                .text_size(px(10.5))
-                                .text_color(argb_alpha(palette.on_surface_variant, 0.85))
-                                .child(chip),
-                        );
-                    }
-                    el.child(strip)
-                }),
+                ),
         )
         .into_any_element()
 }
 
-fn format_telemetry_chips(
+fn format_telemetry_line(
     msg: &ChatMessage,
     extra_tel: Option<&crate::state::TelemetrySnapshot>,
-) -> Vec<String> {
-    let mut chips = Vec::new();
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ts) = format_hh_mm(msg.timestamp_epoch_ms) {
+        parts.push(ts);
+    }
     if let Some(s) = &msg.stat {
-        chips.push(format!("In {}", s.input_tokens));
-        chips.push(format!("Out {}", s.output_tokens));
-        let secs = (s.duration_ms.max(0) as f64) / 1000.0;
-        chips.push(format!("{secs:.1}s"));
-        // The engine's own decode speed when it reported one (llama-server timings); dividing
-        // output by the whole turn would count model load and prompt reading as generation.
-        let reported = extra_tel.map(|t| t.tok_per_sec).filter(|v| *v > 0.0);
-        if let Some(tps) = reported {
-            chips.push(format!("{tps:.1} tok/s"));
+        let reported_tps = s
+            .tokens_per_second
+            .filter(|v| *v > 0.0)
+            .or_else(|| extra_tel.map(|t| t.tok_per_sec).filter(|v| *v > 0.0));
+        if let Some(tps) = reported_tps {
+            parts.push(format!("{tps:.1} tok/s"));
         } else if s.duration_ms > 0 && s.output_tokens > 0 {
             let tps = (s.output_tokens as f64) / (s.duration_ms as f64 / 1000.0);
-            chips.push(format!("{tps:.1} tok/s"));
+            parts.push(format!("{tps:.1} tok/s"));
         }
-        // Cached tokens are summed over every request in the turn (each tool round-trip re-reads
-        // the prompt), so compare them with the turn's summed input, not the last request's.
-        let cache_hit = extra_tel.map(|t| t.cache_hit_tokens).unwrap_or(0);
+        if s.duration_ms > 0 {
+            parts.push(format_duration_ms(s.duration_ms));
+        }
+        let total_tok = s.input_tokens + s.output_tokens;
+        if total_tok > 0 {
+            parts.push(format!("{total_tok} tok"));
+        }
+        let cache_hit = s
+            .cache_hit_tokens
+            .max(extra_tel.map(|t| t.cache_hit_tokens).unwrap_or(0));
         let turn_input = extra_tel
             .map(|t| t.input_tokens)
             .unwrap_or(0)
             .max(s.input_tokens);
         if cache_hit > 0 && turn_input > 0 {
-            let pct = ((cache_hit as f64 / turn_input as f64) * 100.0).round().min(100.0) as i64;
-            chips.push(format!("cache {pct}%"));
+            let pct = ((cache_hit as f64 / turn_input as f64) * 100.0)
+                .round()
+                .min(100.0) as i64;
+            parts.push(format!("cache {pct}%"));
         }
         let cost = extra_tel
             .and_then(|t| t.estimated_cost_usd)
@@ -2242,26 +3390,30 @@ fn format_telemetry_chips(
         if let Some(usd) = cost
             && usd > 0.0
         {
-            chips.push(format_cost_usd(usd));
+            parts.push(format_cost_usd(usd));
         }
     } else if let Some(t) = extra_tel {
-        chips.push(format!("In {}", t.input_tokens));
-        chips.push(format!("Out {}", t.output_tokens));
-        chips.push(format!("{:.1}s", t.elapsed_ms.max(0) as f64 / 1000.0));
         if t.tok_per_sec > 0.0 {
-            chips.push(format!("{:.1} tok/s", t.tok_per_sec));
+            parts.push(format!("{:.1} tok/s", t.tok_per_sec));
         }
-        if t.cache_hit_tokens > 0 && t.input_tokens > 0 {
-            let pct = ((t.cache_hit_tokens as f64 / t.input_tokens as f64) * 100.0).round() as i64;
-            chips.push(format!("cache {pct}%"));
+        if t.elapsed_ms > 0 {
+            parts.push(format_duration_ms(t.elapsed_ms));
+        }
+        let total_tok = t.input_tokens + t.output_tokens;
+        if total_tok > 0 {
+            parts.push(format!("{total_tok} tok"));
         }
         if let Some(usd) = t.estimated_cost_usd
             && usd > 0.0
         {
-            chips.push(format_cost_usd(usd));
+            parts.push(format_cost_usd(usd));
         }
     }
-    chips
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
 }
 
 fn format_file_size(bytes: i64) -> String {
@@ -2292,7 +3444,7 @@ fn render_created_file_card(
     div()
         .px(px(12.0))
         .py(px(8.0))
-        .rounded(px(10.0))
+        .rounded(px(GestuRadius::CHIP))
         .border_1()
         .border_color(line)
         .bg(argb_to_hsla(palette.surface_container))
@@ -2300,6 +3452,11 @@ fn render_created_file_card(
         .flex_row()
         .items_center()
         .gap(px(10.0))
+        .child(icon(
+            IconName::FileText,
+            px(16.0),
+            argb_to_hsla(palette.primary),
+        ))
         .child(
             div()
                 .flex()
@@ -2324,9 +3481,9 @@ fn render_created_file_card(
             div()
                 .id(SharedString::from(format!("{id_prefix}-open")))
                 .cursor_pointer()
-                .px(px(8.0))
+                .px(px(9.0))
                 .py(px(4.0))
-                .rounded(px(6.0))
+                .rounded(px(GestuRadius::SNUG))
                 .bg(argb_to_hsla(palette.primary_container))
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
@@ -2340,9 +3497,9 @@ fn render_created_file_card(
             div()
                 .id(SharedString::from(format!("{id_prefix}-reveal")))
                 .cursor_pointer()
-                .px(px(8.0))
+                .px(px(9.0))
                 .py(px(4.0))
-                .rounded(px(6.0))
+                .rounded(px(GestuRadius::SNUG))
                 .bg(argb_to_hsla(palette.surface_container_high))
                 .border_1()
                 .border_color(line)
@@ -2391,8 +3548,9 @@ fn reveal_in_explorer(path: &str) -> std::io::Result<()> {
     }
 }
 
-fn msg_action_btn(
+fn msg_icon_action_btn(
     id: SharedString,
+    glyph: IconName,
     label: &'static str,
     palette: &GestuPalette,
     on_click: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
@@ -2401,13 +3559,23 @@ fn msg_action_btn(
         .id(id)
         .cursor_pointer()
         .px(px(7.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(argb_alpha(palette.on_background, 0.07)))
-        .text_size(px(11.5))
-        .text_color(argb_alpha(palette.on_surface_variant, 0.85))
-        .on_click(move |_, window, cx| {
-            on_click(window, cx);
+        .py(px(4.0))
+        .rounded(px(GestuRadius::SNUG))
+        .hover(|s| {
+            s.bg(argb_alpha(palette.on_background, 0.07))
+                .text_color(argb_to_hsla(palette.on_background))
         })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(11.0))
+        .text_color(argb_alpha(palette.on_surface_variant, 0.72))
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(icon(
+            glyph,
+            px(12.5),
+            argb_alpha(palette.on_surface_variant, 0.78),
+        ))
         .child(label)
 }
