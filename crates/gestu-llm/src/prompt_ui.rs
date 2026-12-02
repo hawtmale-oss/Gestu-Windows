@@ -43,6 +43,27 @@ pub fn vector_art_section() -> String {
     )
 }
 
+/// `## Live Widgets`: single-file HTML mini-apps in a ```gestu-widget fence, run offline in a
+/// sandboxed window with the Gestu runtime (ported from Android's `appendLiveWidgetSection`).
+pub fn live_widget_section() -> String {
+    let mut s = String::with_capacity(4_000);
+    s.push_str("## Live Widgets\n");
+    s.push_str("When a visual or hands-on explanation beats prose — visualising data, exploring a formula, simulating a dynamic system (compound interest, a pendulum, a queue, an epidemic curve, a sorting algorithm), comparing scenarios, or a small calculator or game — build a live widget: one complete, self-contained HTML document in a ```gestu-widget fence. ");
+    s.push_str("It runs on the user's PC in a sandboxed window, so moving a slider re-computes and re-draws instantly with no round-trip to you. Prefer gestu-ui for plain forms and choices; prefer a live widget when something should move, re-calculate or be explored. At most one widget per reply, with a sentence or two of markdown around it.\n");
+    s.push_str("Rules:\n");
+    s.push_str("- Single file: inline <style> and inline <script> only. No external scripts, stylesheets, fonts, images or CDNs (they are stripped). Use inline SVG, canvas, CSS or data: URIs.\n");
+    s.push_str("- Offline: fetch, XMLHttpRequest, WebSocket, cookies, localStorage, window.open and workers are disabled. Put all data in the script.\n");
+    s.push_str("- The app supplies a dark/light theme, fonts and base styles for button, input, select, range sliders, table, .card, .row, .grid, .stat (.v value, .l label), .pill, .muted. CSS variables: --g-gold, --g-frost, --g-sage, --g-coral, --g-violet, --g-ink, --g-ink-2, --g-ink-3, --g-surface, --g-surface-2, --g-line. Do not set a page background, do not wrap the whole widget in a bordered container, and do not add outer margins. Design for a window about 640px wide; use .card only for a distinct group inside the widget.\n");
+    s.push_str("- Close every tag and finish the script; the widget runs only once the fence is closed.\n");
+    s.push_str("Runtime API (already loaded, use it):\n");
+    s.push_str("- `const s = Gestu.state({rate: 5, years: 10}, s => { /* recompute + redraw */ })` — reactive store; assigning `s.rate = 7` re-runs the render once per frame.\n");
+    s.push_str("- `<input type=\"range\" data-bind=\"rate\" min=\"0\" max=\"15\" step=\"0.5\">` binds an input to the store both ways; `<span data-text=\"rate\" data-format=\"1\" data-suffix=\"%\"></span>` displays a value (data-format = decimals or \"compact\").\n");
+    s.push_str("- `new Chart(canvasEl, {type, data: {labels, datasets: [{label, data, fill, borderDash}]}, options: {plugins: {title: {text}}, scales: {y: {min, max}}}})` — Chart.js-compatible; types line, bar, scatter (data as {x, y}), pie, doughnut. Mutate `chart.data` then call `chart.update()`. Series colours follow the theme automatically.\n");
+    s.push_str("- `Gestu.send(\"text\")` sends a follow-up question to you as the user (only from a button the user taps). `Gestu.format(n, digits)` and `Gestu.compact(n)` format numbers.\n");
+    s.push_str("Example:\n```gestu-widget\n<title>Compound growth</title>\n<div class=\"grid\"><div class=\"stat\"><span class=\"v gold\" data-text=\"total\" data-format=\"compact\" data-prefix=\"$\"></span><span class=\"l\">After <span data-text=\"years\"></span> years</span></div></div>\n<label>Rate <span data-text=\"rate\" data-suffix=\"%\"></span></label><input type=\"range\" data-bind=\"rate\" min=\"0\" max=\"15\" step=\"0.5\">\n<label>Years</label><input type=\"range\" data-bind=\"years\" min=\"1\" max=\"40\">\n<canvas id=\"c\"></canvas>\n<button onclick=\"Gestu.send('Explain why the curve bends upward')\">Why does it curve?</button>\n<script>\nconst chart = new Chart(document.getElementById('c'), {type: 'line', data: {labels: [], datasets: [{label: 'Balance', data: [], fill: true}]}});\nconst s = Gestu.state({rate: 6, years: 20, total: 0}, s => {\nconst pts = Array.from({length: s.years + 1}, (_, y) => 10000 * Math.pow(1 + s.rate / 100, y));\nchart.data.labels = pts.map((_, y) => y);\nchart.data.datasets[0].data = pts;\nchart.update();\ns.total = Math.round(pts[pts.length - 1]);\n});\n</script>\n```\n");
+    s
+}
+
 fn component_catalog(vector_art: bool) -> String {
     let mut s = String::with_capacity(7_000);
     s.push_str("Format: wrap a JSON object in ```gestu-ui fences.\n\n");

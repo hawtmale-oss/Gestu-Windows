@@ -2,6 +2,7 @@
 
 mod dialogs;
 mod icons;
+mod live_widget;
 mod model_picker;
 mod svg_art;
 mod state;
@@ -82,6 +83,7 @@ fn main() {
     let mut geom = ctrl.load_geometry();
     geom.width = geom.width.max(900.0);
     geom.height = geom.height.max(620.0);
+    crate::live_widget::set_controller(Arc::clone(&ctrl));
     let ctrl_run = Arc::clone(&ctrl);
 
     gpui_kit::application()

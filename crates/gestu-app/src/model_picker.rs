@@ -617,6 +617,12 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             c.send_user_message(arg("text"));
             json!({ "ok": true })
         }
+        "open_widget" => {
+            // Debug path: assume a dark system theme (only matters for the System theme mode).
+            let palette = c.current_palette(true);
+            crate::live_widget::open_widget_window(c, &arg("source"), &palette);
+            json!({ "ok": true })
+        }
         "new_chat" => {
             c.new_conversation();
             refresh();

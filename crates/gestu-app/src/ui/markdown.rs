@@ -290,6 +290,10 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
             if lang.trim().eq_ignore_ascii_case("gestu-art") {
                 return render_art_card(&code, palette, line);
             }
+            if lang.trim().eq_ignore_ascii_case("gestu-widget") {
+                let id = ctx.alloc_id("widget");
+                return render_widget_card(&code, palette, line, id, ctx.prefix == "streaming");
+            }
 
             let code_to_copy = code.clone();
             let copy_id = ctx.alloc_id("copy");
@@ -1170,6 +1174,104 @@ pub fn highlight_code(code: &str, lang: &str) -> Vec<SyntaxSpan> {
     }
 
     spans
+}
+
+/// A ```gestu-widget: its title, what the sanitiser did, and the button that runs it in its own
+/// window. While the fence is still streaming the card counts the lines written so far, because
+/// half a script is not a program.
+fn render_widget_card(
+    code: &str,
+    palette: &GestuPalette,
+    line: gpui_kit::Hsla,
+    id: SharedString,
+    streaming: bool,
+) -> AnyElement {
+    let w = crate::live_widget::sanitize(code);
+    let title = w.title.clone().unwrap_or_else(|| "Live widget".to_string());
+    let notes: Vec<&'static str> = w.findings.iter().map(|f| f.note()).collect();
+    let source = code.to_string();
+    let pal = palette.clone();
+    div()
+        .w_full()
+        .min_w_0()
+        .my(px(4.0))
+        .p(px(14.0))
+        .rounded(px(14.0))
+        .border_1()
+        .border_color(argb_alpha(palette.primary, 0.35))
+        .bg(argb_to_hsla(palette.surface_container_low))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(argb_alpha(palette.primary, 0.15))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.primary))
+                        .child("LIVE WIDGET"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .child(title),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child(if streaming {
+                    format!("Assembling… {} lines written", code.lines().count())
+                } else {
+                    "Runs offline in its own window. Its buttons can ask Gestu follow-up questions.".to_string()
+                }),
+        )
+        .when(!notes.is_empty() && !streaming, |el| {
+            el.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(argb_alpha(palette.on_surface_variant, 0.85))
+                    .child(notes.join(" ")),
+            )
+        })
+        .when(!streaming, |el| {
+            el.child(
+                div().flex().flex_row().child(
+                    div()
+                        .id(id)
+                        .cursor_pointer()
+                        .px(px(14.0))
+                        .py(px(7.0))
+                        .rounded(px(999.0))
+                        .bg(argb_to_hsla(palette.primary))
+                        .hover(|s| s.bg(argb_alpha(palette.primary, 0.86)))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_primary))
+                        .border_color(line)
+                        .on_click(move |_, _, _| {
+                            crate::live_widget::open_from_card(&source, &pal);
+                        })
+                        .child("Open widget"),
+                ),
+            )
+        })
+        .into_any_element()
 }
 
 /// A ```gestu-art drawing: the sanitised SVG edge to edge, its title and a quiet "drawn by Gestu"

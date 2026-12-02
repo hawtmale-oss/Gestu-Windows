@@ -1,0 +1,721 @@
+//! Live widgets: a model-written single-file HTML mini-app (a ```gestu-widget fence), made safe
+//! and run offline in its own WebView2 window, with `Gestu.send` wired back to the chat.
+//!
+//! Ported from Android's `LiveWidgetSanitizer` / `LiveWidgetRuntime`. The runtime JS, base CSS and
+//! host shell are the phone's own (`assets/widget/`), so a widget behaves the same on both. The
+//! containment is the same too: the widget runs in a sandboxed `srcdoc` frame under a CSP with
+//! `connect-src 'none'`, the runtime replaces every network and storage API with an inert stub, and
+//! the frame can reach native code only through the shell, which holds a per-window token.
+//!
+//! The window runs on its own thread with its own event loop. WebView2 pumps Windows messages while
+//! it starts; doing that inside a gpui handler would re-enter gpui and abort the app.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use crate::state::{AppController, UiNotification};
+use crate::theme::GestuPalette;
+
+const RUNTIME_JS: &str = include_str!("../assets/widget/runtime.js");
+const BASE_CSS: &str = include_str!("../assets/widget/base.css");
+const SHELL_JS: &str = include_str!("../assets/widget/shell.js");
+
+pub const MAX_SOURCE_CHARS: usize = 200_000;
+const MAX_HEIGHT_PX: u32 = 4_000;
+const MAX_PROMPT_CHARS: u32 = 4_000;
+const BRIDGE_NAME: &str = "__gestuHost";
+
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; manifest-src 'none'";
+const SHELL_CONTENT_SECURITY_POLICY: &str = "script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; manifest-src 'none'";
+
+/// What the sanitiser removed, repaired or noticed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WidgetFinding {
+    Truncated,
+    StrippedExternal,
+    Repaired,
+    Network,
+    Storage,
+    Popup,
+}
+
+impl WidgetFinding {
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Truncated => "The widget was too long and was cut short.",
+            Self::StrippedExternal => "External scripts, styles or media were removed — widgets run offline.",
+            Self::Repaired => "Unclosed tags were repaired.",
+            Self::Network => "It tried to reach the network; that is blocked.",
+            Self::Storage => "It tried to use browser storage; that is blocked.",
+            Self::Popup => "It tried to open windows or workers; that is blocked.",
+        }
+    }
+}
+
+/// A sanitised widget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedWidget {
+    /// The model's own `<style>` blocks, cleaned, for `<head>`.
+    pub head: String,
+    /// Markup and scripts, repaired and stripped, for `<body>`.
+    pub body: String,
+    pub title: Option<String>,
+    pub findings: BTreeSet<WidgetFinding>,
+}
+
+const VOID: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+    "wbr", "param",
+];
+const RAW_TEXT: &[&str] = &["script", "style", "textarea", "title"];
+const BLOCKED: &[&str] = &[
+    "iframe", "frame", "frameset", "object", "embed", "applet", "portal", "base", "noscript",
+];
+const WRAPPERS: &[&str] = &["html", "head", "body"];
+const URL_ATTRS: &[&str] = &[
+    "src", "href", "poster", "data", "srcset", "xlink:href", "background", "action", "cite",
+    "longdesc", "codebase",
+];
+const DROPPED_ATTRS: &[&str] = &[
+    "srcdoc", "formaction", "ping", "manifest", "http-equiv", "integrity", "crossorigin",
+    "referrerpolicy",
+];
+
+fn is_local_url(v: &str) -> bool {
+    let t = v.trim().to_ascii_lowercase();
+    t.is_empty() || t.starts_with("data:") || t.starts_with("blob:") || t.starts_with('#')
+}
+
+/// Removes `@import` and `url(...)` pointing anywhere but `data:`, `blob:` or `#id`.
+fn clean_css(css: &str, findings: &mut BTreeSet<WidgetFinding>) -> String {
+    let lower = css.to_ascii_lowercase();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0;
+    while i < css.len() {
+        if lower[i..].starts_with("@import") {
+            findings.insert(WidgetFinding::StrippedExternal);
+            i = lower[i..].find(';').map(|e| i + e + 1).unwrap_or(css.len());
+            continue;
+        }
+        if lower[i..].starts_with("url(") {
+            let end = lower[i..].find(')').map(|e| i + e + 1).unwrap_or(css.len());
+            let inner = css[i + 4..end.saturating_sub(1).max(i + 4)]
+                .trim()
+                .trim_matches(['\'', '"']);
+            if is_local_url(inner) {
+                out.push_str(&css[i..end]);
+            } else {
+                findings.insert(WidgetFinding::StrippedExternal);
+                out.push_str("none");
+            }
+            i = end;
+            continue;
+        }
+        let ch = css[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_attrs(text: &str) -> Vec<(String, Option<String>)> {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        while i < c.len() && (c[i].is_whitespace() || c[i] == '/') {
+            i += 1;
+        }
+        let st = i;
+        while i < c.len() && !c[i].is_whitespace() && !matches!(c[i], '"' | '\'' | '<' | '>' | '/' | '=') {
+            i += 1;
+        }
+        if i == st {
+            i += 1;
+            continue;
+        }
+        let name: String = c[st..i].iter().collect();
+        while i < c.len() && c[i].is_whitespace() {
+            i += 1;
+        }
+        let mut value = None;
+        if i < c.len() && c[i] == '=' {
+            i += 1;
+            while i < c.len() && c[i].is_whitespace() {
+                i += 1;
+            }
+            if i < c.len() && (c[i] == '"' || c[i] == '\'') {
+                let q = c[i];
+                i += 1;
+                let vs = i;
+                while i < c.len() && c[i] != q {
+                    i += 1;
+                }
+                value = Some(c[vs..i.min(c.len())].iter().collect());
+                i += 1;
+            } else {
+                let vs = i;
+                while i < c.len() && !c[i].is_whitespace() && c[i] != '>' {
+                    i += 1;
+                }
+                value = Some(c[vs..i].iter().collect());
+            }
+        }
+        out.push((name, value));
+    }
+    out
+}
+
+fn escape_attr(v: &str) -> String {
+    v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;")
+}
+
+fn find_ci(hay: &str, needle: &str, from: usize) -> Option<usize> {
+    hay.get(from..)?
+        .to_ascii_lowercase()
+        .find(&needle.to_ascii_lowercase())
+        .map(|p| p + from)
+}
+
+/// Strips an outer ```html / ```gestu-widget fence the model wrapped inside its own fence.
+fn strip_wrapping_fence(s: &str) -> &str {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("```") {
+        let body = rest.split_once('\n').map(|(_, b)| b).unwrap_or("");
+        return body.trim_end().strip_suffix("```").unwrap_or(body);
+    }
+    t
+}
+
+/// Sanitises the body of a ```gestu-widget fence. Never fails: what cannot be made safe is
+/// dropped, and the findings say why.
+pub fn sanitize(source: &str) -> SanitizedWidget {
+    let mut findings = BTreeSet::new();
+    let mut input = strip_wrapping_fence(source).to_string();
+    if input.len() > MAX_SOURCE_CHARS {
+        let mut cut = MAX_SOURCE_CHARS;
+        while !input.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        input.truncate(cut);
+        findings.insert(WidgetFinding::Truncated);
+    }
+
+    let mut head = String::new();
+    let mut body = String::new();
+    let mut title = None;
+    let mut open: Vec<String> = Vec::new();
+    let mut blocked_depth = 0usize;
+    let mut blocked_name = String::new();
+    let mut scripts = String::new();
+
+    let n = input.len();
+    let mut i = 0usize;
+    while i < n {
+        let Some(lt) = input[i..].find('<').map(|p| p + i) else {
+            if blocked_depth == 0 {
+                body.push_str(&input[i..]);
+            }
+            break;
+        };
+        if blocked_depth == 0 {
+            body.push_str(&input[i..lt]);
+        }
+        i = lt;
+        if input[i..].starts_with("<!--") {
+            i = input[i + 4..].find("-->").map(|e| i + 4 + e + 3).unwrap_or(n);
+            continue;
+        }
+        if input[i..].starts_with("<!") || input[i..].starts_with("<?") {
+            i = input[i..].find('>').map(|e| i + e + 1).unwrap_or(n);
+            continue;
+        }
+        let closing = input[i..].starts_with("</");
+        let name_start = if closing { i + 2 } else { i + 1 };
+        let name: String = input[name_start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+            .collect();
+        if name.is_empty() || !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            if blocked_depth == 0 {
+                body.push_str("&lt;");
+            }
+            i += 1;
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        // The tag's end, honouring quotes.
+        let mut j = name_start + name.len();
+        let mut quote: Option<char> = None;
+        let bytes: Vec<char> = input[j..].chars().collect();
+        let mut consumed = 0usize;
+        let mut ended = false;
+        for ch in &bytes {
+            consumed += ch.len_utf8();
+            match quote {
+                Some(q) if *ch == q => quote = None,
+                Some(_) => {}
+                None if *ch == '"' || *ch == '\'' => quote = Some(*ch),
+                None if *ch == '>' => {
+                    ended = true;
+                    break;
+                }
+                None => {}
+            }
+        }
+        let attr_text = input[j..j + consumed - usize::from(ended)].to_string();
+        j += consumed;
+        i = j;
+        if !ended {
+            findings.insert(WidgetFinding::Repaired);
+        }
+
+        if closing {
+            if blocked_depth > 0 {
+                if lower == blocked_name {
+                    blocked_depth -= 1;
+                }
+                continue;
+            }
+            if WRAPPERS.contains(&lower.as_str()) {
+                continue;
+            }
+            if let Some(pos) = open.iter().rposition(|o| *o == lower) {
+                while open.len() > pos {
+                    let top = open.pop().expect("open");
+                    if top != lower {
+                        findings.insert(WidgetFinding::Repaired);
+                    }
+                    body.push_str(&format!("</{top}>"));
+                }
+            } else {
+                findings.insert(WidgetFinding::Repaired);
+            }
+            continue;
+        }
+
+        if blocked_depth > 0 {
+            if lower == blocked_name && !VOID.contains(&lower.as_str()) {
+                blocked_depth += 1;
+            }
+            continue;
+        }
+        if BLOCKED.contains(&lower.as_str()) {
+            findings.insert(WidgetFinding::StrippedExternal);
+            if !VOID.contains(&lower.as_str()) && !attr_text.trim_end().ends_with('/') {
+                blocked_name = lower;
+                blocked_depth = 1;
+            }
+            continue;
+        }
+        if WRAPPERS.contains(&lower.as_str()) {
+            continue;
+        }
+
+        let attrs = parse_attrs(attr_text.trim_end_matches('/'));
+        let attr = |k: &str| {
+            attrs
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(k))
+                .and_then(|(_, v)| v.clone())
+        };
+
+        // Raw-text elements: take their body verbatim up to the matching close.
+        if RAW_TEXT.contains(&lower.as_str()) {
+            let close = format!("</{lower}");
+            let (content, next) = match find_ci(&input, &close, i) {
+                Some(e) => (
+                    input[i..e].to_string(),
+                    input[e..].find('>').map(|g| e + g + 1).unwrap_or(n),
+                ),
+                None => {
+                    findings.insert(WidgetFinding::Repaired);
+                    (input[i..].to_string(), n)
+                }
+            };
+            i = next;
+            match lower.as_str() {
+                "title" => {
+                    let t = content.trim();
+                    if !t.is_empty() && title.is_none() {
+                        title = Some(t.chars().take(80).collect());
+                    }
+                }
+                "style" => {
+                    head.push_str("<style>");
+                    head.push_str(&clean_css(&content, &mut findings));
+                    head.push_str("</style>");
+                }
+                "script" => {
+                    if attr("src").is_some_and(|s| !s.trim().is_empty()) {
+                        findings.insert(WidgetFinding::StrippedExternal);
+                        continue;
+                    }
+                    scripts.push_str(&content);
+                    let ty = attr("type").map(|t| format!(" type=\"{}\"", escape_attr(&t))).unwrap_or_default();
+                    body.push_str(&format!("<script{ty}>{content}</script>"));
+                }
+                _ => {
+                    body.push_str(&format!("<{lower}>{}</{lower}>", content.replace('<', "&lt;")));
+                }
+            }
+            continue;
+        }
+
+        if lower == "meta" || lower == "link" {
+            if lower == "link" {
+                findings.insert(WidgetFinding::StrippedExternal);
+            }
+            continue;
+        }
+
+        let mut tag = format!("<{lower}");
+        for (k, v) in &attrs {
+            let kl = k.to_ascii_lowercase();
+            if DROPPED_ATTRS.contains(&kl.as_str()) {
+                continue;
+            }
+            if URL_ATTRS.contains(&kl.as_str()) && !v.as_deref().is_none_or(is_local_url) {
+                findings.insert(WidgetFinding::StrippedExternal);
+                continue;
+            }
+            match v {
+                Some(v) => {
+                    let v = if kl == "style" { clean_css(v, &mut findings) } else { v.clone() };
+                    tag.push_str(&format!(" {k}=\"{}\"", escape_attr(&v)));
+                }
+                None => tag.push_str(&format!(" {k}")),
+            }
+        }
+        tag.push('>');
+        body.push_str(&tag);
+        if !VOID.contains(&lower.as_str()) && !attr_text.trim_end().ends_with('/') {
+            open.push(lower);
+        }
+    }
+    if !open.is_empty() {
+        findings.insert(WidgetFinding::Repaired);
+        while let Some(top) = open.pop() {
+            body.push_str(&format!("</{top}>"));
+        }
+    }
+
+    let s = scripts.as_str();
+    let has = |pat: &str| s.contains(pat);
+    if has("fetch(") || has("XMLHttpRequest") || has("WebSocket") || has("EventSource") || has("sendBeacon") || has("importScripts(") {
+        findings.insert(WidgetFinding::Network);
+    }
+    if has("document.cookie") || has("localStorage") || has("sessionStorage") || has("indexedDB") {
+        findings.insert(WidgetFinding::Storage);
+    }
+    if has("window.open(") || has("new Worker(") || has("new SharedWorker(") || has("serviceWorker") {
+        findings.insert(WidgetFinding::Popup);
+    }
+
+    SanitizedWidget {
+        head,
+        body,
+        title,
+        findings,
+    }
+}
+
+/// A JavaScript string literal safe inside a `<script>` element.
+pub fn js_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 16);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The widget's colours, taken from the realm in force.
+#[derive(Debug, Clone)]
+pub struct WidgetTheme {
+    pub dark: bool,
+    pub surface: String,
+    pub surface2: String,
+    pub ink: String,
+    pub ink2: String,
+    pub ink3: String,
+    pub line: String,
+    pub gold: String,
+    pub on_gold: String,
+    pub frost: String,
+    pub sage: String,
+    pub coral: String,
+    pub violet: String,
+}
+
+fn hex(argb: u32) -> String {
+    format!("#{:06x}", argb & 0x00FF_FFFF)
+}
+
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |v: u32, s: u32| ((v >> s) & 0xFF) as f32;
+    let m = |s: u32| ((ch(a, s) + (ch(b, s) - ch(a, s)) * t).round() as u32) << s;
+    0xFF00_0000 | m(16) | m(8) | m(0)
+}
+
+impl WidgetTheme {
+    pub fn from_palette(p: &GestuPalette) -> Self {
+        Self {
+            dark: p.dark,
+            surface: hex(p.surface_container_low),
+            surface2: hex(p.surface_container_high),
+            ink: hex(p.on_background),
+            ink2: hex(p.on_surface_variant),
+            ink3: hex(mix(p.on_surface_variant, p.surface_container_low, 0.35)),
+            line: hex(p.outline_variant),
+            gold: hex(p.primary),
+            on_gold: hex(p.on_primary),
+            frost: hex(p.secondary),
+            sage: hex(p.tertiary),
+            coral: hex(p.error),
+            violet: hex(mix(p.secondary, 0xFF9B_7BFF, 0.6)),
+        }
+    }
+
+    fn css(&self) -> String {
+        format!(
+            ":root{{color-scheme:{};--g-surface:{};--g-surface-2:{};--g-ink:{};--g-ink-2:{};--g-ink-3:{};--g-line:{};--g-gold:{};--g-on-gold:{};--g-frost:{};--g-sage:{};--g-coral:{};--g-violet:{};}}",
+            if self.dark { "dark" } else { "light" },
+            self.surface, self.surface2, self.ink, self.ink2, self.ink3, self.line, self.gold,
+            self.on_gold, self.frost, self.sage, self.coral, self.violet
+        )
+    }
+
+    fn json(&self) -> String {
+        let s = js_string;
+        format!(
+            "{{\"dark\":{},\"surface\":{},\"surface2\":{},\"ink\":{},\"ink2\":{},\"ink3\":{},\"line\":{},\"gold\":{},\"onGold\":{},\"frost\":{},\"sage\":{},\"coral\":{},\"violet\":{},\"series\":[{},{},{},{},{}]}}",
+            self.dark, s(&self.surface), s(&self.surface2), s(&self.ink), s(&self.ink2),
+            s(&self.ink3), s(&self.line), s(&self.gold), s(&self.on_gold), s(&self.frost),
+            s(&self.sage), s(&self.coral), s(&self.violet), s(&self.gold), s(&self.frost),
+            s(&self.sage), s(&self.coral), s(&self.violet)
+        )
+    }
+}
+
+/// The widget document: CSP, theme, base styles and runtime around the sanitised widget.
+pub fn document(widget: &SanitizedWidget, theme: &WidgetTheme) -> String {
+    let mut d = String::with_capacity(RUNTIME_JS.len() + widget.body.len() + 4096);
+    d.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
+    d.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    d.push_str(&format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{CONTENT_SECURITY_POLICY}\">"));
+    d.push_str("<style>");
+    d.push_str(&theme.css());
+    d.push_str(BASE_CSS);
+    // The window gives the widget room the phone card does not: breathe at the edges.
+    d.push_str("body{padding:16px 20px;background:var(--g-surface)}");
+    d.push_str("</style><script>");
+    d.push_str(&RUNTIME_JS.replace("__GESTU_THEME__", &theme.json()));
+    d.push_str("</script>");
+    d.push_str(&widget.head);
+    d.push_str("</head><body>");
+    d.push_str(&widget.body);
+    d.push_str("</body></html>");
+    d
+}
+
+/// The page the window loads: the shell that relays the sandboxed widget's messages.
+pub fn host_shell(widget_document: &str, token: &str, background: &str) -> String {
+    let js = SHELL_JS
+        .replace("__BRIDGE__", &js_string(BRIDGE_NAME))
+        .replace("__TOKEN__", &js_string(token))
+        .replace("__MAXH__", &MAX_HEIGHT_PX.to_string())
+        .replace("__MAXP__", &MAX_PROMPT_CHARS.to_string())
+        .replace("__WIDGET__", &js_string(widget_document));
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{SHELL_CONTENT_SECURITY_POLICY}\"><style>html,body{{margin:0;padding:0;background:{background};height:100%}}iframe{{display:block;width:100%;height:100%!important;border:0;background:transparent}}</style></head><body><iframe id=\"w\" sandbox=\"allow-scripts allow-forms\" title=\"widget\"></iframe><script>{js}</script></body></html>"
+    )
+}
+
+static CONTROLLER: std::sync::OnceLock<Arc<AppController>> = std::sync::OnceLock::new();
+
+/// Registers the controller widget windows report to (`Gestu.send`). Called once at startup.
+pub fn set_controller(ctrl: Arc<AppController>) {
+    let _ = CONTROLLER.set(ctrl);
+}
+
+/// Opens a widget from a transcript card.
+pub fn open_from_card(source: &str, palette: &GestuPalette) {
+    if let Some(ctrl) = CONTROLLER.get() {
+        open_widget_window(ctrl, source, palette);
+    }
+}
+
+/// Opens the widget in its own window. `Gestu.send` from the widget becomes the user's next message.
+pub fn open_widget_window(ctrl: &Arc<AppController>, source: &str, palette: &GestuPalette) {
+    let widget = sanitize(source);
+    let theme = WidgetTheme::from_palette(palette);
+    let title = widget.title.clone().unwrap_or_else(|| "Live widget".to_string());
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let page = host_shell(&document(&widget, &theme), &token, &theme.surface);
+    let ctrl = ctrl.clone();
+    let spawned = std::thread::Builder::new()
+        .name("gestu-widget".into())
+        .spawn(move || {
+            if let Err(e) = run_widget_window(&title, page, token, ctrl.clone()) {
+                let _ = ctrl.ui_tx.send(UiNotification::StatusMessage(format!(
+                    "The widget window could not open: {e}"
+                )));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "widget thread failed to start");
+    }
+}
+
+fn run_widget_window(
+    title: &str,
+    page: String,
+    token: String,
+    ctrl: Arc<AppController>,
+) -> Result<(), String> {
+    use tao::event::{Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
+    use tao::platform::run_return::EventLoopExtRunReturn;
+    use tao::platform::windows::EventLoopBuilderExtWindows;
+    use tao::window::WindowBuilder;
+
+    let mut event_loop = EventLoopBuilder::new().with_any_thread(true).build();
+    let window = WindowBuilder::new()
+        .with_title(format!("{title} — Gestu"))
+        .with_inner_size(tao::dpi::LogicalSize::new(720.0, 600.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(360.0, 280.0))
+        .build(&event_loop)
+        .map_err(|e| e.to_string())?;
+
+    let init = format!(
+        "window.{BRIDGE_NAME}={{post:function(t,j){{try{{window.ipc.postMessage(String(t)+'\\n'+String(j));}}catch(e){{}}}}}};"
+    );
+    let ipc_ctrl = ctrl.clone();
+    let webview = wry::WebViewBuilder::new()
+        .with_html(page)
+        .with_initialization_script(init)
+        .with_devtools(false)
+        .with_navigation_handler(|url| url.starts_with("about:") || url.starts_with("data:"))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_ipc_handler(move |req| {
+            let body = req.body();
+            let Some((tok, json)) = body.split_once('\n') else { return };
+            if tok != token {
+                return;
+            }
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(json) else { return };
+            match msg.get("t").and_then(|t| t.as_str()) {
+                Some("p") => {
+                    if let Some(text) = msg.get("v").and_then(|v| v.as_str())
+                        && !text.trim().is_empty()
+                    {
+                        let _ = ipc_ctrl.ui_tx.send(UiNotification::WindowActivate);
+                        ipc_ctrl.send_user_message(text.to_string());
+                    }
+                }
+                Some("e") => {
+                    if let Some(err) = msg.get("v").and_then(|v| v.as_str()) {
+                        tracing::info!(error = err, "widget script error");
+                    }
+                }
+                _ => {}
+            }
+        })
+        .build(&window)
+        .map_err(|e| e.to_string())?;
+
+    event_loop.run_return(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        let _keep = &webview;
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        {
+            *control_flow = ControlFlow::Exit;
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_external_resources_and_keeps_inline_code() {
+        let w = sanitize(r#"<html><head><title>Growth</title><link rel="stylesheet" href="https://cdn/x.css"><style>.a{background:url(https://x/y.png)}</style></head><body><script src="https://cdn/chart.js"></script><div class="a" onclick="go()">Hi</div><img src="https://x/y.png"><script>const s = Gestu.state({a:1}); if (1 < 2) {}</script></body></html>"#);
+        assert_eq!(w.title.as_deref(), Some("Growth"));
+        assert!(w.findings.contains(&WidgetFinding::StrippedExternal));
+        assert!(!w.body.contains("cdn/chart.js"));
+        assert!(!w.body.contains("https://x/y.png"));
+        assert!(!w.head.contains("https://"));
+        assert!(w.body.contains("onclick=\"go()\""));
+        assert!(w.body.contains("if (1 < 2)"), "script bodies stay verbatim");
+        assert!(!w.body.contains("<html"));
+    }
+
+    #[test]
+    fn repairs_unclosed_markup_and_truncated_scripts() {
+        let w = sanitize("<div><span>open<script>let x = 1;");
+        assert!(w.body.ends_with("</script></span></div>"), "{}", w.body);
+        assert!(w.findings.contains(&WidgetFinding::Repaired));
+    }
+
+    #[test]
+    fn blocks_frames_and_flags_network_attempts() {
+        let w = sanitize("<iframe src='https://evil'><p>inside</p></iframe><script>fetch('https://x')</script>");
+        assert!(!w.body.contains("iframe"));
+        assert!(!w.body.contains("inside"));
+        assert!(w.findings.contains(&WidgetFinding::Network));
+    }
+
+    #[test]
+    fn js_string_cannot_close_the_script() {
+        let s = js_string("</script><b>\"x\"\n");
+        assert!(!s.contains("</script>"));
+        assert!(s.starts_with('"') && s.ends_with('"'));
+    }
+
+    #[test]
+    fn document_wires_csp_theme_and_runtime() {
+        let w = sanitize("<title>T</title><p>hi</p>");
+        let theme = WidgetTheme {
+            dark: true,
+            surface: "#000000".into(),
+            surface2: "#111111".into(),
+            ink: "#ffffff".into(),
+            ink2: "#cccccc".into(),
+            ink3: "#999999".into(),
+            line: "#333333".into(),
+            gold: "#d4a94a".into(),
+            on_gold: "#000000".into(),
+            frost: "#88aaff".into(),
+            sage: "#88cc99".into(),
+            coral: "#ff7766".into(),
+            violet: "#aa88ff".into(),
+        };
+        let d = document(&w, &theme);
+        assert!(d.contains("connect-src 'none'"));
+        assert!(!d.contains("__GESTU_THEME__"));
+        assert!(d.contains("--g-gold:#d4a94a"));
+        let shell = host_shell(&d, "tok", "#000000");
+        assert!(!shell.contains("__WIDGET__") && !shell.contains("__TOKEN__"));
+        assert!(shell.contains("sandbox=\"allow-scripts allow-forms\""));
+    }
+}

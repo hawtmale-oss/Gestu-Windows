@@ -66,3 +66,5 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 winresource = "0.1"
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
+tao = "0.38"

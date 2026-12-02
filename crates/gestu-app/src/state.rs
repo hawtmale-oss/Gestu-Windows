@@ -851,7 +851,10 @@ impl AppController {
             arc_ctrl.ui_tx.clone(),
         );
         // A local model in force starts loading now, so the first message does not wait for it.
-        if arc_ctrl.active_is_local() && !arc_ctrl.start_minimized {
+        if arc_ctrl.active_is_local()
+            && !arc_ctrl.start_minimized
+            && std::env::var("GESTU_NO_WARMUP").as_deref() != Ok("1")
+        {
             arc_ctrl.warm_up_local_model();
         }
 

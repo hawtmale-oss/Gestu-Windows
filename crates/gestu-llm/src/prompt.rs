@@ -193,6 +193,7 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
     // invariant prefix, so they cost nothing per turn once cached.
     if variant == SystemPromptVariant::ChatRemote && params.dynamic_ui {
         append_section(&mut out, &crate::prompt_ui::dynamic_ui_section(params.vector_art));
+        append_section(&mut out, &crate::prompt_ui::live_widget_section());
         if params.vector_art {
             append_section(&mut out, &crate::prompt_ui::vector_art_section());
         }
