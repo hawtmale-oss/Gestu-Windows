@@ -27,7 +27,8 @@ use crate::messages::{
 };
 use crate::sse::SseDecoder;
 use crate::stream::{
-    LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, TokenUsage, ToolSchema,
+    LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkingDepth, TokenUsage,
+    ToolSchema,
 };
 
 #[cfg(windows)]
@@ -481,25 +482,61 @@ pub fn find_mmproj_file(model_file: &Path) -> Option<PathBuf> {
     None
 }
 
+/// How deep a user-added model folder is searched (the folder itself is depth 0).
+pub const MODEL_FOLDER_SCAN_DEPTH: usize = 3;
+
+/// Collects `dir` and its subfolders down to `depth` levels, skipping hidden folders and
+/// Hugging Face cache folders so a large library stays quick to scan.
+fn collect_scan_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if !dir.is_dir() {
+        return;
+    }
+    out.push(dir.to_path_buf());
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.eq_ignore_ascii_case("$RECYCLE.BIN") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_scan_dirs(&path, depth - 1, out);
+        }
+    }
+}
+
 /// Discovers local `.gguf` models inside `models_dir`, `models_dir/imports/`, and immediate
 /// subdirectories (`models_dir/<id>/*.gguf`). Skips `mmproj*.gguf` projectors and `.tmp` files.
 pub fn discover_gguf_models(models_dir: &Path) -> Vec<DownloadedLocalModel> {
-    if !models_dir.is_dir() {
+    discover_gguf_models_in(models_dir, &[])
+}
+
+/// Discovers `.gguf` models in the managed `models_dir` plus each user-added model folder.
+///
+/// User folders are read in place (nothing is copied) and searched
+/// [`MODEL_FOLDER_SCAN_DEPTH`] levels deep, so a library such as `E:\Models\<family>\*.gguf`
+/// is found without importing multi-gigabyte files into the app data folder.
+pub fn discover_gguf_models_in(models_dir: &Path, extra_dirs: &[PathBuf]) -> Vec<DownloadedLocalModel> {
+    let mut dirs_to_scan = Vec::new();
+    if models_dir.is_dir() {
+        collect_scan_dirs(models_dir, 1, &mut dirs_to_scan);
+    }
+    for extra in extra_dirs {
+        collect_scan_dirs(extra, MODEL_FOLDER_SCAN_DEPTH, &mut dirs_to_scan);
+    }
+    if dirs_to_scan.is_empty() {
         return Vec::new();
     }
 
-    let mut dirs_to_scan = vec![models_dir.to_path_buf(), models_dir.join(IMPORTS_DIR_NAME)];
-    if let Ok(entries) = std::fs::read_dir(models_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() && path.file_name().and_then(|s| s.to_str()) != Some(IMPORTS_DIR_NAME)
-            {
-                dirs_to_scan.push(path);
-            }
-        }
-    }
-
     let mut seen_paths = HashSet::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
     let mut found = Vec::new();
 
     for dir in dirs_to_scan {
@@ -529,7 +566,14 @@ pub fn discover_gguf_models(models_dir: &Path) -> Vec<DownloadedLocalModel> {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or(file_name);
-            let id = format!("{CUSTOM_MODEL_ID_PREFIX}{stem}");
+            // Two folders may hold files with the same name; the later one gets a suffix
+            // so every listed model can be told apart and selected.
+            let mut id = format!("{CUSTOM_MODEL_ID_PREFIX}{stem}");
+            let mut n = 2;
+            while !seen_ids.insert(id.to_ascii_lowercase()) {
+                id = format!("{CUSTOM_MODEL_ID_PREFIX}{stem}-{n}");
+                n += 1;
+            }
             let quantization = extract_quant_from_filename(file_name);
             let mmproj_path = find_mmproj_file(&path);
             found.push(DownloadedLocalModel {
@@ -554,10 +598,23 @@ pub fn discover_gguf_models(models_dir: &Path) -> Vec<DownloadedLocalModel> {
 
 /// Returns `DownloadedLocalModel` entries converted into `LocalModelEntry` metadata for settings UI.
 pub fn discover_local_model_entries(models_dir: &Path) -> Vec<LocalModelEntry> {
-    discover_gguf_models(models_dir)
+    discover_local_model_entries_in(models_dir, &[])
+}
+
+/// [`discover_local_model_entries`] across the managed folder and user-added model folders.
+pub fn discover_local_model_entries_in(
+    models_dir: &Path,
+    extra_dirs: &[PathBuf],
+) -> Vec<LocalModelEntry> {
+    let canonical_root =
+        std::fs::canonicalize(models_dir).unwrap_or_else(|_| models_dir.to_path_buf());
+    discover_gguf_models_in(models_dir, extra_dirs)
         .into_iter()
         .map(|m| {
             let size_mb = (m.size_bytes / (1024 * 1024)).max(1) as u32;
+            let is_imported = std::fs::canonicalize(&m.file_path)
+                .unwrap_or_else(|_| m.file_path.clone())
+                .starts_with(&canonical_root);
             LocalModelEntry {
                 id: m.id,
                 display_name: m.display_name,
@@ -566,12 +623,13 @@ pub fn discover_local_model_entries(models_dir: &Path) -> Vec<LocalModelEntry> {
                 size_bytes: m.size_bytes,
                 download_url: String::new(),
                 sha256: String::new(),
-                gpu_memory_mb: (size_mb / 4).max(300),
+                // Weights load whole, so the file size is the floor; the rest is compute buffers.
+                gpu_memory_mb: size_mb + size_mb / 10 + 300,
                 default_context_tokens: DEFAULT_CONTEXT_TOKENS,
                 max_context_tokens: MAX_CONTEXT_TOKENS,
                 kv_per_token_bytes: 50_000,
                 is_recommended: false,
-                is_imported: true,
+                is_imported,
                 format: "GGUF".into(),
                 quantization: m.quantization,
                 architecture: None,
@@ -720,6 +778,15 @@ pub fn delete_local_model(
 
 /// Resolves a model identifier, filename, or direct `.gguf` path to an on-disk `.gguf` file.
 pub fn resolve_model_path(models_dir: &Path, model_id_or_path: &str) -> Option<PathBuf> {
+    resolve_model_path_in(models_dir, &[], model_id_or_path)
+}
+
+/// [`resolve_model_path`] that also searches user-added model folders.
+pub fn resolve_model_path_in(
+    models_dir: &Path,
+    extra_dirs: &[PathBuf],
+    model_id_or_path: &str,
+) -> Option<PathBuf> {
     let trimmed = model_id_or_path.trim();
     if !trimmed.is_empty() {
         let direct = PathBuf::from(trimmed);
@@ -728,7 +795,7 @@ pub fn resolve_model_path(models_dir: &Path, model_id_or_path: &str) -> Option<P
         }
     }
 
-    let discovered = discover_gguf_models(models_dir);
+    let discovered = discover_gguf_models_in(models_dir, extra_dirs);
     if trimmed.is_empty() {
         return discovered.into_iter().next().map(|m| m.file_path);
     }
@@ -774,6 +841,9 @@ pub struct LlamaLaunchConfig {
     pub external_server_url: String,
     #[serde(default)]
     pub models_dir: Option<PathBuf>,
+    /// User-added folders searched for `.gguf` files in place (e.g. `E:\Models`).
+    #[serde(default)]
+    pub extra_model_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub extra_args: Vec<String>,
     #[serde(default = "default_true")]
@@ -816,6 +886,7 @@ impl Default for LlamaLaunchConfig {
             server_executable_path: String::new(),
             external_server_url: String::new(),
             models_dir: None,
+            extra_model_dirs: Vec::new(),
             extra_args: Vec::new(),
             reuse_existing_server: true,
         }
@@ -851,6 +922,7 @@ impl LlamaLaunchConfig {
             server_executable_path: self.server_executable_path.trim().to_string(),
             external_server_url: self.external_server_url.trim().trim_end_matches('/').to_string(),
             models_dir: self.models_dir.clone(),
+            extra_model_dirs: self.extra_model_dirs.clone(),
             extra_args: self
                 .extra_args
                 .iter()
@@ -1403,11 +1475,13 @@ impl LocalLlamaEngine {
     }
 
     pub fn discover_models(&self) -> Vec<DownloadedLocalModel> {
-        discover_gguf_models(&self.config().effective_models_dir())
+        let cfg = self.config();
+        discover_gguf_models_in(&cfg.effective_models_dir(), &cfg.extra_model_dirs)
     }
 
     pub fn discover_model_entries(&self) -> Vec<LocalModelEntry> {
-        discover_local_model_entries(&self.config().effective_models_dir())
+        let cfg = self.config();
+        discover_local_model_entries_in(&cfg.effective_models_dir(), &cfg.extra_model_dirs)
     }
 
     pub fn import_model(&self, source_path: &Path) -> Result<DownloadedLocalModel, LocalLlamaError> {
@@ -1555,7 +1629,7 @@ impl LocalLlamaEngine {
 
         // 2. Resolve the requested `.gguf` file on disk.
         let models_dir = cfg.effective_models_dir();
-        let model_path = resolve_model_path(&models_dir, model_id_or_path)
+        let model_path = resolve_model_path_in(&models_dir, &cfg.extra_model_dirs, model_id_or_path)
             .ok_or_else(|| LocalLlamaError::ModelNotFound(model_id_or_path.to_string()))?;
         let canonical_model =
             std::fs::canonicalize(&model_path).unwrap_or_else(|_| model_path.clone());
@@ -2048,6 +2122,7 @@ impl LocalLlamaEngine {
                 req.messages,
                 req.system_prompt,
                 req.tools,
+                ThinkingDepth::from_wire(&req.credentials.thinking_effort),
                 req.request_timeout,
                 cancel_rx,
                 &mut on_event,
@@ -2089,6 +2164,7 @@ impl LocalLlamaEngine {
                 req.messages,
                 req.system_prompt,
                 req.tools,
+                ThinkingDepth::from_wire(&req.credentials.thinking_effort),
                 req.request_timeout,
                 cancel_rx,
                 |ev| {
@@ -2716,6 +2792,40 @@ fn build_local_openai_messages(
     out
 }
 
+/// Thinking-token budget sent to `llama-server` for each depth, or `None` for no cap.
+///
+/// Local templates disagree on `reasoning_effort` (some raise on values they do not list), so
+/// depth is expressed as a per-request `thinking_budget_tokens` cap, which every reasoning
+/// template honours: the server closes the thought block once the budget is spent.
+pub fn local_thinking_budget(thinking: ThinkingDepth) -> Option<u32> {
+    match thinking {
+        ThinkingDepth::Low => Some(512),
+        ThinkingDepth::Medium => Some(2_048),
+        ThinkingDepth::High => Some(8_192),
+        ThinkingDepth::Max | ThinkingDepth::Default | ThinkingDepth::Off => None,
+    }
+}
+
+/// Writes the thinking controls for one local request into `body`.
+///
+/// Off switches the template's thinking off (`enable_thinking: false`, ignored by templates
+/// without the switch); Low–High cap the thought tokens; Max asks for thinking with no cap;
+/// Default leaves the model's own behaviour alone.
+fn apply_local_thinking(body: &mut Value, thinking: ThinkingDepth) {
+    match thinking {
+        ThinkingDepth::Default => {}
+        ThinkingDepth::Off => {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
+        _ => {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": true });
+            if let Some(budget) = local_thinking_budget(thinking) {
+                body["thinking_budget_tokens"] = Value::Number(budget.into());
+            }
+        }
+    }
+}
+
 /// Streams a single `/v1/chat/completions` request against a `llama-server` endpoint with full
 /// support for answer deltas, reasoning/thinking deltas, OpenAI tool calls, `timings`, and
 /// cooperative cancellation.
@@ -2730,6 +2840,7 @@ pub async fn stream_llama_chat_completions<F>(
     messages: &[ChatMessage],
     system_prompt: Option<&str>,
     tools: &[ToolSchema],
+    thinking: ThinkingDepth,
     request_timeout: Option<Duration>,
     cancel_rx: Option<&watch::Receiver<bool>>,
     mut on_event: F,
@@ -2754,6 +2865,7 @@ where
     if config.max_output_tokens > 0 {
         body["max_tokens"] = Value::Number(config.max_output_tokens.into());
     }
+    apply_local_thinking(&mut body, thinking);
     if !tools.is_empty() {
         body["tools"] = Value::Array(wrap_tool_schemas(tools));
         body["parallel_tool_calls"] = Value::Bool(true);
@@ -3503,6 +3615,7 @@ mod tests {
             &[],
             None,
             &[],
+            ThinkingDepth::Default,
             None,
             Some(&cancel_rx),
             |ev| {

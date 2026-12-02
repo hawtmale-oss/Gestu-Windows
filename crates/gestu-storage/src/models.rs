@@ -418,6 +418,8 @@ pub struct LocalEngineLaunchConfig {
     #[serde(alias = "serverExecutablePath")]
     pub server_exe_path: String,
     pub idle_unload_minutes: i32,
+    /// Folders searched in place for `.gguf` models, in addition to the app's own models folder.
+    pub model_folders: Vec<String>,
 }
 
 impl LocalEngineLaunchConfig {
@@ -464,6 +466,15 @@ impl LocalEngineLaunchConfig {
             idle_unload_minutes: self
                 .idle_unload_minutes
                 .clamp(0, Self::MAX_IDLE_UNLOAD_MINUTES),
+            model_folders: {
+                let mut seen = std::collections::HashSet::new();
+                self.model_folders
+                    .iter()
+                    .map(|p| p.trim().trim_end_matches(['\', '/']).to_string())
+                    .map(|p| if p.ends_with(':') { format!("{p}\\") } else { p })
+                    .filter(|p| !p.is_empty() && seen.insert(p.to_ascii_lowercase()))
+                    .collect()
+            },
         }
     }
 }
@@ -483,6 +494,7 @@ impl Default for LocalEngineLaunchConfig {
             external_url: String::new(),
             server_exe_path: String::new(),
             idle_unload_minutes: Self::DEFAULT_IDLE_UNLOAD_MINUTES,
+            model_folders: Vec::new(),
         }
     }
 }

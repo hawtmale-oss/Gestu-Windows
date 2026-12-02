@@ -83,6 +83,7 @@ where
                     req.messages,
                     req.system_prompt,
                     req.tools,
+                    crate::stream::ThinkingDepth::from_wire(&req.credentials.thinking_effort),
                     req.request_timeout,
                     cancel_rx,
                     on_event,

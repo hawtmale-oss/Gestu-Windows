@@ -323,9 +323,11 @@ mod tests {
             external_url: " http://127.0.0.1:8080 ".into(),
             server_exe_path: " C:\\llama\\llama-server.exe ".into(),
             idle_unload_minutes: 30,
+            model_folders: vec![" E:\Models\ ".into(), "e:\models".into(), "  ".into()],
         };
         let saved = settings.set_local_engine_launch_config(&custom);
         assert_eq!(saved.selected_local_model_id, "qwen3-8b.gguf");
+        assert_eq!(saved.model_folders, vec!["E:\Models".to_string()]);
         assert_eq!(saved.gpu_layers, LocalEngineLaunchConfig::DEFAULT_GPU_LAYERS);
         assert_eq!(saved.vram_headroom_mb, LocalEngineLaunchConfig::MAX_VRAM_HEADROOM_MB);
         assert_eq!(saved.threads, LocalEngineLaunchConfig::MAX_THREADS);

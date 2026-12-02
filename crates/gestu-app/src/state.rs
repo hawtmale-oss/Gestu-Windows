@@ -167,6 +167,7 @@ pub fn local_llama_config_from_settings(
         server_executable_path: norm.server_exe_path,
         external_server_url: norm.external_url,
         models_dir: Some(data_dir.join("models")),
+        extra_model_dirs: norm.model_folders.iter().map(PathBuf::from).collect(),
         extra_args: Vec::new(),
         reuse_existing_server: true,
     }
@@ -2895,6 +2896,7 @@ mod tests {
             external_url: String::new(),
             server_exe_path: String::new(),
             idle_unload_minutes: 10,
+            model_folders: vec!["E:\Models".into()],
         };
         let mapped = local_llama_config_from_settings(&storage_cfg, Path::new("C:\\GestuData"));
         assert_eq!(mapped.context_tokens, 16_384);
