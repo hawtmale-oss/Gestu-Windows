@@ -422,6 +422,10 @@ pub struct LocalEngineLaunchConfig {
     pub flash_attn: bool,
     #[serde(alias = "kvCacheQuantType")]
     pub kv_cache_quant: String,
+    #[serde(default)]
+    pub kv_cache_in_ram: bool,
+    #[serde(default = "default_ram_cache_mb")]
+    pub ram_cache_mb: i32,
     #[serde(alias = "cacheReuseTokens")]
     pub cache_reuse: i32,
     pub mmproj_path: String,
@@ -447,6 +451,8 @@ impl LocalEngineLaunchConfig {
     pub const DEFAULT_KV_CACHE_QUANT: &'static str = Self::KV_QUANT_Q8_0;
     pub const DEFAULT_CACHE_REUSE: i32 = 256;
     pub const MAX_CACHE_REUSE: i32 = 8_192;
+    pub const DEFAULT_RAM_CACHE_MB: i32 = 8_192;
+    pub const MAX_RAM_CACHE_MB: i32 = 65_536;
     pub const DEFAULT_IDLE_UNLOAD_MINUTES: i32 = 15;
     pub const MAX_IDLE_UNLOAD_MINUTES: i32 = 1_440;
 
@@ -471,6 +477,8 @@ impl LocalEngineLaunchConfig {
             ctx_size: self.ctx_size.clamp(0, Self::MAX_CTX_SIZE),
             flash_attn: self.flash_attn,
             kv_cache_quant: Self::normalize_kv_cache_quant(&self.kv_cache_quant),
+            kv_cache_in_ram: self.kv_cache_in_ram,
+            ram_cache_mb: self.ram_cache_mb.clamp(0, Self::MAX_RAM_CACHE_MB),
             cache_reuse: self.cache_reuse.clamp(0, Self::MAX_CACHE_REUSE),
             mmproj_path: self.mmproj_path.trim().to_string(),
             external_url: self.external_url.trim().to_string(),
@@ -491,6 +499,10 @@ impl LocalEngineLaunchConfig {
     }
 }
 
+fn default_ram_cache_mb() -> i32 {
+    LocalEngineLaunchConfig::DEFAULT_RAM_CACHE_MB
+}
+
 impl Default for LocalEngineLaunchConfig {
     fn default() -> Self {
         Self {
@@ -501,6 +513,8 @@ impl Default for LocalEngineLaunchConfig {
             ctx_size: 0,
             flash_attn: true,
             kv_cache_quant: Self::DEFAULT_KV_CACHE_QUANT.to_string(),
+            kv_cache_in_ram: false,
+            ram_cache_mb: Self::DEFAULT_RAM_CACHE_MB,
             cache_reuse: Self::DEFAULT_CACHE_REUSE,
             mmproj_path: String::new(),
             external_url: String::new(),

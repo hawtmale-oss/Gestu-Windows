@@ -78,6 +78,8 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
 
 pub const DEFAULT_CACHE_REUSE_TOKENS: u32 = 256;
 pub const MAX_CACHE_REUSE_TOKENS: u32 = 8_192;
+pub const DEFAULT_RAM_CACHE_MB: u32 = 8_192;
+pub const MAX_RAM_CACHE_MB: u32 = 65_536;
 pub const MAX_OUTPUT_TOKENS: u32 = 131_072;
 
 pub const DEFAULT_IDLE_UNLOAD_MINUTES: u32 = 15;
@@ -830,6 +832,13 @@ pub struct LlamaLaunchConfig {
     pub flash_attention: bool,
     #[serde(default)]
     pub kv_cache_quant: KvCacheQuant,
+    /// When true, passes `-nkvo` (`--no-kv-offload`) so model weights stay on GPU while large
+    /// context KV caches (64k–128k) allocate in system RAM.
+    #[serde(default)]
+    pub kv_cache_in_ram: bool,
+    /// System RAM prompt-cache size passed via `--cache-ram <MiB>` (0 disables RAM prompt cache).
+    #[serde(default = "default_ram_cache_mb")]
+    pub ram_cache_mb: u32,
     #[serde(default = "default_cache_reuse_tokens")]
     pub cache_reuse_tokens: u32,
     #[serde(default = "default_vram_headroom_mb")]
@@ -862,6 +871,9 @@ fn default_gpu_layers() -> i32 {
 fn default_cache_reuse_tokens() -> u32 {
     DEFAULT_CACHE_REUSE_TOKENS
 }
+fn default_ram_cache_mb() -> u32 {
+    DEFAULT_RAM_CACHE_MB
+}
 fn default_vram_headroom_mb() -> u32 {
     DEFAULT_VRAM_HEADROOM_MB
 }
@@ -882,6 +894,8 @@ impl Default for LlamaLaunchConfig {
             max_output_tokens: 0,
             flash_attention: true,
             kv_cache_quant: KvCacheQuant::Q8_0,
+            kv_cache_in_ram: false,
+            ram_cache_mb: DEFAULT_RAM_CACHE_MB,
             cache_reuse_tokens: DEFAULT_CACHE_REUSE_TOKENS,
             vram_headroom_mb: DEFAULT_VRAM_HEADROOM_MB,
             vision_projector_enabled: false,
@@ -918,6 +932,8 @@ impl LlamaLaunchConfig {
             max_output_tokens: self.max_output_tokens.min(MAX_OUTPUT_TOKENS),
             flash_attention: self.flash_attention,
             kv_cache_quant: self.kv_cache_quant,
+            kv_cache_in_ram: self.kv_cache_in_ram,
+            ram_cache_mb: self.ram_cache_mb.min(MAX_RAM_CACHE_MB),
             cache_reuse_tokens: self.cache_reuse_tokens.min(MAX_CACHE_REUSE_TOKENS),
             vram_headroom_mb: self.vram_headroom_mb.min(MAX_VRAM_HEADROOM_MB),
             vision_projector_enabled: self.vision_projector_enabled,
@@ -984,7 +1000,11 @@ impl LlamaLaunchConfig {
         args.push("-c".into());
         args.push(cfg.context_tokens.to_string());
 
+        // When `kv_cache_in_ram` (`-nkvo`) is enabled, use explicit `-ngl` instead of `-fit on`
+        // so llama-server keeps weights on GPU and allocates huge 64k–128k KV caches in system RAM
+        // cleanly without `-fit` stalling or shrinking the context window.
         let fit_with_headroom = include_optional_optimizations
+            && !cfg.kv_cache_in_ram
             && gpu_layers == DEFAULT_GPU_LAYERS
             && cfg.vram_headroom_mb > 0
             && !has_extra_flag(&[
@@ -1047,6 +1067,16 @@ impl LlamaLaunchConfig {
             if wants_kv_quant && !has_extra_flag(&["-ctv", "--cache-type-v"]) {
                 args.push("-ctv".into());
                 args.push(cfg.kv_cache_quant.as_flag_value().into());
+            }
+            if cfg.kv_cache_in_ram
+                && gpu_layers != 0
+                && !has_extra_flag(&["-nkvo", "--no-kv-offload", "-kvo", "--kv-offload"])
+            {
+                args.push("-nkvo".into());
+            }
+            if !has_extra_flag(&["-cram", "--cache-ram"]) {
+                args.push("--cache-ram".into());
+                args.push(cfg.ram_cache_mb.to_string());
             }
             if cfg.cache_reuse_tokens > 0 && !has_extra_flag(&["--cache-reuse"]) {
                 args.push("--cache-reuse".into());
@@ -3432,6 +3462,29 @@ mod tests {
         let redacted = redact_launch_args(&args);
         assert!(redacted.windows(2).any(|w| w == ["--api-key", "<redacted>"]));
         assert!(!redacted.iter().any(|a| a.contains("secret-token-123")));
+        assert!(args.windows(2).any(|w| w == ["--cache-ram", "8192"]));
+        assert!(!args.iter().any(|a| a == "-nkvo"));
+
+        // KV cache in RAM (-nkvo) uses explicit -ngl instead of -fit so 128k KV allocates in RAM cleanly.
+        let ram_kv_cfg = LlamaLaunchConfig {
+            context_tokens: 131_072,
+            kv_cache_in_ram: true,
+            ram_cache_mb: 12_288,
+            ..Default::default()
+        };
+        let ram_kv_args = ram_kv_cfg.build_launch_args(
+            &model,
+            None,
+            8091,
+            DEFAULT_GPU_LAYERS,
+            None,
+            true,
+        );
+        assert!(ram_kv_args.windows(2).any(|w| w == ["-c", "131072"]));
+        assert!(ram_kv_args.windows(2).any(|w| w == ["-ngl", "99"]));
+        assert!(!ram_kv_args.iter().any(|a| a == "-fit"));
+        assert!(ram_kv_args.iter().any(|a| a == "-nkvo"));
+        assert!(ram_kv_args.windows(2).any(|w| w == ["--cache-ram", "12288"]));
     }
 
     #[test]

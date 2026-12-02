@@ -172,6 +172,8 @@ pub fn local_llama_config_from_settings(
         max_output_tokens: 0,
         flash_attention: norm.flash_attn,
         kv_cache_quant: KvCacheQuant::from_str_lossy(&norm.kv_cache_quant),
+        kv_cache_in_ram: norm.kv_cache_in_ram,
+        ram_cache_mb: norm.ram_cache_mb.max(0) as u32,
         cache_reuse_tokens: norm.cache_reuse.max(0) as u32,
         vram_headroom_mb: norm.vram_headroom_mb.max(0) as u32,
         vision_projector_enabled: !norm.mmproj_path.trim().is_empty(),
@@ -3296,6 +3298,8 @@ mod tests {
             ctx_size: 16_384,
             flash_attn: true,
             kv_cache_quant: "q8_0".into(),
+            kv_cache_in_ram: true,
+            ram_cache_mb: 12_288,
             cache_reuse: 256,
             mmproj_path: "mmproj.gguf".into(),
             external_url: String::new(),
@@ -3306,6 +3310,8 @@ mod tests {
         let mapped = local_llama_config_from_settings(&storage_cfg, Path::new("C:\\GestuData"));
         assert_eq!(mapped.context_tokens, 16_384);
         assert_eq!(mapped.gpu_layers, 32);
+        assert!(mapped.kv_cache_in_ram);
+        assert_eq!(mapped.ram_cache_mb, 12_288);
         assert_eq!(mapped.threads, 8);
         assert!(mapped.flash_attention);
         assert!(mapped.vision_projector_enabled);

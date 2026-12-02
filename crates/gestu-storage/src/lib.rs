@@ -325,6 +325,8 @@ mod tests {
             ctx_size: 16_384,
             flash_attn: false,
             kv_cache_quant: "Q4_0".into(),
+            kv_cache_in_ram: true,
+            ram_cache_mb: 99_999,
             cache_reuse: 512,
             mmproj_path: " C:\\models\\mmproj.gguf ".into(),
             external_url: " http://127.0.0.1:8080 ".into(),
@@ -339,6 +341,8 @@ mod tests {
         assert_eq!(saved.vram_headroom_mb, LocalEngineLaunchConfig::MAX_VRAM_HEADROOM_MB);
         assert_eq!(saved.threads, LocalEngineLaunchConfig::MAX_THREADS);
         assert_eq!(saved.kv_cache_quant, "q4_0");
+        assert!(saved.kv_cache_in_ram);
+        assert_eq!(saved.ram_cache_mb, LocalEngineLaunchConfig::MAX_RAM_CACHE_MB);
         assert_eq!(settings.local_engine_launch_config(), saved);
 
         // Kotlin field alias interop

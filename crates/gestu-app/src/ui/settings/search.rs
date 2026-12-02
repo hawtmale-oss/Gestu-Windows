@@ -200,8 +200,8 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             card_ids::SERVICES_LOCAL_ENGINES,
             SettingsSection::Services,
             "Local Engines (llama-server, Basalt & SafeTensors)",
-            "Configure llama-server.exe, basalt.exe, SafeTensors runtime, GPU layers, KV cache, Flash Attention",
-            "llama-server basalt.exe adamant mistralrs vllm sglang safetensors gpu layers flash attention kv cache context ctx idle unload runtime engine",
+            "Configure llama-server.exe, basalt.exe, SafeTensors runtime, GPU layers, KV cache in RAM, VRAM headroom, RAM prompt cache",
+            "llama-server basalt.exe adamant mistralrs vllm sglang safetensors gpu layers flash attention kv cache nkvo ram prompt cache cache-ram vram headroom fitt context ctx 128k idle unload runtime engine",
         ),
         (
             "svc-free-pro",

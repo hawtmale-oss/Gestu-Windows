@@ -880,6 +880,7 @@ fn render_local_engines_card(
         (32768, "32k"),
         (49152, "49k"),
         (65536, "65k"),
+        (131072, "128k"),
     ];
     let gpu_presets: &[(i32, &str)] = &[
         (99, "All GPU (99)"),
@@ -890,6 +891,18 @@ fn render_local_engines_card(
         (LocalEngineLaunchConfig::KV_QUANT_F16, "f16 (Uncompressed)"),
         (LocalEngineLaunchConfig::KV_QUANT_Q8_0, "q8_0 (Balanced)"),
         (LocalEngineLaunchConfig::KV_QUANT_Q4_0, "q4_0 (Low VRAM)"),
+    ];
+    let headroom_presets: &[(i32, &str)] = &[
+        (512, "512 MB"),
+        (1536, "1.5 GB"),
+        (2048, "2 GB"),
+        (4096, "4 GB"),
+    ];
+    let ram_cache_presets: &[(i32, &str)] = &[
+        (0, "Off"),
+        (4096, "4 GB"),
+        (8192, "8 GB"),
+        (12288, "12 GB"),
     ];
     let idle_presets: &[(i32, &str)] = &[
         (0, "Never"),
@@ -1123,6 +1136,73 @@ fn render_local_engines_card(
                                         next.kv_cache_quant = val.to_string();
                                         c_kv.settings.set_local_engine_launch_config(&next);
                                         c_kv.reload_local_llama_config();
+                                        cx.refresh_windows();
+                                    },
+                                )
+                            })),
+                    )
+                    .child({
+                        let c_nkvo = ctrl.clone();
+                        let kv_in_ram = cfg.kv_cache_in_ram;
+                        toggle_row(
+                            "gguf-kv-in-ram",
+                            Some(IconName::Cpu),
+                            "Keep KV Cache in RAM (-nkvo)",
+                            "Keeps model weights fast on GPU while placing large 64k–128k KV caches into system RAM.",
+                            kv_in_ram,
+                            palette,
+                            move |_, cx| {
+                                let mut next = c_nkvo.settings.local_engine_launch_config();
+                                next.kv_cache_in_ram = !kv_in_ram;
+                                c_nkvo.settings.set_local_engine_launch_config(&next);
+                                c_nkvo.reload_local_llama_config();
+                                cx.refresh_windows();
+                            },
+                        )
+                    })
+                    .child(field_label("VRAM Headroom (-fitt):", palette))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(headroom_presets.iter().copied().map(|(mb, lbl)| {
+                                let c_hr = ctrl.clone();
+                                chip_pill(
+                                    format!("gguf-headroom-{mb}"),
+                                    lbl,
+                                    cfg.vram_headroom_mb == mb,
+                                    palette,
+                                    move |_, cx| {
+                                        let mut next = c_hr.settings.local_engine_launch_config();
+                                        next.vram_headroom_mb = mb;
+                                        c_hr.settings.set_local_engine_launch_config(&next);
+                                        c_hr.reload_local_llama_config();
+                                        cx.refresh_windows();
+                                    },
+                                )
+                            })),
+                    )
+                    .child(field_label("RAM Prompt Cache (--cache-ram):", palette))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(ram_cache_presets.iter().copied().map(|(mb, lbl)| {
+                                let c_rc = ctrl.clone();
+                                chip_pill(
+                                    format!("gguf-ram-cache-{mb}"),
+                                    lbl,
+                                    cfg.ram_cache_mb == mb,
+                                    palette,
+                                    move |_, cx| {
+                                        let mut next = c_rc.settings.local_engine_launch_config();
+                                        next.ram_cache_mb = mb;
+                                        c_rc.settings.set_local_engine_launch_config(&next);
+                                        c_rc.reload_local_llama_config();
                                         cx.refresh_windows();
                                     },
                                 )
