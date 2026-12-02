@@ -1,17 +1,19 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Entity, Focusable as _, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::StyledImage as _;
 use serde_json::Value;
 
+use crate::icons::{IconName, icon};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing};
 
 /// Per-card interactive form & toggle state shared across renders.
 #[derive(Debug, Default, Clone)]
@@ -916,6 +918,9 @@ struct UiRenderState<'a, 'b> {
     palette: &'a GestuPalette,
     card_key: String,
     ui_ctx: Option<&'a mut DynamicUiContext<'b>>,
+    preview_store: Option<Arc<Mutex<DynamicUiStore>>>,
+    preview_inputs: Option<Arc<Mutex<HashMap<String, Entity<InputState>>>>>,
+    preview_callback: Option<UiCallbackFn>,
     next_id: usize,
 }
 
@@ -926,12 +931,43 @@ impl<'a, 'b> UiRenderState<'a, 'b> {
         SharedString::from(format!("{}-dui-{kind}-{id}", self.card_key))
     }
 
+    fn store_clone(&self) -> Option<Arc<Mutex<DynamicUiStore>>> {
+        self.ui_ctx
+            .as_deref()
+            .map(|c| c.store.clone())
+            .or_else(|| self.preview_store.clone())
+    }
+
+    fn action_handles(
+        &self,
+    ) -> Option<(
+        Arc<Mutex<DynamicUiStore>>,
+        Arc<Mutex<HashMap<String, Entity<InputState>>>>,
+        UiCallbackFn,
+    )> {
+        if let Some(ctx) = self.ui_ctx.as_deref() {
+            Some((
+                ctx.store.clone(),
+                ctx.inputs.clone(),
+                ctx.on_callback.clone(),
+            ))
+        } else if let (Some(store), Some(inputs), Some(cb)) = (
+            self.preview_store.clone(),
+            self.preview_inputs.clone(),
+            self.preview_callback.clone(),
+        ) {
+            Some((store, inputs, cb))
+        } else {
+            None
+        }
+    }
+
     fn is_hidden(&self, node_id: Option<&str>) -> bool {
         let Some(nid) = node_id else { return false };
-        let Some(ctx) = self.ui_ctx.as_deref() else {
+        let Some(store) = self.store_clone() else {
             return false;
         };
-        ctx.store
+        store
             .lock()
             .expect("dui")
             .card(&self.card_key)
@@ -939,8 +975,8 @@ impl<'a, 'b> UiRenderState<'a, 'b> {
     }
 
     fn get_value(&self, field_id: &str) -> Option<String> {
-        let ctx = self.ui_ctx.as_deref()?;
-        ctx.store
+        let store = self.store_clone()?;
+        store
             .lock()
             .expect("dui")
             .card(&self.card_key)
@@ -948,8 +984,8 @@ impl<'a, 'b> UiRenderState<'a, 'b> {
     }
 
     fn get_multi(&self, field_id: &str) -> Option<Vec<String>> {
-        let ctx = self.ui_ctx.as_deref()?;
-        ctx.store
+        let store = self.store_clone()?;
+        store
             .lock()
             .expect("dui")
             .card(&self.card_key)
@@ -957,9 +993,68 @@ impl<'a, 'b> UiRenderState<'a, 'b> {
     }
 }
 
+static SAVED_UI_CARD_KEYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn saved_ui_card_keys() -> &'static Mutex<HashSet<String>> {
+    SAVED_UI_CARD_KEYS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+static PREVIEW_INPUTS: OnceLock<Arc<Mutex<HashMap<String, Entity<InputState>>>>> = OnceLock::new();
+
+fn preview_inputs_store() -> Arc<Mutex<HashMap<String, Entity<InputState>>>> {
+    PREVIEW_INPUTS
+        .get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+        .clone()
+}
+
+/// Extracts a human-readable title from a `GestuUiNode` tree (used when saving cards to Studio).
+pub fn extract_node_title(node: &GestuUiNode) -> String {
+    fn walk(node: &GestuUiNode) -> Option<String> {
+        match node {
+            GestuUiNode::Card { title, children, .. } => {
+                if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(t.to_string());
+                }
+                children.iter().find_map(walk)
+            }
+            GestuUiNode::Heading { text, .. } => {
+                let t = text.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            GestuUiNode::Text { value, style, .. }
+                if matches!(style, TextStyleKind::Headline | TextStyleKind::Title) =>
+            {
+                let t = value.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            GestuUiNode::Column { children, .. }
+            | GestuUiNode::Row { children, .. }
+            | GestuUiNode::Grid { children, .. } => children.iter().find_map(walk),
+            GestuUiNode::Tabs { tabs, .. } => tabs
+                .iter()
+                .find_map(|t| t.children.iter().find_map(walk)),
+            _ => None,
+        }
+    }
+    walk(node).unwrap_or_else(|| "Interactive Card".to_string())
+}
+
 /// Renders a parsed `GestuUiNode` tree natively in GPUI using Gestu's active palette.
+#[allow(dead_code)]
 pub fn render_gestu_ui_card(
     node: &GestuUiNode,
+    palette: &GestuPalette,
+    card_key: &str,
+    ui_ctx: Option<&mut DynamicUiContext<'_>>,
+) -> AnyElement {
+    render_gestu_ui_card_with_source(node, None, palette, card_key, ui_ctx)
+}
+
+/// Renders a parsed `GestuUiNode` card with an optional raw JSON source so chat cards expose a
+/// quiet `"Save to Studio"` action that persists the card into `SavedAppsStore`.
+pub fn render_gestu_ui_card_with_source(
+    node: &GestuUiNode,
+    raw_json: Option<&str>,
     palette: &GestuPalette,
     card_key: &str,
     ui_ctx: Option<&mut DynamicUiContext<'_>>,
@@ -969,12 +1064,14 @@ pub fn render_gestu_ui_card(
         palette,
         card_key: card_key.to_string(),
         ui_ctx,
+        preview_store: None,
+        preview_inputs: None,
+        preview_callback: None,
         next_id: 0,
     };
     let inner = render_node(node, &mut state);
 
-    // Wrap top-level non-card layouts in a refined card shell so interactive widgets stand out cleanly
-    if matches!(node, GestuUiNode::Card { .. }) {
+    let card_body = if matches!(node, GestuUiNode::Card { .. }) {
         inner
     } else {
         div()
@@ -982,7 +1079,136 @@ pub fn render_gestu_ui_card(
             .min_w_0()
             .my(px(4.0))
             .p(px(14.0))
-            .rounded(px(14.0))
+            .rounded(px(GestuRadius::CARD))
+            .border_1()
+            .border_color(line)
+            .bg(argb_to_hsla(palette.surface_container_low))
+            .child(inner)
+            .into_any_element()
+    };
+
+    let Some(json_src) = raw_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return card_body;
+    };
+
+    let sem = GestuSemantics::for_palette(palette);
+    let is_saved = saved_ui_card_keys()
+        .lock()
+        .expect("saved ui keys")
+        .contains(card_key);
+    let title = extract_node_title(node);
+    let json_owned = json_src.to_string();
+    let ck_owned = card_key.to_string();
+    let save_btn_id = SharedString::from(format!("{card_key}-save-studio"));
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(card_body)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .child(
+                    div()
+                        .id(save_btn_id)
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(if is_saved {
+                            argb_to_hsla(sem.status_ok_container)
+                        } else {
+                            argb_to_hsla(palette.surface_container)
+                        })
+                        .border_1()
+                        .border_color(if is_saved {
+                            argb_alpha(sem.status_ok, 0.45)
+                        } else {
+                            line
+                        })
+                        .hover(|s| s.opacity(0.90))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_saved {
+                            argb_to_hsla(sem.on_status_ok_container)
+                        } else {
+                            argb_to_hsla(palette.on_surface_variant)
+                        })
+                        .on_click(move |_, _, app| {
+                            crate::ui::studio::save_gestu_ui_to_studio(
+                                &title,
+                                "Gestu-UI",
+                                "Saved from chat",
+                                &json_owned,
+                            );
+                            saved_ui_card_keys()
+                                .lock()
+                                .expect("saved ui keys")
+                                .insert(ck_owned.clone());
+                            app.refresh_windows();
+                        })
+                        .child(icon(
+                            if is_saved {
+                                IconName::Check
+                            } else {
+                                IconName::Bookmark
+                            },
+                            px(11.5),
+                            if is_saved {
+                                argb_to_hsla(sem.on_status_ok_container)
+                            } else {
+                                argb_to_hsla(palette.on_surface_variant)
+                            },
+                        ))
+                        .child(if is_saved {
+                            "Saved to Studio"
+                        } else {
+                            "Save to Studio"
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Renders a live interactive `GestuUiNode` inside Studio's Live Preview & Runner pane
+/// (where only `&App` is available at render time, while clicks receive `&mut Window, &mut App`).
+pub fn render_gestu_ui_preview(
+    node: &GestuUiNode,
+    palette: &GestuPalette,
+    card_key: &str,
+    store: Arc<Mutex<DynamicUiStore>>,
+    on_callback: UiCallbackFn,
+) -> AnyElement {
+    let line = hairline(palette);
+    let mut state = UiRenderState {
+        palette,
+        card_key: card_key.to_string(),
+        ui_ctx: None,
+        preview_store: Some(store),
+        preview_inputs: Some(preview_inputs_store()),
+        preview_callback: Some(on_callback),
+        next_id: 0,
+    };
+    let inner = render_node(node, &mut state);
+    if matches!(node, GestuUiNode::Card { .. }) {
+        inner
+    } else {
+        div()
+            .w_full()
+            .min_w_0()
+            .p(px(GestuSpacing::MD))
+            .rounded(px(GestuRadius::CARD))
             .border_1()
             .border_color(line)
             .bg(argb_to_hsla(palette.surface_container_low))
@@ -1439,12 +1665,9 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 .bg(argb_to_hsla(palette.surface_container_low))
                 .child(inner);
             if let Some(act) = action.clone()
-                && let Some(ctx) = st.ui_ctx.as_deref()
+                && let Some((store, inputs, cb)) = st.action_handles()
             {
                 let ck = st.card_key.clone();
-                let store = ctx.store.clone();
-                let inputs = ctx.inputs.clone();
-                let cb = ctx.on_callback.clone();
                 card = card
                     .cursor_pointer()
                     .hover(|s| s.bg(argb_to_hsla(palette.surface_container)))
@@ -1612,11 +1835,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             // A local_calc result written to this stat replaces its value.
             let shown = id
                 .as_deref()
-                .and_then(|i| {
-                    st.ui_ctx.as_deref().and_then(|c| {
-                        c.store.lock().expect("dui").card(&st.card_key).and_then(|cs| cs.values.get(i).cloned())
-                    })
-                })
+                .and_then(|i| st.get_value(i))
                 .unwrap_or_else(|| value.clone());
             div()
             .min_w(px(120.0))
@@ -2029,12 +2248,9 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             if *enabled {
                 btn = btn.cursor_pointer();
                 if let Some(act) = action.clone()
-                    && let Some(ctx) = st.ui_ctx.as_deref()
+                    && let Some((store, inputs, cb)) = st.action_handles()
                 {
                     let ck = st.card_key.clone();
-                    let store = ctx.store.clone();
-                    let inputs = ctx.inputs.clone();
-                    let cb = ctx.on_callback.clone();
                     btn = btn.on_click(move |_, window, cx| {
                         execute_action(&act, &ck, &store, &inputs, &cb, window, cx);
                     });
@@ -2092,6 +2308,62 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         .py(px(2.0))
                         .child(Input::new(&entity).appearance(false).bordered(false)),
                 );
+            } else if let Some(inputs_arc) = st.preview_inputs.clone() {
+                let existing = inputs_arc.lock().expect("dui inputs").get(&input_key).cloned();
+                if let Some(entity) = existing {
+                    wrap = wrap.child(
+                        div()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .bg(argb_to_hsla(palette.surface_container))
+                            .border_1()
+                            .border_color(line)
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .child(Input::new(&entity).appearance(false).bordered(false)),
+                    );
+                } else {
+                    let el_id = st.alloc_id("preview-input");
+                    let ik = input_key.clone();
+                    let ph = placeholder.clone().unwrap_or_default();
+                    let init = value.clone().unwrap_or_default();
+                    let display = st
+                        .get_value(id)
+                        .or_else(|| value.clone())
+                        .or_else(|| placeholder.clone())
+                        .unwrap_or_default();
+                    wrap = wrap.child(
+                        div()
+                            .id(el_id)
+                            .cursor_text()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .bg(argb_to_hsla(palette.surface_container))
+                            .border_1()
+                            .border_color(line)
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .text_size(px(13.0))
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .on_mouse_down(MouseButton::Left, move |_, window, app| {
+                                let ent = app.new(|cx_in| {
+                                    let mut s = InputState::new(window, cx_in);
+                                    if !ph.is_empty() {
+                                        s = s.placeholder(ph.clone());
+                                    }
+                                    if !init.is_empty() {
+                                        s = s.default_value(init.clone());
+                                    }
+                                    s
+                                });
+                                let fh = ent.read(app).focus_handle(app);
+                                fh.focus(window, app);
+                                inputs_arc.lock().expect("dui inputs").insert(ik.clone(), ent);
+                                app.refresh_windows();
+                            })
+                            .child(display),
+                    );
+                }
             } else {
                 wrap = wrap.child(
                     div()
@@ -2154,8 +2426,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         .text_color(argb_to_hsla(palette.on_background))
                         .child(label.clone()),
                 );
-            if let Some(ctx) = st.ui_ctx.as_deref() {
-                let store = ctx.store.clone();
+            if let Some(store) = st.store_clone() {
                 let ck = st.card_key.clone();
                 let fid = id.clone();
                 row = row.on_click(move |_, _, cx| {
@@ -2217,8 +2488,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                                 }),
                         ),
                 );
-            if let Some(ctx) = st.ui_ctx.as_deref() {
-                let store = ctx.store.clone();
+            if let Some(store) = st.store_clone() {
                 let ck = st.card_key.clone();
                 let fid = id.clone();
                 row = row.on_click(move |_, _, cx| {
@@ -2277,8 +2547,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         argb_to_hsla(palette.on_background)
                     })
                     .child(opt.clone());
-                if let Some(ctx) = st.ui_ctx.as_deref() {
-                    let store = ctx.store.clone();
+                if let Some(store) = st.store_clone() {
                     let ck = st.card_key.clone();
                     let fid = id.clone();
                     let val = opt.clone();
@@ -2339,8 +2608,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                     .child(chip.label.clone());
                 if *selectable {
                     el = el.cursor_pointer();
-                    if let Some(ctx) = st.ui_ctx.as_deref() {
-                        let store = ctx.store.clone();
+                    if let Some(store) = st.store_clone() {
                         let ck = st.card_key.clone();
                         let fid = id.clone();
                         let val = chip.value.clone();
@@ -2454,8 +2722,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                                 )
                             }),
                     );
-                if let Some(ctx) = st.ui_ctx.as_deref() {
-                    let store = ctx.store.clone();
+                if let Some(store) = st.store_clone() {
                     let ck = st.card_key.clone();
                     let fid = id.clone();
                     let val = opt.value.clone();
@@ -2496,10 +2763,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(argb_to_hsla(palette.on_primary))
                 .child(confirm_label.clone().unwrap_or_else(|| "Confirm".into()));
-            if let Some(ctx) = st.ui_ctx.as_deref() {
-                let store = ctx.store.clone();
-                let inputs = ctx.inputs.clone();
-                let cb = ctx.on_callback.clone();
+            if let Some((store, inputs, cb)) = st.action_handles() {
                 let ck = st.card_key.clone();
                 let fid = id.clone();
                 let seed = selected.clone();
@@ -2556,8 +2820,8 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 .bg(argb_to_hsla(palette.surface_container_high))
                 .text_size(px(13.0))
                 .child("+");
-            if let Some(ctx) = st.ui_ctx.as_deref() {
-                let s1 = ctx.store.clone();
+            if let Some(store) = st.store_clone() {
+                let s1 = store.clone();
                 let ck1 = st.card_key.clone();
                 let f1 = id.clone();
                 let next_down = (current - *step).clamp(*min, *max);
@@ -2569,7 +2833,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         .insert(f1.clone(), format!("{next_down:.2}"));
                     cx.refresh_windows();
                 });
-                let s2 = ctx.store.clone();
+                let s2 = store;
                 let ck2 = st.card_key.clone();
                 let f2 = id.clone();
                 let next_up = (current + *step).clamp(*min, *max);
@@ -2633,10 +2897,9 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             }
             let tab_key = id.clone().unwrap_or_else(|| format!("tabs-{}", st.next_id));
             let active = st
-                .ui_ctx
-                .as_deref()
-                .and_then(|ctx| {
-                    ctx.store
+                .store_clone()
+                .and_then(|store| {
+                    store
                         .lock()
                         .expect("dui")
                         .card(&st.card_key)
@@ -2672,8 +2935,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         argb_to_hsla(palette.on_surface_variant)
                     })
                     .child(t.label.clone());
-                if let Some(ctx) = st.ui_ctx.as_deref() {
-                    let store = ctx.store.clone();
+                if let Some(store) = st.store_clone() {
                     let ck = st.card_key.clone();
                     let tk = tab_key.clone();
                     pill = pill.on_click(move |_, _, cx| {
@@ -2854,10 +3116,9 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
         } => {
             let acc_key = id.clone().unwrap_or_else(|| format!("acc-{title}"));
             let is_open = st
-                .ui_ctx
-                .as_deref()
-                .and_then(|ctx| {
-                    ctx.store
+                .store_clone()
+                .and_then(|store| {
+                    store
                         .lock()
                         .expect("dui")
                         .card(&st.card_key)
@@ -2882,8 +3143,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 .text_color(argb_to_hsla(palette.on_background))
                 .child(title.clone())
                 .child(if is_open { "▴" } else { "▾" });
-            if let Some(ctx) = st.ui_ctx.as_deref() {
-                let store = ctx.store.clone();
+            if let Some(store) = st.store_clone() {
                 let ck = st.card_key.clone();
                 let ak = acc_key.clone();
                 hdr = hdr.on_click(move |_, _, cx| {
@@ -3036,5 +3296,17 @@ mod tests {
         assert!(matches!(&children[3], GestuUiNode::Countdown { seconds: 90, .. }));
         assert_eq!(icon_glyph("rocket"), "🚀");
         assert_eq!(icon_glyph("🗺️"), "🗺️");
+    }
+
+    #[test]
+    fn extracts_title_from_card_heading_or_fallback() {
+        let card = parse_gestu_ui(r#"{"type":"card","title":"Budget Tracker","children":[]}"#).unwrap();
+        assert_eq!(extract_node_title(&card), "Budget Tracker");
+
+        let heading = parse_gestu_ui(r#"{"type":"column","children":[{"type":"heading","text":"Sprint Board"}]}"#).unwrap();
+        assert_eq!(extract_node_title(&heading), "Sprint Board");
+
+        let bare = parse_gestu_ui(r#"{"type":"divider"}"#).unwrap();
+        assert_eq!(extract_node_title(&bare), "Interactive Card");
     }
 }
