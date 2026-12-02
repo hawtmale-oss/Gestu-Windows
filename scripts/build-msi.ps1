@@ -1,0 +1,244 @@
+<#
+.SYNOPSIS
+    Builds a standalone Windows MSI installer for Gestu (Gestu-Windows-Rs) using WiX Toolset v3.
+
+.DESCRIPTION
+    Packages dist\Gestu.exe, assets\icons\gestu.ico, Start Menu & Desktop shortcuts,
+    Add/Remove Programs metadata, and (by default when present) the local llama.cpp
+    runtime (llama\llama-server.exe + CUDA/CPU DLLs + app-local MSVC runtime DLLs)
+    into dist\Gestu-<version>.msi.
+
+.PARAMETER Version
+    Override the MSI version (MAJOR.MINOR.PATCH). Defaults to workspace.package.version in Cargo.toml.
+
+.PARAMETER BinaryPath
+    Path to the compiled Gestu.exe binary. Defaults to dist\Gestu.exe.
+
+.PARAMETER LlamaDir
+    Path to a directory containing llama-server.exe and its DLLs.
+    Defaults to $env:GESTU_LLAMA_RUNTIME_DIR or "C:\Users\BIG_R\Desktop\Bonsai Desktop\llama".
+
+.PARAMETER IncludeLlama
+    Bundle the llama.cpp runtime under <INSTALLFOLDER>\llama when available (default: $true).
+    Pass -IncludeLlama:$false to build a lightweight app-only MSI without llama.cpp.
+
+.PARAMETER OutputDir
+    Directory where Gestu-<version>.msi will be written. Defaults to dist\.
+
+.PARAMETER CompressionLevel
+    WiX MediaTemplate compression level: none, low, medium, high, or mszip (default: mszip).
+#>
+[CmdletBinding()]
+param(
+    [string]$Version,
+    [string]$BinaryPath,
+    [string]$LlamaDir,
+    [switch]$IncludeLlama = $true,
+    [string]$OutputDir,
+    [ValidateSet("none", "low", "medium", "high", "mszip")]
+    [string]$CompressionLevel = "mszip"
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$CargoTomlPath = Join-Path $RepoRoot "Cargo.toml"
+$WixSourceDir = Join-Path $RepoRoot "wix"
+$IconPath = Join-Path $RepoRoot "assets\icons\gestu.ico"
+$LicenseRtfPath = Join-Path $WixSourceDir "License.rtf"
+$ProductWxsPath = Join-Path $WixSourceDir "Product.wxs"
+$LlamaXsltPath = Join-Path $WixSourceDir "peruser-registry-keypath.xslt"
+
+if (-not $BinaryPath) {
+    $BinaryPath = Join-Path $RepoRoot "dist\Gestu.exe"
+}
+if (-not $OutputDir) {
+    $OutputDir = Join-Path $RepoRoot "dist"
+}
+
+# Resolve workspace version from Cargo.toml if not explicitly overridden
+if (-not $Version) {
+    if (-not (Test-Path $CargoTomlPath)) {
+        throw "Cargo.toml not found at $CargoTomlPath"
+    }
+    $cargoContent = Get-Content $CargoTomlPath -Raw
+    if ($cargoContent -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        throw "Could not parse [workspace.package] version from $CargoTomlPath"
+    }
+}
+
+if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+    throw "MSI version must be numeric MAJOR.MINOR.PATCH[.BUILD], got '$Version'"
+}
+
+if (-not (Test-Path $BinaryPath)) {
+    throw "Release binary not found at '$BinaryPath'. Build Gestu.exe first."
+}
+if (-not (Test-Path $IconPath)) {
+    throw "Icon file not found at '$IconPath'."
+}
+
+# Locate WiX Toolset v3 binaries
+function Resolve-WixBinDir {
+    $candidates = @()
+    if ($env:WIX) {
+        $candidates += (Join-Path $env:WIX "bin")
+    }
+    $candidates += "C:\Program Files (x86)\WiX Toolset v3.14\bin"
+    $candidates += "C:\Program Files (x86)\WiX Toolset v3.11\bin"
+    $candidates += "C:\Program Files\WiX Toolset v3.14\bin"
+
+    foreach ($dir in $candidates) {
+        if ($dir -and (Test-Path (Join-Path $dir "candle.exe")) -and (Test-Path (Join-Path $dir "light.exe"))) {
+            return $dir
+        }
+    }
+
+    $candleCmd = Get-Command candle.exe -ErrorAction SilentlyContinue
+    if ($candleCmd) {
+        return (Split-Path $candleCmd.Source -Parent)
+    }
+
+    throw "WiX Toolset v3 (candle.exe / light.exe) not found. Install WiX Toolset v3.14 or set `$env:WIX."
+}
+
+$WixBinDir = Resolve-WixBinDir
+$CandleExe = Join-Path $WixBinDir "candle.exe"
+$LightExe = Join-Path $WixBinDir "light.exe"
+$HeatExe = Join-Path $WixBinDir "heat.exe"
+
+Write-Host "Using WiX Toolset: $WixBinDir"
+Write-Host "Product Version:   $Version"
+Write-Host "Gestu Binary:      $BinaryPath"
+
+# Resolve optional llama.cpp runtime directory
+if (-not $LlamaDir) {
+    if ($env:GESTU_LLAMA_RUNTIME_DIR -and (Test-Path $env:GESTU_LLAMA_RUNTIME_DIR)) {
+        $LlamaDir = $env:GESTU_LLAMA_RUNTIME_DIR
+    } elseif (Test-Path "C:\Users\BIG_R\Desktop\Bonsai Desktop\llama") {
+        $LlamaDir = "C:\Users\BIG_R\Desktop\Bonsai Desktop\llama"
+    }
+}
+
+$BundleLlama = $false
+if ($IncludeLlama) {
+    if ($LlamaDir -and (Test-Path (Join-Path $LlamaDir "llama-server.exe"))) {
+        $BundleLlama = $true
+    } else {
+        Write-Warning "IncludeLlama requested, but llama-server.exe was not found in '$LlamaDir'. Building without llama runtime."
+    }
+}
+
+# Prepare build scratch directory inside target/wix (gitignored)
+$WorkDir = Join-Path $RepoRoot "target\wix"
+$ObjDir = Join-Path $WorkDir "obj"
+$LlamaStageDir = Join-Path $WorkDir "llama-stage"
+
+if (Test-Path $WorkDir) {
+    Remove-Item $WorkDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $ObjDir -Force | Out-Null
+New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
+
+$WxsFiles = @($ProductWxsPath)
+$CandleArgs = @(
+    "-nologo",
+    "-arch", "x64",
+    "-ext", "WixUIExtension",
+    "-dProductVersion=$Version",
+    "-dGestuExePath=$BinaryPath",
+    "-dIconPath=$IconPath",
+    "-dLicenseRtfPath=$LicenseRtfPath",
+    "-dCompressionLevel=$CompressionLevel"
+)
+
+if ($BundleLlama) {
+    Write-Host "Staging llama.cpp runtime from: $LlamaDir"
+    New-Item -ItemType Directory -Path $LlamaStageDir -Force | Out-Null
+
+    $excludedExts = @(".pdb", ".lib", ".exp", ".ilk")
+    $llamaFiles = Get-ChildItem -Path $LlamaDir -File | Where-Object {
+        $excludedExts -notcontains $_.Extension.ToLowerInvariant()
+    }
+    foreach ($file in $llamaFiles) {
+        Copy-Item -Path $file.FullName -Destination (Join-Path $LlamaStageDir $file.Name) -Force
+    }
+
+    # Include app-local MSVC runtime DLLs so llama-server.exe works on machines without VC++ redistributable
+    foreach ($dllName in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+        $targetDll = Join-Path $LlamaStageDir $dllName
+        $systemDll = Join-Path "C:\Windows\System32" $dllName
+        if (-not (Test-Path $targetDll) -and (Test-Path $systemDll)) {
+            Copy-Item -Path $systemDll -Destination $targetDll -Force
+        }
+    }
+
+    $stagedCount = (Get-ChildItem -Path $LlamaStageDir -File).Count
+    $stagedBytes = (Get-ChildItem -Path $LlamaStageDir -File | Measure-Object -Property Length -Sum).Sum
+    Write-Host ("Staged {0} llama runtime files ({1:N2} MB uncompressed)" -f $stagedCount, ($stagedBytes / 1MB))
+
+    $LlamaWxsPath = Join-Path $WorkDir "LlamaRuntime.wxs"
+    $heatArgs = @(
+        "dir", $LlamaStageDir,
+        "-nologo",
+        "-cg", "LlamaRuntimeComponents",
+        "-dr", "LlamaFolder",
+        "-srd",
+        "-sreg",
+        "-sfrag",
+        "-gg",
+        "-var", "var.LlamaStageDir",
+        "-t", $LlamaXsltPath,
+        "-out", $LlamaWxsPath
+    )
+    Write-Host "Running heat.exe..."
+    & $HeatExe @heatArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "heat.exe failed with exit code $LASTEXITCODE"
+    }
+
+    $WxsFiles += $LlamaWxsPath
+    $CandleArgs += "-dIncludeLlama=1"
+    $CandleArgs += "-dLlamaStageDir=$LlamaStageDir"
+} else {
+    Write-Host "Building lightweight MSI (without llama.cpp runtime)."
+}
+
+# Compile .wxs -> .wixobj
+$CandleArgs += @("-out", "$ObjDir\")
+$CandleArgs += $WxsFiles
+
+Write-Host "Running candle.exe..."
+& $CandleExe @CandleArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "candle.exe failed with exit code $LASTEXITCODE"
+}
+
+$WixObjFiles = @(Get-ChildItem -Path $ObjDir -Filter "*.wixobj" | ForEach-Object { $_.FullName })
+$OutputMsiPath = Join-Path $OutputDir "Gestu-$Version.msi"
+
+# Link .wixobj -> .msi
+# Suppress ICE91 (informational warning for per-user installs targeting LocalAppDataFolder)
+$LightArgs = @(
+    "-nologo",
+    "-ext", "WixUIExtension",
+    "-cultures:en-US",
+    "-sice:ICE91",
+    "-out", $OutputMsiPath
+) + $WixObjFiles
+
+Write-Host "Running light.exe (packaging MSI)..."
+& $LightExe @LightArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "light.exe failed with exit code $LASTEXITCODE"
+}
+
+$msiInfo = Get-Item $OutputMsiPath
+Write-Host ""
+Write-Host "MSI build succeeded!"
+Write-Host "  Path:   $($msiInfo.FullName)"
+Write-Host ("  Size:   {0:N0} bytes ({1:N2} MB)" -f $msiInfo.Length, ($msiInfo.Length / 1MB))
+Write-Host "  Llama:  $BundleLlama"

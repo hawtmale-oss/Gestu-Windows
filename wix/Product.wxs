@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!--
+    Gestu Native Windows (Rust / GPUI) Installer Manifest
+    Distinct UpgradeCode from the JVM Compose desktop package (7c1f4e2a-9b3d-4f6e-8a51-2d0c6b9e4f13)
+    so side-by-side testing never conflicts with or corrupts an existing Compose install.
+  -->
+  <Product
+    Id="*"
+    Name="Gestu"
+    Language="1033"
+    Version="$(var.ProductVersion)"
+    Manufacturer="Gestu"
+    UpgradeCode="A9E3C6B4-52F1-4D87-9C3E-71B8A2D4F605">
+
+    <Package
+      InstallerVersion="500"
+      Compressed="yes"
+      InstallScope="perUser"
+      Description="Gestu - AI Assistant for Windows 11"
+      Comments="Gestu Native Windows Installer"
+      Manufacturer="Gestu" />
+
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+
+    <MediaTemplate
+      EmbedCab="yes"
+      CompressionLevel="$(var.CompressionLevel)" />
+
+    <Icon Id="GestuIcon.ico" SourceFile="$(var.IconPath)" />
+
+    <!-- Add/Remove Programs metadata -->
+    <Property Id="ARPPRODUCTICON" Value="GestuIcon.ico" />
+    <Property Id="ARPCOMMENTS" Value="Gestu - AI Assistant for Windows 11" />
+    <Property Id="ARPHELPLINK" Value="https://gestu.ca" />
+    <Property Id="ARPURLINFOABOUT" Value="https://gestu.ca" />
+
+    <!-- Directory chooser UI -->
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfPath)" />
+    <UIRef Id="WixUI_InstallDir" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="Gestu">
+            <?ifdef IncludeLlama?>
+            <Directory Id="LlamaFolder" Name="llama" />
+            <?endif?>
+          </Directory>
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="Gestu" />
+      </Directory>
+
+      <Directory Id="DesktopFolder" Name="Desktop" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="MainExecutableComponent" Guid="D4E7B2C1-8A3F-4E96-B1C2-58F9A0E3D712">
+        <File Id="GestuExe" Name="Gestu.exe" Source="$(var.GestuExePath)" />
+        <File Id="GestuAppIcon" Name="gestu.ico" Source="$(var.IconPath)" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveUserProgramsFolder" Directory="UserProgramsFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Gestu\NativeInstall"
+          Name="MainApp"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Gestu\NativeInstall"
+          Name="InstallDir"
+          Type="string"
+          Value="[INSTALLFOLDER]" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Gestu\NativeInstall"
+          Name="Version"
+          Type="string"
+          Value="$(var.ProductVersion)" />
+      </Component>
+    </DirectoryRef>
+
+    <?ifdef IncludeLlama?>
+    <DirectoryRef Id="LlamaFolder">
+      <Component Id="LlamaDirCleanupComponent" Guid="6F2A91D8-3C4E-47B5-9E12-84C7B3A1F904">
+        <RemoveFolder Id="RemoveLlamaFolder" Directory="LlamaFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Gestu\NativeInstall"
+          Name="LlamaRuntime"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+    <?endif?>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcutComponent" Guid="8B3C51A4-2F9E-46D1-A7C8-19E4F2B6D380">
+        <Shortcut
+          Id="ApplicationStartMenuShortcut"
+          Name="Gestu"
+          Description="Gestu - AI Assistant for Windows 11"
+          Target="[INSTALLFOLDER]Gestu.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="GestuIcon.ico" />
+        <Shortcut
+          Id="UninstallProductShortcut"
+          Name="Uninstall Gestu"
+          Description="Uninstalls Gestu"
+          Target="[System64Folder]msiexec.exe"
+          Arguments="/x [ProductCode]"
+          Icon="GestuIcon.ico" />
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Gestu\NativeInstall"
+          Name="StartMenuShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="DesktopShortcutComponent" Guid="3E9F72B5-6D1A-4C83-B4E9-20A5C8F1D647">
+        <Shortcut
+          Id="ApplicationDesktopShortcut"
+          Name="Gestu"
+          Description="Gestu - AI Assistant for Windows 11"
+          Target="[INSTALLFOLDER]Gestu.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="GestuIcon.ico" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Gestu\NativeInstall"
+          Name="DesktopShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature
+      Id="ProductFeature"
+      Title="Gestu"
+      Description="Gestu AI Assistant for Windows 11"
+      Level="1">
+      <ComponentRef Id="MainExecutableComponent" />
+      <ComponentRef Id="StartMenuShortcutComponent" />
+      <ComponentRef Id="DesktopShortcutComponent" />
+      <?ifdef IncludeLlama?>
+      <ComponentRef Id="LlamaDirCleanupComponent" />
+      <ComponentGroupRef Id="LlamaRuntimeComponents" />
+      <?endif?>
+    </Feature>
+  </Product>
+</Wix>
