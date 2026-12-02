@@ -72,6 +72,8 @@ pub fn render_chat(
     let show_stats = ctrl.settings.show_response_stats_in_chat();
     let speaking_id = ctrl.is_speaking_msg_id.read().expect("spk").clone();
     let is_dictating = ctrl.is_dictating.load(Ordering::SeqCst);
+    let voice_on = ctrl.voice_mode();
+    let voice_phase = ctrl.voice_phase();
     let dictation_partial = if is_dictating {
         ctrl.dictation_partial.read().expect("dp").clone()
     } else {
@@ -438,8 +440,76 @@ pub fn render_chat(
                         }
                         el.child(popup)
                     })
+                    // Voice conversation strip: where the conversation is, what was heard, End.
+                    .when(voice_on, |el| {
+                        let c_end = ctrl.clone();
+                        let (phase_label, phase_icon) = match voice_phase {
+                            crate::voice::VoicePhase::Listening => ("Listening", IconName::Mic),
+                            crate::voice::VoicePhase::Thinking => ("Thinking", IconName::Brain),
+                            crate::voice::VoicePhase::Speaking => ("Speaking", IconName::Volume2),
+                            crate::voice::VoicePhase::Off => ("", IconName::Mic),
+                        };
+                        let heard = if is_dictating && dictation_partial != "Listening..." {
+                            dictation_partial.clone()
+                        } else {
+                            String::new()
+                        };
+                        el.child(
+                            div()
+                                .w_full()
+                                .max_w(px(820.0))
+                                .mx_auto()
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .rounded(px(12.0))
+                                .bg(argb_alpha(palette.primary, 0.10))
+                                .border_1()
+                                .border_color(argb_alpha(palette.primary, 0.4))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(crate::icons::icon(phase_icon, px(16.0), argb_to_hsla(palette.primary)))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(argb_to_hsla(palette.primary))
+                                        .child(format!("Voice conversation · {phase_label}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .italic()
+                                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                                        .child(heard),
+                                )
+                                .child(
+                                    div()
+                                        .id("voice-end-btn")
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(999.0))
+                                        .bg(argb_to_hsla(palette.error_container))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(argb_to_hsla(palette.on_error_container))
+                                        .on_click(move |_, _, cx| {
+                                            c_end.toggle_voice_mode();
+                                            cx.refresh_windows();
+                                        })
+                                        .child("End"),
+                                ),
+                        )
+                    })
                     // Live Dictation Partial Preview
-                    .when(is_dictating && !dictation_partial.is_empty(), |el| {
+                    .when(!voice_on && is_dictating && !dictation_partial.is_empty(), |el| {
                         el.child(
                             div()
                                 .w_full()
@@ -602,6 +672,19 @@ pub fn render_chat(
                                             cx.refresh_windows();
                                         },
                                     ))
+                                    .child({
+                                        let c_voice = ctrl.clone();
+                                        crate::ui::composer::icon_button(
+                                            "voice-mode-btn",
+                                            IconName::AudioLines,
+                                            palette,
+                                            voice_on,
+                                            move |_, cx| {
+                                                c_voice.toggle_voice_mode();
+                                                cx.refresh_windows();
+                                            },
+                                        )
+                                    })
                                     .child(div().w(px(4.0)))
                                     .child(crate::ui::composer::model_chip(ctrl, palette));
                                 if let Some(th) = crate::ui::composer::thinking_chip(ctrl, palette) {

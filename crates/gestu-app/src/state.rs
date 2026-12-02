@@ -479,6 +479,8 @@ pub struct AppController {
     pub pending_steering_count: AtomicUsize,
     pub quota_lockout: RwLock<Option<QuotaLockoutInfo>>,
     pub is_dictating: AtomicBool,
+    /// Hands-free voice conversation in progress (see `voice.rs`).
+    pub voice_mode: AtomicBool,
     pub dictation_partial: RwLock<String>,
     pub is_speaking_msg_id: RwLock<Option<String>>,
     tts_voices_cache: Arc<RwLock<Vec<String>>>,
@@ -718,6 +720,7 @@ impl AppController {
             pending_steering_count: AtomicUsize::new(0),
             quota_lockout: RwLock::new(None),
             is_dictating: AtomicBool::new(false),
+            voice_mode: AtomicBool::new(false),
             dictation_partial: RwLock::new(String::new()),
             is_speaking_msg_id: RwLock::new(None),
             tts_voices_cache: Arc::new(RwLock::new(Vec::new())),
@@ -1111,11 +1114,15 @@ impl AppController {
             loop {
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 if !this.tts.is_speaking() {
-                    let mut g = this.is_speaking_msg_id.write().expect("spk");
-                    if g.as_deref() == Some(msg_id.as_str()) {
-                        *g = None;
+                    {
+                        let mut g = this.is_speaking_msg_id.write().expect("spk");
+                        if g.as_deref() == Some(msg_id.as_str()) {
+                            *g = None;
+                        }
                     }
                     let _ = this.ui_tx.send(UiNotification::Refresh);
+                    // In a voice conversation the reply has been heard: listen for the next turn.
+                    this.resume_voice_listening();
                     break;
                 }
                 if this.is_speaking_msg_id.read().expect("spk").as_deref()
@@ -1155,7 +1162,7 @@ impl AppController {
             }
             SttEvent::Final(text) => {
                 *this.dictation_partial.write().expect("dp") = String::new();
-                if !text.trim().is_empty() {
+                if !text.trim().is_empty() && !this.voice_take_utterance(&text) {
                     let _ = this.ui_tx.send(UiNotification::DictationText(text));
                 }
                 let _ = this.ui_tx.send(UiNotification::Refresh);
@@ -1813,7 +1820,8 @@ impl AppController {
                                         }
                                         let auto_speak = msg.role == ChatRole::Assistant
                                             && !msg.status_note
-                                            && this_ev.settings.read_replies_aloud();
+                                            && (this_ev.settings.read_replies_aloud()
+                                                || this_ev.voice_mode());
                                         let speak_payload = if auto_speak {
                                             Some((msg.id.clone(), msg.text()))
                                         } else {
@@ -1968,6 +1976,8 @@ impl AppController {
             *this.saved_conversations.write().expect("convs") =
                 Arc::new(this.conversations_db.list_conversations().unwrap_or_default());
             let _ = this.ui_tx.send(UiNotification::Refresh);
+            // A turn that ended with nothing to read aloud still hands the floor back.
+            this.resume_voice_listening();
         });
     }
 

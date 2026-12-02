@@ -5,6 +5,7 @@ mod icons;
 mod live_widget;
 mod model_picker;
 mod svg_art;
+mod voice;
 mod state;
 mod theme;
 mod ui;
