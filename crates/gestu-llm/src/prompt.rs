@@ -29,6 +29,17 @@ documentation or schemas. \
 When calling a tool, include a short `summary` in plain layman English explaining what the call does for the user. \
 Summarize noisy output and state any uncertainty — don't dump raw logs.";
 
+pub const LOCAL_TOOL_USE_SECTION: &str = "## Tool Use\n\
+Only call `web_search` or `web_fetch` when the user asks for live, current, or time-sensitive \
+facts (today's weather, live news, current prices, hours, or a specific URL). For general \
+recommendations, comparisons, plans, or choice prompts (hikes, meals, itineraries, picking \
+between options), answer DIRECTLY from your knowledge — do NOT call web tools. \
+Built-in Gestu UI response fences (`gestu-ui`, `gestu-widget`, `gestu-art`) are defined directly \
+in this prompt — NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget \
+documentation or schemas. \
+When you do call a tool, keep calls minimal, include a short `summary` in plain English, and \
+summarize results concisely.";
+
 pub const DEFAULT_ACTING_SECTION: &str = "## When to Act\n\
 Take the most reasonable interpretation and proceed. \
 Ask at most one clarifying question, only when genuinely blocked. \
@@ -231,7 +242,10 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
     }
     append_section(&mut out, DEFAULT_HONESTY_RULE);
     if params.has_tools {
-        append_section(&mut out, DEFAULT_TOOL_USE_SECTION);
+        match variant {
+            SystemPromptVariant::ChatRemote => append_section(&mut out, DEFAULT_TOOL_USE_SECTION),
+            SystemPromptVariant::ChatLocal => append_section(&mut out, LOCAL_TOOL_USE_SECTION),
+        }
     }
     if !params.shared_folders.is_empty() {
         append_section(&mut out, &shared_folders_section(params.shared_folders));
@@ -358,4 +372,53 @@ Fix these in your next widget, and do not repeat them.",
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_local_prompt_discourages_web_loops_teaches_choice_cards_and_stays_compact() {
+        let local = build_chat_system_prompt(&ChatSystemPromptParams {
+            variant: Some(SystemPromptVariant::ChatLocal),
+            soul: "You are Gestu, a concise personal assistant.",
+            has_tools: true,
+            dynamic_ui: true,
+            vector_art: true,
+            ..Default::default()
+        });
+
+        // Direct-answer / no-unnecessary-web-search rule.
+        assert!(local.contains("Only call `web_search` or `web_fetch` when the user asks for live, current, or time-sensitive facts"));
+        assert!(local.contains("answer DIRECTLY from your knowledge — do NOT call web tools"));
+        assert!(local.contains("NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget"));
+
+        // Choice-card trigger + valid 1-shot JSON example.
+        assert!(local.contains("reply directly with a brief intro line followed by a `gestu-ui` choice card"));
+        assert!(local.contains("```gestu-ui"));
+        assert!(local.contains("\"type\":\"choice\""));
+        assert!(local.contains("Choose a hike"));
+
+        // Stays compact compared to ChatRemote.
+        let remote = build_chat_system_prompt(&ChatSystemPromptParams {
+            variant: Some(SystemPromptVariant::ChatRemote),
+            soul: "You are Gestu, a concise personal assistant.",
+            has_tools: true,
+            dynamic_ui: true,
+            vector_art: true,
+            ..Default::default()
+        });
+        assert!(
+            local.len() < 3_200,
+            "ChatLocal system prompt should stay compact, got {} bytes",
+            local.len()
+        );
+        assert!(
+            local.len() * 3 < remote.len(),
+            "ChatLocal ({} B) should be substantially smaller than ChatRemote ({} B)",
+            local.len(),
+            remote.len()
+        );
+    }
 }
