@@ -11,7 +11,7 @@
 use std::fmt::Write as _;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder as _};
@@ -622,12 +622,23 @@ fn entrance_ms() -> f32 {
     RISE_MS.max(BAR_LEAD_MS + BAR_STAGGER_MS * 2.0 + BAR_MS)
 }
 
+/// Brief repaint window after a live palette change while settled so GPUI finishes async PNG
+/// decoding and GPU texture upload without leaving a blank frame.
+const PALETTE_REPAINT_WINDOW: Duration = Duration::from_millis(200);
+
 struct SceneCache {
     key: u64,
     frames: Vec<Arc<gpui_kit::Image>>,
 }
 
+struct SettledCache {
+    key: u64,
+    image: Arc<gpui_kit::Image>,
+    changed_at: Instant,
+}
+
 static CACHE: Mutex<Option<SceneCache>> = Mutex::new(None);
+static SETTLED_CACHE: Mutex<Option<SettledCache>> = Mutex::new(None);
 /// When Home last appeared, for the entrance; `None` when it is not on screen.
 static SHOWN_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static REDUCED_MOTION: Mutex<Option<bool>> = Mutex::new(None);
@@ -639,6 +650,33 @@ fn palette_key(p: &GestuPalette) -> u64 {
         ^ ((p.dark as u64) << 63)
 }
 
+/// Returns the settled (fully risen) Horizon image for `palette`, rasterizing only 1 PNG frame
+/// on palette change, plus whether GPUI should keep requesting animation frames while the new
+/// texture finishes async decode & upload.
+fn settled_frame_for(palette: &GestuPalette) -> (Arc<gpui_kit::Image>, bool) {
+    let key = palette_key(palette);
+    let mut guard = SETTLED_CACHE.lock().expect("horizon settled cache");
+    if let Some(c) = guard.as_ref()
+        && c.key == key
+    {
+        return (
+            Arc::clone(&c.image),
+            c.changed_at.elapsed() < PALETTE_REPAINT_WINDOW,
+        );
+    }
+    let image = Arc::new(gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        scene_png(palette, 1.0, [1.0; 3]),
+    ));
+    let changed_at = Instant::now();
+    *guard = Some(SettledCache {
+        key,
+        image: Arc::clone(&image),
+        changed_at,
+    });
+    (image, true)
+}
+
 fn frames_for(palette: &GestuPalette) -> Vec<Arc<gpui_kit::Image>> {
     let key = palette_key(palette);
     let mut guard = CACHE.lock().expect("horizon cache");
@@ -647,21 +685,43 @@ fn frames_for(palette: &GestuPalette) -> Vec<Arc<gpui_kit::Image>> {
     {
         return c.frames.clone();
     }
+    let existing_settled = {
+        let settled_guard = SETTLED_CACHE.lock().expect("horizon settled cache");
+        settled_guard
+            .as_ref()
+            .filter(|c| c.key == key)
+            .map(|c| Arc::clone(&c.image))
+    };
     let total = entrance_ms();
     let frames: Vec<Arc<gpui_kit::Image>> = (0..FRAMES)
         .map(|i| {
+            if i == FRAMES - 1 {
+                if let Some(img) = existing_settled.as_ref() {
+                    return Arc::clone(img);
+                }
+                return Arc::new(gpui_kit::Image::from_bytes(
+                    gpui_kit::ImageFormat::Png,
+                    scene_png(palette, 1.0, [1.0; 3]),
+                ));
+            }
             let ms = total * i as f32 / (FRAMES - 1) as f32;
-            let (rise, bars) = if i == FRAMES - 1 {
-                (1.0, [1.0; 3])
-            } else {
-                progress_at(ms)
-            };
+            let (rise, bars) = progress_at(ms);
             Arc::new(gpui_kit::Image::from_bytes(
                 gpui_kit::ImageFormat::Png,
                 scene_png(palette, rise, bars),
             ))
         })
         .collect();
+    if let Some(last_img) = frames.last() {
+        let mut settled_guard = SETTLED_CACHE.lock().expect("horizon settled cache");
+        if settled_guard.as_ref().is_none_or(|c| c.key != key) {
+            *settled_guard = Some(SettledCache {
+                key,
+                image: Arc::clone(last_img),
+                changed_at: Instant::now(),
+            });
+        }
+    }
     *guard = Some(SceneCache {
         key,
         frames: frames.clone(),
@@ -686,7 +746,8 @@ fn reduced_motion() -> bool {
 pub struct SceneFrame {
     /// The image to draw now.
     pub image: Arc<gpui_kit::Image>,
-    /// True while the entrance runs: the caller asks for another frame.
+    /// True while the entrance runs or a fresh palette texture is uploading: the caller asks for
+    /// another frame.
     pub animating: bool,
     /// Frames to keep decoded (empty for fast PNG frames).
     pub preload: Vec<Arc<gpui_kit::Image>>,
@@ -694,23 +755,32 @@ pub struct SceneFrame {
 
 /// The scene for this frame of the entrance.
 pub fn scene_frame(palette: &GestuPalette) -> SceneFrame {
-    let frames = frames_for(palette);
-    let last = frames.len() - 1;
-    let settled = |frames: &[Arc<gpui_kit::Image>]| SceneFrame {
-        image: frames[last].clone(),
-        animating: false,
-        preload: Vec::new(),
-    };
     if reduced_motion() {
-        return settled(&frames);
+        let (image, repainting) = settled_frame_for(palette);
+        return SceneFrame {
+            image,
+            animating: repainting,
+            preload: Vec::new(),
+        };
     }
-    let mut shown = SHOWN_AT.lock().expect("shown");
-    let started = *shown.get_or_insert_with(Instant::now);
-    let ms = started.elapsed().as_secs_f32() * 1000.0 + INITIAL_VISIBLE_MS;
+    let ms = {
+        let mut shown = SHOWN_AT.lock().expect("shown");
+        let started = *shown.get_or_insert_with(Instant::now);
+        started.elapsed().as_secs_f32() * 1000.0 + INITIAL_VISIBLE_MS
+    };
     let total = entrance_ms();
     if ms >= total {
-        return settled(&frames);
+        // Already settled on Home: build only the single settled frame (~1.5ms) and keep GPUI
+        // repainting briefly on a live palette switch until async PNG decode finishes.
+        let (image, repainting) = settled_frame_for(palette);
+        return SceneFrame {
+            image,
+            animating: repainting,
+            preload: Vec::new(),
+        };
     }
+    let frames = frames_for(palette);
+    let last = frames.len() - 1;
     let idx = (((ms / total) * last as f32).floor() as usize).min(last);
     SceneFrame {
         image: frames[idx].clone(),
@@ -792,5 +862,47 @@ mod tests {
         let (rise0, bars0) = progress_at(0.0);
         assert!(rise0.abs() < 0.01);
         assert!(bars0.iter().all(|b| *b <= 0.0));
+    }
+
+    #[test]
+    fn settled_palette_switch_triggers_repaint_without_rebuilding_all_frames() {
+        *CACHE.lock().expect("horizon cache") = None;
+        *SETTLED_CACHE.lock().expect("horizon settled cache") = None;
+        // Simulate already-settled Home screen.
+        *SHOWN_AT.lock().expect("shown") = Some(Instant::now() - Duration::from_secs(5));
+
+        let dark = palette(true);
+        let light = palette(false);
+
+        let f1 = scene_frame(&dark);
+        assert!(
+            f1.animating,
+            "first settled frame must keep repainting briefly so GPUI uploads the PNG"
+        );
+        assert!(
+            CACHE.lock().expect("horizon cache").is_none(),
+            "settled render should build only 1 PNG, not the full entrance frame list"
+        );
+
+        // Expire repaint window, then verify settled frame stops animating.
+        if let Some(c) = SETTLED_CACHE.lock().expect("horizon settled cache").as_mut() {
+            c.changed_at = Instant::now() - Duration::from_secs(1);
+        }
+        let f1_idle = scene_frame(&dark);
+        assert!(!f1_idle.animating, "once repaint window expires, frame should idle");
+
+        // Live palette switch while settled must trigger repaint window again.
+        let f2 = scene_frame(&light);
+        assert!(
+            f2.animating,
+            "live palette change while settled must schedule repaint window"
+        );
+        assert!(
+            CACHE.lock().expect("horizon cache").is_none(),
+            "live palette switch while settled must not rasterize all entrance frames"
+        );
+
+        home_hidden();
+        assert!(SHOWN_AT.lock().expect("shown").is_none());
     }
 }
