@@ -131,15 +131,13 @@ where
     };
     let url = format!("{base_prefix}{model_id}:streamGenerateContent?alt=sse");
 
-    let mut http_req = client
+    let http_req = client
         .post(&url)
         .header("x-goog-api-key", key)
         .json(&body);
-    if let Some(t) = req.request_timeout {
-        http_req = http_req.timeout(t);
-    }
 
-    let resp = http_req.send().await?;
+
+    let resp = crate::adapters::send_with_first_byte_timeout(http_req, req.request_timeout).await?;
     let status = resp.status();
     if !status.is_success() {
         let code = status.as_u16();

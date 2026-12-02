@@ -594,5 +594,7 @@ fn build_unattended_system_prompt(deps: &SchedulerDeps, active: &ProviderCandida
         loaded_tools_section: loaded.as_deref(),
         pinned_notes: None,
         runtime: Some(&rt),
+        dynamic_ui: false,
+        vector_art: false,
     })
 }

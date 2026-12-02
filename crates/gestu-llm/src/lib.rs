@@ -7,6 +7,7 @@ pub mod messages;
 pub mod pricing;
 pub mod pro;
 pub mod prompt;
+pub mod prompt_ui;
 pub mod sse;
 pub mod stream;
 

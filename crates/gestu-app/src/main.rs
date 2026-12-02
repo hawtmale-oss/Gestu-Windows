@@ -2,6 +2,7 @@
 
 mod icons;
 mod model_picker;
+mod svg_art;
 mod state;
 mod theme;
 mod ui;

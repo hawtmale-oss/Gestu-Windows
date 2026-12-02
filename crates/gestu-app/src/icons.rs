@@ -12,7 +12,7 @@ icon_assets!(
     [
         ArrowUp, AudioLines, Brain, BrainCircuit, Check, ChevronDown, ChevronRight, ChevronUp,
         CircleStop, Cloud, Copy, Cpu, Ellipsis, FolderOpen, FolderPlus, Gauge, GitBranch, Globe,
-        HardDrive, Lightbulb, LoaderCircle, Lock, MessageSquarePlus, Mic, MicOff, Monitor, Moon,
+        HardDrive, Lightbulb, LoaderCircle, Lock, LockOpen, ArrowDown, ArrowDownToLine, MessageSquarePlus, Mic, MicOff, Monitor, Moon,
         PanelLeft, Paperclip, Pencil, Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles,
         Square, SquarePen, Sun, Volume2, X, Zap,
     ]

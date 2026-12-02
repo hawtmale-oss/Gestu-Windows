@@ -557,7 +557,9 @@ impl AppController {
 
         let http_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(600))
+            // A stall timeout, not a total one: streamed answers may legitimately run for many
+            // minutes, but a server that sends nothing for this long has gone away.
+            .read_timeout(Duration::from_secs(150))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -1719,7 +1721,7 @@ impl AppController {
             let candidates = this.build_candidates();
             let sys_prompt = candidates
                 .first()
-                .map(|c| this.build_system_prompt_for(c));
+                .map(|c| this.build_system_prompt_for(c, true));
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
             let this_ev = this.clone();
@@ -2083,7 +2085,7 @@ impl AppController {
             .collect()
     }
 
-    fn build_system_prompt_for(&self, active: &ProviderCandidate) -> String {
+    fn build_system_prompt_for(&self, active: &ProviderCandidate, chat_ui: bool) -> String {
         let all_mem = self.memory_store.get_all_memories();
         let (mut general, mut pref, mut learn, mut err) = (vec![], vec![], vec![], vec![]);
         for m in all_mem {
@@ -2126,6 +2128,8 @@ impl AppController {
             loaded_tools_section: loaded.as_deref(),
             pinned_notes: (!notes.trim().is_empty()).then_some(notes.as_str()),
             runtime: Some(&rt),
+            dynamic_ui: chat_ui,
+            vector_art: chat_ui && self.settings.vector_art_enabled(),
         })
     }
 
@@ -2386,7 +2390,7 @@ impl AppController {
         let plan_mode = self.harness.plan_mode();
         let instructions = self.harness.instructions();
 
-        let mut sys_prompt = self.build_system_prompt_for(&candidates[0]);
+        let mut sys_prompt = self.build_system_prompt_for(&candidates[0], false);
         sys_prompt.push_str("\n\n## Gestu Harness Coding Workspace\n");
         sys_prompt.push_str(&format!(
             "- Active workspace directory: {}\n- Sandbox mode: {}\n- Plan mode: {}\n",

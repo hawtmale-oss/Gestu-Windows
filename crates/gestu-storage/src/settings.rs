@@ -351,6 +351,14 @@ impl AppSettings {
         self.store.put_float(KEY_UI_SCALE, scale.clamp(0.85, 1.40));
     }
 
+    /// Whether the model may draw its own SVG illustrations (Android's "Vector art"; on by default).
+    pub fn vector_art_enabled(&self) -> bool {
+        self.store.get_bool("vector_art_enabled").unwrap_or(true)
+    }
+    pub fn set_vector_art_enabled(&self, enabled: bool) {
+        self.store.put_bool("vector_art_enabled", enabled);
+    }
+
     pub fn show_thinking_in_chat(&self) -> bool {
         self.store.get_bool(KEY_SHOW_THINKING_IN_CHAT).unwrap_or(true)
     }

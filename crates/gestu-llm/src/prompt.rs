@@ -88,6 +88,10 @@ pub struct ChatSystemPromptParams<'a> {
     pub loaded_tools_section: Option<&'a str>,
     pub pinned_notes: Option<&'a str>,
     pub runtime: Option<&'a ChatPromptRuntimeContext>,
+    /// Teach gestu-ui interactive cards (`## Dynamic UI`).
+    pub dynamic_ui: bool,
+    /// Teach ```gestu-art drawings and drawn `image` nodes (`## Vector Art`).
+    pub vector_art: bool,
 }
 
 fn append_section(out: &mut String, block: &str) {
@@ -184,6 +188,14 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
     }
     if variant == SystemPromptVariant::ChatRemote && params.scheduling_enabled {
         append_section(&mut out, DEFAULT_AUTOMATION_SECTION);
+    }
+    // Interactive cards and drawn art (Android's Dynamic UI + Vector Art sections). Part of the
+    // invariant prefix, so they cost nothing per turn once cached.
+    if variant == SystemPromptVariant::ChatRemote && params.dynamic_ui {
+        append_section(&mut out, &crate::prompt_ui::dynamic_ui_section(params.vector_art));
+        if params.vector_art {
+            append_section(&mut out, &crate::prompt_ui::vector_art_section());
+        }
     }
 
     if let Some(rt) = params.runtime {

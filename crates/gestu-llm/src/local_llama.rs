@@ -2881,14 +2881,12 @@ where
     {
         http_req = http_req.bearer_auth(key.trim());
     }
-    if let Some(t) = request_timeout {
-        http_req = http_req.timeout(t);
-    }
+
 
     let resp = tokio::select! {
         biased;
         _ = wait_for_cancelled(cancel_rx) => return Err(LlmError::Cancelled),
-        res = http_req.send() => res?,
+        res = crate::adapters::send_with_first_byte_timeout(http_req, request_timeout) => res?,
     };
 
     let status = resp.status();

@@ -26,6 +26,9 @@ pub type OpenImagePreviewFn =
 pub type OpenChatContextMenuFn =
     Arc<dyn Fn(Point<Pixels>, usize, String, ChatRole, String, bool, &mut gpui_kit::App) + 'static>;
 
+/// The expanded-reasoning key for the reply that is still streaming.
+const LIVE_REASONING_KEY: &str = "__live_reasoning__";
+
 pub struct ChatCallbacks {
     pub on_toggle_reasoning: Arc<dyn Fn(String) + 'static>,
     pub on_start_edit: StartEditFn,
@@ -33,6 +36,12 @@ pub struct ChatCallbacks {
     pub on_cancel_edit: Arc<dyn Fn(&mut gpui_kit::App) + 'static>,
     pub on_open_image_preview: OpenImagePreviewFn,
     pub on_open_context_menu: OpenChatContextMenuFn,
+    /// The transcript's scroll position, kept across frames so the view can follow a reply.
+    pub transcript_scroll: gpui_kit::ScrollHandle,
+    /// `(conversation id, message count)` at the last frame, to jump down on send or switch.
+    pub scroll_memo: std::rc::Rc<std::cell::RefCell<(String, usize, bool)>>,
+    /// Whether the transcript follows the newest text (the follow-lock).
+    pub follow_lock: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 struct PendingAttachmentView {
@@ -58,6 +67,7 @@ pub fn render_chat(
     let full_access = ctrl.settings.is_full_access_mode();
     let dry_run = ctrl.settings.dry_run_mode();
     let show_thinking = ctrl.settings.show_thinking_in_chat();
+    let live_reasoning_open = expanded_reasoning.contains(LIVE_REASONING_KEY);
     let show_tool_runs = ctrl.settings.show_tool_runs_in_chat();
     let show_stats = ctrl.settings.show_response_stats_in_chat();
     let speaking_id = ctrl.is_speaking_msg_id.read().expect("spk").clone();
@@ -198,11 +208,154 @@ pub fn render_chat(
 
     // The composer and its keyboard hint, as one block placed either under the transcript or,
     // on Home, on the Horizon waterline.
+    // Follow-lock (Android's follow-reply lock). Locked, the view stays on the newest text while
+    // an answer streams; scrolling up to read opens the lock; "Jump to latest" or the lock button
+    // brings the reader back down and locks again. Sending a message or switching chats always
+    // lands at the bottom.
+    let transcript_scroll = callbacks.transcript_scroll.clone();
+    let follow_lock = callbacks.follow_lock.clone();
+    let near_bottom = {
+        let off = transcript_scroll.offset();
+        let max = transcript_scroll.max_offset();
+        max.y <= px(1.0) || (-off.y) >= max.y - px(48.0)
+    };
+    {
+        let conv_id = ctrl.current_conversation_id.read().expect("cid").clone();
+        let mut memo = callbacks.scroll_memo.borrow_mut();
+        let switched = memo.0 != conv_id;
+        let grew = messages.len() > memo.1;
+        let user_sent = grew && messages.last().is_some_and(|m| m.role == ChatRole::User);
+        if switched || user_sent {
+            follow_lock.set(true);
+            transcript_scroll.scroll_to_bottom();
+        } else if follow_lock.get() {
+            // While locked the view is kept at the bottom every frame, so any distance from it
+            // now is the reader scrolling up: that opens the lock.
+            if !near_bottom && memo.2 {
+                follow_lock.set(false);
+            } else if is_streaming || grew {
+                transcript_scroll.scroll_to_bottom();
+            }
+        }
+        *memo = (conv_id, messages.len(), near_bottom);
+    }
+    let locked = follow_lock.get();
+    let show_jump = !near_bottom && !messages.is_empty();
+    let show_lock = !messages.is_empty();
+    let jump_scroll = transcript_scroll.clone();
+    let jump_lock = follow_lock.clone();
+    let lock_scroll = transcript_scroll.clone();
+    let lock_toggle = follow_lock.clone();
+
     let composer_block = div()
         .w_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
+        // Floating over the bottom of the transcript: "Jump to latest" while scrolled up, and the
+        // follow-lock at the right.
+        .when(show_jump || show_lock, |el| {
+            el.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(0.0))
+                    .when(show_jump, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .bottom(px(8.0))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("jump-to-latest")
+                                        .cursor_pointer()
+                                        .h(px(30.0))
+                                        .px(px(12.0))
+                                        .rounded(px(999.0))
+                                        .border_1()
+                                        .border_color(argb_to_hsla(palette.outline_variant))
+                                        .bg(argb_to_hsla(palette.surface_container_high))
+                                        .shadow_md()
+                                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_highest)))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .on_click(move |_, _, cx| {
+                                            jump_lock.set(true);
+                                            jump_scroll.scroll_to_bottom();
+                                            cx.refresh_windows();
+                                        })
+                                        .child(crate::icons::icon(
+                                            IconName::ArrowDown,
+                                            px(14.0),
+                                            argb_to_hsla(palette.primary),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(argb_to_hsla(palette.on_background))
+                                                .child(if is_streaming {
+                                                    "Follow the reply"
+                                                } else {
+                                                    "Jump to latest"
+                                                }),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(show_lock, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .bottom(px(8.0))
+                                .right(px(28.0))
+                                .child(
+                                    div()
+                                        .id("follow-lock")
+                                        .cursor_pointer()
+                                        .w(px(32.0))
+                                        .h(px(32.0))
+                                        .rounded(px(999.0))
+                                        .border_1()
+                                        .border_color(if locked {
+                                            argb_alpha(palette.primary, 0.55)
+                                        } else {
+                                            argb_to_hsla(palette.outline_variant)
+                                        })
+                                        .bg(argb_to_hsla(palette.surface_container_high))
+                                        .shadow_md()
+                                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_highest)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(move |_, _, cx| {
+                                            let next = !lock_toggle.get();
+                                            lock_toggle.set(next);
+                                            if next {
+                                                lock_scroll.scroll_to_bottom();
+                                            }
+                                            cx.refresh_windows();
+                                        })
+                                        .child(crate::icons::icon(
+                                            if locked { IconName::Lock } else { IconName::LockOpen },
+                                            px(15.0),
+                                            if locked {
+                                                argb_to_hsla(palette.primary)
+                                            } else {
+                                                argb_to_hsla(palette.on_surface_variant)
+                                            },
+                                        )),
+                                ),
+                        )
+                    }),
+            )
+        })
         .child(
                 div()
                     .w_full()
@@ -822,11 +975,14 @@ pub fn render_chat(
         // Scrollable Transcript / Horizon Home
         .when(!show_horizon, |el| el.child(
             div()
+                .id("chat-transcript")
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
                 .w_full()
-                .overflow_y_scrollbar()
+                .overflow_y_scroll()
+                .track_scroll(&transcript_scroll)
+                .vertical_scrollbar(&transcript_scroll)
                 .child(
                     div()
                         .w_full()
@@ -913,19 +1069,97 @@ pub fn render_chat(
                                             }),
                                     )
                                     .when(show_thinking && !stream_reasoning.is_empty(), |inner| {
+                                        // The live trace sits folded in a pill with its latest
+                                        // line; a click opens the whole trace, another folds it.
+                                        let open = live_reasoning_open;
+                                        let toggle = callbacks.on_toggle_reasoning.clone();
+                                        let words = stream_reasoning.split_whitespace().count();
+                                        let latest: String = {
+                                            let last = stream_reasoning
+                                                .trim_end()
+                                                .rsplit('\n')
+                                                .find(|l| !l.trim().is_empty())
+                                                .unwrap_or("")
+                                                .trim();
+                                            let chars: Vec<char> = last.chars().collect();
+                                            if chars.len() > 140 {
+                                                format!("…{}", chars[chars.len() - 140..].iter().collect::<String>())
+                                            } else {
+                                                last.to_string()
+                                            }
+                                        };
                                         inner.child(
                                             div()
                                                 .w_full()
                                                 .min_w_0()
-                                                .pl(px(12.0))
-                                                .border_l_2()
-                                                .border_color(argb_alpha(palette.primary, 0.45))
-                                                .text_size(px(13.0))
-                                                .line_height(px(20.0))
-                                                .text_color(argb_to_hsla(
-                                                    palette.on_surface_variant,
-                                                ))
-                                                .child(stream_reasoning.clone()),
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("live-reasoning-toggle")
+                                                        .cursor_pointer()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .px(px(10.0))
+                                                        .py(px(6.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(argb_alpha(palette.primary, 0.07))
+                                                        .hover(|s| s.bg(argb_alpha(palette.primary, 0.12)))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .on_click(move |_, _, cx| {
+                                                            toggle(LIVE_REASONING_KEY.to_string());
+                                                            cx.refresh_windows();
+                                                        })
+                                                        .child(crate::icons::icon(
+                                                            IconName::Brain,
+                                                            px(14.0),
+                                                            argb_to_hsla(palette.primary),
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(px(12.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(argb_to_hsla(palette.primary))
+                                                                .child(format!("Thinking · {words} words")),
+                                                        )
+                                                        .when(!open, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(px(12.0))
+                                                                    .italic()
+                                                                    .text_color(argb_alpha(palette.on_surface_variant, 0.8))
+                                                                    .child(latest),
+                                                            )
+                                                        })
+                                                        .when(open, |row| row.child(div().flex_1()))
+                                                        .child(crate::icons::icon(
+                                                            if open { IconName::ChevronUp } else { IconName::ChevronDown },
+                                                            px(13.0),
+                                                            argb_to_hsla(palette.on_surface_variant),
+                                                        )),
+                                                )
+                                                .when(open, |col| {
+                                                    col.child(
+                                                        div()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .pl(px(12.0))
+                                                            .border_l_2()
+                                                            .border_color(argb_alpha(palette.primary, 0.45))
+                                                            .text_size(px(13.0))
+                                                            .line_height(px(20.0))
+                                                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                                                            .child(stream_reasoning.clone()),
+                                                    )
+                                                }),
                                         )
                                     })
                                     .when_some(rendered_stream_markdown, |inner, md_el| {

@@ -72,6 +72,9 @@ pub struct GestuShell {
     lightbox_image: LightboxSlot,
     context_menu: Arc<Mutex<Option<ActiveContextMenu>>>,
     status_banner: Option<String>,
+    transcript_scroll: gpui_kit::ScrollHandle,
+    scroll_memo: std::rc::Rc<std::cell::RefCell<(String, usize, bool)>>,
+    follow_lock: std::rc::Rc<std::cell::Cell<bool>>,
     _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
@@ -300,6 +303,9 @@ impl GestuShell {
             lightbox_image: Arc::new(Mutex::new(None)),
             context_menu: Arc::new(Mutex::new(None)),
             status_banner: None,
+            transcript_scroll: gpui_kit::ScrollHandle::new(),
+            scroll_memo: Default::default(),
+            follow_lock: std::rc::Rc::new(std::cell::Cell::new(true)),
             _subscriptions: vec![enter_sub, hp_sub, ht_sub, search_sub, s_search_sub],
         }
     }
@@ -467,6 +473,9 @@ impl Render for GestuShell {
                 });
                 app.refresh_windows();
             }),
+            transcript_scroll: self.transcript_scroll.clone(),
+            scroll_memo: self.scroll_memo.clone(),
+            follow_lock: self.follow_lock.clone(),
         };
 
         // Keyboard shortcut handler state clones

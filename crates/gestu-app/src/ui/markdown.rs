@@ -10,6 +10,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagE
 
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::dynamic_ui::{DynamicUiContext, parse_gestu_ui, render_gestu_ui_card};
+use gpui_kit::StyledImage as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct InlineStyle {
@@ -278,6 +279,10 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
                     card_key.as_ref(),
                     ctx.ui_ctx.as_deref_mut(),
                 );
+            }
+
+            if lang.trim().eq_ignore_ascii_case("gestu-art") {
+                return render_art_card(&code, palette, line);
             }
 
             let code_to_copy = code.clone();
@@ -1157,6 +1162,97 @@ pub fn highlight_code(code: &str, lang: &str) -> Vec<SyntaxSpan> {
     }
 
     spans
+}
+
+/// A ```gestu-art drawing: the sanitised SVG edge to edge, its title and a quiet "drawn by Gestu"
+/// line beneath (Android `ArtCard`). While the fence is still arriving the card shows its
+/// sketching state; a drawing that cannot be made safe shows a one-line note instead of vanishing.
+fn render_art_card(code: &str, palette: &GestuPalette, line: gpui_kit::Hsla) -> AnyElement {
+    let closed = code.to_ascii_lowercase().contains("</svg>");
+    let frame = div()
+        .w_full()
+        .min_w_0()
+        .rounded(px(14.0))
+        .border_1()
+        .border_color(line)
+        .bg(argb_to_hsla(palette.surface_container_low))
+        .overflow_hidden()
+        .my(px(4.0))
+        .flex()
+        .flex_col();
+    if !closed {
+        return frame
+            .child(
+                div()
+                    .w_full()
+                    .h(px(180.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(argb_alpha(palette.primary, 0.06))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .child("Sketching…"),
+                    ),
+            )
+            .into_any_element();
+    }
+    let Some(art) = crate::svg_art::sanitize(code) else {
+        return frame
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .text_size(px(12.0))
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child("This drawing could not be shown safely."),
+            )
+            .into_any_element();
+    };
+    let image = crate::svg_art::art_image(&art);
+    let caption = art.title.clone().unwrap_or_else(|| "Illustration".to_string());
+    let ratio = art.aspect_ratio;
+    frame
+        .child(
+            div().w_full().child(
+                gpui_kit::img(gpui_kit::ImageSource::Image(image))
+                    .w_full()
+                    .h(px(640.0 / ratio))
+                    .max_h(px(420.0))
+                    .object_fit(gpui_kit::ObjectFit::Contain),
+            ),
+        )
+        .child(
+            div()
+                .px(px(12.0))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .child(caption),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(argb_alpha(palette.on_surface_variant, 0.8))
+                        .child(if art.removed { "Drawn by Gestu · cleaned" } else { "Drawn by Gestu" }),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_highlighted_code(code: &str, lang: &str, palette: &GestuPalette) -> AnyElement {

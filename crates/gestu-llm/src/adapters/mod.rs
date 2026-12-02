@@ -28,6 +28,27 @@ pub struct StreamRequest<'a> {
     pub request_timeout: Option<Duration>,
 }
 
+/// Sends a streaming request, bounding only the wait for the response to begin.
+///
+/// A whole-request timeout on a streaming body cuts a long answer off mid-sentence (a local
+/// model thinking for minutes, a 5,000-word essay). The wait for the first response is bounded
+/// here; a body that goes silent is caught by the HTTP client's per-read timeout instead.
+pub async fn send_with_first_byte_timeout(
+    req: reqwest::RequestBuilder,
+    first_byte: Option<Duration>,
+) -> Result<reqwest::Response, LlmError> {
+    match first_byte {
+        Some(t) => match tokio::time::timeout(t, req.send()).await {
+            Ok(res) => Ok(res?),
+            Err(_) => Err(LlmError::Connection(format!(
+                "No response within {}s",
+                t.as_secs()
+            ))),
+        },
+        None => Ok(req.send().await?),
+    }
+}
+
 pub async fn stream_chat<F>(
     client: &Client,
     req: StreamRequest<'_>,
