@@ -30,6 +30,24 @@ pub fn show_error_dialog(title: &str, message: &str) {
     }
 }
 
+/// Whether Windows' "Animation effects" setting is on (`SPI_GETCLIENTAREAANIMATION`). Entrance
+/// motion is skipped when the user has turned it off.
+pub fn client_area_animations_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut enabled = windows::core::BOOL(1);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut _ as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_err() || enabled.as_bool()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

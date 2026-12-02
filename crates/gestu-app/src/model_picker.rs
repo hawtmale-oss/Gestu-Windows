@@ -617,6 +617,16 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             c.send_user_message(arg("text"));
             json!({ "ok": true })
         }
+        "new_chat" => {
+            c.new_conversation();
+            refresh();
+            json!({ "ok": true })
+        }
+        "select_chat" => {
+            c.select_conversation(&arg("id"));
+            refresh();
+            json!({ "ok": true })
+        }
         "stop" => {
             c.stop_streaming();
             json!({ "ok": true })

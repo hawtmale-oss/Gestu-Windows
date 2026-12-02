@@ -848,6 +848,10 @@ impl AppController {
             arc_ctrl.local_llama.clone(),
             arc_ctrl.ui_tx.clone(),
         );
+        // A local model in force starts loading now, so the first message does not wait for it.
+        if arc_ctrl.active_is_local() && !arc_ctrl.start_minimized {
+            arc_ctrl.warm_up_local_model();
+        }
 
         Ok(Some(arc_ctrl))
     }

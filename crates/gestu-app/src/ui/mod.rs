@@ -3,6 +3,7 @@ pub mod chat;
 pub mod composer;
 pub mod dynamic_ui;
 pub mod harness;
+pub mod horizon;
 pub mod markdown;
 pub mod onboarding;
 pub mod settings;
