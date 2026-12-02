@@ -1,10 +1,11 @@
 //! The composer's model and thinking pickers: which answerer handles the next turn, and how
 //! deeply it reasons.
 //!
-//! Cloud providers are configured instances; local models are `.gguf` files found in the app's
-//! models folder and in user-added model folders (read in place, never copied). Picking a local
-//! file makes the on-device instance current, points it at that file and starts loading it in
-//! the background, so the first message does not pay the whole load time.
+//! Cloud providers are configured instances; local models are `.gguf`, `.basalt`, and HuggingFace
+//! SafeTensors directories found in the app's models folder and in user-added model folders (read
+//! in place, never copied). Picking a local model makes the on-device instance current, points it
+//! at that path and starts loading it in the background, so the first message does not pay the
+//! whole load time.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +17,10 @@ use gestu_llm::catalog::{
     service_by_id,
 };
 use gestu_llm::local_llama::{
-    LocalEngineState, LocalLlamaEngine, LocalModelEntry, local_thinking_budget,
+    LocalEngineState, LocalLlamaEngine, LocalModelEntry, is_gguf_extension, local_thinking_budget,
+};
+use gestu_llm::local_models::{
+    LocalModelFormat, discover_all_local_models_in, is_basalt_extension,
 };
 use gestu_llm::stream::ThinkingDepth;
 use gestu_storage::models::{LocalEngineLaunchConfig, ServiceInstance};
@@ -73,8 +77,8 @@ pub fn invalidate_model_scan() {
     *MODEL_SCAN.lock().expect("scan") = None;
 }
 
-/// Places people usually keep `.gguf` files: `<drive>:\Models` (and a few spellings) on every
-/// drive, Downloads, and the LM Studio / GPT4All libraries.
+/// Places people usually keep local models (`.gguf`, `.basalt`, SafeTensors): `<drive>:\Models`
+/// (and a few spellings) on every drive, Downloads, and the LM Studio / GPT4All libraries.
 fn candidate_model_folders() -> Vec<PathBuf> {
     let mut out = Vec::new();
     for letter in b'C'..=b'Z' {
@@ -82,7 +86,15 @@ fn candidate_model_folders() -> Vec<PathBuf> {
         if !root.exists() {
             continue;
         }
-        for sub in ["Models", "LLM", "LLMs", "AI\\Models", "GGUF"] {
+        for sub in [
+            "Models",
+            "LLM",
+            "LLMs",
+            "AI\\Models",
+            "GGUF",
+            "Basalt",
+            "SafeTensors",
+        ] {
             out.push(root.join(sub));
         }
     }
@@ -101,17 +113,24 @@ fn candidate_model_folders() -> Vec<PathBuf> {
     out
 }
 
+/// Counts all discoverable local models (`.gguf`, `.basalt`, and SafeTensors directories) in `dir`.
+pub fn count_local_models_in_dir(dir: &Path) -> usize {
+    if !dir.is_dir() {
+        return 0;
+    }
+    discover_all_local_models_in(&dir.join("__none__"), &[dir.to_path_buf()]).len()
+}
+
 /// Scans [`candidate_model_folders`] once, off the UI thread.
 pub fn start_model_folder_suggestions(llama: Arc<LocalLlamaEngine>, ui_tx: tokio::sync::mpsc::UnboundedSender<UiNotification>) {
     std::thread::spawn(move || {
         let cfg = llama.config();
-        let managed = cfg.effective_models_dir();
         let mut found = Vec::new();
         for dir in candidate_model_folders() {
             if !dir.is_dir() || cfg.extra_model_dirs.iter().any(|d| same_file(d, &dir)) {
                 continue;
             }
-            let n = gestu_llm::local_llama::discover_gguf_models_in(&managed.join("__none__"), &[dir.clone()]).len();
+            let n = count_local_models_in_dir(&dir);
             if n > 0 {
                 found.push((dir.to_string_lossy().into_owned(), n));
             }
@@ -212,19 +231,64 @@ fn format_tokens(n: u32) -> String {
     }
 }
 
-/// The display name of a local model selector (a path, a file name or a `custom-` id).
+/// Human-readable byte size for local model weights (`7.7 GB`, `650 MB`, etc.).
+pub fn format_model_size(bytes: u64) -> String {
+    const GIB: f64 = 1_073_741_824.0;
+    const MIB: f64 = 1_048_576.0;
+    const KIB: f64 = 1_024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.0} MB", bytes as f64 / MIB)
+    } else if bytes > 0 {
+        format!("{:.0} KB", (bytes as f64 / KIB).max(1.0))
+    } else {
+        "0 B".into()
+    }
+}
+
+/// Formats a picker row's subtitle with crisp format badge (`GGUF` / `BASALT` / `HF`),
+/// quantization tag (`Q2_0`, `NVFP4`, etc.), human-readable weight size, vision badge, and folder.
+pub fn format_local_model_subtitle(entry: &LocalModelEntry) -> String {
+    let badge = entry.model_format().badge();
+    let mut parts: Vec<String> = vec![badge.to_string()];
+    if let Some(quant) = entry
+        .quantization
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty() && !q.eq_ignore_ascii_case(badge))
+    {
+        parts.push(quant.to_string());
+    }
+    parts.push(format_model_size(entry.size_bytes));
+    if entry.supports_vision {
+        parts.push("vision".into());
+    }
+    if let Some(dir) = entry.file_path.as_deref().and_then(Path::parent) {
+        let disp = dir.display().to_string();
+        if !disp.is_empty() {
+            parts.push(disp);
+        }
+    }
+    parts.join(" · ")
+}
+
+/// The display name of a local model selector (a `.gguf`/`.basalt` file, SafeTensors directory,
+/// or a `custom-` id).
 pub fn local_model_display_name(selector: &str) -> String {
-    let trimmed = selector.trim();
+    let trimmed = selector.trim().trim_end_matches(['\\', '/']);
     if trimmed.is_empty() {
         return "No model selected".into();
     }
     let p = Path::new(trimmed);
-    let stem = p
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(trimmed);
-    stem.strip_prefix(gestu_llm::local_llama::CUSTOM_MODEL_ID_PREFIX)
-        .unwrap_or(stem)
+    let raw_name = if p.is_dir() || (!is_gguf_extension(trimmed) && !is_basalt_extension(trimmed)) {
+        p.file_name().and_then(|s| s.to_str()).unwrap_or(trimmed)
+    } else {
+        p.file_stem().and_then(|s| s.to_str()).unwrap_or(trimmed)
+    };
+    raw_name
+        .strip_prefix(gestu_llm::local_llama::CUSTOM_MODEL_ID_PREFIX)
+        .unwrap_or(raw_name)
         .to_string()
 }
 
@@ -266,27 +330,32 @@ impl AppController {
             .collect()
     }
 
-    /// The `.gguf` path the local selector resolves to, if it exists.
+    /// The on-disk `.gguf`, `.basalt`, or SafeTensors directory path the local selector resolves to.
     pub fn selected_local_model_path(&self) -> Option<PathBuf> {
         let sel = self.selected_local_model();
-        if sel.trim().is_empty() {
+        let trimmed = sel.trim().trim_end_matches(['\\', '/']);
+        if trimmed.is_empty() {
             return None;
         }
-        let direct = PathBuf::from(sel.trim());
-        if direct.is_file() {
+        let direct = PathBuf::from(trimmed);
+        if LocalModelFormat::detect_from_path(&direct).is_some() {
             return Some(direct);
         }
         self.list_local_gguf_models()
             .into_iter()
             .find(|m| {
-                m.id.eq_ignore_ascii_case(sel.trim())
-                    || m.file_name.eq_ignore_ascii_case(sel.trim())
-                    || m.display_name.eq_ignore_ascii_case(sel.trim())
+                m.id.eq_ignore_ascii_case(trimmed)
+                    || m.file_name.eq_ignore_ascii_case(trimmed)
+                    || m.display_name.eq_ignore_ascii_case(trimmed)
+                    || m.file_path
+                        .as_deref()
+                        .is_some_and(|p| same_file(p, &direct))
             })
             .and_then(|m| m.file_path)
     }
 
-    /// Every model the picker offers: cloud instances first, then local files.
+    /// Every model the picker offers: cloud instances first, then local files/directories
+    /// across GGUF, Basalt, and HuggingFace SafeTensors.
     pub fn model_choices(&self) -> (Vec<ModelChoice>, Vec<ModelChoice>) {
         let active = self.active_service_instance();
         let active_id = active.as_ref().map(|i| i.instance_id.clone()).unwrap_or_default();
@@ -315,15 +384,7 @@ impl AppController {
             .filter_map(|m: LocalModelEntry| {
                 let path = m.file_path.clone()?;
                 let is_sel = selected_path.as_deref().is_some_and(|p| same_file(p, &path));
-                let quant = m.quantization.clone().unwrap_or_else(|| "GGUF".into());
-                let gb = m.size_bytes as f64 / 1_073_741_824.0;
-                let mut subtitle = format!("{quant} · {gb:.1} GB");
-                if m.supports_vision {
-                    subtitle.push_str(" · vision");
-                }
-                if let Some(dir) = path.parent() {
-                    subtitle.push_str(&format!(" · {}", dir.display()));
-                }
+                let subtitle = format_local_model_subtitle(&m);
                 Some(ModelChoice {
                     active: local_active && is_sel,
                     kind: ModelChoiceKind::LocalFile(path),
@@ -378,9 +439,16 @@ impl AppController {
         self.add_service_instance(LOCAL_SERVICE_ID)
     }
 
-    /// Points chat at a local `.gguf` file and starts loading it.
+    /// Points chat at a local model (`.gguf`, `.basalt`, or SafeTensors directory) and starts loading it.
     pub fn select_local_model(self: &Arc<Self>, path: &Path) {
-        let selector = path.to_string_lossy().into_owned();
+        let selector = path
+            .to_string_lossy()
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        if selector.is_empty() {
+            return;
+        }
         let inst = self.ensure_local_instance();
         self.settings.set_instance_use_custom_model(&inst.instance_id, false);
         self.settings.set_instance_model_id(&inst.instance_id, &selector);
@@ -602,8 +670,14 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             json!({ "ok": true, "folders": c.model_folders() })
         }
         "select_local_model" => {
-            c.select_local_model(Path::new(&arg("path")));
-            json!({ "ok": true })
+            let p = PathBuf::from(arg("path"));
+            c.select_local_model(&p);
+            let detected = LocalModelFormat::detect_from_path(&p).map(|f| f.badge());
+            json!({
+                "ok": true,
+                "selected": c.selected_local_model(),
+                "format": detected,
+            })
         }
         "select_instance" => {
             c.select_service_instance(&arg("id"));
@@ -632,6 +706,14 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             c.select_conversation(&arg("id"));
             refresh();
             json!({ "ok": true })
+        }
+        "archive_chat" => {
+            let archived = args
+                .get("archived")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            c.set_conversation_archived(&arg("id"), archived);
+            json!({ "ok": true, "archived": archived })
         }
         "stop" => {
             c.stop_streaming();
@@ -680,8 +762,125 @@ mod tests {
             local_model_display_name(r"E:\Models\Ternary-Bonsai-2.5-27B-Q2_0.gguf"),
             "Ternary-Bonsai-2.5-27B-Q2_0"
         );
+        assert_eq!(
+            local_model_display_name(r"E:\Models\Inkling-2-Mini-NVFP4-q8.basalt"),
+            "Inkling-2-Mini-NVFP4-q8"
+        );
+        assert_eq!(
+            local_model_display_name(r"E:\Models\Inkling-2-Mini"),
+            "Inkling-2-Mini"
+        );
+        // SafeTensors folders with dots in version numbers must NOT be truncated by file_stem().
+        assert_eq!(
+            local_model_display_name(r"E:\Models\Qwen2.5-7B-Instruct"),
+            "Qwen2.5-7B-Instruct"
+        );
         assert_eq!(local_model_display_name("custom-qwen3-4b"), "qwen3-4b");
         assert_eq!(local_model_display_name("  "), "No model selected");
+    }
+
+    #[test]
+    fn formats_gguf_basalt_and_safetensors_picker_subtitles() {
+        let base = |format: &str, quant: Option<&str>, size_bytes: u64, vision: bool, path: &str| {
+            LocalModelEntry {
+                id: "id".into(),
+                display_name: "Name".into(),
+                file_name: "name".into(),
+                file_path: Some(PathBuf::from(path)),
+                size_bytes,
+                download_url: String::new(),
+                sha256: String::new(),
+                gpu_memory_mb: 1000,
+                default_context_tokens: 8192,
+                max_context_tokens: 32768,
+                kv_per_token_bytes: 50_000,
+                is_recommended: false,
+                is_imported: false,
+                format: format.into(),
+                quantization: quant.map(str::to_string),
+                architecture: None,
+                supports_vision: vision,
+                mmproj_path: None,
+            }
+        };
+
+        let gguf = base(
+            "GGUF",
+            Some("Q2_0"),
+            8_235_000_000,
+            false,
+            r"E:\Models\Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+        );
+        assert_eq!(
+            format_local_model_subtitle(&gguf),
+            r"GGUF · Q2_0 · 7.7 GB · E:\Models"
+        );
+
+        let basalt = base(
+            "Basalt",
+            Some("NVFP4-Q8"),
+            21_184_000_000,
+            true,
+            r"E:\Models\Inkling-2-Mini-NVFP4-q8.basalt",
+        );
+        assert_eq!(
+            format_local_model_subtitle(&basalt),
+            r"BASALT · NVFP4-Q8 · 19.7 GB · vision · E:\Models"
+        );
+
+        let hf = base(
+            "SafeTensors",
+            Some("NVFP4"),
+            20_970_000_000,
+            true,
+            r"E:\Models\Inkling-2-Mini",
+        );
+        assert_eq!(
+            format_local_model_subtitle(&hf),
+            r"HF · NVFP4 · 19.5 GB · vision · E:\Models"
+        );
+
+        let small_no_quant = base("GGUF", None, 650 * 1_048_576, false, r"E:\Models\tiny.gguf");
+        assert_eq!(
+            format_local_model_subtitle(&small_no_quant),
+            r"GGUF · 650 MB · E:\Models"
+        );
+    }
+
+    #[test]
+    fn counts_all_three_local_model_formats_in_candidate_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "gestu-picker-formats-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let hf_dir = root.join("Inkling-2-Mini");
+        std::fs::create_dir_all(&hf_dir).expect("mkdir");
+        std::fs::write(root.join("Bonsai-Q2_0.gguf"), b"gguf").expect("write gguf");
+        std::fs::write(root.join("Inkling-2-Mini-NVFP4-q8.basalt"), b"basalt")
+            .expect("write basalt");
+        std::fs::write(
+            hf_dir.join("config.json"),
+            r#"{"model_type":"inkling2_loop","architectures":["Inkling2LoopForConditionalGeneration"],"quantization_config":{"quant_algo":"NVFP4"}}"#,
+        )
+        .expect("write config");
+        std::fs::write(hf_dir.join("model-00001-of-00001.safetensors"), b"weights")
+            .expect("write safetensors");
+
+        assert_eq!(count_local_models_in_dir(&root), 3);
+        assert_eq!(
+            LocalModelFormat::detect_from_path(&root.join("Bonsai-Q2_0.gguf")),
+            Some(LocalModelFormat::Gguf)
+        );
+        assert_eq!(
+            LocalModelFormat::detect_from_path(&root.join("Inkling-2-Mini-NVFP4-q8.basalt")),
+            Some(LocalModelFormat::Basalt)
+        );
+        assert_eq!(
+            LocalModelFormat::detect_from_path(&hf_dir),
+            Some(LocalModelFormat::SafeTensors)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
