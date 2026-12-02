@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::{Mutex, OnceLock};
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
@@ -8,8 +10,12 @@ use gpui_kit::{
 };
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
+use crate::icons::{IconName, icon};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
-use crate::ui::dynamic_ui::{DynamicUiContext, parse_gestu_ui, render_gestu_ui_card};
+use crate::ui::dynamic_ui::{
+    DynamicUiContext, parse_gestu_ui, render_gestu_ui_card_with_source,
+};
+use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing};
 use gpui_kit::StyledImage as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -279,8 +285,9 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
                 && let Some(ui_node) = parse_gestu_ui(&code)
             {
                 let card_key = ctx.alloc_id("card");
-                return render_gestu_ui_card(
+                return render_gestu_ui_card_with_source(
                     &ui_node,
+                    Some(&code),
                     palette,
                     card_key.as_ref(),
                     ctx.ui_ctx.as_deref_mut(),
@@ -1176,9 +1183,21 @@ pub fn highlight_code(code: &str, lang: &str) -> Vec<SyntaxSpan> {
     spans
 }
 
-/// A ```gestu-widget: its title, what the sanitiser did, and the button that runs it in its own
-/// window. While the fence is still streaming the card counts the lines written so far, because
-/// half a script is not a program.
+static WIDGET_CODE_OPEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static WIDGET_SAVED_IDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn widget_code_open() -> &'static Mutex<HashSet<String>> {
+    WIDGET_CODE_OPEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn widget_saved_ids() -> &'static Mutex<HashSet<String>> {
+    WIDGET_SAVED_IDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// A ```gestu-widget card upgraded to Android `LiveWidgetCard` polish:
+/// 20px radius, subtle accent border, circular 32px icon badge, title + "Sandboxed" caption,
+/// frost LIVE pill, View/Hide code toggle with recessed `surface_container_lowest` monospace pane,
+/// shield row for sanitizer findings, streaming indicator, and Open Live Window / Save to Studio / Copy HTML actions.
 fn render_widget_card(
     code: &str,
     palette: &GestuPalette,
@@ -1186,89 +1205,411 @@ fn render_widget_card(
     id: SharedString,
     streaming: bool,
 ) -> AnyElement {
+    let sem = GestuSemantics::for_palette(palette);
     let w = crate::live_widget::sanitize(code);
-    let title = w.title.clone().unwrap_or_else(|| "Live widget".to_string());
+    let title = w.title.clone().unwrap_or_else(|| "Live Widget".to_string());
     let notes: Vec<&'static str> = w.findings.iter().map(|f| f.note()).collect();
-    let source = code.to_string();
+    let id_str = id.to_string();
+    let show_code = !streaming
+        && widget_code_open()
+            .lock()
+            .expect("widget code open")
+            .contains(&id_str);
+    let is_saved = widget_saved_ids()
+        .lock()
+        .expect("widget saved")
+        .contains(&id_str);
+
+    let source_open = code.to_string();
+    let source_save = code.to_string();
+    let source_copy = code.to_string();
+    let title_save = title.clone();
+    let id_toggle = id_str.clone();
+    let id_save_mark = id_str.clone();
     let pal = palette.clone();
+    let line_count = code.lines().count().max(1);
+
+    let open_btn_id = SharedString::from(format!("{id_str}-open"));
+    let save_btn_id = SharedString::from(format!("{id_str}-save"));
+    let copy_btn_id = SharedString::from(format!("{id_str}-copy"));
+    let code_btn_id = SharedString::from(format!("{id_str}-code"));
+
     div()
         .w_full()
         .min_w_0()
-        .my(px(4.0))
-        .p(px(14.0))
-        .rounded(px(14.0))
+        .my(px(6.0))
+        .rounded(px(20.0))
         .border_1()
-        .border_color(argb_alpha(palette.primary, 0.35))
+        .border_color(argb_alpha(palette.primary, 0.34))
         .bg(argb_to_hsla(palette.surface_container_low))
+        .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        // Header row: 32px circular icon badge, Title + "Sandboxed" caption, frost LIVE pill, View/Hide code toggle
         .child(
             div()
+                .w_full()
+                .px(px(GestuSpacing::LG))
+                .pt(px(GestuSpacing::MD))
+                .pb(px(GestuSpacing::SM))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(GestuSpacing::MD))
                 .child(
                     div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .bg(argb_alpha(palette.primary, 0.15))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.primary))
-                        .child("LIVE WIDGET"),
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .flex_shrink_0()
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(argb_to_hsla(palette.primary))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(
+                            IconName::Sparkles,
+                            px(16.0),
+                            argb_to_hsla(palette.on_primary),
+                        )),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .child(title),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(argb_to_hsla(palette.on_surface_variant))
-                .child(if streaming {
-                    format!("Assembling… {} lines written", code.lines().count())
-                } else {
-                    "Runs offline in its own window. Its buttons can ask Gestu follow-up questions.".to_string()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_background))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child("Sandboxed · Offline mini-app"),
+                        ),
+                )
+                // Frost LIVE pill (secondary_container + dot)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(9.0))
+                        .py(px(3.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(argb_to_hsla(palette.secondary_container))
+                        .border_1()
+                        .border_color(argb_alpha(palette.secondary, 0.35))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .bg(argb_to_hsla(palette.secondary)),
+                        )
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(argb_to_hsla(palette.on_secondary_container))
+                                .child(if streaming { "BUILDING" } else { "LIVE" }),
+                        ),
+                )
+                .when(!streaming, |hdr| {
+                    hdr.child(
+                        div()
+                            .id(code_btn_id)
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .bg(if show_code {
+                                argb_to_hsla(palette.secondary_container)
+                            } else {
+                                argb_to_hsla(palette.surface_container)
+                            })
+                            .border_1()
+                            .border_color(line)
+                            .hover(|s| s.opacity(0.90))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(if show_code {
+                                argb_to_hsla(palette.on_secondary_container)
+                            } else {
+                                argb_to_hsla(palette.on_surface_variant)
+                            })
+                            .on_click(move |_, _, app| {
+                                let mut set = widget_code_open().lock().expect("widget code open");
+                                if !set.remove(&id_toggle) {
+                                    set.insert(id_toggle.clone());
+                                }
+                                app.refresh_windows();
+                            })
+                            .child(icon(
+                                IconName::Code,
+                                px(12.0),
+                                if show_code {
+                                    argb_to_hsla(palette.on_secondary_container)
+                                } else {
+                                    argb_to_hsla(palette.on_surface_variant)
+                                },
+                            ))
+                            .child(if show_code { "Hide code" } else { "View code" }),
+                    )
                 }),
         )
-        .when(!notes.is_empty() && !streaming, |el| {
-            el.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(argb_alpha(palette.on_surface_variant, 0.85))
-                    .child(notes.join(" ")),
-            )
-        })
-        .when(!streaming, |el| {
-            el.child(
-                div().flex().flex_row().child(
+        // Body: Streaming indicator vs Ready status & actions
+        .child(if streaming {
+            div()
+                .w_full()
+                .px(px(GestuSpacing::LG))
+                .pb(px(GestuSpacing::LG))
+                .flex()
+                .flex_col()
+                .gap(px(GestuSpacing::SM))
+                .child(
                     div()
-                        .id(id)
-                        .cursor_pointer()
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .rounded(px(999.0))
-                        .bg(argb_to_hsla(palette.primary))
-                        .hover(|s| s.bg(argb_alpha(palette.primary, 0.86)))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_primary))
-                        .border_color(line)
-                        .on_click(move |_, _, _| {
-                            crate::live_widget::open_from_card(&source, &pal);
-                        })
-                        .child("Open widget"),
-                ),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child("Assembling live widget…"),
+                        )
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(11.0))
+                                .text_color(argb_to_hsla(palette.secondary))
+                                .child(format!("{line_count} lines written")),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(argb_to_hsla(palette.surface_container_highest))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui_kit::relative(
+                                    ((line_count as f32) / 140.0).clamp(0.15, 0.92),
+                                ))
+                                .rounded(px(GestuRadius::PILL))
+                                .bg(argb_to_hsla(palette.secondary)),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .px(px(GestuSpacing::LG))
+                .pb(px(GestuSpacing::MD))
+                .flex()
+                .flex_col()
+                .gap(px(GestuSpacing::SM))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child("Runs offline in a sandboxed WebView2 window. Its controls can send follow-ups directly to Gestu."),
+                )
+                // Shield row for sanitizer findings
+                .when(!notes.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .bg(argb_to_hsla(palette.surface_container))
+                            .border_1()
+                            .border_color(line)
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(7.0))
+                            .child(
+                                div().mt(px(1.0)).flex_shrink_0().child(icon(
+                                    IconName::Shield,
+                                    px(13.0),
+                                    argb_to_hsla(palette.tertiary),
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.0))
+                                    .line_height(px(16.0))
+                                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                                    .child(notes.join(" · ")),
+                            ),
+                    )
+                })
+                // Action Buttons Row: Open Live Window, Save to Studio, Copy HTML
+                .child(
+                    div()
+                        .pt(px(2.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(GestuSpacing::SM))
+                        .child(
+                            div()
+                                .id(open_btn_id)
+                                .cursor_pointer()
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .bg(argb_to_hsla(palette.primary))
+                                .hover(|s| s.opacity(0.90))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_primary))
+                                .on_click(move |_, _, _| {
+                                    crate::live_widget::open_from_card(&source_open, &pal);
+                                })
+                                .child(icon(
+                                    IconName::ExternalLink,
+                                    px(13.0),
+                                    argb_to_hsla(palette.on_primary),
+                                ))
+                                .child("Open Live Window"),
+                        )
+                        .child(
+                            div()
+                                .id(save_btn_id)
+                                .cursor_pointer()
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .bg(if is_saved {
+                                    argb_to_hsla(sem.status_ok_container)
+                                } else {
+                                    argb_to_hsla(palette.surface_container)
+                                })
+                                .border_1()
+                                .border_color(if is_saved {
+                                    argb_alpha(sem.status_ok, 0.45)
+                                } else {
+                                    line
+                                })
+                                .hover(|s| s.opacity(0.90))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_saved {
+                                    argb_to_hsla(sem.on_status_ok_container)
+                                } else {
+                                    argb_to_hsla(palette.on_background)
+                                })
+                                .on_click(move |_, _, app| {
+                                    crate::ui::studio::save_live_widget_to_studio(
+                                        &title_save,
+                                        &source_save,
+                                    );
+                                    widget_saved_ids()
+                                        .lock()
+                                        .expect("widget saved")
+                                        .insert(id_save_mark.clone());
+                                    app.refresh_windows();
+                                })
+                                .child(icon(
+                                    if is_saved {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Bookmark
+                                    },
+                                    px(12.5),
+                                    if is_saved {
+                                        argb_to_hsla(sem.on_status_ok_container)
+                                    } else {
+                                        argb_to_hsla(palette.primary)
+                                    },
+                                ))
+                                .child(if is_saved {
+                                    "Saved to Studio"
+                                } else {
+                                    "Save to Studio"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(copy_btn_id)
+                                .cursor_pointer()
+                                .px(px(11.0))
+                                .py(px(7.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .bg(argb_to_hsla(palette.surface_container))
+                                .border_1()
+                                .border_color(line)
+                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(12.0))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .on_click(move |_, _, app| {
+                                    app.write_to_clipboard(ClipboardItem::new_string(
+                                        source_copy.clone(),
+                                    ));
+                                })
+                                .child(icon(
+                                    IconName::Copy,
+                                    px(12.5),
+                                    argb_to_hsla(palette.on_surface_variant),
+                                ))
+                                .child("Copy HTML"),
+                        ),
+                )
+                .into_any_element()
+        })
+        // Collapsible recessed monospace HTML source pane
+        .when(show_code, |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(line)
+                    .bg(argb_to_hsla(palette.surface_container_lowest))
+                    .max_h(px(260.0))
+                    .overflow_y_scrollbar()
+                    .p(px(GestuSpacing::MD))
+                    .font_family("JetBrains Mono")
+                    .text_size(px(11.5))
+                    .line_height(px(17.0))
+                    .text_color(argb_to_hsla(palette.on_background))
+                    .child(code.to_string()),
             )
         })
         .into_any_element()
