@@ -11,6 +11,7 @@ pub mod single_instance;
 pub mod stt;
 pub mod tray;
 pub mod tts;
+pub mod updater;
 
 /// Shows a native Win32 error modal dialog so startup or panic failures are never silent under
 /// `windows_subsystem = "windows"`.
@@ -276,7 +277,8 @@ mod tests {
     #[tokio::test]
     async fn tts_rate_pitch_mapping_script_escaping_and_voice_listing() {
         use crate::tts::{
-            WindowsTts, build_tts_speak_script, pitch_to_ssml_percent, speed_to_sapi_rate,
+            WindowsTts, build_tts_speak_script, build_tts_stdin_payload, pitch_to_ssml_percent,
+            sanitize_for_speech, speed_to_sapi_rate,
         };
 
         assert_eq!(speed_to_sapi_rate(0.5), -10);
@@ -288,20 +290,84 @@ mod tests {
         assert_eq!(pitch_to_ssml_percent(1.0), 0);
         assert_eq!(pitch_to_ssml_percent(2.0), 50);
 
-        let plain = build_tts_speak_script("It's working!", Some("David's Voice"), 1.5, 1.0);
-        assert!(plain.contains("$synth.Rate = 5;"));
-        assert!(plain.contains("SelectVoice('David''s Voice')"));
-        assert!(plain.contains("$synth.Speak('It''s working!')"));
+        // Script reads from stdin so long utterances (>11.5K chars) never hit Windows 32K cmdline limit
+        let plain_script = build_tts_speak_script(Some("David's Voice"), 1.5, 1.0);
+        assert!(plain_script.contains("$synth.Rate = 5;"));
+        assert!(plain_script.contains("SelectVoice('David''s Voice')"));
+        assert!(plain_script.contains("OpenStandardInput()"));
+        assert!(plain_script.contains("ReadToEnd()"));
+        assert!(plain_script.contains("$synth.Speak($payload)"));
+        assert!(
+            plain_script.len() < 1024,
+            "TTS PS script must remain constant-size regardless of utterance length"
+        );
 
-        let ssml = build_tts_speak_script("A & <B> 'C'", None, 1.0, 1.4);
-        assert!(ssml.contains("SpeakSsml"));
-        assert!(ssml.contains("pitch=\"+20%\""));
-        assert!(ssml.contains("A &amp; &lt;B&gt; &apos;C&apos;"));
+        let ssml_script = build_tts_speak_script(None, 1.0, 1.4);
+        assert!(ssml_script.contains("$synth.SpeakSsml($payload)"));
+
+        let ssml_payload = build_tts_stdin_payload("A & <B> 'C'", 1.4);
+        assert!(ssml_payload.contains("pitch=\"+20%\""));
+        assert!(ssml_payload.contains("A &amp; &lt;B&gt; &apos;C&apos;"));
+
+        let huge_text = "word ".repeat(6000); // 30,000 chars
+        let huge_payload = build_tts_stdin_payload(&sanitize_for_speech(&huge_text), 1.0);
+        assert!(huge_payload.len() > 25_000);
+
+        // sanitize_for_speech strips gestu-ui, gestu-widget, gestu-art, code fences, markdown URLs & formatting
+        let rich_reply = "\
+# Morning Briefing
+
+Here is your **summary** with _emphasis_ and `inline_code` plus a [documentation link](https://example.com/secret?a=1).
+
+```gestu-ui
+{\"type\":\"card\",\"children\":[{\"type\":\"text\",\"content\":\"JSON SHOULD NOT BE READ\"}]}
+```
+
+```gestu-widget
+<div><script>alert('NO')</script></div>
+```
+
+```gestu-art
+<svg viewBox=\"0 0 10 10\"></svg>
+```
+
+```rust
+fn main() { println!(\"no code\"); }
+```
+
+- Check snake_case_name and ~~old~~ items
+> Final note ![chart alt](https://img.example.com/1.png)
+---
+";
+        let spoken = sanitize_for_speech(rich_reply);
+        assert!(spoken.contains("Morning Briefing"));
+        assert!(spoken.contains("Here is your summary with emphasis and inline_code plus a documentation link."));
+        assert!(spoken.contains("Check snake_case_name and old items"));
+        assert!(spoken.contains("Final note chart alt"));
+        assert!(!spoken.contains("JSON SHOULD NOT BE READ"));
+        assert!(!spoken.contains("alert("));
+        assert!(!spoken.contains("<svg"));
+        assert!(!spoken.contains("println!"));
+        assert!(!spoken.contains("https://example.com"));
+        assert!(!spoken.contains("**"));
+        assert!(!spoken.contains("```"));
+        assert!(!spoken.contains("  "));
+
+        // Fence-only reply sanitizes to empty string
+        assert_eq!(
+            sanitize_for_speech("```gestu-ui\n{\"type\":\"text\"}\n```"),
+            ""
+        );
 
         let tts = WindowsTts::new();
         assert!(!tts.is_speaking());
         tts.stop();
         assert!(tts.speak("   ", None, 1.0, 1.0).await.is_err());
+        assert!(
+            tts.speak("```gestu-ui\n{\"type\":\"text\"}\n```", None, 1.0, 1.0)
+                .await
+                .is_err()
+        );
 
         // Real Windows SAPI voice enumeration should succeed cleanly on Windows.
         let voices = tts.list_voices().await.expect("list Windows SAPI voices");
@@ -313,7 +379,10 @@ mod tests {
 
     #[tokio::test]
     async fn stt_line_parsing_error_classification_and_stop_lifecycle() {
-        use crate::stt::{SttEvent, WindowsStt, classify_stt_stderr, parse_stt_stdout_line};
+        use crate::stt::{
+            SttEvent, WindowsStt, build_stt_dictation_script, classify_stt_stderr,
+            parse_stt_stdout_line,
+        };
 
         assert_eq!(
             parse_stt_stdout_line("PARTIAL: hello world"),
@@ -327,7 +396,23 @@ mod tests {
             parse_stt_stdout_line("ERROR: mic lost"),
             Some(SttEvent::Error("mic lost".into()))
         );
+        assert_eq!(parse_stt_stdout_line("STOPPED"), Some(SttEvent::Stopped));
         assert_eq!(parse_stt_stdout_line("   "), None);
+
+        // Verify generated PS script does NOT starve Register-ObjectEvent under synchronous PS ReadLine
+        let script = build_stt_dictation_script();
+        assert!(
+            !script.contains("Register-ObjectEvent"),
+            "STT script must not rely on Register-ObjectEvent (starves under synchronous ReadLine)"
+        );
+        assert!(script.contains("Add-Type -TypeDefinition"));
+        assert!(script.contains("SpeechHypothesized"));
+        assert!(script.contains("SpeechRecognized"));
+        assert!(script.contains("RecognizeCompleted"));
+        assert!(script.contains("PARTIAL:"));
+        assert!(script.contains("FINAL:"));
+        assert!(script.contains("STOPPED"));
+        assert!(script.contains("\"STOP\""));
 
         let unavailable = classify_stt_stderr("STT_UNAVAILABLE: No recognizer is installed.")
             .expect("error message");
@@ -583,6 +668,29 @@ mod tests {
         assert_eq!(nav.status().as_u16(), 200);
         assert_eq!(bridge.active_route(), "settings");
 
+        // All 7 canonical routes accepted (including new today, studio, stats)
+        for route in ["chat", "today", "studio", "harness", "activity", "stats", "settings"] {
+            let r = client
+                .post(format!("{base}/navigate"))
+                .bearer_auth(&srv.token)
+                .json(&json!({ "route": route }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200, "route '{route}' must be accepted");
+            assert_eq!(bridge.active_route(), route);
+        }
+
+        // Invalid route rejected with 400
+        let bad_nav = client
+            .post(format!("{base}/navigate"))
+            .bearer_auth(&srv.token)
+            .json(&json!({ "route": "nonexistent" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_nav.status().as_u16(), 400);
+
         let th = client
             .post(format!("{base}/theme"))
             .bearer_auth(&srv.token)
@@ -605,5 +713,155 @@ mod tests {
         drop(srv);
         assert!(!port_path.exists(), "debug.port must be removed on drop");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduler_due_commitments_fire_once_and_compute_next_wake() {
+        use gestu_crypto::InMemorySettings;
+        use gestu_storage::CommitmentStore;
+        use gestu_storage::models::CommitmentBasis;
+        use gestu_storage::settings::AppSettings;
+
+        use crate::scheduler::{check_due_commitments, next_commitment_wake_epoch_ms};
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = CommitmentStore::new(settings);
+
+        let c_due = store.add("Call dentist", 1_000, CommitmentBasis::UserRequest);
+        let c_future = store.add("Submit report", 5_000, CommitmentBasis::Promise);
+
+        assert_eq!(next_commitment_wake_epoch_ms(&store), Some(1_000));
+
+        // Disabled commitments setting suppresses notifications without marking notified
+        let mut fired_disabled = Vec::new();
+        let skipped = check_due_commitments(&store, false, 2_000, |c| {
+            fired_disabled.push(c.id.clone());
+        });
+        assert!(skipped.is_empty());
+        assert!(fired_disabled.is_empty());
+
+        // Enabled: only c_due fires at t=2000 and is marked notified
+        let mut fired = Vec::new();
+        let due = check_due_commitments(&store, true, 2_000, |c| {
+            fired.push(c.text.clone());
+        });
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, c_due.id);
+        assert_eq!(fired, vec!["Call dentist".to_string()]);
+
+        // Re-running at t=2500 must NOT double-fire c_due
+        let again = check_due_commitments(&store, true, 2_500, |_| {
+            panic!("already-notified commitment must not fire twice");
+        });
+        assert!(again.is_empty());
+
+        // Next wake now points to c_future
+        assert_eq!(next_commitment_wake_epoch_ms(&store), Some(5_000));
+
+        // Completing c_future before due time suppresses it completely
+        assert!(store.mark_done(&c_future.id));
+        assert_eq!(next_commitment_wake_epoch_ms(&store), None);
+        assert!(check_due_commitments(&store, true, 10_000, |_| {}).is_empty());
+    }
+
+    #[tokio::test]
+    async fn updater_semver_comparison_github_parsing_and_privacy_mode() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::updater::{
+            SemVer, UpdateCheckError, check_for_update_with_options, is_newer_version,
+            parse_github_release_json, parse_semver,
+        };
+
+        assert_eq!(
+            parse_semver("v2.8.3"),
+            Some(SemVer {
+                major: 2,
+                minor: 8,
+                patch: 3,
+                prerelease: None,
+            })
+        );
+        assert_eq!(
+            parse_semver("1.4-rc.2+build9"),
+            Some(SemVer {
+                major: 1,
+                minor: 4,
+                patch: 0,
+                prerelease: Some("rc.2".into()),
+            })
+        );
+        assert_eq!(parse_semver("not-a-version"), None);
+
+        assert!(is_newer_version("2.8.1", "2.8.2"));
+        assert!(is_newer_version("2.8.2", "2.9.0"));
+        assert!(is_newer_version("2.8.2", "3.0.0"));
+        assert!(is_newer_version("2.8.2-beta.1", "2.8.2-beta.2"));
+        assert!(is_newer_version("2.8.2-beta.2", "2.8.2-beta.10"));
+        assert!(is_newer_version("2.8.2-rc.1", "2.8.2"));
+        assert!(!is_newer_version("2.8.2", "2.8.2"));
+        assert!(!is_newer_version("2.8.2", "2.8.1"));
+        assert!(!is_newer_version("2.8.2", "2.8.2-rc.1"));
+
+        let release_json = r###"{
+            "tag_name": "v2.9.0",
+            "html_url": "https://github.com/gestu-ai/gestu-windows/releases/tag/v2.9.0",
+            "body": "## Highlights\n- Today Panel\n- Interactive Studio",
+            "assets": [
+                {"name": "checksums.txt", "browser_download_url": "https://example.com/checksums.txt"},
+                {"name": "Gestu-2.9.0-x64.msi", "browser_download_url": "https://example.com/Gestu-2.9.0-x64.msi"}
+            ]
+        }"###;
+        let parsed = parse_github_release_json(release_json, "2.8.2").expect("parse release");
+        assert!(parsed.update_available);
+        assert_eq!(parsed.current, "2.8.2");
+        assert_eq!(parsed.latest, "2.9.0");
+        assert_eq!(
+            parsed.msi_asset_url.as_deref(),
+            Some("https://example.com/Gestu-2.9.0-x64.msi")
+        );
+        assert!(parsed.release_notes.contains("Today Panel"));
+
+        let up_to_date = parse_github_release_json(release_json, "2.9.0").expect("same version");
+        assert!(!up_to_date.update_available);
+
+        // Mock HTTP server verifying live async check + Total Privacy Mode blocking
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let payload = release_json.to_string();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let api_url = format!("http://127.0.0.1:{port}/releases/latest");
+
+        // Total Privacy Mode blocks without touching network
+        let blocked = check_for_update_with_options(&client, &api_url, "2.8.2", true, true).await;
+        assert!(matches!(blocked, Err(UpdateCheckError::PrivacyModeBlocked)));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Normal check queries endpoint and parses release
+        let res = check_for_update_with_options(&client, &api_url, "2.8.2", false, true)
+            .await
+            .expect("update check succeeds");
+        assert!(res.update_available);
+        assert_eq!(res.latest, "2.9.0");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
     }
 }

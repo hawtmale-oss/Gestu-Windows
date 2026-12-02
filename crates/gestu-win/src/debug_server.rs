@@ -13,6 +13,20 @@ use crate::single_instance::constant_time_eq;
 
 pub const DEBUG_PORT_FILENAME: &str = "debug.port";
 
+/// Valid top-level desktop navigation routes accepted by `POST /navigate`.
+pub const VALID_DEBUG_ROUTES: &[&str] = &[
+    "chat", "today", "studio", "harness", "activity", "stats", "settings",
+];
+
+/// Normalizes a debug `/navigate` route name against [`VALID_DEBUG_ROUTES`].
+pub fn normalize_debug_route(route: &str) -> Option<&'static str> {
+    let trimmed = route.trim();
+    VALID_DEBUG_ROUTES
+        .iter()
+        .copied()
+        .find(|valid| valid.eq_ignore_ascii_case(trimmed))
+}
+
 pub trait DebugBridge: Send + Sync {
     fn snapshot_state(&self) -> Value;
     fn active_route(&self) -> String;
@@ -195,12 +209,25 @@ fn handle_connection(
                 .get("route")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            match bridge.navigate(route) {
-                Ok(()) => (
-                    200,
-                    json!({ "ok": true, "activeRoute": bridge.active_route() }).to_string(),
+            match normalize_debug_route(route) {
+                Some(canonical) => match bridge.navigate(canonical) {
+                    Ok(()) => (
+                        200,
+                        json!({ "ok": true, "activeRoute": bridge.active_route() }).to_string(),
+                    ),
+                    Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
+                },
+                None => (
+                    400,
+                    json!({
+                        "ok": false,
+                        "error": format!(
+                            "Unknown route: '{route}' (expected {})",
+                            VALID_DEBUG_ROUTES.join("|")
+                        )
+                    })
+                    .to_string(),
                 ),
-                Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
             }
         }
         ("POST", "/theme") => {

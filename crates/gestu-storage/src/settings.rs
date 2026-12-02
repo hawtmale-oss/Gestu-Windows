@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 use crate::models::{
-    CanvasBackground, ConversationFolder, LocalEngineLaunchConfig, McpServerConfig,
+    CanvasBackground, ConversationFolder, LocalEngineLaunchConfig, McpServerConfig, ResponseStat,
     ServiceInstance, SharedFolderConfig, ThemeMode,
 };
 
@@ -30,6 +30,12 @@ pub const KEY_DAILY_MEMORY_LOG: &str = "daily_memory_log";
 pub const KEY_PENDING_MEMORY_CONSENT_QUEUE: &str = "pending_memory_consent_queue";
 
 pub const KEY_LOCAL_ENGINE_LAUNCH_CONFIG: &str = "gestu_local_engine_launch_config_v1";
+pub const KEY_BASALT_EXE_PATH: &str = "basalt_exe_path";
+pub const KEY_SAFETENSORS_RUNTIME_CMD: &str = "safetensors_runtime_cmd";
+pub const KEY_DAILY_FOCUS_ITEMS: &str = "daily_focus_items";
+pub const KEY_SAVED_INTERACTIVE_APPS: &str = "gestu_saved_interactive_apps_v1";
+pub const KEY_RESPONSE_STATS: &str = "response_stats";
+pub const MAX_RESPONSE_STATS: usize = 200;
 pub const KEY_TOTAL_PRIVACY_MODE: &str = "total_privacy_mode";
 pub const KEY_DRY_RUN_MODE: &str = "dry_run_mode";
 pub const KEY_FIRST_NIGHT_COMPLETED: &str = "first_night_completed";
@@ -751,5 +757,50 @@ impl AppSettings {
 
     pub fn set_email_accounts_json(&self, json: &str) {
         self.store.put_string(KEY_EMAIL_ACCOUNTS, json);
+    }
+
+    // --- Response Stats Ring Buffer (cap 200, newest-first) ---
+    pub fn response_stats(&self) -> Vec<ResponseStat> {
+        let raw = self.store.get_string(KEY_RESPONSE_STATS).unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Vec::new();
+        }
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn append_response_stat(&self, stat: ResponseStat) {
+        let mut stats = self.response_stats();
+        stats.insert(0, stat);
+        stats.truncate(MAX_RESPONSE_STATS);
+        if let Ok(json) = serde_json::to_string(&stats) {
+            self.store.put_string(KEY_RESPONSE_STATS, &json);
+        }
+    }
+
+    pub fn clear_response_stats(&self) {
+        self.store.remove(KEY_RESPONSE_STATS);
+    }
+
+    // --- Additional Local Runtime Paths (Basalt / Adamant & SafeTensors) ---
+    pub fn basalt_exe_path(&self) -> String {
+        self.store
+            .get_string(KEY_BASALT_EXE_PATH)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn set_basalt_exe_path(&self, path: &str) {
+        self.store.put_string(KEY_BASALT_EXE_PATH, path.trim());
+    }
+
+    pub fn safetensors_runtime_cmd(&self) -> String {
+        self.store
+            .get_string(KEY_SAFETENSORS_RUNTIME_CMD)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn set_safetensors_runtime_cmd(&self, cmd: &str) {
+        self.store.put_string(KEY_SAFETENSORS_RUNTIME_CMD, cmd.trim());
     }
 }

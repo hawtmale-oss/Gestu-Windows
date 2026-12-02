@@ -78,7 +78,7 @@ mod tests {
             data_dir: ws.clone(),
             workspace_dir: ws,
             conversation_id: Some("conv-1".into()),
-            unattended: true,
+            unattended: false,
             pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
             http_client: reqwest::Client::new(),
             memory_store: Arc::new(MemoryStore::new(settings.clone())),
@@ -260,7 +260,7 @@ mod tests {
             data_dir: tmp.clone(),
             workspace_dir: tmp.clone(),
             conversation_id: Some("conv-timeout".into()),
-            unattended: true,
+            unattended: false,
             pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
             http_client: reqwest::Client::new(),
             memory_store: Arc::new(MemoryStore::new(settings.clone())),
@@ -1552,6 +1552,157 @@ mod tests {
 
         imap_task.abort();
         smtp_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn centralized_tool_policy_distinguishes_attended_and_unattended_runs() {
+        use crate::gates::ConsentGates;
+        use crate::registry::{DynamicTool, ToolEffect, ToolPolicy};
+        use gestu_llm::engine::ToolExecutor;
+
+        let tmp = tempfile_dir("tool_policy");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+
+        // Attended mode defers to interactive gates (policy allows upfront)
+        assert!(
+            ToolPolicy::evaluate_builtin("desktop_click", ToolEffect::World, &settings, false)
+                .is_allowed()
+        );
+        assert!(
+            ToolPolicy::evaluate_builtin("execute_shell_command", ToolEffect::World, &settings, false)
+                .is_allowed()
+        );
+        assert!(
+            ToolPolicy::evaluate_builtin("send_email", ToolEffect::World, &settings, false)
+                .is_allowed()
+        );
+
+        // Unattended mode with live 120s ConsentGates must fail fast (0ms) instead of blocking!
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        let unattended_ctx = Arc::new(ToolContext {
+            settings: settings.clone(),
+            data_dir: tmp.clone(),
+            workspace_dir: tmp.clone(),
+            conversation_id: Some("sched-policy".into()),
+            unattended: true,
+            pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(MemoryStore::new(settings.clone())),
+            task_store: Arc::new(TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings.clone())),
+            gates: Some(gates.clone()),
+            attach_child_pid: None,
+        });
+        let reg = ToolRegistry::new(unattended_ctx, crate::all_builtin_tools());
+
+        // Attach one read-only MCP tool and one write/confirmation-gated MCP tool
+        reg.set_mcp_tools(vec![
+            Arc::new(DynamicTool {
+                id: "mcp_demo_read".into(),
+                server_name: "Demo".into(),
+                require_confirmation: false,
+                schema: gestu_llm::stream::ToolSchema {
+                    name: "mcp_demo_read".into(),
+                    description: "Read-only MCP tool".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                },
+                runner: Arc::new(|_| Box::pin(async { json!({ "success": true, "ok": 1 }) })),
+            }),
+            Arc::new(DynamicTool {
+                id: "mcp_demo_write".into(),
+                server_name: "Demo".into(),
+                require_confirmation: true,
+                schema: gestu_llm::stream::ToolSchema {
+                    name: "mcp_demo_write".into(),
+                    description: "Side-effecting MCP tool".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                },
+                runner: Arc::new(|_| Box::pin(async { json!({ "success": true, "mutated": true }) })),
+            }),
+        ]);
+
+        // Unattended schemas hide blocked tools while keeping safe ones
+        let schemas = reg.tool_schemas();
+        assert!(schemas.iter().any(|s| s.name == "calculate"));
+        assert!(schemas.iter().any(|s| s.name == "send_notification"));
+        assert!(schemas.iter().any(|s| s.name == "mcp_demo_read"));
+        assert!(!schemas.iter().any(|s| s.name == "desktop_click"));
+        assert!(!schemas.iter().any(|s| s.name == "execute_shell_command"));
+        assert!(!schemas.iter().any(|s| s.name == "send_email"));
+        assert!(!schemas.iter().any(|s| s.name == "mcp_demo_write"));
+
+        let start = std::time::Instant::now();
+        for (tool, args) in [
+            ("desktop_click", json!({ "x": 10, "y": 10 })),
+            ("execute_shell_command", json!({ "command": "Write-Output hi" })),
+            ("fs_delete", json!({ "path": "x.txt" })),
+            ("send_email", json!({ "to": "a@b.com", "subject": "hi", "body": "x" })),
+            ("memory_forget", json!({ "key": "k" })),
+            ("mcp_demo_write", json!({})),
+        ] {
+            let out = reg.invoke_by_name(tool, args).await;
+            assert!(!out.succeeded, "{tool} must be denied in unattended mode");
+            assert!(
+                out.content.contains("unattended ToolPolicy"),
+                "{tool} error must cite unattended ToolPolicy: {}",
+                out.content
+            );
+            assert!(
+                gates.action.current_pending().is_none(),
+                "{tool} must fail before touching interactive ActionConfirmationGate"
+            );
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "all unattended policy denials must fail fast, not wait 120s"
+        );
+
+        // Safe tools & read-only MCP still succeed unattended
+        let calc = reg
+            .invoke_by_name("calculate", json!({ "expression": "7 * 6" }))
+            .await;
+        assert!(calc.succeeded);
+        let mcp_read = reg.invoke_by_name("mcp_demo_read", json!({})).await;
+        assert!(mcp_read.succeeded);
+
+        // Root elevation allows shell/fs ops unattended, while desktop GUI & email send still require full_access_mode
+        settings.set_root_access_enabled(true);
+        settings.set_unattended_root_allowed(true);
+        assert!(
+            ToolPolicy::evaluate_builtin("execute_shell_command", ToolEffect::World, &settings, true)
+                .is_allowed()
+        );
+        assert!(
+            !ToolPolicy::evaluate_builtin("desktop_click", ToolEffect::World, &settings, true)
+                .is_allowed()
+        );
+        assert!(
+            !ToolPolicy::evaluate_builtin("send_email", ToolEffect::World, &settings, true)
+                .is_allowed()
+        );
+
+        // Disabling unattended_root_allowed blocks shell again
+        settings.set_unattended_root_allowed(false);
+        assert!(
+            !ToolPolicy::evaluate_builtin("execute_shell_command", ToolEffect::World, &settings, true)
+                .is_allowed()
+        );
+
+        // Full access mode unlocks desktop GUI, email send, and confirmation-gated MCP writes
+        settings.set_full_access_mode(true);
+        assert!(
+            ToolPolicy::evaluate_builtin("desktop_click", ToolEffect::World, &settings, true)
+                .is_allowed()
+        );
+        assert!(
+            ToolPolicy::evaluate_builtin("send_email", ToolEffect::World, &settings, true)
+                .is_allowed()
+        );
+        let mcp_write_ok = reg.invoke_by_name("mcp_demo_write", json!({})).await;
+        assert!(mcp_write_ok.succeeded);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

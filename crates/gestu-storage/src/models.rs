@@ -38,7 +38,7 @@ pub struct UiSubmission {
     pub pressed_event: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResponseStat {
     #[serde(default)]
@@ -53,6 +53,12 @@ pub struct ResponseStat {
     pub duration_ms: i64,
     #[serde(default)]
     pub timestamp_epoch_ms: i64,
+    #[serde(default)]
+    pub cache_hit_tokens: i64,
+    #[serde(default)]
+    pub cache_miss_tokens: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_second: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,6 +370,10 @@ pub struct Conversation {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub pinned_notes: String,
 }
 
 fn default_conversation_type() -> String {
@@ -386,6 +396,8 @@ impl Conversation {
             shell_transcript: Vec::new(),
             pinned: false,
             folder_id: None,
+            archived: false,
+            pinned_notes: String::new(),
         }
     }
 }
