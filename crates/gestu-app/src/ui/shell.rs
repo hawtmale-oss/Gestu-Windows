@@ -261,6 +261,14 @@ impl GestuShell {
                                         comp.update(app, |st, c| st.set_value(next, win, c));
                                     });
                                 }
+                                UiNotification::PrefillDraft(draft) => {
+                                    *this.ctrl.active_route.write().expect("r") = AppRoute::Chat;
+                                    let comp = this.composer.clone();
+                                    let draft_owned = draft.clone();
+                                    let _ = cx_view.update_window(win_handle, |_, win, app| {
+                                        comp.update(app, |st, c| st.set_value(draft_owned, win, c));
+                                    });
+                                }
                                 UiNotification::ThemeChanged => {
                                     let _ = cx_view.update_window(win_handle, |_, win, app| {
                                         let pal = sync_dwm_to_window(&this.ctrl, win);

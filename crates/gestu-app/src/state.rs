@@ -137,6 +137,7 @@ pub enum UiNotification {
     Quit,
     StatusMessage(String),
     DictationText(String),
+    PrefillDraft(String),
 }
 
 #[derive(Debug, Clone)]
