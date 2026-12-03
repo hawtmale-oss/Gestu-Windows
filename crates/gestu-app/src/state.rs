@@ -140,6 +140,8 @@ pub enum UiNotification {
     DictationText(String),
     #[allow(dead_code)]
     PrefillDraft(String),
+    /// Debug server: open a native folder dialog through `dialogs::run`, as a button would.
+    DebugOpenDialog,
 }
 
 #[derive(Debug, Clone)]
@@ -1399,6 +1401,13 @@ impl AppController {
         self.is_dictating.store(true, Ordering::SeqCst);
         *self.dictation_partial.write().expect("dp") = "Listening...".into();
         let _ = self.ui_tx.send(UiNotification::Refresh);
+
+        // Test hook: with GESTU_FAKE_STT=1 the microphone is never opened; utterances arrive
+        // through the debug server (`voice_say`), so the conversation loop can be checked end to
+        // end without a live mic.
+        if std::env::var("GESTU_FAKE_STT").as_deref() == Ok("1") {
+            return;
+        }
 
         let this = Arc::clone(self);
         let _guard = self.runtime.enter();

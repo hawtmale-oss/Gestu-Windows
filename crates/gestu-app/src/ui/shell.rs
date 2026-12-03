@@ -285,6 +285,17 @@ impl GestuShell {
                                     cx_view.quit();
                                 }
                                 UiNotification::Refresh => {}
+                                UiNotification::DebugOpenDialog => {
+                                    crate::dialogs::run(
+                                        cx_view,
+                                        || {
+                                            rfd::FileDialog::new()
+                                                .set_title("Gestu dialog check")
+                                                .pick_folder()
+                                        },
+                                        |_, _| {},
+                                    );
+                                }
                             }
                         }
                         cx_view.notify();

@@ -719,6 +719,29 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             c.stop_streaming();
             json!({ "ok": true })
         }
+        "open_dialog" => {
+            let _ = c.ui_tx.send(UiNotification::DebugOpenDialog);
+            json!({ "ok": true })
+        }
+        "voice_toggle" => {
+            c.toggle_voice_mode();
+            json!({ "ok": true, "voiceMode": c.voice_mode() })
+        }
+        "voice_say" => {
+            // Stands in for a finished utterance from the speech recogniser.
+            let taken = c.voice_take_utterance(&arg("text"));
+            json!({ "ok": taken })
+        }
+        "voice_state" => json!({
+            "ok": true,
+            "voiceMode": c.voice_mode(),
+            "phase": format!("{:?}", c.voice_phase()),
+            "dictating": c.is_dictating.load(std::sync::atomic::Ordering::SeqCst),
+            "streaming": c.is_streaming.load(std::sync::atomic::Ordering::SeqCst),
+            "speaking": c.is_speaking_msg_id.read().expect("spk").is_some(),
+            "status": c.stream_status.read().expect("ss").clone(),
+            "messages": c.chat_messages.read().expect("m").len(),
+        }),
         "picker_state" => {
             let (cloud, local) = c.model_choices();
             let row = |m: &ModelChoice| {
