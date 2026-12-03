@@ -190,6 +190,17 @@ fn strip_wrapping_fence(s: &str) -> &str {
 /// Sanitises the body of a ```gestu-widget fence. Never fails: what cannot be made safe is
 /// dropped, and the findings say why.
 pub fn sanitize(source: &str) -> SanitizedWidget {
+    // The JSON short form is expanded into widget HTML first; a description that cannot be
+    // built shows why, rather than an empty card.
+    if crate::widget_spec::is_spec(source) {
+        let html = crate::widget_spec::expand(source)
+            .unwrap_or_else(|e| crate::widget_spec::error_widget(&e));
+        return sanitize_html(&html);
+    }
+    sanitize_html(source)
+}
+
+fn sanitize_html(source: &str) -> SanitizedWidget {
     let mut findings = BTreeSet::new();
     let mut input = strip_wrapping_fence(source).to_string();
     if input.len() > MAX_SOURCE_CHARS {

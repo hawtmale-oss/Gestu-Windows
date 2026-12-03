@@ -410,7 +410,7 @@ mod tests {
             ..Default::default()
         });
         assert!(
-            local.len() < 3_200,
+            local.len() < 4_000,
             "ChatLocal system prompt should stay compact, got {} bytes",
             local.len()
         );

@@ -14,6 +14,11 @@ pub const UI_NO_TOOL_LOOKUP_RULE: &str = "These UI formats (`gestu-ui`, `gestu-w
 /// They mirror what the app's SVG sanitiser keeps.
 pub const VECTOR_ART_RULES: &str = "write one <svg> with a viewBox (e.g. \"0 0 400 240\") and no width or height; use shapes only — path, rect, circle, ellipse, line, polyline, polygon, text, g, defs, linearGradient, radialGradient, clipPath, mask, pattern, filter with feGaussianBlur or feDropShadow. No script, foreignObject, image, animation, links or external URLs (they are stripped). Give it a <title>. Build depth the way a painter would: a sky gradient, a horizon, a soft glow, layered silhouettes, reflections. Keep it under about 8 KB and always close the svg.";
 
+/// The live-widget short form: the model describes sliders, computed numbers and a chart in a
+/// little JSON and the app builds the widget. A small local model writes this in a fraction of
+/// the time a full HTML page takes, and can hardly get it wrong.
+pub const LOCAL_WIDGET_SPEC_GUIDE: &str = "- `gestu-widget` (JSON): for a calculator or what-if, write JSON and the app builds sliders, numbers and a chart. `inputs`: sliders {id,label,min,max,step,value}. `outputs`: {label (may show {id}), formula (ids, + - * / ^ ( ), min max round sqrt), prefix, format: compact|currency|percent}. `chart`: {type line|bar, x_to: number or input id, series:[{label, y: formula of x}]}. `ask`: [{label, prompt}] follow-up buttons. Only JSON in the fence:\n```gestu-widget\n{\"title\":\"Savings\",\"inputs\":[{\"id\":\"rate\",\"label\":\"Rate %\",\"min\":0,\"max\":10,\"step\":0.5,\"value\":5},{\"id\":\"years\",\"label\":\"Years\",\"min\":1,\"max\":30,\"value\":10}],\"outputs\":[{\"label\":\"After {years} years\",\"formula\":\"1000*(1+rate/100)^years\",\"prefix\":\"$\",\"format\":\"compact\"}],\"chart\":{\"x_to\":\"years\",\"series\":[{\"label\":\"Balance\",\"y\":\"1000*(1+rate/100)^x\"}]}}\n```\n";
+
 /// Compact UI prompt for `SystemPromptVariant::ChatLocal` (~1.0–1.2 KB).
 /// Gives smaller on-device models everything needed to emit interactive `gestu-ui` choice cards
 /// (plus brief `gestu-widget` / `gestu-art` pointers) without burning context or triggering
@@ -25,7 +30,7 @@ pub fn compact_local_ui_section(vector_art: bool) -> String {
     s.push_str("\n\n");
     s.push_str("- `gestu-ui` (JSON): When the user asks you to help choose/pick between options (e.g., hikes, restaurants, plans, activities), reply directly with a brief intro line followed by a `gestu-ui` choice card (using the exact JSON structure below) instead of a plain markdown table or bullet list. Use 2-6 `options` (`label`, `value`, `detail`); the app draws Confirm, so never add a submit button.\n");
     s.push_str("```gestu-ui\n{\"type\":\"column\",\"children\":[{\"type\":\"card\",\"children\":[{\"type\":\"text\",\"value\":\"Choose a hike\",\"style\":\"title\",\"bold\":true},{\"type\":\"choice\",\"id\":\"hike\",\"label\":\"Pick one\",\"options\":[{\"label\":\"Ridge Loop\",\"value\":\"ridge\",\"detail\":\"4 mi · Moderate\"},{\"label\":\"Creek Trail\",\"value\":\"creek\",\"detail\":\"2.5 mi · Easy\"},{\"label\":\"Summit Spur\",\"value\":\"summit\",\"detail\":\"7 mi · Hard\"}]}]}]}\n```\n");
-    s.push_str("- `gestu-widget` (HTML): Offline single-file HTML for simulations/charts (`Gestu.state`, `data-bind`, `Chart`, `Gestu.send`).\n");
+    s.push_str(LOCAL_WIDGET_SPEC_GUIDE);
     if vector_art {
         s.push_str("- `gestu-art` (SVG): One `<svg viewBox=\"0 0 400 240\"><title>...</title>...</svg>`, shapes/gradients, <= 8 KB.\n");
     }
@@ -154,8 +159,8 @@ mod tests {
     fn compact_local_ui_has_clear_choice_card_trigger_and_valid_one_shot_json() {
         let section = compact_local_ui_section(true);
         assert!(
-            section.len() >= 850 && section.len() <= 1_350,
-            "compact_local_ui_section should remain ~1.0-1.3 KB, got {} bytes",
+            section.len() >= 850 && section.len() <= 2_100,
+            "compact_local_ui_section should remain ~1.0-2.1 KB (choice card + widget short form), got {} bytes",
             section.len()
         );
         assert!(section.contains("help choose/pick between options"));

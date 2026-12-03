@@ -1054,8 +1054,8 @@ mod tests {
 
         let compact_with_art = compact_local_ui_section(true);
         assert!(
-            compact_with_art.len() >= 850 && compact_with_art.len() <= 1_350,
-            "expected compact local UI ~1.0-1.2 KB, got {} bytes",
+            compact_with_art.len() >= 850 && compact_with_art.len() <= 2_100,
+            "expected compact local UI ~1.0-2.1 KB, got {} bytes",
             compact_with_art.len()
         );
         assert!(compact_with_art.contains(UI_NO_TOOL_LOOKUP_RULE));

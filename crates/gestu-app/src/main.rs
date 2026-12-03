@@ -8,6 +8,7 @@ mod model_picker;
 mod pro_checkout;
 mod svg_art;
 mod voice;
+mod widget_spec;
 mod state;
 mod theme;
 mod ui;
