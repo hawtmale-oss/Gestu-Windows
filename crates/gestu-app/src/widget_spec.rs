@@ -368,7 +368,9 @@ pub fn expand(source: &str) -> Result<String, String> {
         for (i, o) in outputs.iter().enumerate() {
             let expr = compile_formula(&o.formula, &ids, false)
                 .map_err(|e| format!("output {}: {e}", i + 1))?;
-            output_js.push(format!("s.__o{i} = Number({expr});"));
+            // A formula that cannot produce a number at some slider position (0% interest in a
+            // compound formula divides by zero) shows 0 rather than "NaN".
+            output_js.push(format!("s.__o{i} = __num({expr});"));
             let label = o
                 .label
                 .as_deref()
@@ -476,6 +478,7 @@ pub fn expand(source: &str) -> Result<String, String> {
         .chain((0..outputs.len()).map(|i| format!("__o{i}: 0")))
         .collect();
     html.push_str("<script>\n");
+    html.push_str("function __num(v){ v = Number(v); return isFinite(v) ? v : 0; }\n");
     html.push_str(&chart_js);
     html.push_str(&format!(
         "Gestu.state({{{}}}, function(s){{\n  {}\n  {}\n}});\n",
@@ -513,7 +516,7 @@ mod tests {
         let html = expand(COMPOUND).expect("expands");
         assert!(html.contains("<title>Compound growth</title>"));
         assert!(html.contains("data-bind=\"rate\" min=\"0\" max=\"15\" step=\"0.5\""));
-        assert!(html.contains("s.__o0 = Number(10000*(1+s.rate/100)**s.years);"));
+        assert!(html.contains("s.__o0 = __num(10000*(1+s.rate/100)**s.years);"));
         assert!(html.contains("After <span data-text=\"years\"></span> years"));
         assert!(html.contains("data-format=\"compact\" data-prefix=\"$\""));
         assert!(html.contains("new Chart("));
