@@ -4,6 +4,7 @@ mod dialogs;
 mod icons;
 mod live_widget;
 mod model_picker;
+mod pro_checkout;
 mod svg_art;
 mod voice;
 mod state;

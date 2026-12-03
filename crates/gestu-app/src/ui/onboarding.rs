@@ -193,7 +193,7 @@ pub struct OnboardingCallbacks {
 }
 
 const STARTER_PROVIDERS: &[(&str, &str)] = &[
-    ("gestu-free", "Gestu Free Cloud"),
+    ("gestu-pro", "Gestu Pro"),
     ("openai", "OpenAI"),
     ("anthropic", "Anthropic"),
     ("gemini", "Gemini"),
@@ -598,8 +598,8 @@ fn render_welcome_step(extras: OnboardingUiExtras, palette: &GestuPalette) -> An
                 ))
                 .child(pillar_card(
                     IconName::Cpu,
-                    "Local GGUF, Free Cloud, or BYOK",
-                    "Run offline GGUF models on your GPU/CPU, use Gestu Free Cloud, or plug in 31 AI providers.",
+                    "Local models, your own keys, or Pro",
+                    "Run models offline on your GPU or CPU, plug in your own key for 31 AI providers, or add Gestu Pro for managed AI.",
                     palette,
                 )),
         )
@@ -631,7 +631,7 @@ fn render_privacy_step(
             IconName::Globe,
             "Hybrid Local + Cloud",
             Some("Recommended"),
-            "Use local tools and models alongside cloud providers or Gestu Free Cloud whenever you choose.",
+            "Use local tools and models alongside cloud providers or Gestu Pro whenever you choose.",
             !draft.total_privacy,
             palette,
             move |cx| {
@@ -742,7 +742,7 @@ fn render_model_step(
             IconName::Layers,
             "Hybrid Local + Cloud",
             Some("Recommended"),
-            "Keep private tasks on local GGUF while tapping Gestu Free Cloud or frontier APIs when needed.",
+            "Keep private tasks on a local model while tapping Gestu Pro or frontier APIs when needed.",
             extras.mode == ModelRunMode::Hybrid && !draft.prefer_local,
             palette,
             move |cx| {
@@ -755,7 +755,7 @@ fn render_model_step(
             IconName::Cloud,
             "Cloud AI / Bring Your Own Key",
             Some("31 Providers"),
-            "Connect OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, or start immediately with Gestu Free Cloud.",
+            "Connect OpenAI, Anthropic, Gemini, DeepSeek or OpenRouter with your own key, or subscribe to Gestu Pro.",
             extras.mode == ModelRunMode::Cloud && !draft.prefer_local,
             palette,
             move |cx| {

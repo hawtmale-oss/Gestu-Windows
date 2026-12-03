@@ -178,8 +178,6 @@ pub struct ThinkingMenu {
     pub current: ThinkingDepth,
     /// The levels this model can be asked for, in menu order.
     pub options: Vec<ThinkingDepth>,
-    /// Free tier: depth is fixed at Default.
-    pub locked: bool,
     /// False when the provider decides its own reasoning and would ignore or refuse a level.
     pub adjustable: bool,
     /// True for the local engine, where levels are thinking-token budgets.
@@ -401,13 +399,6 @@ impl AppController {
     pub fn instance_titles(&self, inst: &ServiceInstance) -> (String, String) {
         let provider = self.pro_manager.display_name_for_instance(inst);
         let svc = service_by_id(&inst.service_id);
-        let base = self.settings.instance_base_url(&inst.instance_id);
-        if self
-            .free_cloud
-            .is_free_managed_route(&inst.instance_id, &inst.service_id, &base)
-        {
-            return ("Free Tier".into(), provider);
-        }
         if self.pro_manager.managed_base_url_for_service(&svc).is_some() {
             return ("Pro Tier".into(), provider);
         }
@@ -555,7 +546,6 @@ impl AppController {
             return ThinkingMenu {
                 current: ThinkingDepth::Default,
                 options: Vec::new(),
-                locked: false,
                 adjustable: false,
                 is_local: false,
             };
@@ -574,23 +564,8 @@ impl AppController {
                     ThinkingDepth::High,
                     ThinkingDepth::Max,
                 ],
-                locked: false,
                 adjustable: true,
                 is_local: true,
-            };
-        }
-
-        let base = self.settings.instance_base_url(&inst.instance_id);
-        if self
-            .free_cloud
-            .is_free_managed_route(&inst.instance_id, &inst.service_id, &base)
-        {
-            return ThinkingMenu {
-                current: ThinkingDepth::Default,
-                options: vec![ThinkingDepth::Default],
-                locked: true,
-                adjustable: true,
-                is_local: false,
             };
         }
 
@@ -629,7 +604,6 @@ impl AppController {
         ThinkingMenu {
             current,
             options,
-            locked: false,
             adjustable,
             is_local: false,
         }
@@ -719,6 +693,13 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             c.stop_streaming();
             json!({ "ok": true })
         }
+        "open_services" => {
+            *c.active_settings_section.write().expect("sec") =
+                crate::state::SettingsSection::Services;
+            *c.active_route.write().expect("route") = crate::state::AppRoute::Settings;
+            refresh();
+            json!({ "ok": true })
+        }
         "open_dialog" => {
             let _ = c.ui_tx.send(UiNotification::DebugOpenDialog);
             json!({ "ok": true })
@@ -760,7 +741,6 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
                 "thinking": {
                     "current": thinking_label(menu.current),
                     "options": menu.options.iter().map(|d| thinking_label(*d)).collect::<Vec<_>>(),
-                    "locked": menu.locked,
                     "adjustable": menu.adjustable,
                 },
                 "streaming": c.is_streaming.load(std::sync::atomic::Ordering::SeqCst),

@@ -444,28 +444,6 @@ fn thinking_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui
         },
         palette,
     ));
-    if menu.locked {
-        return panel.child(
-            div()
-                .px(px(10.0))
-                .py(px(6.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(icon(
-                    IconName::Lock,
-                    px(14.0),
-                    argb_to_hsla(palette.on_surface_variant),
-                ))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child("Free Tier uses the provider's default thinking. Pro unlocks levels."),
-                ),
-        );
-    }
     for depth in menu.options {
         let c = ctrl.clone();
         let lead = match depth {
@@ -586,11 +564,7 @@ pub fn thinking_chip(ctrl: &Arc<AppController>, palette: &GestuPalette) -> Optio
         return None;
     }
     let open = ctrl.composer_menu() == Some(ComposerMenu::Thinking);
-    let label = if menu.locked {
-        "Thinking".to_string()
-    } else {
-        format!("Thinking · {}", thinking_label(menu.current))
-    };
+    let label = format!("Thinking · {}", thinking_label(menu.current));
     let lead = match menu.current {
         ThinkingDepth::Off => IconName::Zap,
         ThinkingDepth::Max => IconName::BrainCircuit,

@@ -207,9 +207,9 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             "svc-free-pro",
             card_ids::SERVICES_PRO,
             SettingsSection::Services,
-            "Free Managed Cloud & Gestu Pro Licence",
-            "Starter cloud quota, Pro licence key activation, and device seat management",
-            "free managed cloud pro licence license key quota seat subscription upgrade",
+            "Gestu Pro",
+            "Subscribe monthly or yearly, activate your code, and manage this PC's seat",
+            "pro subscribe subscription monthly yearly managed ai licence license activation code key quota seat upgrade buy",
         ),
         // 4. Agent, Soul & Memory
         (

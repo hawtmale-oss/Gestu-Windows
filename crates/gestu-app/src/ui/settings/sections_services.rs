@@ -24,7 +24,7 @@ use crate::icons::{IconName, icon};
 use crate::state::{AppController, SettingsSection, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::tokens::{
-    GestuRadius, locked_feature_panel, page_header, pill_switch, pro_glow_card_plate,
+    GestuRadius, page_header, pill_switch, pro_glow_card_plate,
 };
 
 use super::SettingsInputs;
@@ -1533,225 +1533,227 @@ fn engine_status_row(
         )
 }
 
+/// Gestu Pro: the only managed-AI option on desktop. The app itself is free with the user's own
+/// API keys or local models; there is no free managed inference here.
 fn render_free_and_pro_card(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
     inputs: &SettingsInputs,
 ) -> Div {
+    use crate::pro_checkout::ProBilling;
+
     let ent = ctrl.pro_manager.entitlement();
     let quota = ctrl.pro_manager.quota();
     let now = Utc::now().timestamp_millis();
-    let local_lic = ctrl.pro_manager.local_licence_state(now);
     let is_pro_active = ent.allowed || ctrl.pro_manager.is_pro_features_unlocked(now);
-    let free_state = ctrl.free_cloud.state();
     let line = hairline(palette);
 
     let c_claim = ctrl.clone();
     let c_refresh = ctrl.clone();
     let c_release = ctrl.clone();
-    let c_free = ctrl.clone();
     let k_input = inputs.pro_key.clone();
-    let hl_pro = inputs.highlighted_card.clone();
 
-    div()
+    let plan_tile = |billing: ProBilling, title: &'static str, note: &'static str, primary: bool| {
+        let c_buy = ctrl.clone();
+        div()
+            .flex_1()
+            .min_w(px(200.0))
+            .p(px(14.0))
+            .rounded(px(GestuRadius::CONTROL))
+            .border_1()
+            .border_color(if primary { argb_alpha(palette.primary, 0.6) } else { line })
+            .bg(if primary {
+                argb_alpha(palette.primary, 0.08)
+            } else {
+                argb_to_hsla(palette.surface_container)
+            })
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb_to_hsla(palette.on_background))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(argb_to_hsla(palette.primary))
+                    .child(billing.price_label()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child(note),
+            )
+            .child(div().pt(px(4.0)).child(action_pill_icon(
+                SharedString::from(format!("pro-buy-{}", billing.plan_param())),
+                Some(IconName::Sparkles),
+                if primary { "Subscribe yearly" } else { "Subscribe monthly" },
+                primary,
+                false,
+                palette,
+                move |_, cx| {
+                    c_buy.start_pro_checkout(billing);
+                    cx.refresh_windows();
+                },
+            )))
+    };
+
+    let hl = inputs.is_highlighted(card_ids::SERVICES_PRO);
+    let container = if is_pro_active {
+        pro_glow_card_plate(palette)
+    } else {
+        crate::ui::tokens::card_plate(palette)
+    };
+    container
         .w_full()
+        .min_w_0()
+        .p(px(18.0))
+        .when(hl, |d| d.border_2().border_color(argb_to_hsla(palette.primary)))
         .flex()
         .flex_col()
         .gap(px(12.0))
-        // Pro-gated LockedFeaturePanel when Pro is inactive
-        .when(!is_pro_active, |el| {
-            el.child(locked_feature_panel(
-                "services-pro-unlock-cta",
-                "Gestu Pro Managed Cloud & Priority Routing",
-                "Unlock higher managed cloud token quotas, priority multi-model routing, and cross-device seat sync with a Gestu Pro licence key.",
-                Some("Local AI (GGUF, Basalt, SafeTensors), Bring-Your-Own-Key cloud providers, and starter Free Managed Cloud stay free forever."),
-                "Enter Licence Key Below",
-                palette,
-                move |_, cx| {
-                    *hl_pro.write().expect("hl") =
-                        Some((card_ids::SERVICES_PRO.to_string(), Instant::now()));
-                    cx.refresh_windows();
-                },
-            ))
-        })
-        // Free Managed Cloud & Licence Redemption Card
-        .child({
-            let highlighted = inputs.is_highlighted(card_ids::SERVICES_PRO);
-            let container = if is_pro_active {
-                pro_glow_card_plate(palette)
-            } else {
-                crate::ui::tokens::card_plate(palette)
-            };
-            container
-                .w_full()
-                .min_w_0()
-                .p(px(18.0))
-                .when(highlighted, |d| {
-                    d.border_2().border_color(argb_to_hsla(palette.primary))
-                })
+        .child(card_header(
+            IconName::Sparkles,
+            "Gestu Pro",
+            Some("Gestu is free with your own API keys or local models. Gestu Pro adds managed AI — Gestu's cloud models with nothing to set up — billed monthly or yearly."),
+            palette,
+        ))
+        .child(
+            div()
                 .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(card_header(
-                    IconName::Sparkles,
-                    "Free Managed Cloud & Gestu Pro Licence",
-                    Some("Gestu Free Cloud gives starter cloud tokens out of the box; redeem a Pro key to unlock higher quotas and managed routing."),
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(status_badge(
+                    if is_pro_active { "Pro active" } else { "Not subscribed" },
+                    Some(if is_pro_active { IconName::CircleCheck } else { IconName::Key }),
+                    if is_pro_active { BadgeTone::Ok } else { BadgeTone::Neutral },
                     palette,
                 ))
-                // Free Managed Cloud strip
-                .child(
-                    div()
-                        .w_full()
-                        .p(px(10.0))
-                        .rounded(px(GestuRadius::CONTROL))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.5))
-                                .text_color(argb_to_hsla(palette.on_background))
-                                .child(format!(
-                                    "Free Managed Cloud: {:?} · Route active: {} · Quota: {} / {} tokens",
-                                    free_state.phase,
-                                    if free_state.can_route() { "Yes" } else { "No" },
-                                    free_state.quota.used_tokens,
-                                    free_state.quota.limit_tokens
-                                )),
-                        )
-                        .child(action_pill(
-                            "free-cloud-reconcile-btn",
-                            "Sync Free Route",
-                            false,
-                            false,
-                            palette,
-                            move |_, cx| {
-                                let is_pro = c_free
-                                    .pro_manager
-                                    .is_pro_features_unlocked(Utc::now().timestamp_millis());
-                                c_free
-                                    .free_cloud
-                                    .reconcile_route(is_pro, Utc::now().timestamp_millis());
-                                let _ = c_free.ui_tx.send(UiNotification::StatusMessage(
-                                    "Reconciled Free Managed Cloud route".into(),
-                                ));
-                                cx.refresh_windows();
-                            },
-                        )),
-                )
-                // Pro status & activation
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(status_badge(
-                            if ent.allowed { "Pro Active" } else { "Free Tier" },
-                            Some(if ent.allowed {
-                                IconName::CircleCheck
-                            } else {
-                                IconName::Key
-                            }),
-                            if ent.allowed {
-                                BadgeTone::Ok
-                            } else {
-                                BadgeTone::Neutral
-                            },
-                            palette,
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .child(format!(
-                                    "Plan: {:?} · Quota: {} / {} tokens · Offline key: {:?}",
-                                    ent.plan,
-                                    quota.used_tokens,
-                                    quota.limit_tokens,
-                                    local_lic.status
-                                )),
-                        ),
-                )
-                .child(themed_input_box(palette, Input::new(&inputs.pro_key)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(action_pill_icon(
-                            "pro-claim-btn",
-                            Some(IconName::Key),
-                            "Activate / Claim Key",
-                            true,
-                            false,
-                            palette,
-                            move |_, cx| {
-                                let code = k_input.read(cx).value().to_string();
-                                let c2 = c_claim.clone();
-                                c_claim.runtime.spawn(async move {
-                                    let msg = match c2
-                                        .pro_manager
-                                        .redeem(&code, Utc::now().timestamp_millis())
-                                        .await
-                                    {
-                                        Ok(ok) => ok,
-                                        Err(e) => e,
-                                    };
-                                    let _ = c2.ui_tx.send(UiNotification::StatusMessage(msg));
-                                    let _ = c2.ui_tx.send(UiNotification::Refresh);
-                                });
-                            },
-                        ))
-                        .child(action_pill_icon(
-                            "pro-refresh-btn",
-                            Some(IconName::RefreshCw),
-                            "Refresh Seat",
-                            false,
-                            false,
-                            palette,
-                            move |_, _| {
-                                let c2 = c_refresh.clone();
-                                c_refresh.runtime.spawn(async move {
-                                    let res = c2
-                                        .pro_manager
-                                        .refresh(true, Utc::now().timestamp_millis())
-                                        .await;
-                                    let msg = match res {
-                                        Ok(()) => "Seat refreshed".into(),
-                                        Err(e) => format!("Refresh failed: {e}"),
-                                    };
-                                    let _ = c2.ui_tx.send(UiNotification::StatusMessage(msg));
-                                    let _ = c2.ui_tx.send(UiNotification::Refresh);
-                                });
-                            },
-                        ))
-                        .child(action_pill(
-                            "pro-release-btn",
-                            "Release Seat",
-                            false,
-                            true,
-                            palette,
-                            move |_, _| {
-                                let c2 = c_release.clone();
-                                c_release.runtime.spawn(async move {
-                                    c2.pro_manager.release_seat().await;
-                                    let _ = c2.ui_tx.send(UiNotification::StatusMessage(
-                                        "Released device seat".into(),
-                                    ));
-                                    let _ = c2.ui_tx.send(UiNotification::Refresh);
-                                });
-                            },
-                        )),
-                )
+                .when(is_pro_active, |row| {
+                    row.child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .child(format!(
+                                "This month: {} of {} tokens used",
+                                quota.used_tokens, quota.limit_tokens
+                            )),
+                    )
+                }),
+        )
+        // The two ways to buy Pro; yearly first, it is the better deal.
+        .when(!is_pro_active, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(plan_tile(
+                        ProBilling::Yearly,
+                        "Pro · Yearly",
+                        "Two months free compared with monthly.",
+                        true,
+                    ))
+                    .child(plan_tile(
+                        ProBilling::Monthly,
+                        "Pro · Monthly",
+                        "Cancel any time.",
+                        false,
+                    )),
+            )
         })
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child(if is_pro_active {
+                    "Moving to another PC? Release this seat first, then activate there."
+                } else {
+                    "Checkout opens in your browser. After paying, paste the activation code shown on the welcome page:"
+                }),
+        )
+        .child(themed_input_box(palette, Input::new(&inputs.pro_key)))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(action_pill_icon(
+                    "pro-claim-btn",
+                    Some(IconName::Key),
+                    "Activate",
+                    !is_pro_active,
+                    false,
+                    palette,
+                    move |_, cx| {
+                        let code = k_input.read(cx).value().to_string();
+                        let c2 = c_claim.clone();
+                        c_claim.runtime.spawn(async move {
+                            let msg = match c2
+                                .pro_manager
+                                .redeem(&code, Utc::now().timestamp_millis())
+                                .await
+                            {
+                                Ok(ok) => ok,
+                                Err(e) => e,
+                            };
+                            let _ = c2.ui_tx.send(UiNotification::StatusMessage(msg));
+                            let _ = c2.ui_tx.send(UiNotification::Refresh);
+                        });
+                    },
+                ))
+                .when(is_pro_active, |row| {
+                    row.child(action_pill_icon(
+                        "pro-refresh-btn",
+                        Some(IconName::RefreshCw),
+                        "Refresh",
+                        false,
+                        false,
+                        palette,
+                        move |_, _| {
+                            let c2 = c_refresh.clone();
+                            c_refresh.runtime.spawn(async move {
+                                let res = c2
+                                    .pro_manager
+                                    .refresh(true, Utc::now().timestamp_millis())
+                                    .await;
+                                let msg = match res {
+                                    Ok(()) => "Pro status refreshed".into(),
+                                    Err(e) => format!("Refresh failed: {e}"),
+                                };
+                                let _ = c2.ui_tx.send(UiNotification::StatusMessage(msg));
+                                let _ = c2.ui_tx.send(UiNotification::Refresh);
+                            });
+                        },
+                    ))
+                    .child(action_pill(
+                        "pro-release-btn",
+                        "Release this PC's seat",
+                        false,
+                        true,
+                        palette,
+                        move |_, _| {
+                            let c2 = c_release.clone();
+                            c_release.runtime.spawn(async move {
+                                c2.pro_manager.release_seat().await;
+                                let _ = c2.ui_tx.send(UiNotification::StatusMessage(
+                                    "Released this PC's Pro seat".into(),
+                                ));
+                                let _ = c2.ui_tx.send(UiNotification::Refresh);
+                            });
+                        },
+                    ))
+                }),
+        )
 }

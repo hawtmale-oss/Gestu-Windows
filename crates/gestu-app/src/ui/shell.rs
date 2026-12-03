@@ -285,6 +285,11 @@ impl GestuShell {
                                     cx_view.quit();
                                 }
                                 UiNotification::Refresh => {}
+                                UiNotification::OpenUrl(url) => {
+                                    if url.starts_with("https://") {
+                                        cx_view.open_url(url);
+                                    }
+                                }
                                 UiNotification::DebugOpenDialog => {
                                     crate::dialogs::run(
                                         cx_view,
@@ -1066,11 +1071,9 @@ fn render_quota_lockout_modal(
     ctrl: &Arc<AppController>,
 ) -> impl IntoElement {
     let line = hairline(palette);
-    let title = if info.is_free_tier {
-        "Gestu Free Cloud Quota Reached"
-    } else {
-        "Managed Cloud Quota Reached"
-    };
+    // Desktop has no free managed tier, so a managed quota is always Pro's monthly allowance.
+    let _ = info.is_free_tier;
+    let title = "Monthly Pro Allowance Reached";
     let reset_text = info.resets_at.and_then(|ms| {
         DateTime::from_timestamp_millis(ms).map(|dt| {
             let local: DateTime<Local> = dt.into();
@@ -1173,11 +1176,7 @@ fn render_quota_lockout_modal(
                                         AppRoute::Settings;
                                     app.refresh_windows();
                                 })
-                                .child(if info.is_free_tier {
-                                    "Upgrade / Switch Model"
-                                } else {
-                                    "Switch Provider"
-                                }),
+                                .child("Use Another Model"),
                         ),
                 ),
         )

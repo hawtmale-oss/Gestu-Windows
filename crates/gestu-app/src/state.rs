@@ -18,7 +18,7 @@ use gestu_llm::local_llama::{
 };
 use gestu_llm::local_models::LocalModelFormat;
 use gestu_llm::pricing::estimate_cost_usd;
-use gestu_llm::pro::{FreeManagedCloudManager, ProKeyProvisioner, ProManager};
+use gestu_llm::pro::{ProKeyProvisioner, ProManager};
 use gestu_llm::prompt::{
     ChatPromptRuntimeContext, ChatSystemPromptParams, SystemPromptVariant, build_chat_system_prompt,
 };
@@ -140,6 +140,8 @@ pub enum UiNotification {
     DictationText(String),
     #[allow(dead_code)]
     PrefillDraft(String),
+    /// Opens a web page in the default browser (e.g. Pro checkout).
+    OpenUrl(String),
     /// Debug server: open a native folder dialog through `dialogs::run`, as a button would.
     DebugOpenDialog,
 }
@@ -604,7 +606,6 @@ pub struct AppController {
     pub registry: Arc<ToolRegistry>,
     pub mcp_manager: Arc<McpServerManager>,
     pub pro_manager: Arc<ProManager>,
-    pub free_cloud: Arc<FreeManagedCloudManager>,
     pub local_llama: Arc<LocalLlamaEngine>,
     pub engine: Arc<ChatTurnEngine>,
     pub tts: Arc<WindowsTts>,
@@ -761,11 +762,6 @@ impl AppController {
         );
         let provisioner = ProKeyProvisioner::new(http_client.clone());
         let pro_manager = Arc::new(ProManager::new(settings.clone(), provisioner));
-        let free_provisioner = ProKeyProvisioner::new(http_client.clone());
-        let free_cloud = Arc::new(FreeManagedCloudManager::new(
-            settings.clone(),
-            free_provisioner,
-        ));
         let local_cfg =
             local_llama_config_from_settings(&settings.local_engine_launch_config(), &data_dir);
         let mut local_llama_engine = LocalLlamaEngine::new(http_client.clone(), local_cfg);
@@ -777,8 +773,7 @@ impl AppController {
         let local_llama = Arc::new(local_llama_engine);
         let engine = Arc::new(
             ChatTurnEngine::new(http_client, Some(pro_manager.clone()))
-                .with_local_llama(local_llama.clone())
-                .with_free_cloud(free_cloud.clone()),
+                .with_local_llama(local_llama.clone()),
         );
         let tts = Arc::new(WindowsTts::new().with_optional_attach_child_pid(attach_job.clone()));
         let stt = Arc::new(WindowsStt::new().with_optional_attach_child_pid(attach_job.clone()));
@@ -863,7 +858,6 @@ impl AppController {
             registry: registry.clone(),
             mcp_manager: mcp_manager.clone(),
             pro_manager: pro_manager.clone(),
-            free_cloud: free_cloud.clone(),
             local_llama: local_llama.clone(),
             engine: engine.clone(),
             tts,
@@ -1032,6 +1026,8 @@ impl AppController {
             });
         }
 
+        // Desktop has no free managed inference: drop the retired Gestu Free route if present.
+        arc_ctrl.remove_free_tier_rows();
         crate::model_picker::start_model_folder_suggestions(
             arc_ctrl.local_llama.clone(),
             arc_ctrl.ui_tx.clone(),
@@ -2329,8 +2325,6 @@ impl AppController {
         let instances = self.settings.configured_service_instances();
         let cur_id = self.settings.current_service_id();
         let total_privacy = self.settings.total_privacy_mode();
-        let now_ms = Utc::now().timestamp_millis();
-
         let mut ordered = Vec::new();
         if let Some(primary) = instances.iter().find(|i| i.instance_id == cur_id) {
             ordered.push(primary.clone());
@@ -2361,9 +2355,6 @@ impl AppController {
             .map(|inst| {
                 let svc = service_by_id(&inst.service_id);
                 let raw_base = self.settings.instance_base_url(&inst.instance_id);
-                let is_free = self
-                    .free_cloud
-                    .is_free_managed_route(&inst.instance_id, &inst.service_id, &raw_base);
 
                 if svc.is_on_device {
                     // The global selection wins over the instance's own model id: an older build
@@ -2393,22 +2384,6 @@ impl AppController {
                             is_free_managed_route: false,
                         },
                         fallback_display_name: Some(local_label.to_string()),
-                    };
-                }
-
-                if is_free {
-                    return ProviderCandidate {
-                        instance_id: inst.instance_id.clone(),
-                        service: svc,
-                        credentials: ServiceCredentials {
-                            api_key: self.free_cloud.virtual_key(now_ms),
-                            model_id: self.free_cloud.model_alias().to_string(),
-                            base_url: self.free_cloud.base_url(),
-                            thinking_effort: self.settings.instance_thinking_mode(&inst.instance_id),
-                            is_managed_route: true,
-                            is_free_managed_route: true,
-                        },
-                        fallback_display_name: Some("Gestu Free Cloud".to_string()),
                     };
                 }
 
@@ -2747,7 +2722,7 @@ impl AppController {
         } else if !draft.total_privacy
             && !draft.prefer_local
             && let Some(provider_id) = draft.api_key_provider.as_deref()
-            && provider_id != "gestu-free"
+            && provider_id != "gestu-pro"
         {
             let has_existing = self
                 .settings
@@ -2757,6 +2732,13 @@ impl AppController {
             if !has_existing {
                 self.add_service_instance(provider_id);
             }
+            *self.active_settings_section.write().expect("sec") = SettingsSection::Services;
+            *self.active_route.write().expect("route") = AppRoute::Settings;
+        } else if !draft.total_privacy
+            && !draft.prefer_local
+            && draft.api_key_provider.as_deref() == Some("gestu-pro")
+        {
+            // Pro is bought, not configured: land on the Pro card's plans.
             *self.active_settings_section.write().expect("sec") = SettingsSection::Services;
             *self.active_route.write().expect("route") = AppRoute::Settings;
         }
