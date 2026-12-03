@@ -62,7 +62,7 @@ struct Input {
     max: Option<f64>,
     #[serde(default)]
     step: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "default")]
     value: Option<f64>,
     #[serde(default)]
     prefix: Option<String>,
@@ -73,13 +73,16 @@ struct Input {
 #[derive(Debug, Deserialize)]
 struct Output {
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
     label: Option<String>,
+    #[serde(alias = "expr", alias = "expression")]
     formula: String,
     #[serde(default)]
     prefix: Option<String>,
     #[serde(default)]
     suffix: Option<String>,
-    /// "compact", a number of decimals, "percent" or "currency".
+    /// "compact", a number of decimals, "percent", "currency", or "int".
     #[serde(default)]
     format: Option<serde_json::Value>,
 }
@@ -101,7 +104,7 @@ struct Chart {
     #[serde(default)]
     series: Vec<Series>,
     /// Shorthand for a single series.
-    #[serde(default)]
+    #[serde(default, alias = "formula", alias = "expr")]
     y: Option<String>,
     #[serde(default)]
     label: Option<String>,
@@ -111,6 +114,7 @@ struct Chart {
 struct Series {
     #[serde(default)]
     label: Option<String>,
+    #[serde(alias = "formula", alias = "expr")]
     y: String,
 }
 
@@ -163,15 +167,27 @@ pub fn compile_formula(formula: &str, ids: &HashSet<String>, allow_x: bool) -> R
                 i += 1;
             }
             let word: String = chars[st..i].iter().collect();
+            // Accept optional `Math.<fn>` / `Math.<const>` that models often emit from JS habits.
+            if word == "Math" && chars.get(i) == Some(&'.') {
+                i += 1;
+                let mst = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let member: String = chars[mst..i].iter().collect();
+                if MATH_FUNCS.contains(&member.as_str()) || MATH_CONSTS.contains(&member.as_str()) {
+                    out.push_str("Math.");
+                    out.push_str(&member);
+                    continue;
+                }
+                return Err(format!("unknown Math member `Math.{member}` in formula"));
+            }
             if ids.contains(&word) {
                 out.push_str("s.");
                 out.push_str(&word);
             } else if word == "x" && allow_x {
                 out.push('x');
-            } else if MATH_FUNCS.contains(&word.as_str()) {
-                out.push_str("Math.");
-                out.push_str(&word);
-            } else if MATH_CONSTS.contains(&word.as_str()) {
+            } else if MATH_FUNCS.contains(&word.as_str()) || MATH_CONSTS.contains(&word.as_str()) {
                 out.push_str("Math.");
                 out.push_str(&word);
             } else {
@@ -273,7 +289,7 @@ fn format_attrs(format: Option<&serde_json::Value>, prefix: Option<&str>, suffix
         Some(serde_json::Value::Number(n)) => n.as_u64().map(|d| d.min(6).to_string()),
         Some(serde_json::Value::String(s)) => match s.as_str() {
             "compact" => Some("compact".to_string()),
-            "currency" => {
+            "currency" | "dollar" | "usd" => {
                 if prefix.is_empty() {
                     prefix = "$".into();
                 }
@@ -285,6 +301,7 @@ fn format_attrs(format: Option<&serde_json::Value>, prefix: Option<&str>, suffix
                 }
                 Some("1".to_string())
             }
+            "int" | "integer" => Some("0".to_string()),
             other => other.parse::<u64>().ok().map(|d| d.min(6).to_string()),
         },
         _ => None,
@@ -336,9 +353,55 @@ fn num(v: f64) -> String {
     }
 }
 
+/// Removes trailing commas before `}` or `]` outside JSON strings so minor local-model JSON
+/// hiccups still parse cleanly.
+fn strip_trailing_commas(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if matches!(chars.get(j), Some('}' | ']')) {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 /// Expands a JSON widget description into widget HTML for the normal widget pipeline.
 pub fn expand(source: &str) -> Result<String, String> {
-    let spec: Spec = serde_json::from_str(source.trim())
+    let trimmed = source.trim();
+    let spec: Spec = serde_json::from_str(trimmed)
+        .or_else(|_| serde_json::from_str(&strip_trailing_commas(trimmed)))
         .map_err(|e| format!("the widget description is not valid JSON ({e})"))?;
     if spec.inputs.is_empty() && spec.outputs.is_empty() && spec.chart.is_none() {
         return Err("the widget description has no inputs, outputs or chart".into());
@@ -363,23 +426,32 @@ pub fn expand(source: &str) -> Result<String, String> {
     // Results first, as the phone's widgets show them.
     let outputs: Vec<&Output> = spec.outputs.iter().take(MAX_OUTPUTS).collect();
     let mut output_js = Vec::new();
+    let mut output_keys = Vec::with_capacity(outputs.len());
     if !outputs.is_empty() {
         html.push_str("<div class=\"grid\">");
         for (i, o) in outputs.iter().enumerate() {
             let expr = compile_formula(&o.formula, &ids, false)
                 .map_err(|e| format!("output {}: {e}", i + 1))?;
+            let key = match o.id.as_deref() {
+                Some(oid) if valid_id(oid) && !ids.contains(oid) => {
+                    ids.insert(oid.to_string());
+                    oid.to_string()
+                }
+                _ => format!("__o{i}"),
+            };
             // A formula that cannot produce a number at some slider position (0% interest in a
             // compound formula divides by zero) shows 0 rather than "NaN".
-            output_js.push(format!("s.__o{i} = __num({expr});"));
+            output_js.push(format!("s.{key} = __num({expr});"));
             let label = o
                 .label
                 .as_deref()
                 .map(|l| label_html(l, &ids))
                 .unwrap_or_default();
             html.push_str(&format!(
-                "<div class=\"stat\"><span class=\"v gold\" data-text=\"__o{i}\"{}></span><span class=\"l\">{label}</span></div>",
+                "<div class=\"stat\"><span class=\"v gold\" data-text=\"{key}\"{}></span><span class=\"l\">{label}</span></div>",
                 format_attrs(o.format.as_ref(), o.prefix.as_deref(), o.suffix.as_deref())
             ));
+            output_keys.push(key);
         }
         html.push_str("</div>\n");
     }
@@ -475,7 +547,7 @@ pub fn expand(source: &str) -> Result<String, String> {
             let v = i.value.unwrap_or((min + max) / 2.0).clamp(min.min(max), max.max(min));
             format!("{}: {}", i.id, num(v))
         })
-        .chain((0..outputs.len()).map(|i| format!("__o{i}: 0")))
+        .chain(output_keys.iter().map(|k| format!("{k}: 0")))
         .collect();
     html.push_str("<script>\n");
     html.push_str("function __num(v){ v = Number(v); return isFinite(v) ? v : 0; }\n");
@@ -560,5 +632,27 @@ mod tests {
         assert!(expand("{\"title\":\"empty\"}").unwrap_err().contains("no inputs"));
         let bad = r#"{"inputs":[{"id":"a"}],"outputs":[{"formula":"window.open()"}]}"#;
         assert!(expand(bad).unwrap_err().contains("unknown name"));
+    }
+
+    #[test]
+    fn tolerates_math_prefix_chained_outputs_aliases_and_trailing_commas() {
+        let spec = r#"{
+            "title": "Loan",
+            "inputs": [
+                {"id": "loan", "label": "Loan", "min": 1000, "max": 50000, "default": 10000,},
+                {"id": "years", "label": "Years", "min": 1, "max": 10, "value": 5,}
+            ],
+            "outputs": [
+                {"id": "yearly", "label": "Per year", "expr": "loan / years", "format": "currency",},
+                {"label": "Compound check", "formula": "Math.round(yearly * Math.pow(1.05, years))", "format": "int",}
+            ],
+            "chart": {"x_to": "years", "series": [{"label": "Paid", "formula": "yearly * x",},],},
+        }"#;
+        let html = expand(spec).expect("expands resiliently");
+        assert!(html.contains("s.yearly = __num(s.loan / s.years);"));
+        assert!(html.contains("Math.round(s.yearly * Math.pow(1.05, s.years))"));
+        assert!(html.contains("s.yearly * x"));
+        assert!(html.contains("loan: 10000, years: 5, yearly: 0, __o1: 0"));
+        assert!(compile_formula("Math.constructor()", &HashSet::new(), false).is_err());
     }
 }

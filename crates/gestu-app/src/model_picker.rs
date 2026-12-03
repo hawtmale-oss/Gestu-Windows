@@ -671,6 +671,10 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             crate::live_widget::open_widget_window(c, &arg("source"), &palette);
             json!({ "ok": true })
         }
+        "inline_widget_state" => json!({
+            "ok": true,
+            "inline": crate::inline_widget::debug_snapshot(),
+        }),
         "new_chat" => {
             c.new_conversation();
             refresh();

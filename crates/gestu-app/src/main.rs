@@ -89,6 +89,7 @@ fn main() {
     geom.height = geom.height.max(620.0);
     crate::live_widget::set_controller(Arc::clone(&ctrl));
     crate::inline_widget::set_ui_sender(ctrl.ui_tx.clone());
+    crate::inline_widget::set_data_dir(ctrl.data_dir.clone());
     let ctrl_run = Arc::clone(&ctrl);
 
     gpui_kit::application()

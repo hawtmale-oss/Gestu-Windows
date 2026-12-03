@@ -2098,6 +2098,15 @@ impl AppController {
                                             for widget_code in
                                                 extract_fenced_blocks(&body, "gestu-widget")
                                             {
+                                                let trimmed_widget = widget_code.trim();
+                                                if crate::widget_spec::is_spec(trimmed_widget)
+                                                    && let Err(err) =
+                                                        crate::widget_spec::expand(trimmed_widget)
+                                                {
+                                                    this_ev.record_widget_report(format!(
+                                                        "- JSON widget spec error: {err}"
+                                                    ));
+                                                }
                                                 let sanitized =
                                                     crate::live_widget::sanitize(&widget_code);
                                                 if let Some(report) =

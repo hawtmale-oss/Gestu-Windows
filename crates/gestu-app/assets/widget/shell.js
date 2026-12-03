@@ -25,6 +25,9 @@
       send({ t: 'f', v: d.v ? 1 : 0 });
     } else if (d.t === 'e') {
       send({ t: 'e', v: String(d.v == null ? '' : d.v).slice(0, 300) });
+    } else if (d.t === 'w') {
+      var dy = Number(d.v) || 0;
+      if (dy !== 0) send({ t: 'w', v: dy });
     }
   });
   f.srcdoc = __WIDGET__;

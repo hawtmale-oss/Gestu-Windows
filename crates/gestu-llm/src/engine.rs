@@ -97,10 +97,9 @@ pub fn is_empty_search_result(tool_name: &str, content: &str) -> bool {
                     .get("count")
                     .or_else(|| map.get("total"))
                     .and_then(|v| v.as_u64())
+                    && count == 0
                 {
-                    if count == 0 {
-                        return true;
-                    }
+                    return true;
                 }
                 let list_keys = [
                     "matches", "results", "entries", "items", "files", "tools", "emails",

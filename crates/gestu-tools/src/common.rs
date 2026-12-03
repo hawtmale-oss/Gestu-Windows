@@ -179,10 +179,10 @@ impl Tool for CalculateTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Evaluate a basic arithmetic expression (+, -, *, /, %, parentheses).".into(),
+            description: "Evaluate a math/arithmetic expression (+, -, *, /, %, ^, **, parentheses, sqrt, pow, min, max, abs, round, floor, ceil, log, ln, log10, exp, pi, e).".into(),
             parameters: json!({
                 "type": "object",
-                "properties": { "expression": { "type": "string", "description": "Arithmetic expression" } },
+                "properties": { "expression": { "type": "string", "description": "Math expression, e.g. 10000*(1+0.06)^20" } },
                 "required": ["expression"]
             }),
         }
@@ -197,7 +197,8 @@ impl Tool for CalculateTool {
                 return json!({ "success": false, "error": "expression is required" });
             };
             match eval_arith(expr) {
-                Ok(res) => json!({ "success": true, "result": res }),
+                Ok(res) if res.is_finite() => json!({ "success": true, "result": res }),
+                Ok(_) => json!({ "success": false, "error": "Result is not finite (NaN or Inf)" }),
                 Err(e) => json!({ "success": false, "error": e }),
             }
         })
@@ -227,19 +228,22 @@ fn parse_expr(chars: &[char], pos: &mut usize) -> Result<f64, String> {
 }
 
 fn parse_term(chars: &[char], pos: &mut usize) -> Result<f64, String> {
-    let mut left = parse_factor(chars, pos)?;
+    let mut left = parse_power(chars, pos)?;
     while *pos < chars.len() {
         match chars[*pos] {
-            '*' => { *pos += 1; left *= parse_factor(chars, pos)?; }
+            '*' if chars.get(*pos + 1) != Some(&'*') => {
+                *pos += 1;
+                left *= parse_power(chars, pos)?;
+            }
             '/' => {
                 *pos += 1;
-                let r = parse_factor(chars, pos)?;
+                let r = parse_power(chars, pos)?;
                 if r == 0.0 { return Err("Division by zero".into()); }
                 left /= r;
             }
             '%' => {
                 *pos += 1;
-                let r = parse_factor(chars, pos)?;
+                let r = parse_power(chars, pos)?;
                 if r == 0.0 { return Err("Modulo by zero".into()); }
                 left %= r;
             }
@@ -249,17 +253,41 @@ fn parse_term(chars: &[char], pos: &mut usize) -> Result<f64, String> {
     Ok(left)
 }
 
-fn parse_factor(chars: &[char], pos: &mut usize) -> Result<f64, String> {
+fn parse_power(chars: &[char], pos: &mut usize) -> Result<f64, String> {
+    let base = parse_unary(chars, pos)?;
+    if *pos < chars.len() {
+        if chars[*pos] == '^' {
+            *pos += 1;
+            let exp = parse_power(chars, pos)?;
+            return Ok(base.powf(exp));
+        }
+        if chars[*pos] == '*' && chars.get(*pos + 1) == Some(&'*') {
+            *pos += 2;
+            let exp = parse_power(chars, pos)?;
+            return Ok(base.powf(exp));
+        }
+    }
+    Ok(base)
+}
+
+fn parse_unary(chars: &[char], pos: &mut usize) -> Result<f64, String> {
     if *pos >= chars.len() {
         return Err("Unexpected end of expression".into());
     }
     if chars[*pos] == '-' {
         *pos += 1;
-        return Ok(-parse_factor(chars, pos)?);
+        return Ok(-parse_power(chars, pos)?);
     }
     if chars[*pos] == '+' {
         *pos += 1;
-        return parse_factor(chars, pos);
+        return parse_unary(chars, pos);
+    }
+    parse_primary(chars, pos)
+}
+
+fn parse_primary(chars: &[char], pos: &mut usize) -> Result<f64, String> {
+    if *pos >= chars.len() {
+        return Err("Unexpected end of expression".into());
     }
     if chars[*pos] == '(' {
         *pos += 1;
@@ -270,15 +298,101 @@ fn parse_factor(chars: &[char], pos: &mut usize) -> Result<f64, String> {
         *pos += 1;
         return Ok(v);
     }
+    if chars[*pos].is_ascii_alphabetic() || chars[*pos] == '_' {
+        let start = *pos;
+        while *pos < chars.len()
+            && (chars[*pos].is_ascii_alphanumeric() || chars[*pos] == '_' || chars[*pos] == '.')
+        {
+            *pos += 1;
+        }
+        let raw_ident: String = chars[start..*pos].iter().collect();
+        let ident = raw_ident
+            .strip_prefix("Math.")
+            .or_else(|| raw_ident.strip_prefix("math."))
+            .unwrap_or(&raw_ident)
+            .to_ascii_lowercase();
+        if *pos < chars.len() && chars[*pos] == '(' {
+            *pos += 1;
+            let mut args = Vec::new();
+            if *pos < chars.len() && chars[*pos] != ')' {
+                loop {
+                    args.push(parse_expr(chars, pos)?);
+                    if *pos < chars.len() && chars[*pos] == ',' {
+                        *pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if *pos >= chars.len() || chars[*pos] != ')' {
+                return Err(format!("Missing closing ')' for {raw_ident}()"));
+            }
+            *pos += 1;
+            return eval_math_fn(&ident, &args);
+        }
+        return match ident.as_str() {
+            "pi" => Ok(std::f64::consts::PI),
+            "e" => Ok(std::f64::consts::E),
+            _ => Err(format!("Unknown identifier '{raw_ident}'")),
+        };
+    }
     let start = *pos;
     while *pos < chars.len() && (chars[*pos].is_ascii_digit() || chars[*pos] == '.') {
         *pos += 1;
+    }
+    if *pos < chars.len() && (chars[*pos] == 'e' || chars[*pos] == 'E') {
+        let e_pos = *pos;
+        *pos += 1;
+        if *pos < chars.len() && (chars[*pos] == '+' || chars[*pos] == '-') {
+            *pos += 1;
+        }
+        let digit_start = *pos;
+        while *pos < chars.len() && chars[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+        if *pos == digit_start {
+            *pos = e_pos;
+        }
     }
     if start == *pos {
         return Err(format!("Expected number at '{}'", chars[*pos]));
     }
     let s: String = chars[start..*pos].iter().collect();
     s.parse::<f64>().map_err(|_| format!("Invalid number: {s}"))
+}
+
+fn eval_math_fn(name: &str, args: &[f64]) -> Result<f64, String> {
+    let need = |n: usize| -> Result<(), String> {
+        if args.len() != n {
+            Err(format!("{name}() expects {n} argument(s), got {}", args.len()))
+        } else {
+            Ok(())
+        }
+    };
+    match name {
+        "sqrt" => { need(1)?; Ok(args[0].sqrt()) }
+        "abs" => { need(1)?; Ok(args[0].abs()) }
+        "round" => { need(1)?; Ok(args[0].round()) }
+        "floor" => { need(1)?; Ok(args[0].floor()) }
+        "ceil" => { need(1)?; Ok(args[0].ceil()) }
+        "ln" | "log" => { need(1)?; Ok(args[0].ln()) }
+        "log10" => { need(1)?; Ok(args[0].log10()) }
+        "log2" => { need(1)?; Ok(args[0].log2()) }
+        "exp" => { need(1)?; Ok(args[0].exp()) }
+        "sin" => { need(1)?; Ok(args[0].sin()) }
+        "cos" => { need(1)?; Ok(args[0].cos()) }
+        "tan" => { need(1)?; Ok(args[0].tan()) }
+        "pow" => { need(2)?; Ok(args[0].powf(args[1])) }
+        "min" => {
+            if args.is_empty() { return Err("min() expects at least 1 argument".into()); }
+            Ok(args.iter().copied().fold(f64::INFINITY, f64::min))
+        }
+        "max" => {
+            if args.is_empty() { return Err("max() expects at least 1 argument".into()); }
+            Ok(args.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+        }
+        _ => Err(format!("Unknown function '{name}'")),
+    }
 }
 
 pub(crate) async fn fetch_with_validated_redirects<F, Fut>(
@@ -1682,4 +1796,26 @@ pub fn common_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(ListCommitmentsTool),
         Arc::new(CompleteCommitmentTool),
     ]
+}
+
+#[cfg(test)]
+mod eval_arith_tests {
+    use super::eval_arith;
+
+    #[test]
+    fn supports_powers_functions_and_scientific_notation() {
+        let compound = eval_arith("10000*(1+0.06)^20").unwrap();
+        assert!((compound - 32071.354722128454).abs() < 1e-6);
+        let compound_py = eval_arith("10000*(1+0.06)**20").unwrap();
+        assert!((compound - compound_py).abs() < 1e-9);
+        assert_eq!(eval_arith("2^3^2").unwrap(), 512.0);
+        assert_eq!(eval_arith("-2^2").unwrap(), -4.0);
+        assert_eq!(eval_arith("(-2)^2").unwrap(), 4.0);
+        assert_eq!(eval_arith("2^-3").unwrap(), 0.125);
+        assert_eq!(eval_arith("sqrt(144) + round(2.6)").unwrap(), 15.0);
+        assert_eq!(eval_arith("Math.pow(3, 4) + min(5, 2, 9)").unwrap(), 83.0);
+        assert_eq!(eval_arith("1.5e3 + 2e-1").unwrap(), 1500.2);
+        assert!(eval_arith("1/0").is_err());
+        assert!(eval_arith("evil()").is_err());
+    }
 }

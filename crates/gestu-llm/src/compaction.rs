@@ -1126,7 +1126,10 @@ mod tests {
             "expected >= 6000 tokens headroom, got {}",
             32_768 - budget
         );
-        assert!(budget <= 26_768 && budget >= 20_000, "unexpected local budget: {budget}");
+        assert!(
+            (20_000..=26_768).contains(&budget),
+            "unexpected local budget: {budget}"
+        );
 
         // Single user turn with 4 consecutive web_fetch/read_result iterations (~17.5k tokens,
         // between 65% = 15,974 and 85% = 20,889 of 24,576 local budget).

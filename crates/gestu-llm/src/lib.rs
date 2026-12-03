@@ -1097,8 +1097,8 @@ mod tests {
             dynamic_ui: true,
             vector_art: true,
             email_accounts: vec!["alice@example.com".into()],
-            last_ui_issues: Some("Unknown node type 'tabs_v2'").map(str::to_string),
-            last_widget_report: Some("Blocked external script URL").map(str::to_string),
+            last_ui_issues: Some("Unknown node type 'tabs_v2'".to_string()),
+            last_widget_report: Some("Blocked external script URL".to_string()),
             preference_memories: std::slice::from_ref(&mem),
             ..Default::default()
         });

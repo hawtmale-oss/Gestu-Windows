@@ -90,7 +90,7 @@ impl Tool for WindowsShellCommandTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Execute a PowerShell command in the Documents\\Gestu workspace (60s timeout, 15k output cap).".into(),
+            description: "Execute a PowerShell command in the Documents\\Gestu workspace (60s timeout, 15k output cap). Only for real system or workspace tasks — do NOT use for arithmetic (use `calculate`) or for calculators/charts (emit a `gestu-widget`).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

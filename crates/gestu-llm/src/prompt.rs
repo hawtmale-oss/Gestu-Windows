@@ -37,6 +37,11 @@ between options), answer DIRECTLY from your knowledge — do NOT call web tools.
 Built-in Gestu UI response fences (`gestu-ui`, `gestu-widget`, `gestu-art`) are defined directly \
 in this prompt — NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget \
 documentation or schemas. \
+For arithmetic use the `calculate` tool (one expression) — NEVER call `execute_shell_command`, \
+PowerShell, or Python to compute numbers. Never write code or call shell tools for a chart, \
+calculator, or visualization and never ask the user to run Python or PowerShell for one: reply \
+directly with a `gestu-widget` JSON block (no tool calls needed) and the app draws the sliders, \
+numbers, and chart itself. \
 When you do call a tool, keep calls minimal, include a short `summary` in plain English, and \
 summarize results concisely.";
 
@@ -393,6 +398,9 @@ mod tests {
         assert!(local.contains("Only call `web_search` or `web_fetch` when the user asks for live, current, or time-sensitive facts"));
         assert!(local.contains("answer DIRECTLY from your knowledge — do NOT call web tools"));
         assert!(local.contains("NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget"));
+        assert!(local.contains("For arithmetic use the `calculate` tool"));
+        assert!(local.contains("NEVER call `execute_shell_command`, PowerShell, or Python"));
+        assert!(local.contains("no tools, Python or PowerShell needed"));
 
         // Choice-card trigger + valid 1-shot JSON example.
         assert!(local.contains("reply directly with a brief intro line followed by a `gestu-ui` choice card"));

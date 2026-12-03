@@ -98,6 +98,26 @@ document.addEventListener('click', function(e){
   var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
   if (a && a.getAttribute('href').charAt(0) !== '#') e.preventDefault();
 }, true);
+/* Forward unconsumed mouse-wheel scrolls to the desktop host so hovering over an inline widget
+   never traps chat transcript scrolling. */
+document.addEventListener('wheel', function(e){
+  if (!e || !e.deltaY || e.ctrlKey) return;
+  var el = e.target;
+  while (el && el !== document.body && el !== document.documentElement) {
+    var st = window.getComputedStyle ? getComputedStyle(el) : null;
+    var ov = st ? st.overflowY : '';
+    if ((ov === 'auto' || ov === 'scroll') && el.scrollHeight > el.clientHeight + 1) {
+      if ((e.deltaY < 0 && el.scrollTop > 0) || (e.deltaY > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 1)) return;
+    }
+    el = el.parentElement;
+  }
+  var de = document.documentElement;
+  if (de && de.scrollHeight > window.innerHeight + 2) {
+    var top = window.scrollY || de.scrollTop || 0;
+    if ((e.deltaY < 0 && top > 0) || (e.deltaY > 0 && top + window.innerHeight < de.scrollHeight - 2)) return;
+  }
+  post({ t: 'w', v: e.deltaY });
+}, { passive: true });
 
 /* ---------- 2. bridge ---------- */
 var G = window.Gestu = {};

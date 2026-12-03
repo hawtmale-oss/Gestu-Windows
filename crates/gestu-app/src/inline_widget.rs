@@ -60,10 +60,45 @@ static FRAME: Mutex<Vec<Placement>> = Mutex::new(Vec::new());
 static LAST_SENT: Mutex<Vec<Placement>> = Mutex::new(Vec::new());
 static HOST: OnceLock<Mutex<Option<tao::event_loop::EventLoopProxy<HostCmd>>>> = OnceLock::new();
 static UI_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<UiNotification>> = OnceLock::new();
+static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 /// Lets reported heights trigger a redraw. Called once at startup.
 pub fn set_ui_sender(tx: tokio::sync::mpsc::UnboundedSender<UiNotification>) {
     let _ = UI_TX.set(tx);
+}
+
+/// Sets the writable app data directory so WebView2 keeps its user-data folder under
+/// `data_dir/webview2` instead of next to `Gestu.exe` (which fails under `Program Files`).
+pub fn set_data_dir(dir: std::path::PathBuf) {
+    let _ = DATA_DIR.set(dir);
+}
+
+/// Snapshot of active inline widget placements and reported heights (for diagnostics/debug).
+pub fn debug_snapshot() -> serde_json::Value {
+    let placements: Vec<serde_json::Value> = LAST_SENT
+        .lock()
+        .expect("last")
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "key": p.key,
+                "rect": p.rect,
+                "clip": p.clip,
+                "height": height_for(&p.key),
+            })
+        })
+        .collect();
+    let reported_heights: HashMap<String, f32> = HEIGHTS
+        .lock()
+        .expect("heights")
+        .as_ref()
+        .cloned()
+        .unwrap_or_default();
+    serde_json::json!({
+        "visibleCount": placements.len(),
+        "placements": placements,
+        "reportedHeights": reported_heights,
+    })
 }
 
 /// A stable key for a widget in a given realm: a theme change rebuilds the widget in its colours.
@@ -147,7 +182,7 @@ pub fn inline_area(card_id: &str, source: &str, palette: &GestuPalette) -> gpui_
     let key = widget_key(card_id, source, palette);
     let height = height_for(&key);
     let src = source.to_string();
-    let pal = palette.clone();
+    let pal = *palette;
     div()
         .w_full()
         .h(px(height))
@@ -199,23 +234,57 @@ fn host_proxy() -> Option<tao::event_loop::EventLoopProxy<HostCmd>> {
     guard.clone()
 }
 
+type AppliedGeometry = ([i32; 4], [i32; 4], (i32, i32));
+
 struct Live {
     window: tao::window::Window,
     webview: wry::WebView,
     owner: isize,
     rect: [i32; 4],
     clip: [i32; 4],
-    applied: Option<([i32; 4], [i32; 4], (i32, i32))>,
+    applied: Option<AppliedGeometry>,
     visible: bool,
     hidden_at: Option<Instant>,
+}
+
+fn owner_visible(owner: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    let hwnd = HWND(owner as _);
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
 fn client_origin(owner: isize) -> Option<(i32, i32)> {
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
+    if !owner_visible(owner) {
+        return None;
+    }
     let mut p = POINT { x: 0, y: 0 };
     let ok = unsafe { ClientToScreen(HWND(owner as _), &mut p) };
     ok.as_bool().then_some((p.x, p.y))
+}
+
+fn forward_wheel_to_owner(owner: isize, delta_y: f64) {
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_MOUSEWHEEL};
+    if !delta_y.is_finite() || delta_y == 0.0 {
+        return;
+    }
+    // Browser deltaY > 0 means scroll down; Win32 WM_MOUSEWHEEL delta < 0 means scroll down.
+    let scaled = (-delta_y / 100.0 * 120.0).round();
+    let delta = if scaled == 0.0 {
+        if delta_y > 0.0 { -120i16 } else { 120i16 }
+    } else {
+        scaled.clamp(-360.0, 360.0) as i16
+    };
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+        let wparam = WPARAM(((delta as u16) as usize) << 16);
+        let lparam = LPARAM((((pt.y as i16 as u16) as isize) << 16) | ((pt.x as i16 as u16) as isize));
+        let _ = PostMessageW(Some(HWND(owner as _)), WM_MOUSEWHEEL, wparam, lparam);
+    }
 }
 
 fn set_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
@@ -282,6 +351,20 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
         .with_any_thread(true)
         .build();
     let _ = ready.send(event_loop.create_proxy());
+
+    // CRITICAL MSI FIX: Keep WebView2's user-data folder under writable `data_dir/webview2`
+    // rather than next to `Gestu.exe` (which fails with Access Denied under `C:\Program Files\Gestu\`).
+    let mut web_ctx = DATA_DIR.get().map(|dir| {
+        let wv_dir = dir.join("webview2");
+        if let Err(err) = std::fs::create_dir_all(&wv_dir) {
+            tracing::warn!(
+                error = %err,
+                dir = %wv_dir.display(),
+                "failed to create inline webview2 data directory"
+            );
+        }
+        wry::WebContext::new(Some(wv_dir))
+    });
     let mut live: HashMap<String, Live> = HashMap::new();
 
     event_loop.run_return(move |event, target, control_flow| {
@@ -296,7 +379,7 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                 let shown: HashSet<String> = list.iter().map(|p| p.key.clone()).collect();
                 for p in list {
                     if !live.contains_key(&p.key)
-                        && let Some(l) = create_widget(target, &p)
+                        && let Some(l) = create_widget(web_ctx.as_mut(), target, &p)
                     {
                         live.insert(p.key.clone(), l);
                     }
@@ -336,6 +419,7 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
 }
 
 fn create_widget(
+    web_ctx: Option<&mut wry::WebContext>,
     target: &tao::event_loop::EventLoopWindowTarget<HostCmd>,
     p: &Placement,
 ) -> Option<Live> {
@@ -345,7 +429,7 @@ fn create_widget(
         let entry = guard.as_ref()?.get(&p.key)?;
         (entry.page.clone(), entry.token.clone())
     };
-    let window = tao::window::WindowBuilder::new()
+    let window = match tao::window::WindowBuilder::new()
         .with_title("Gestu widget")
         .with_decorations(false)
         .with_visible(false)
@@ -356,11 +440,22 @@ fn create_widget(
         .with_undecorated_shadow(false)
         .with_inner_size(tao::dpi::PhysicalSize::new(p.rect[2].max(1) as u32, p.rect[3].max(1) as u32))
         .build(target)
-        .ok()?;
+    {
+        Ok(w) => w,
+        Err(err) => {
+            tracing::warn!(error = %err, key = %p.key, "failed to create inline widget host window");
+            return None;
+        }
+    };
 
     let key = p.key.clone();
+    let owner = p.owner;
     let init = "window.__gestuHost={post:function(t,j){try{window.ipc.postMessage(String(t)+'\\n'+String(j));}catch(e){}}};";
-    let webview = wry::WebViewBuilder::new()
+    let builder = match web_ctx {
+        Some(ctx) => wry::WebViewBuilder::new_with_web_context(ctx),
+        None => wry::WebViewBuilder::new(),
+    };
+    let webview = match builder
         .with_html(page.as_str())
         .with_initialization_script(init)
         .with_devtools(false)
@@ -368,9 +463,15 @@ fn create_widget(
         .with_focused(false)
         .with_navigation_handler(|url| url.starts_with("about:") || url.starts_with("data:"))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-        .with_ipc_handler(move |req| handle_ipc(&key, &token, req.body()))
+        .with_ipc_handler(move |req| handle_ipc(&key, &token, owner, req.body()))
         .build(&window)
-        .ok()?;
+    {
+        Ok(wv) => wv,
+        Err(err) => {
+            tracing::warn!(error = %err, key = %p.key, "failed to create inline widget WebView2");
+            return None;
+        }
+    };
     Some(Live {
         window,
         webview,
@@ -383,8 +484,8 @@ fn create_widget(
     })
 }
 
-/// Messages from the widget's host shell: its height, a follow-up question, or a script error.
-fn handle_ipc(key: &str, token: &str, body: &str) {
+/// Messages from the widget's host shell: its height, a follow-up question, a wheel scroll, or a script error.
+fn handle_ipc(key: &str, token: &str, owner: isize, body: &str) {
     let Some((tok, json)) = body.split_once('\n') else { return };
     if tok != token {
         return;
@@ -415,6 +516,12 @@ fn handle_ipc(key: &str, token: &str, body: &str) {
         Some("e") => {
             if let Some(err) = msg.get("v").and_then(|v| v.as_str()) {
                 tracing::info!(error = err, "inline widget script error");
+                crate::live_widget::report_runtime_error(err);
+            }
+        }
+        Some("w") => {
+            if let Some(dy) = msg.get("v").and_then(|v| v.as_f64()) {
+                forward_wheel_to_owner(owner, dy);
             }
         }
         _ => {}

@@ -191,9 +191,11 @@ fn strip_wrapping_fence(s: &str) -> &str {
 /// dropped, and the findings say why.
 pub fn sanitize(source: &str) -> SanitizedWidget {
     // The JSON short form is expanded into widget HTML first; a description that cannot be
-    // built shows why, rather than an empty card.
-    if crate::widget_spec::is_spec(source) {
-        let html = crate::widget_spec::expand(source)
+    // built shows why, rather than an empty card. Strip an outer fence first in case a model
+    // nested ```json inside ```gestu-widget.
+    let unwrapped = strip_wrapping_fence(source);
+    if crate::widget_spec::is_spec(unwrapped) {
+        let html = crate::widget_spec::expand(unwrapped)
             .unwrap_or_else(|e| crate::widget_spec::error_widget(&e));
         return sanitize_html(&html);
     }
@@ -579,6 +581,18 @@ pub fn open_from_card(source: &str, palette: &GestuPalette) {
     if let Some(ctrl) = CONTROLLER.get() {
         open_widget_window(ctrl, source, palette);
     }
+}
+
+/// Records an inline widget's runtime script error for the next turn's prompt and surfaces a
+/// concise status banner, matching the pop-out widget window's error path.
+pub fn report_runtime_error(err: &str) {
+    let Some(ctrl) = CONTROLLER.get() else { return };
+    if let Some(report) = format_runtime_error_report(err) {
+        ctrl.record_widget_report(report);
+    }
+    let _ = ctrl
+        .ui_tx
+        .send(UiNotification::StatusMessage(format_widget_status_banner(err)));
 }
 
 /// Formats sanitizer findings into a concise report for the next turn's
