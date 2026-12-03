@@ -1433,7 +1433,7 @@ fn render_widget_card(
                         .text_size(px(12.0))
                         .line_height(px(18.0))
                         .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child("Runs offline in a sandboxed WebView2 window. Its controls can send follow-ups directly to Gestu."),
+                        .child("Runs right here, offline and sandboxed. Its controls can send follow-ups straight to Gestu."),
                 )
                 // Shield row for sanitizer findings
                 .when(!notes.is_empty(), |el| {
@@ -1468,6 +1468,8 @@ fn render_widget_card(
                             ),
                     )
                 })
+                // The widget itself, live in the transcript (a WebView2 window placed over this box).
+                .child(crate::inline_widget::inline_area(&id_str, code, palette))
                 // Action Buttons Row: Open Live Window, Save to Studio, Copy HTML
                 .child(
                     div()

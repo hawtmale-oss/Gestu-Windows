@@ -554,6 +554,16 @@ pub fn set_controller(ctrl: Arc<AppController>) {
 }
 
 /// Opens a widget from a transcript card.
+/// A widget's `Gestu.send`: brings the chat forward and sends the text as the user's next message.
+pub fn send_from_widget(text: &str) {
+    let Some(ctrl) = CONTROLLER.get() else { return };
+    *ctrl.active_route.write().expect("route") = AppRoute::Chat;
+    let _ = ctrl.ui_tx.send(UiNotification::Navigate(AppRoute::Chat));
+    let _ = ctrl.ui_tx.send(UiNotification::WindowActivate);
+    ctrl.send_user_message(text.to_string());
+    let _ = ctrl.ui_tx.send(UiNotification::Refresh);
+}
+
 pub fn open_from_card(source: &str, palette: &GestuPalette) {
     if let Some(ctrl) = CONTROLLER.get() {
         open_widget_window(ctrl, source, palette);

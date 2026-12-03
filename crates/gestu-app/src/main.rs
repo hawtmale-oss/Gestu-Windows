@@ -2,6 +2,7 @@
 
 mod dialogs;
 mod icons;
+mod inline_widget;
 mod live_widget;
 mod model_picker;
 mod pro_checkout;
@@ -86,6 +87,7 @@ fn main() {
     geom.width = geom.width.max(900.0);
     geom.height = geom.height.max(620.0);
     crate::live_widget::set_controller(Arc::clone(&ctrl));
+    crate::inline_widget::set_ui_sender(ctrl.ui_tx.clone());
     let ctrl_run = Arc::clone(&ctrl);
 
     gpui_kit::application()

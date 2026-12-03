@@ -693,6 +693,30 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             c.stop_streaming();
             json!({ "ok": true })
         }
+        "inject_reply" => {
+            // Debug: append an assistant reply to the open chat (in memory only), to check how
+            // rich content renders without depending on what a model writes.
+            let msg = gestu_storage::models::ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: gestu_storage::models::ChatRole::Assistant,
+                parts: vec![gestu_storage::models::MessagePart::Text(arg("text"))],
+                attachments: Vec::new(),
+                ui_submission: None,
+                pending: false,
+                fallback_service_name: None,
+                status_note: false,
+                responses_id: None,
+                timestamp_epoch_ms: chrono::Utc::now().timestamp_millis(),
+                stat: None,
+                created_files: Vec::new(),
+            };
+            {
+                let mut guard = c.chat_messages.write().expect("msgs");
+                std::sync::Arc::make_mut(&mut *guard).push(msg);
+            }
+            refresh();
+            json!({ "ok": true })
+        }
         "open_services" => {
             *c.active_settings_section.write().expect("sec") =
                 crate::state::SettingsSection::Services;

@@ -845,6 +845,15 @@ impl Render for GestuShell {
                 )
         });
 
+        // Inline widgets are separate windows over the transcript: hide them while anything is
+        // drawn over the chat (a menu, drawer or modal) so they never cover it.
+        let widgets_covered = ctx_menu_el.is_some()
+            || quota_modal_el.is_some()
+            || lightbox_el.is_some()
+            || onboarding_el.is_some()
+            || today_drawer_el.is_some()
+            || ctrl.composer_menu().is_some();
+
         div()
             .relative()
             .size_full()
@@ -1062,6 +1071,15 @@ impl Render for GestuShell {
             .when_some(quota_modal_el, |el, modal| el.child(modal))
             .when_some(lightbox_el, |el, modal| el.child(modal))
             .when_some(onboarding_el, |el, modal| el.child(modal))
+            // Last in the frame: tells the inline-widget host which widgets were drawn and where.
+            .child(
+                gpui_kit::canvas(
+                    move |_, _, _| crate::inline_widget::end_frame(widgets_covered),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            )
     }
 }
 

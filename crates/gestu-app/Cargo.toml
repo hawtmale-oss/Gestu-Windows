@@ -29,6 +29,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 wry.workspace = true
 tao.workspace = true
+windows.workspace = true
 serde.workspace = true
 
 [build-dependencies]
