@@ -152,6 +152,96 @@ fn valid_id(id: &str) -> bool {
 /// Turns a spec formula into a JavaScript expression over `s.<id>` and `x`, or explains why it
 /// is not allowed.
 pub fn compile_formula(formula: &str, ids: &HashSet<String>, allow_x: bool) -> Result<String, String> {
+    compile_formula_with(formula, ids, allow_x, &HashSet::new())
+}
+
+/// The identifier tokens of a formula, each with the text that follows it.
+fn tokens_with_rest(formula: &str) -> Vec<(&str, &str)> {
+    let b = formula.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let st = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            // Skip the exponent of a number such as 1.5e3 — it is not a name.
+            let in_number = st > 0 && (b[st - 1].is_ascii_digit() || b[st - 1] == b'.');
+            if !in_number {
+                out.push((&formula[st..i], &formula[i..]));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// True when the text right after a name turns a whole percent into a fraction:
+/// `/100`, `/ 1200` (monthly), `/(100*12)` or `*0.01`.
+fn converts_percent(rest: &str) -> bool {
+    let r = rest.trim_start();
+    if let Some(after) = r.strip_prefix('/') {
+        let a = after.trim_start().trim_start_matches('(').trim_start();
+        return a.starts_with("100") || a.starts_with("1200");
+    }
+    if let Some(after) = r.strip_prefix('*') {
+        return after.trim_start().starts_with("0.01");
+    }
+    false
+}
+
+/// Percent sliders the model forgot to divide by 100. A small model often writes
+/// `(1+r/12)^(12*y)` for a "Rate %" slider set to 4, compounding at 400% and charting billions.
+/// A slider counts when it shows a percent (`%` or "percent" in its label or suffix, range above
+/// 1), feeds a growth formula (`^`, `pow`, `exp`), and no formula anywhere divides it by 100 —
+/// any explicit conversion means the model has the scale right and nothing is changed.
+fn unconverted_percent_ids(inputs: &[&Input], formulas: &[&str]) -> HashSet<String> {
+    let mut fix = HashSet::new();
+    for inp in inputs {
+        let shown = format!(
+            "{} {}",
+            inp.label.as_deref().unwrap_or(""),
+            inp.suffix.as_deref().unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        let is_percent = shown.contains('%') || shown.contains("percent");
+        if !is_percent || inp.max.unwrap_or(100.0) <= 1.0 {
+            continue;
+        }
+        let mut in_growth = false;
+        let mut converted = false;
+        for f in formulas {
+            let uses: Vec<&str> = tokens_with_rest(f)
+                .into_iter()
+                .filter(|(w, _)| *w == inp.id)
+                .map(|(_, rest)| rest)
+                .collect();
+            if uses.is_empty() {
+                continue;
+            }
+            if uses.iter().any(|rest| converts_percent(rest)) {
+                converted = true;
+            }
+            if f.contains('^') || f.contains("**") || f.contains("pow") || f.contains("exp") {
+                in_growth = true;
+            }
+        }
+        if in_growth && !converted {
+            fix.insert(inp.id.clone());
+        }
+    }
+    fix
+}
+
+/// [`compile_formula`], reading the ids in `percent_ids` as fractions (`rate` → `(s.rate/100)`).
+fn compile_formula_with(
+    formula: &str,
+    ids: &HashSet<String>,
+    allow_x: bool,
+    percent_ids: &HashSet<String>,
+) -> Result<String, String> {
     if formula.len() > MAX_FORMULA_CHARS {
         return Err("formula is too long".into());
     }
@@ -182,7 +272,11 @@ pub fn compile_formula(formula: &str, ids: &HashSet<String>, allow_x: bool) -> R
                 }
                 return Err(format!("unknown Math member `Math.{member}` in formula"));
             }
-            if ids.contains(&word) {
+            if percent_ids.contains(&word) {
+                out.push_str("(s.");
+                out.push_str(&word);
+                out.push_str("/100)");
+            } else if ids.contains(&word) {
                 out.push_str("s.");
                 out.push_str(&word);
             } else if word == "x" && allow_x {
@@ -415,6 +509,12 @@ pub fn expand(source: &str) -> Result<String, String> {
         }
         ids.insert(inp.id.clone());
     }
+    let mut all_formulas: Vec<&str> = spec.outputs.iter().map(|o| o.formula.as_str()).collect();
+    if let Some(ch) = &spec.chart {
+        all_formulas.extend(ch.series.iter().map(|se| se.y.as_str()));
+        all_formulas.extend(ch.y.as_deref());
+    }
+    let pct = unconverted_percent_ids(&inputs, &all_formulas);
 
     let mut html = String::new();
     let title = spec.title.clone().unwrap_or_else(|| "Live widget".into());
@@ -430,7 +530,7 @@ pub fn expand(source: &str) -> Result<String, String> {
     if !outputs.is_empty() {
         html.push_str("<div class=\"grid\">");
         for (i, o) in outputs.iter().enumerate() {
-            let expr = compile_formula(&o.formula, &ids, false)
+            let expr = compile_formula_with(&o.formula, &ids, false, &pct)
                 .map_err(|e| format!("output {}: {e}", i + 1))?;
             let key = match o.id.as_deref() {
                 Some(oid) if valid_id(oid) && !ids.contains(oid) => {
@@ -478,13 +578,13 @@ pub fn expand(source: &str) -> Result<String, String> {
     if let Some(ch) = &spec.chart {
         let mut series: Vec<(String, String)> = Vec::new();
         for (i, se) in ch.series.iter().take(MAX_SERIES).enumerate() {
-            let expr = compile_formula(&se.y, &ids, true).map_err(|e| format!("chart series {}: {e}", i + 1))?;
+            let expr = compile_formula_with(&se.y, &ids, true, &pct).map_err(|e| format!("chart series {}: {e}", i + 1))?;
             series.push((se.label.clone().unwrap_or_default(), expr));
         }
         if series.is_empty()
             && let Some(y) = &ch.y
         {
-            let expr = compile_formula(y, &ids, true).map_err(|e| format!("chart: {e}"))?;
+            let expr = compile_formula_with(y, &ids, true, &pct).map_err(|e| format!("chart: {e}"))?;
             series.push((ch.label.clone().unwrap_or_default(), expr));
         }
         if !series.is_empty() {
@@ -618,6 +718,28 @@ mod tests {
         let html = expand(&guide[start..end]).expect("the taught example must build");
         assert!(html.contains("data-bind=\"rate\""));
         assert!(html.contains("new Chart("));
+    }
+
+    #[test]
+    fn percent_sliders_the_model_forgot_to_divide_are_read_as_percents() {
+        // Bonsai's real reply: `r/12` on a "Interest rate %" slider at 4 charted $6 billion.
+        let bonsai = r#"{"title":"Savings Calculator","inputs":[{"id":"p","label":"Monthly deposit $","min":50,"max":1000,"step":50,"value":200},{"id":"r","label":"Interest rate %","min":0,"max":10,"step":0.5,"value":4},{"id":"y","label":"Years","min":1,"max":40,"step":1,"value":10}],"outputs":[{"label":"Future balance","formula":"p*((1+r/12)^(12*y)-1)/(r/12)","prefix":"$","format":"compact"}],"chart":{"x_to":"y","series":[{"label":"Balance","y":"p*((1+r/12)^(12*x)-1)/(r/12)"}]}}"#;
+        let html = expand(bonsai).unwrap();
+        assert!(html.contains("s.p*((1+(s.r/100)/12)**(12*s.y)-1)/((s.r/100)/12)"), "{html}");
+
+        // Already converted anywhere → left exactly as written.
+        let html = expand(COMPOUND).unwrap();
+        assert!(html.contains("10000*(1+s.rate/100)**s.years"));
+        let monthly = r#"{"inputs":[{"id":"r","label":"Rate %","max":10,"value":4},{"id":"n","label":"Months","max":60,"value":12}],"outputs":[{"formula":"(1+r/1200)^n"}]}"#;
+        assert!(expand(monthly).unwrap().contains("(1+s.r/1200)**s.n"));
+
+        // A percent that is only shown, not compounded, is left alone.
+        let shown = r#"{"inputs":[{"id":"t","label":"Tip %","max":30,"value":15},{"id":"b","label":"Bill","max":500,"value":80}],"outputs":[{"formula":"b*t/100"},{"formula":"t","format":"percent"}]}"#;
+        let html = expand(shown).unwrap();
+        assert!(html.contains("__num(s.t)"));
+        // A 0–1 fraction slider is not a whole percent.
+        let frac = r#"{"inputs":[{"id":"g","label":"Growth %","min":0,"max":0.2,"value":0.05}],"outputs":[{"formula":"100*(1+g)^10"}]}"#;
+        assert!(expand(frac).unwrap().contains("100*(1+s.g)**10"));
     }
 
     #[test]

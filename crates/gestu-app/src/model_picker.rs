@@ -661,6 +661,13 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             c.set_active_thinking(ThinkingDepth::from_wire(&arg("level")));
             json!({ "ok": true })
         }
+        "set_local_ctx" => {
+            let mut next = c.settings.local_engine_launch_config();
+            next.ctx_size = arg("tokens").parse().unwrap_or(0);
+            c.settings.set_local_engine_launch_config(&next);
+            c.reload_local_llama_config();
+            json!({ "ok": true, "ctx_size": next.normalized().ctx_size })
+        }
         "send" => {
             c.send_user_message(arg("text"));
             json!({ "ok": true })
