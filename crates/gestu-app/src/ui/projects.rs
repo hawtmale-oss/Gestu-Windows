@@ -1698,6 +1698,32 @@ fn annotation_card(
     card.into_any_element()
 }
 
+/// S10: walkthrough summary line for the Review view header strip —
+/// computed from the parsed diff + task fields (no LLM call).
+pub fn review_summary_line(files: &[ReviewFile], task: &WorkTask) -> String {
+    let n = files.len();
+    let adds: usize = files.iter().map(|f| f.additions).sum();
+    let dels: usize = files.iter().map(|f| f.deletions).sum();
+    let mut parts: Vec<String> = vec![if n == 1 {
+        "1 file changed".into()
+    } else {
+        format!("{n} files changed")
+    }];
+    if adds > 0 || dels > 0 {
+        parts.push(format!("+{adds} -{dels}"));
+    }
+    let dur_ms = (task.updated_at - task.created_at).max(0);
+    if dur_ms > 0 {
+        parts.push(crate::ui::activity::format_duration_ms(dur_ms));
+    }
+    if let Some(p) = &task.safety_preset {
+        if !p.is_empty() {
+            parts.push(preset_label_for_id(p).unwrap_or(p).to_string());
+        }
+    }
+    parts.join(" · ")
+}
+
 /// S5: the Review view. Replaces the task-list area in the right column:
 /// back + title + status chip header, a single scroll column of file
 /// sections (file row with +/- counts, then hunks), inline annotation
@@ -1829,6 +1855,15 @@ fn review_view(
                         }
                     }
                 }
+            }
+
+            if !diff.files.is_empty() {
+                body = body.child(
+                    div()
+                        .text_size(px(GestuTypeScale::SMALL))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(review_summary_line(&diff.files, task)),
+                );
             }
 
             for file in &diff.files {
@@ -3078,6 +3113,25 @@ mod tests {
         assert!(!opens_review(WorkTaskStatus::Running));
         assert!(!opens_review(WorkTaskStatus::Failed));
         assert!(!opens_review(WorkTaskStatus::Cancelled));
+    }
+
+    #[test]
+    fn review_summary_line_formats_counts_duration_preset() {
+        let diff = parse_unified_diff(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let mut task = task("t1", WorkTaskStatus::AwaitingReview, 0);
+        task.created_at = 0;
+        task.updated_at = 90_000;
+        task.safety_preset = Some("standard".into());
+        assert_eq!(
+            review_summary_line(&diff.files, &task),
+            "1 file changed · +1 -1 · 1m 30s · Standard"
+        );
+        task.safety_preset = None;
+        task.updated_at = 0;
+        assert_eq!(review_summary_line(&diff.files, &task), "1 file changed · +1 -1");
+        assert_eq!(review_summary_line(&[], &task), "0 files changed");
     }
 
     #[test]

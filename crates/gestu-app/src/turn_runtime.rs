@@ -130,7 +130,7 @@ impl TurnRuntime {
     pub fn remove_queued_steering(&self, index: usize) -> Option<String> {
         let removed = self.steering_queue.remove_at(index)?;
         self.pending_steering_count
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(1)))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(1)))
             .ok();
         Some(removed)
     }
