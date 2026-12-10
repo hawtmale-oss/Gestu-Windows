@@ -17,8 +17,10 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Entity, FontStyle, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, StyledText, div, prelude::FluentBuilder as _, px,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use uuid::Uuid;
 
@@ -130,6 +132,8 @@ pub struct HarnessWorkspaceState {
     follow_enabled: RwLock<bool>,
     last_followed: RwLock<Option<PathBuf>>,
     center_split: RwLock<bool>,
+    split_preview_width: RwLock<f32>,
+    split_drag_start: RwLock<Option<(f32, f32)>>,
     inspector_open: RwLock<bool>,
     goal_paused: RwLock<bool>,
     goal_state: RwLock<HarnessGoalState>,
@@ -152,6 +156,28 @@ pub struct HarnessWorkspaceState {
     skills_context: RwLock<Option<(AppSettings, PathBuf)>>,
     on_agent_prompt: RwLock<Option<AgentPromptCallback>>,
     on_refresh: RwLock<Option<HarnessRefreshCallback>>,
+}
+
+/// S15: split-preview width bounds (px) for the center split divider drag.
+pub const SPLIT_PREVIEW_DEFAULT_WIDTH: f32 = 340.0;
+pub const SPLIT_PREVIEW_MIN_WIDTH: f32 = 220.0;
+pub const SPLIT_PREVIEW_MAX_WIDTH: f32 = 640.0;
+
+/// S15: clamp a split-preview width into [220, 640]; non-finite input
+/// (NaN/inf) falls back to the 340px default rather than poisoning layout.
+pub fn clamp_split_width(w: f32) -> f32 {
+    if !w.is_finite() {
+        SPLIT_PREVIEW_DEFAULT_WIDTH
+    } else {
+        w.clamp(SPLIT_PREVIEW_MIN_WIDTH, SPLIT_PREVIEW_MAX_WIDTH)
+    }
+}
+
+/// S15: preview width for a divider drag. The preview is the RIGHT pane,
+/// so (like VSCode's splitter) dragging the divider right enlarges the
+/// LEFT (Agent) pane and shrinks the preview: width = start - dx.
+pub fn split_width_for_drag(start_width: f32, start_x: f32, mouse_x: f32) -> f32 {
+    clamp_split_width(start_width - (mouse_x - start_x))
 }
 
 /// S9e: follow-mode target — the newest modified file when it is not
@@ -181,6 +207,8 @@ impl HarnessWorkspaceState {
             follow_enabled: RwLock::new(false),
             last_followed: RwLock::new(None),
             center_split: RwLock::new(false),
+            split_preview_width: RwLock::new(SPLIT_PREVIEW_DEFAULT_WIDTH),
+            split_drag_start: RwLock::new(None),
             inspector_open: RwLock::new(true),
             goal_paused: RwLock::new(false),
             goal_state: RwLock::new(HarnessGoalState::default()),
@@ -257,6 +285,48 @@ impl HarnessWorkspaceState {
 
     pub fn set_center_split(&self, on: bool) {
         *self.center_split.write().expect("split") = on;
+    }
+
+    /// S15: current Files-preview width in split mode (px), always clamped.
+    pub fn split_preview_width(&self) -> f32 {
+        clamp_split_width(*self.split_preview_width.read().expect("split width"))
+    }
+
+    /// S15: set the split-preview width; clamping happens inside the setter.
+    pub fn set_split_preview_width(&self, w: f32) {
+        *self.split_preview_width.write().expect("split width") = clamp_split_width(w);
+    }
+
+    /// S15: record a divider drag start `(mouse_x, start_width)`.
+    pub fn begin_split_drag(&self, mouse_x: f32) {
+        let start_width = self.split_preview_width();
+        *self.split_drag_start.write().expect("split drag") = Some((mouse_x, start_width));
+    }
+
+    /// S15: apply a drag move; returns true when a drag was active (and the
+    /// width changed), so the caller can refresh. Dragging right shrinks
+    /// the right-hand preview (see `split_width_for_drag`).
+    pub fn update_split_drag(&self, mouse_x: f32) -> bool {
+        let start = *self.split_drag_start.read().expect("split drag");
+        let Some((start_x, start_width)) = start else {
+            return false;
+        };
+        let next = split_width_for_drag(start_width, start_x, mouse_x);
+        let mut slot = self.split_preview_width.write().expect("split width");
+        if *slot == next {
+            return false;
+        }
+        *slot = next;
+        true
+    }
+
+    /// S15: end an active divider drag; returns true if one was active.
+    pub fn end_split_drag(&self) -> bool {
+        self.split_drag_start.write().expect("split drag").take().is_some()
+    }
+
+    pub fn split_drag_active(&self) -> bool {
+        self.split_drag_start.read().expect("split drag").is_some()
     }
 
     pub fn set_follow_enabled(&self, on: bool) {
@@ -1941,7 +2011,32 @@ fn render_center_pane(
                     render_agent_tab(state, palette, line, prompt_input, prompt_has_text)
                         .into_any_element();
                 if state.center_split() {
-                    // S14: split center — Agent left, Files preview right (fixed 340px).
+                    // S14/S15: split center — Agent left, Files preview right.
+                    // The preview width is state-held (`split_preview_width`,
+                    // clamped 220..=640) and resized by dragging the divider.
+                    //
+                    // Drag mechanism (chosen after checking gpui-pre-0.3.14 /
+                    // gpui-kit-0.11 sources): GPUI's global `on_drag_move`
+                    // (elements/div.rs, "called for all move events, inside or
+                    // outside of this element") requires an `on_drag` ghost
+                    // view that follows the cursor, and `Window::on_mouse_event`
+                    // may only be registered during the paint phase — neither
+                    // fits a stateless div builder. Instead the divider's
+                    // mouse-down records the drag in state, and mouse-move /
+                    // mouse-up are tracked on this whole split container
+                    // (it spans both panes, so the cursor stays over it
+                    // during a normal resize). Limits: tracking pauses while
+                    // the cursor is outside the container (sidebar/top bar/
+                    // outside the window) and resumes on re-entry while the
+                    // button is still held; a release outside ends the drag
+                    // via `on_mouse_up_out`, and a later move with no button
+                    // pressed also ends a stale drag.
+                    let preview_width = state.split_preview_width();
+                    let st_divider = state.clone();
+                    let st_move = state.clone();
+                    let st_up = state.clone();
+                    let st_up_out = state.clone();
+                    let hover_line = argb_alpha(palette.secondary, 0.35);
                     div()
                         .id("harness-center-split")
                         .flex_1()
@@ -1949,11 +2044,48 @@ fn render_center_pane(
                         .w_full()
                         .flex()
                         .flex_row()
+                        .on_mouse_move(move |ev, _, cx| {
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                // Button no longer held (e.g. released outside
+                                // the window): drop any stale drag.
+                                if st_move.end_split_drag() {
+                                    cx.refresh_windows();
+                                }
+                            } else if st_move.update_split_drag(f32::from(ev.position.x)) {
+                                cx.refresh_windows();
+                            }
+                        })
+                        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                            if st_up.end_split_drag() {
+                                cx.refresh_windows();
+                            }
+                        })
+                        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                            if st_up_out.end_split_drag() {
+                                cx.refresh_windows();
+                            }
+                        })
                         .child(div().flex_1().min_w_0().flex().flex_col().child(agent_el))
-                        .child(div().w(px(1.0)).flex_shrink_0().bg(line))
                         .child(
                             div()
-                                .w(px(340.0))
+                                .id("harness-split-divider")
+                                .w(px(9.0))
+                                .flex_shrink_0()
+                                .h_full()
+                                .flex()
+                                .flex_row()
+                                .justify_center()
+                                .cursor_col_resize()
+                                .hover(move |s| s.bg(hover_line))
+                                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                    st_divider.begin_split_drag(f32::from(ev.position.x));
+                                    cx.stop_propagation();
+                                })
+                                .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(line)),
+                        )
+                        .child(
+                            div()
+                                .w(px(preview_width))
                                 .flex_shrink_0()
                                 .flex()
                                 .flex_col()
@@ -3296,6 +3428,63 @@ mod tests {
         assert!(!is_read_only_shell_command("echo hi > out.txt"));
         assert!(!is_read_only_shell_command("git commit -m 'test'"));
         assert!(!is_read_only_shell_command("rm -rf tmp"));
+    }
+
+    #[test]
+    fn clamp_split_width_table() {
+        // Below / at / above bounds.
+        assert_eq!(clamp_split_width(0.0), 220.0);
+        assert_eq!(clamp_split_width(100.0), 220.0);
+        assert_eq!(clamp_split_width(219.9), 220.0);
+        assert_eq!(clamp_split_width(220.0), 220.0);
+        assert_eq!(clamp_split_width(340.0), 340.0);
+        assert_eq!(clamp_split_width(640.0), 640.0);
+        assert_eq!(clamp_split_width(640.1), 640.0);
+        assert_eq!(clamp_split_width(1000.0), 640.0);
+        // Non-finite falls back to the 340px default.
+        assert_eq!(clamp_split_width(f32::NAN), 340.0);
+        assert_eq!(clamp_split_width(f32::INFINITY), 340.0);
+        assert_eq!(clamp_split_width(f32::NEG_INFINITY), 340.0);
+    }
+
+    #[test]
+    fn split_width_for_drag_math() {
+        // Dragging right shrinks the right-hand preview (Agent grows).
+        assert_eq!(split_width_for_drag(340.0, 500.0, 600.0), 240.0);
+        // Dragging left widens the preview.
+        assert_eq!(split_width_for_drag(340.0, 500.0, 300.0), 540.0);
+        assert_eq!(split_width_for_drag(340.0, 500.0, 500.0), 340.0);
+        // Clamped at both bounds.
+        assert_eq!(split_width_for_drag(340.0, 500.0, 5000.0), 220.0);
+        assert_eq!(split_width_for_drag(340.0, 500.0, -5000.0), 640.0);
+    }
+
+    #[test]
+    fn center_split_preview_width_defaults_and_clamps() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = temp_workspace("gestu-harness-split-width");
+        let state = HarnessWorkspaceState::new(dir.clone(), rt.handle().clone());
+        assert_eq!(state.split_preview_width(), 340.0);
+        state.set_split_preview_width(500.0);
+        assert_eq!(state.split_preview_width(), 500.0);
+        state.set_split_preview_width(10.0);
+        assert_eq!(state.split_preview_width(), 220.0);
+        state.set_split_preview_width(9999.0);
+        assert_eq!(state.split_preview_width(), 640.0);
+        state.set_split_preview_width(f32::NAN);
+        assert_eq!(state.split_preview_width(), 340.0);
+
+        // Drag lifecycle: begin at x=100 (width 340), move right 100px -> 240.
+        assert!(!state.split_drag_active());
+        assert!(!state.update_split_drag(200.0));
+        state.begin_split_drag(100.0);
+        assert!(state.split_drag_active());
+        assert!(state.update_split_drag(200.0));
+        assert_eq!(state.split_preview_width(), 240.0);
+        assert!(state.end_split_drag());
+        assert!(!state.split_drag_active());
+        assert!(!state.end_split_drag());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
