@@ -454,10 +454,24 @@ pub fn commit(repo: &Path, message: &str) -> Result<(), String> {
     Err(error_from_output(&out, &args))
 }
 
+/// Whether a `status --porcelain` line names only Gestu's own
+/// dispatch worktrees (`.gestu-worktrees/…`). Those are job copies
+/// Gestu itself created under the project root; counting them would
+/// make every project with a finished job permanently "dirty" and
+/// block the Keep ff-merge forever.
+fn is_gestu_worktree_status_line(line: &str) -> bool {
+    let path = line.get(3..).unwrap_or(line).trim().trim_matches('"');
+    path == ".gestu-worktrees" || path.starts_with(".gestu-worktrees/")
+}
+
 /// Whether `repo` has any uncommitted changes (staged, unstaged, or
 /// untracked), via `status --porcelain` (S24 keep-changes merge gate).
+/// Untracked dispatch worktrees under `.gestu-worktrees/` do not
+/// count (see `is_gestu_worktree_status_line`).
 pub fn is_dirty(repo: &Path) -> Result<bool, String> {
-    Ok(!status_porcelain(repo)?.is_empty())
+    Ok(status_porcelain(repo)?
+        .iter()
+        .any(|l| !is_gestu_worktree_status_line(l)))
 }
 
 /// Fast-forward `repo`'s current branch to `branch`
@@ -711,6 +725,20 @@ mod tests {
         assert!(!wt_path.exists());
 
         cleanup(&base);
+    }
+
+    #[test]
+    fn gestu_worktree_status_lines_are_recognized() {
+        assert!(is_gestu_worktree_status_line(
+            "?? .gestu-worktrees/abc1234/task-id/phone-pm-test.txt"
+        ));
+        assert!(is_gestu_worktree_status_line("?? .gestu-worktrees/"));
+        // Real user changes still count as dirty.
+        assert!(!is_gestu_worktree_status_line("?? phone-pm-test.txt"));
+        assert!(!is_gestu_worktree_status_line(" M crates/gestu-app/src/state.rs"));
+        assert!(!is_gestu_worktree_status_line(
+            "?? .gestu-worktrees-backup/file.txt"
+        ));
     }
 
     #[test]

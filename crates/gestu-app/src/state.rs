@@ -2598,7 +2598,7 @@ impl AppController {
             }
         }
 
-        self.spawn_turn_from_history(conv_id, history_snapshot, None);
+        self.spawn_turn_from_history(conv_id, history_snapshot, None, None);
     }
 
     pub fn edit_and_resend_message(self: &Arc<Self>, msg_index: usize, new_text: String) {
@@ -2644,7 +2644,7 @@ impl AppController {
             )
             .truncate_from(&conv_id, msg_index);
         self.rewrite_persisted_messages(&conv_id, &history_snapshot);
-        self.spawn_turn_from_history(conv_id, history_snapshot, None);
+        self.spawn_turn_from_history(conv_id, history_snapshot, None, None);
     }
 
     pub fn regenerate_assistant_message(self: &Arc<Self>, msg_index: usize) {
@@ -2679,7 +2679,7 @@ impl AppController {
             }
         }
         self.rewrite_persisted_messages(&conv_id, &history_snapshot);
-        self.spawn_turn_from_history(conv_id, history_snapshot, Some(msg_index));
+        self.spawn_turn_from_history(conv_id, history_snapshot, Some(msg_index), None);
     }
 
     pub fn retry_failed_message(self: &Arc<Self>, msg_index: usize) {
@@ -2704,7 +2704,7 @@ impl AppController {
             list.clone()
         };
         self.rewrite_persisted_messages(&conv_id, &history_snapshot);
-        self.spawn_turn_from_history(conv_id, history_snapshot, None);
+        self.spawn_turn_from_history(conv_id, history_snapshot, None, None);
     }
 
     pub fn switch_message_version(&self, msg_index: usize, delta: isize) {
@@ -2808,6 +2808,7 @@ impl AppController {
         conv_id: String,
         history_snapshot: Vec<ChatMessage>,
         version_slot: Option<usize>,
+        preferred_instance_id: Option<String>,
     ) {
         // S1b: stream buffers / status / start stamp / steering /
         // cancel all live on the ORIGINATING conversation's runtime.
@@ -2828,7 +2829,16 @@ impl AppController {
 
         let this = self.clone();
         self.runtime.spawn(async move {
-            let candidates = this.build_candidates();
+            let mut candidates = this.build_candidates();
+            // Phone PM chat pins its turn to the local instance when one is
+            // configured; every other caller passes None and keeps the
+            // active-instance-first order untouched.
+            if let Some(preferred) = &preferred_instance_id {
+                if let Some(pos) = candidates.iter().position(|c| c.instance_id == *preferred) {
+                    let chosen = candidates.remove(pos);
+                    candidates.insert(0, chosen);
+                }
+            }
             let sys_prompt = candidates
                 .first()
                 .map(|c| this.build_system_prompt_for(c, true));
@@ -4954,7 +4964,15 @@ impl AppController {
         let scoped = ScopedExecutor::new(registry, scope);
 
         // --- One harness-shaped turn on this conversation's runtime ------------
-        let candidates = self.build_candidates();
+        let mut candidates = self.build_candidates();
+        // A task may pin a model instance (phone PM jobs pin the local one);
+        // promote it ahead of the active-instance order when present.
+        if let Some(pinned) = task.model_instance_id.as_deref() {
+            if let Some(pos) = candidates.iter().position(|c| c.instance_id == pinned) {
+                let chosen = candidates.remove(pos);
+                candidates.insert(0, chosen);
+            }
+        }
         if candidates.is_empty() {
             return Err(fail_early(
                 "No AI provider is configured, so the dispatch can't run. \
@@ -5528,6 +5546,374 @@ pub fn needs_you_value(ctrl: &AppController) -> Value {
             })
             .collect::<Vec<_>>(),
     })
+}
+
+/// Title of the dedicated phone Project Manager conversation. The
+/// relay PM chat finds-or-creates exactly this thread so phone
+/// messages land in one durable conversation (also visible in the
+/// desktop chat list) instead of hijacking the active desktop chat.
+pub const PM_CHAT_CONVERSATION_TITLE: &str = "Phone Project Manager";
+
+/// Char-safe preview cap for relay payloads (phone list rows).
+fn pm_preview(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// The local (on-device) candidate instance to pin PM work to, when
+/// one is configured and enabled. `None` = no local instance; callers
+/// keep the active-instance-first order.
+pub fn pm_local_instance_id(ctrl: &AppController) -> Option<String> {
+    ctrl.build_candidates()
+        .into_iter()
+        .find(|c| c.service.is_on_device)
+        .map(|c| c.instance_id)
+}
+
+fn pm_candidate_value(c: &ProviderCandidate) -> Value {
+    json!({
+        "instance_id": c.instance_id,
+        "name": c.fallback_display_name
+            .clone()
+            .unwrap_or_else(|| c.service.display_name.to_string()),
+        "model_id": c.credentials.model_id,
+        "local": c.service.is_on_device,
+    })
+}
+
+/// Phone PM snapshot: every project with its jobs, plus the model
+/// line-up (active first, local flagged). Degrades to empty lists on
+/// store errors so a phone refresh never hard-fails on one bad row.
+pub fn pm_snapshot_value(ctrl: &AppController) -> Value {
+    let candidates = ctrl.build_candidates();
+    let projects = ctrl
+        .conversations_db
+        .list_projects(false)
+        .unwrap_or_default();
+    json!({
+        "turbo": ctrl.settings.is_full_access_mode(),
+        "safety_preset": ctrl.settings.safety_preset().id(),
+        "active_model": candidates.first().map(pm_candidate_value),
+        "local_model_id": pm_local_instance_id(ctrl),
+        "models": candidates.iter().map(pm_candidate_value).collect::<Vec<_>>(),
+        "projects": projects
+            .iter()
+            .map(|p| {
+                let tasks = ctrl
+                    .conversations_db
+                    .list_work_tasks(&p.id, None)
+                    .unwrap_or_default();
+                json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "root_path": p.root_path,
+                    "tasks": tasks
+                        .iter()
+                        .map(|t| json!({
+                            "id": t.id,
+                            "title": t.title,
+                            "status": t.status.as_name(),
+                            "prompt_preview": pm_preview(&t.prompt, 160),
+                            "prompt": pm_preview(&t.prompt, 2000),
+                            "preset": t.safety_preset,
+                            "result_preview": pm_task_result_preview(ctrl, t),
+                            "created_at": t.created_at,
+                            "updated_at": t.updated_at,
+                        }))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// A job's latest assistant text (its result summary — or the
+/// roadblock it stopped at, e.g. "no write tool under the Safe
+/// preset") from its linked dispatch conversation. `None` when the
+/// job has no conversation or no assistant text yet.
+pub fn pm_task_result_preview(ctrl: &AppController, task: &WorkTask) -> Option<String> {
+    let conv_id = task.conversation_id.as_deref()?;
+    let conv = ctrl.conversations_db.get_conversation(conv_id).ok()??;
+    let last_text = conv
+        .messages
+        .iter()
+        .map(|m| m.to_chat_message())
+        .filter(|m| m.role == ChatRole::Assistant)
+        .filter_map(|m| {
+            let text: Vec<&str> = m
+                .parts
+                .iter()
+                .filter_map(|p| match p {
+                    MessagePart::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let text = text.join(" ");
+            (!text.trim().is_empty()).then_some(text)
+        })
+        .next_back()?;
+    Some(pm_preview(&last_text, 500))
+}
+
+/// Start a dispatch from the phone PM composer: same validation and
+/// spawn path as the desktop Projects form, pinned to the local
+/// model instance when one exists. Returns the new task id.
+pub fn start_pm_task(
+    ctrl: &Arc<AppController>,
+    project_id: &str,
+    title: &str,
+    prompt: &str,
+    preset: Option<SafetyPreset>,
+) -> Result<String, String> {
+    let prompt = validate_dispatch_prompt(prompt)?;
+    match ctrl.conversations_db.get_project(project_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Err(
+                "That project couldn't be found. Pick a project and try again.".to_string(),
+            )
+        }
+        Err(e) => {
+            return Err(format!(
+                "Couldn't load your projects. Please try again. ({e})"
+            ))
+        }
+    }
+    let mut task = build_dispatch_work_task(project_id, title, prompt, preset);
+    task.model_instance_id = pm_local_instance_id(ctrl);
+    let task_id = task.id.clone();
+    ctrl.conversations_db
+        .create_work_task(&task)
+        .map_err(|e| format!("Couldn't save this job. Please try again. ({e})"))?;
+    ctrl.spawn_dispatch_run(&task_id);
+    let _ = ctrl.ui_tx.send(UiNotification::Refresh);
+    Ok(task_id)
+}
+
+/// Re-run a phone PM job with an explicit preset override (the
+/// roadblock escape hatch: a Safe-preset job that stopped with "no
+/// write tool" retries under Standard/Full and can actually write).
+/// Returns the NEW task id; the original is left untouched.
+pub fn pm_retry_task(
+    ctrl: &Arc<AppController>,
+    task_id: &str,
+    preset: Option<SafetyPreset>,
+) -> Result<String, String> {
+    let task = ctrl
+        .conversations_db
+        .get_work_task(task_id)
+        .map_err(|e| format!("Couldn't load that job. Please try again. ({e})"))?
+        .ok_or_else(|| "That job couldn't be found.".to_string())?;
+    let preset = preset.or_else(|| task.safety_preset.as_deref().map(SafetyPreset::from_name));
+    start_pm_task(ctrl, &task.project_id, &task.title, &task.prompt, preset)
+}
+
+/// Phone PM job actions: cancel a running job, keep its worktree
+/// changes (ff-merge into the original folder), or discard them
+/// (restore the worktree). Keep/discard are async on the controller
+/// runtime (fire-and-forget with a warn log); the phone re-reads the
+/// snapshot to see the settled status.
+pub fn pm_task_action(
+    ctrl: &Arc<AppController>,
+    task_id: &str,
+    action: &str,
+) -> Result<(), String> {
+    match action {
+        "cancel" => {
+            if ctrl.cancel_dispatch(task_id) {
+                Ok(())
+            } else {
+                Err("That job couldn't be found.".to_string())
+            }
+        }
+        "keep" | "discard" => {
+            let this = ctrl.clone();
+            let id = task_id.to_string();
+            let keep = action == "keep";
+            ctrl.runtime.spawn(async move {
+                let res = if keep {
+                    this.keep_changes(&id).await
+                } else {
+                    this.undo_worktree_changes(&id).await
+                };
+                if let Err(e) = res {
+                    tracing::warn!(task_id = %id, action = %if keep { "keep" } else { "discard" }, error = %e, "phone PM job action failed");
+                }
+            });
+            Ok(())
+        }
+        other => Err(format!("Unknown job action '{other}'.")),
+    }
+}
+
+/// Phone Turbo toggle: sets the desktop Full Access bool AND the
+/// safety preset together (FullAccess on, Safe off). The preset half
+/// matters: dispatch/chat toolsets are filtered by preset, so the
+/// bool alone would skip prompts while still hiding write tools.
+/// Returns the settled Turbo state. Relay updates (snapshot, chat,
+/// job statuses) are unaffected by the toggle either way.
+pub fn set_pm_turbo(ctrl: &AppController, enabled: bool) -> bool {
+    ctrl.settings.set_full_access_mode(enabled);
+    ctrl.settings.set_safety_preset(if enabled {
+        SafetyPreset::FullAccess
+    } else {
+        SafetyPreset::Safe
+    });
+    ctrl.settings.is_full_access_mode()
+}
+
+/// Find-or-create the dedicated phone PM conversation.
+fn pm_chat_conversation_id(ctrl: &AppController) -> Result<String, String> {
+    let store = &ctrl.conversations_db;
+    if let Some(found) = store
+        .list_conversations()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|c| c.title == PM_CHAT_CONVERSATION_TITLE && !c.archived)
+    {
+        return Ok(found.id);
+    }
+    let mut conv = Conversation::new(
+        Uuid::new_v4().to_string(),
+        PM_CHAT_CONVERSATION_TITLE,
+        Utc::now().timestamp_millis(),
+    );
+    conv.pinned = true;
+    store
+        .upsert_conversation(&conv)
+        .map_err(|e| format!("Couldn't create the PM conversation. Please try again. ({e})"))?;
+    Ok(conv.id)
+}
+
+/// Append a phone PM chat message and run its turn on the PM
+/// conversation's own runtime, pinned to the local instance when
+/// configured. A busy runtime takes the message as steering, exactly
+/// like the desktop chat input. The desktop active conversation is
+/// never touched.
+pub fn send_pm_chat_message(ctrl: &Arc<AppController>, text: String) -> Result<(), String> {
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Message is empty.".to_string());
+    }
+    let conv_id = pm_chat_conversation_id(ctrl)?;
+    let turn_rt = ctrl.runtime_for(&conv_id);
+    if turn_rt.is_active() {
+        turn_rt.steering_queue.enqueue(trimmed);
+        turn_rt
+            .pending_steering_count
+            .fetch_add(1, Ordering::SeqCst);
+        let _ = ctrl.ui_tx.send(UiNotification::Refresh);
+        return Ok(());
+    }
+    let store = &ctrl.conversations_db;
+    let conv = store
+        .get_conversation(&conv_id)
+        .map_err(|e| format!("Couldn't load the PM conversation. Please try again. ({e})"))?
+        .ok_or_else(|| "The PM conversation couldn't be found.".to_string())?;
+    let mut history: Vec<ChatMessage> =
+        conv.messages.iter().map(|m| m.to_chat_message()).collect();
+    let user_msg = ChatMessage {
+        id: Uuid::new_v4().to_string(),
+        role: ChatRole::User,
+        parts: vec![MessagePart::Text(trimmed)],
+        attachments: Vec::new(),
+        ui_submission: None,
+        pending: false,
+        fallback_service_name: None,
+        status_note: false,
+        responses_id: None,
+        timestamp_epoch_ms: Utc::now().timestamp_millis(),
+        stat: None,
+        created_files: Vec::new(),
+    };
+    let idx = history.len() as i64;
+    if let Err(e) = store.upsert_message(&conv_id, idx, &user_msg.to_persisted()) {
+        ctrl.report_db_error("save phone PM message", &e);
+    }
+    history.push(user_msg);
+    ctrl.spawn_turn_from_history(
+        conv_id,
+        history,
+        None,
+        pm_local_instance_id(ctrl),
+    );
+    Ok(())
+}
+
+/// Recent PM chat history for the phone (user/assistant text only,
+/// last 50, oldest first), plus whether a turn is currently running.
+pub fn pm_chat_history_value(ctrl: &AppController) -> Value {
+    let store = &ctrl.conversations_db;
+    let conv_id = store
+        .list_conversations()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|c| c.title == PM_CHAT_CONVERSATION_TITLE && !c.archived)
+        .map(|c| c.id);
+    let (messages, active) = match conv_id.as_deref() {
+        Some(cid) => {
+            let active = ctrl.runtime_for(cid).is_active();
+            let msgs = store
+                .get_conversation(cid)
+                .ok()
+                .flatten()
+                .map(|conv| {
+                    let texts: Vec<Value> = conv
+                        .messages
+                        .iter()
+                        .map(|m| m.to_chat_message())
+                        .filter_map(|msg| {
+                            let role = match msg.role {
+                                ChatRole::User => "user",
+                                ChatRole::Assistant => "assistant",
+                                _ => return None,
+                            };
+                            let text: Vec<&str> = msg
+                                .parts
+                                .iter()
+                                .filter_map(|p| match p {
+                                    MessagePart::Text(t) => Some(t.as_str()),
+                                    _ => None,
+                                })
+                                .collect();
+                            let text = text.join(" ");
+                            if text.trim().is_empty() {
+                                None
+                            } else {
+                                Some(json!({
+                                    "role": role,
+                                    "text": pm_preview(&text, 4000),
+                                    "timestamp_epoch_ms": msg.timestamp_epoch_ms,
+                                }))
+                            }
+                        })
+                        .collect();
+                    let skip = texts.len().saturating_sub(50);
+                    texts.into_iter().skip(skip).collect::<Vec<Value>>()
+                })
+                .unwrap_or_default();
+            (msgs, active)
+        }
+        None => (Vec::new(), false),
+    };
+    let model = {
+        let candidates = ctrl.build_candidates();
+        let chosen = candidates
+            .iter()
+            .find(|c| c.service.is_on_device)
+            .or_else(|| candidates.first());
+        chosen
+            .map(|c| {
+                c.fallback_display_name
+                    .clone()
+                    .unwrap_or_else(|| c.service.display_name.to_string())
+            })
+            .unwrap_or_default()
+    };
+    json!({ "messages": messages, "active": active, "model": model })
 }
 
 /// S16: shared approve path (debug bridge + relay poller). Decision

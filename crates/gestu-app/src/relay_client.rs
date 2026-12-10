@@ -16,14 +16,18 @@ use std::time::Duration;
 
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use gestu_storage::models::RelayPairing;
+use gestu_storage::models::{Project, RelayPairing, SafetyPreset};
 use hkdf::Hkdf;
 use rand::Rng;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::state::{AppController, approve_on_ctrl, needs_you_value};
+use crate::state::{
+    AppController, approve_on_ctrl, needs_you_value, pm_chat_history_value, pm_retry_task,
+    pm_snapshot_value, pm_task_action, send_pm_chat_message, set_pm_turbo, start_pm_task,
+    validate_dispatch_prompt,
+};
 use crate::mobile_server::{gen_code, hash_token};
 
 pub const RELAY_BASE_URL: &str = "https://api.gestu.ca";
@@ -258,8 +262,35 @@ async fn relay_send(
     }
 }
 
+/// Title for a phone-created job: the caller's title when given,
+/// else the prompt's first line, capped so list rows stay one line.
+fn pm_task_title(title: &str, prompt: &str) -> String {
+    let explicit = title.trim();
+    if !explicit.is_empty() {
+        return explicit.chars().take(80).collect();
+    }
+    let first_line = prompt.trim().lines().next().unwrap_or("").trim();
+    let derived: String = first_line.chars().take(60).collect();
+    if derived.is_empty() {
+        "Dispatch".to_string()
+    } else {
+        derived
+    }
+}
+
+/// Which project a phone job lands in: the requested one when it
+/// still exists, else the first project. `None` when there are none.
+fn pick_pm_project_id(projects: &[Project], requested: Option<&str>) -> Option<String> {
+    if let Some(req) = requested {
+        if let Some(found) = projects.iter().find(|p| p.id == req) {
+            return Some(found.id.clone());
+        }
+    }
+    projects.first().map(|p| p.id.clone())
+}
+
 /// Handle one decrypted relay command; returns an optional reply payload.
-fn handle_relay_command(ctrl: &AppController, payload: &Value) -> Option<Value> {
+fn handle_relay_command(ctrl: &Arc<AppController>, payload: &Value) -> Option<Value> {
     match payload.get("type").and_then(|t| t.as_str()) {
         Some("approve") => {
             let gate = payload.get("gate").and_then(|x| x.as_str()).unwrap_or("");
@@ -304,6 +335,110 @@ fn handle_relay_command(ctrl: &AppController, payload: &Value) -> Option<Value> 
             "type": "needs_you_result",
             "payload": needs_you_value(ctrl),
         })),
+        Some("pm_snapshot") => Some(json!({
+            "type": "pm_snapshot_result",
+            "payload": pm_snapshot_value(ctrl),
+        })),
+        Some("pm_chat_history") => Some(json!({
+            "type": "pm_chat_history_result",
+            "payload": pm_chat_history_value(ctrl),
+        })),
+        Some("pm_chat") => {
+            let text = payload.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            match send_pm_chat_message(ctrl, text.to_string()) {
+                Ok(()) => Some(json!({ "type": "pm_chat_result", "ok": true })),
+                Err(e) => Some(json!({ "type": "pm_chat_result", "error": e })),
+            }
+        }
+        Some("pm_new_task") => {
+            let prompt = payload.get("prompt").and_then(|x| x.as_str()).unwrap_or("");
+            let title_raw = payload.get("title").and_then(|x| x.as_str()).unwrap_or("");
+            match validate_dispatch_prompt(prompt) {
+                Err(e) => Some(json!({ "type": "pm_new_task_result", "error": e })),
+                Ok(prompt) => {
+                    let projects =
+                        ctrl.conversations_db.list_projects(false).unwrap_or_default();
+                    let requested = payload
+                        .get("project_id")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty());
+                    match pick_pm_project_id(&projects, requested) {
+                        None => Some(json!({
+                            "type": "pm_new_task_result",
+                            "error": "No projects on your computer yet. Create one in Gestu on the PC first, then try again.",
+                        })),
+                        Some(project_id) => {
+                            let title = pm_task_title(title_raw, prompt);
+                            let preset = payload
+                                .get("preset")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(SafetyPreset::from_name);
+                            match start_pm_task(ctrl, &project_id, &title, prompt, preset) {
+                                Ok(task_id) => Some(json!({
+                                    "type": "pm_new_task_result",
+                                    "task_id": task_id,
+                                    "project_id": project_id,
+                                })),
+                                Err(e) => {
+                                    Some(json!({ "type": "pm_new_task_result", "error": e }))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some("pm_retry_task") => {
+            let task_id = payload
+                .get("task_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let preset = payload
+                .get("preset")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(SafetyPreset::from_name);
+            match pm_retry_task(ctrl, task_id, preset) {
+                Ok(new_id) => Some(json!({
+                    "type": "pm_retry_task_result",
+                    "task_id": task_id,
+                    "new_task_id": new_id,
+                })),
+                Err(e) => Some(json!({ "type": "pm_retry_task_result", "error": e })),
+            }
+        }
+        Some("pm_task_action") => {
+            let task_id = payload
+                .get("task_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let action = payload
+                .get("action")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            match pm_task_action(ctrl, task_id, action) {
+                Ok(()) => Some(json!({
+                    "type": "pm_task_action_result",
+                    "task_id": task_id,
+                    "ok": true,
+                })),
+                Err(e) => Some(json!({ "type": "pm_task_action_result", "error": e })),
+            }
+        }
+        Some("pm_set_turbo") => {
+            match payload.get("enabled").and_then(|x| x.as_bool()) {
+                Some(enabled) => Some(json!({
+                    "type": "pm_turbo_result",
+                    "turbo": set_pm_turbo(ctrl, enabled),
+                })),
+                None => Some(json!({
+                    "type": "pm_turbo_result",
+                    "error": "Missing enabled flag.",
+                })),
+            }
+        }
         other => {
             tracing::warn!("relay: unknown command type {:?}", other);
             None
@@ -568,6 +703,49 @@ mod tests {
         let set = keys(&[("plan", 1), ("root", 7)]);
         assert!(new_pending_keys(&set, &set).is_empty());
         assert!(new_pending_keys(&HashSet::new(), &HashSet::new()).is_empty());
+    }
+
+    fn pm_project(id: &str) -> Project {
+        Project {
+            id: id.to_string(),
+            name: id.to_string(),
+            root_path: String::new(),
+            remote_url: None,
+            default_branch: None,
+            created_at: 0,
+            updated_at: 0,
+            archived: false,
+        }
+    }
+
+    #[test]
+    fn pm_task_title_prefers_explicit_then_first_line() {
+        assert_eq!(pm_task_title("  My job  ", "prompt text"), "My job");
+        assert_eq!(
+            pm_task_title("", "Fix the login bug\nsecond line"),
+            "Fix the login bug"
+        );
+        assert_eq!(pm_task_title("   ", "   "), "Dispatch");
+        let long = "x".repeat(90);
+        assert_eq!(pm_task_title("", &long).chars().count(), 60);
+        assert_eq!(pm_task_title(&long, "prompt").chars().count(), 80);
+    }
+
+    #[test]
+    fn pick_pm_project_id_requested_then_first_then_none() {
+        let projects = vec![pm_project("p1"), pm_project("p2")];
+        assert_eq!(
+            pick_pm_project_id(&projects, Some("p2")).as_deref(),
+            Some("p2")
+        );
+        // Requested id gone (deleted project): fall back to the first.
+        assert_eq!(
+            pick_pm_project_id(&projects, Some("gone")).as_deref(),
+            Some("p1")
+        );
+        assert_eq!(pick_pm_project_id(&projects, None).as_deref(), Some("p1"));
+        assert_eq!(pick_pm_project_id(&[], Some("p1")), None);
+        assert_eq!(pick_pm_project_id(&[], None), None);
     }
 
     #[test]
