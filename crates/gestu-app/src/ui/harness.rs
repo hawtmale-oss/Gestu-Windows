@@ -129,6 +129,7 @@ pub struct HarnessWorkspaceState {
     plan_mode: RwLock<bool>,
     follow_enabled: RwLock<bool>,
     last_followed: RwLock<Option<PathBuf>>,
+    center_split: RwLock<bool>,
     inspector_open: RwLock<bool>,
     goal_paused: RwLock<bool>,
     goal_state: RwLock<HarnessGoalState>,
@@ -179,6 +180,7 @@ impl HarnessWorkspaceState {
             plan_mode: RwLock::new(false),
             follow_enabled: RwLock::new(false),
             last_followed: RwLock::new(None),
+            center_split: RwLock::new(false),
             inspector_open: RwLock::new(true),
             goal_paused: RwLock::new(false),
             goal_state: RwLock::new(HarnessGoalState::default()),
@@ -247,6 +249,14 @@ impl HarnessWorkspaceState {
 
     pub fn follow_enabled(&self) -> bool {
         *self.follow_enabled.read().expect("follow")
+    }
+
+    pub fn center_split(&self) -> bool {
+        *self.center_split.read().expect("split")
+    }
+
+    pub fn set_center_split(&self, on: bool) {
+        *self.center_split.write().expect("split") = on;
     }
 
     pub fn set_follow_enabled(&self, on: bool) {
@@ -1044,6 +1054,7 @@ pub fn render_harness(
     let inspector_open = state.inspector_open();
     state.apply_follow();
     let follow_enabled = state.follow_enabled();
+    let split_on = state.center_split();
 
     let prompt_has_text = !prompt_input.read(cx_app).value().trim().is_empty();
     let term_has_text = !terminal_input.read(cx_app).value().trim().is_empty();
@@ -1065,6 +1076,7 @@ pub fn render_harness(
             sandbox,
             plan_mode,
             follow_enabled,
+            split_on,
             inspector_open,
             on_exit,
         ))
@@ -1107,6 +1119,7 @@ fn render_top_bar(
     sandbox: HarnessSandboxMode,
     plan_mode: bool,
     follow_enabled: bool,
+    split_on: bool,
     inspector_open: bool,
     on_exit: impl Fn(&mut App) + Clone + 'static,
 ) -> impl IntoElement {
@@ -1390,6 +1403,48 @@ fn render_top_bar(
                             }),
                         ))
                         .child(if follow_enabled { "Follow: ON" } else { "Follow" }),
+                )
+                // Split toggle (S14): Agent + Files side by side in center pane
+                .child(
+                    div()
+                        .id("harness-split-toggle")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .border_1()
+                        .border_color(if split_on {
+                            argb_alpha(palette.secondary, 0.55)
+                        } else {
+                            line
+                        })
+                        .bg(if split_on {
+                            argb_to_hsla(palette.secondary_container)
+                        } else {
+                            argb_to_hsla(palette.surface_container)
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(if split_on {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if split_on {
+                            argb_to_hsla(palette.on_secondary_container)
+                        } else {
+                            argb_to_hsla(palette.on_surface_variant)
+                        })
+                        .on_click({
+                            let st_split = state.clone();
+                            move |_, _, cx| {
+                                let next = !st_split.center_split();
+                                st_split.set_center_split(next);
+                                cx.refresh_windows();
+                            }
+                        })
+                        .child(if split_on { "Split: ON" } else { "Split" }),
                 )
                 // Inspector toggle
                 .child(
@@ -1882,8 +1937,35 @@ fn render_center_pane(
         // Active tab body
         .child(match active_tab {
             HarnessTab::Agent => {
-                render_agent_tab(state, palette, line, prompt_input, prompt_has_text)
-                    .into_any_element()
+                let agent_el =
+                    render_agent_tab(state, palette, line, prompt_input, prompt_has_text)
+                        .into_any_element();
+                if state.center_split() {
+                    // S14: split center — Agent left, Files preview right (fixed 340px).
+                    div()
+                        .id("harness-center-split")
+                        .flex_1()
+                        .min_w_0()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .child(div().flex_1().min_w_0().flex().flex_col().child(agent_el))
+                        .child(div().w(px(1.0)).flex_shrink_0().bg(line))
+                        .child(
+                            div()
+                                .w(px(340.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    render_file_preview_tab(state, palette, line)
+                                        .into_any_element(),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
+                    agent_el
+                }
             }
             HarnessTab::PowerShell => {
                 render_powershell_tab(state, palette, line, terminal_input, term_has_text)
@@ -3214,6 +3296,19 @@ mod tests {
         assert!(!is_read_only_shell_command("echo hi > out.txt"));
         assert!(!is_read_only_shell_command("git commit -m 'test'"));
         assert!(!is_read_only_shell_command("rm -rf tmp"));
+    }
+
+    #[test]
+    fn center_split_defaults_off_and_toggles() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = temp_workspace("gestu-harness-split");
+        let state = HarnessWorkspaceState::new(dir.clone(), rt.handle().clone());
+        assert!(!state.center_split());
+        state.set_center_split(true);
+        assert!(state.center_split());
+        state.set_center_split(false);
+        assert!(!state.center_split());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
