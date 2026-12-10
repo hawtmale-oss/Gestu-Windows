@@ -148,3 +148,37 @@ to the screen bottom, and push settled on the in-app relay wake poller
 Verified on-device by screenshot in General, Voice and Integrations;
 pairing bottom-bar visual check and live wake delivery re-check stay
 pending while the phone is in daily use.
+
+Post-2.9.0 final-state addendum (v2.9.1, physical-phone verified
+where noted): the phone Project Manager moved into the Activity tab
+(jobs with roadblock results and Write/Keep/Edit/Discard overrides,
+Turbo toggle synced with the desktop compose-bar chip and Settings,
+finalized decisions in Activity with a persisted Clear, conversation
+picker dropdown with long-press rename, timestamps, `[Phone]` audit
+notes on the desktop, and group Approve/Deny with needs-you
+auto-poll). Desktop gained clear-finished-jobs (gate-confirmed,
+worktree/branch cleanup, in-flight guard), per-card Discard,
+date+time job stamps with newest-first ordering, right-click
+Reveal-in-Explorer, the compose-bar restructure (attachment left,
+mic/voice floating pills), and the browser right-pane collapse +
+drag fixes (root-caused to raw `ShowWindow` vs tao visibility, plus
+stale-report detection). Keep merging was hardened (proceed-to-merge
+on already-committed branches, no-ff fallback when the base moved,
+live-proven via merge commit `6181ac6`), startup recovery marks
+orphaned Running jobs Failed and resumes Queued ones, and Esc now
+closes a job review (tracked focus handle). Third-party connectivity
+to the harness shipped via the relay: Slack/GitHub/generic bot
+ingress with optional preset passthrough, `issue_comment` and
+`check_run` jobs, and finished-job replies (Slack `response_url`;
+GitHub comments when `BOT_GITHUB_TOKEN` is set) — live-proven for
+generic, Slack-form, PR, comment, and check_run shapes. A Local CLI
+agent provider (any command-line agent such as Claude Code/Codex
+via a command template) and CLI parity (`browser navigate`,
+`bot hook-url`) round out the Orca comparison in
+`docs/ORCA-COMPARISON.md`. Release 2.9.1 MSI is rebuilt and
+digest-verified from `3afe17b`. Remaining open items are all
+phone-present verifications (final APK install/visuals, traceroute
+tests 6–9) and credential-gated live tests (real Slack/GitHub
+tokens), deliberately deferred big-ticket gaps (coordinator
+orchestration, SSH/cloud workspaces, Linear/tasks panel, general
+split panes, signed builds) documented in the comparison.
