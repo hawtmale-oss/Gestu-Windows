@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Local};
 use gestu_storage::models::{
-    Project, ReviewAnnotation, SafetyPreset, WorkTask, WorkTaskStatus,
+    Project, ReviewAnnotation, SafetyPreset, ScheduledTask, WorkTask, WorkTaskStatus,
 };
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -40,6 +40,48 @@ pub const FINISHED_TOGGLE_LABEL: &str = "Finished";
 
 /// S6a: shown when every task is finished and the filter hides them.
 pub const NO_CURRENT_JOBS_TEXT: &str = "No current jobs.";
+
+/// S7b: Scheduled section header (right column, below the task list).
+pub const SCHEDULED_SECTION_HEADER: &str = "Scheduled";
+
+/// S7b: shown when the selected project has no scheduled tasks.
+pub const SCHEDULED_EMPTY_TEXT: &str = "Nothing scheduled yet.";
+
+/// S7b: add-form kind label.
+pub const SCHEDULE_RUNS_LABEL: &str = "Runs";
+
+/// S7b: add-form kind chip labels.
+pub const SCHEDULE_KIND_EVERY_DAY_LABEL: &str = "Every day";
+pub const SCHEDULE_KIND_WEEKDAYS_LABEL: &str = "Weekdays";
+pub const SCHEDULE_KIND_WEEKLY_LABEL: &str = "Weekly";
+
+/// S7b: weekday chips in display order: `(cron day-of-week, label)`
+/// with cron numbering `0 = Sunday .. 6 = Saturday` (see
+/// `gestu_storage::cron`).
+pub const SCHEDULE_WEEKDAYS: [(u8, &str); 7] = [
+    (1, "Mon"),
+    (2, "Tue"),
+    (3, "Wed"),
+    (4, "Thu"),
+    (5, "Fri"),
+    (6, "Sat"),
+    (0, "Sun"),
+];
+
+/// S7b: time field placeholder.
+pub const SCHEDULE_TIME_PLACEHOLDER: &str = "09:00";
+
+/// S7b: new-scheduled-task prompt placeholder.
+pub const SCHEDULED_PROMPT_PLACEHOLDER: &str = "What should happen?";
+
+/// S7b: add-form submit label.
+pub const SCHEDULE_SUBMIT_LABEL: &str = "Schedule";
+
+/// S7b: validation error, time not strictly `HH:MM` (24-hour).
+pub const SCHEDULE_TIME_ERROR: &str = "Use 24-hour time like 09:30.";
+
+/// S7b: validation error, prompt blank.
+pub const SCHEDULE_PROMPT_ERROR: &str = "Tell Gestu what should happen.";
 
 /// Prompt textarea placeholder.
 pub const PROMPT_PLACEHOLDER: &str = "What would you like done?";
@@ -424,10 +466,30 @@ pub struct ProjectsUiState {
     pub annotation_input: Option<Entity<InputState>>,
     /// S6a: show finished (Done/Cancelled) tasks in the list.
     pub show_finished: bool,
+    /// S7b: scheduled-task prompt (mirrors the new-job `prompt`
+    /// construction: a `TextareaState` owned by the shell).
+    pub scheduled_prompt: Entity<TextareaState>,
+    /// S7b: scheduled-task time of day (`HH:MM`, single-line).
+    pub scheduled_time: Entity<InputState>,
+    /// S7b: scheduled-task kind radio (default Every day).
+    pub scheduled_kind: ScheduleKind,
+    /// S7b: scheduled-task weekday (cron dow `0 = Sun .. 6 = Sat`;
+    /// only used when `scheduled_kind` is Weekly; default Mon).
+    pub scheduled_weekday: u8,
+    /// S7b: scheduled-task safety preset (default Standard; separate
+    /// from the new-job `preset` so the two forms never alias).
+    pub scheduled_preset: SafetyPreset,
+    /// S7b: scheduled-form validation error (layman text verbatim).
+    pub scheduled_error: Option<String>,
 }
 
 impl ProjectsUiState {
-    pub fn new(prompt: Entity<TextareaState>, browser_address: Entity<InputState>) -> Self {
+    pub fn new(
+        prompt: Entity<TextareaState>,
+        browser_address: Entity<InputState>,
+        scheduled_prompt: Entity<TextareaState>,
+        scheduled_time: Entity<InputState>,
+    ) -> Self {
         Self {
             selected_project_id: None,
             prompt,
@@ -442,6 +504,12 @@ impl ProjectsUiState {
             annotation_target: None,
             annotation_input: None,
             show_finished: false,
+            scheduled_prompt,
+            scheduled_time,
+            scheduled_kind: ScheduleKind::EveryDay,
+            scheduled_weekday: 1,
+            scheduled_preset: SafetyPreset::Standard,
+            scheduled_error: None,
         }
     }
 }
@@ -494,6 +562,19 @@ pub struct ProjectsCallbacks {
     pub on_review_action: Arc<dyn Fn(ReviewUiAction, &mut Window, &mut App) + 'static>,
     /// S6a: flip `ProjectsUiState::show_finished` (shell owns the slot).
     pub on_toggle_finished: Arc<dyn Fn(&mut App) + 'static>,
+    /// S7b: validate the scheduled form and create the task for the
+    /// selected project (shell reads the entities, like
+    /// `on_start_job`; window needed to clear the prompt).
+    pub on_create_scheduled: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
+    /// S7b: delete a scheduled task by id. Immediate by design (v1):
+    /// the only loss is the schedule itself, and there is no undo.
+    pub on_delete_scheduled: Arc<dyn Fn(String, &mut App) + 'static>,
+    /// S7b: scheduled kind radio (mirrors `on_preset_change`).
+    pub on_scheduled_kind_change: Arc<dyn Fn(ScheduleKind, &mut App) + 'static>,
+    /// S7b: scheduled weekday chip (cron dow).
+    pub on_scheduled_weekday_change: Arc<dyn Fn(u8, &mut App) + 'static>,
+    /// S7b: scheduled preset chips (separate from the new-job preset).
+    pub on_scheduled_preset_change: Arc<dyn Fn(SafetyPreset, &mut App) + 'static>,
 }
 
 /// Short chip label for a preset (chip row, left to right in
@@ -504,6 +585,177 @@ pub fn preset_label(preset: SafetyPreset) -> &'static str {
         SafetyPreset::Standard => "Standard",
         SafetyPreset::FullAccess => "Full access",
     }
+}
+
+/// S7b: preset chip label for a stored preset id (`safe` /
+/// `standard` / `full_access`, see `SafetyPreset::id`). Unknown ids
+/// yield `None` so a row shows no chip rather than reinterpreting a
+/// corrupt stored value (dispatch resolution stays `from_name`'s job).
+pub fn preset_label_for_id(id: &str) -> Option<&'static str> {
+    match id.trim() {
+        "safe" => Some(preset_label(SafetyPreset::Safe)),
+        "standard" => Some(preset_label(SafetyPreset::Standard)),
+        "full_access" => Some(preset_label(SafetyPreset::FullAccess)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S7b: scheduled tasks — pure helpers (cron label / builder / predicates)
+// ---------------------------------------------------------------------------
+
+/// S7b: schedule kind chosen in the add form (radio chips).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleKind {
+    EveryDay,
+    Weekdays,
+    Weekly,
+}
+
+impl ScheduleKind {
+    pub const ALL: &'static [ScheduleKind] =
+        &[Self::EveryDay, Self::Weekdays, Self::Weekly];
+}
+
+/// S7b: chip label for a schedule kind.
+pub fn schedule_kind_label(kind: ScheduleKind) -> &'static str {
+    match kind {
+        ScheduleKind::EveryDay => SCHEDULE_KIND_EVERY_DAY_LABEL,
+        ScheduleKind::Weekdays => SCHEDULE_KIND_WEEKDAYS_LABEL,
+        ScheduleKind::Weekly => SCHEDULE_KIND_WEEKLY_LABEL,
+    }
+}
+
+/// S7b: weekday label for a cron day-of-week (`0`/`7` = Sunday,
+/// `1` = Monday, .. `6` = Saturday); `None` outside `0..=7`.
+pub fn weekday_label(cron_dow: u8) -> Option<&'static str> {
+    SCHEDULE_WEEKDAYS
+        .iter()
+        .find(|(dow, _)| *dow == cron_dow || (cron_dow == 7 && *dow == 0))
+        .map(|(_, label)| *label)
+}
+
+/// S7b: validate a form time strictly as `\d\d:\d\d` with hour
+/// `00..=23` and minute `00..=59`; returns `(hour, minute)` or the
+/// layman time error.
+fn parse_schedule_time(time: &str) -> Result<(u32, u32), String> {
+    let bytes = time.as_bytes();
+    let well_formed = bytes.len() == 5
+        && bytes[2] == b':'
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit();
+    if !well_formed {
+        return Err(SCHEDULE_TIME_ERROR.to_string());
+    }
+    let hour: u32 = time[..2].parse().map_err(|_| SCHEDULE_TIME_ERROR.to_string())?;
+    let minute: u32 = time[3..].parse().map_err(|_| SCHEDULE_TIME_ERROR.to_string())?;
+    if hour > 23 || minute > 59 {
+        return Err(SCHEDULE_TIME_ERROR.to_string());
+    }
+    Ok((hour, minute))
+}
+
+/// S7b: inverse of [`schedule_label`]'s preset forms — build the stored
+/// 5-field cron (`minute hour dom month dow`) for a form selection:
+///
+/// - every day: `m h * * *`
+/// - weekdays: `m h * * 1-5`
+/// - weekly: `m h * * <dow>` — `weekday` is a cron day-of-week
+///   (`0 = Sunday .. 6 = Saturday`) and is required iff `kind` is
+///   [`ScheduleKind::Weekly`], and ignored (rejected) otherwise.
+///
+/// `time` must be strictly `HH:MM` 24-hour; anything else (and any
+/// weekday/kind mismatch, which the form cannot produce — the weekday
+/// row defaults to Monday) yields [`SCHEDULE_TIME_ERROR`] so no extra
+/// copy enters the UI.
+pub fn schedule_chip_to_cron(
+    kind: ScheduleKind,
+    weekday: Option<u8>,
+    time: &str,
+) -> Result<String, String> {
+    let (hour, minute) = parse_schedule_time(time.trim())?;
+    let dow_field = match kind {
+        ScheduleKind::EveryDay => {
+            if weekday.is_some() {
+                return Err(SCHEDULE_TIME_ERROR.to_string());
+            }
+            "*".to_string()
+        }
+        ScheduleKind::Weekdays => {
+            if weekday.is_some() {
+                return Err(SCHEDULE_TIME_ERROR.to_string());
+            }
+            "1-5".to_string()
+        }
+        ScheduleKind::Weekly => {
+            let dow = weekday.filter(|d| *d <= 6).ok_or_else(|| SCHEDULE_TIME_ERROR.to_string())?;
+            dow.to_string()
+        }
+    };
+    Ok(format!("{minute} {hour} * * {dow_field}"))
+}
+
+/// S7b: validate the add form and build what the create callback
+/// stores: `(trimmed prompt, cron)`. Prompt-blank is reported before
+/// the time error so an untouched form asks for the prompt first.
+pub fn scheduled_form_cron(
+    prompt: &str,
+    time: &str,
+    kind: ScheduleKind,
+    weekday: Option<u8>,
+) -> Result<(String, String), String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return Err(SCHEDULE_PROMPT_ERROR.to_string());
+    }
+    let cron = schedule_chip_to_cron(kind, weekday, time)?;
+    Ok((prompt.to_string(), cron))
+}
+
+/// S7b: plain row label for a stored scheduled task, derived from its
+/// stored cron expression:
+///
+/// - `m h * * *` → `Every day HH:MM`
+/// - `m h * * 1-5` → `Weekdays HH:MM`
+/// - `m h * * <dow>` → `Weekly <Mon|..|Sun> HH:MM`
+///
+/// `HH:MM` is zero-padded. Any stored form that is not one of these
+/// presets (including no cron at all) falls back to `Cron <expr>`.
+pub fn schedule_label(task: &ScheduledTask) -> String {
+    let expr = task.cron.as_deref().unwrap_or("").trim();
+    let fallback = if expr.is_empty() {
+        "Cron".to_string()
+    } else {
+        format!("Cron {expr}")
+    };
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 || fields[2] != "*" || fields[3] != "*" {
+        return fallback;
+    }
+    let (Ok(minute), Ok(hour)) = (fields[0].parse::<u32>(), fields[1].parse::<u32>()) else {
+        return fallback;
+    };
+    if minute > 59 || hour > 23 {
+        return fallback;
+    }
+    let time = format!("{hour:02}:{minute:02}");
+    match fields[4] {
+        "*" => format!("{SCHEDULE_KIND_EVERY_DAY_LABEL} {time}"),
+        "1-5" => format!("{SCHEDULE_KIND_WEEKDAYS_LABEL} {time}"),
+        dow => match dow.parse::<u8>().ok().and_then(weekday_label) {
+            Some(day) if dow.bytes().all(|b| b.is_ascii_digit()) => {
+                format!("{SCHEDULE_KIND_WEEKLY_LABEL} {day} {time}")
+            }
+            _ => fallback,
+        },
+    }
+}
+
+/// S7b: is this stored task bound to `project_id`?
+pub fn is_scheduled_for_project(task: &ScheduledTask, project_id: &str) -> bool {
+    task.project_id.as_deref() == Some(project_id)
 }
 
 /// Needs-you strip text, e.g. `● 3 need your answer`.
@@ -994,6 +1246,9 @@ pub fn render_projects(
         for task in &visible_tasks {
             task_list = task_list.child(task_card(ctrl, palette, task, callbacks));
         }
+        // S7b: Scheduled section below the task list (same scroll
+        // column; hidden with the list in Browser/Review views).
+        task_list = task_list.child(scheduled_section(ctrl, palette, state, callbacks, &project.id));
         let review_task = state
             .review_task_id
             .as_deref()
@@ -2156,20 +2411,337 @@ fn task_card(
     .into_any_element()
 }
 
-fn new_job_form(
+/// S7b: one radio chip in the scheduled form (kind / weekday rows).
+fn form_chip(
+    palette: &GestuPalette,
+    id: String,
+    label: &'static str,
+    selected: bool,
+    on_click: Arc<dyn Fn(&mut App) + 'static>,
+) -> AnyElement {
+    let line = hairline(palette);
+    let mut chip = div()
+        .id(SharedString::from(id))
+        .cursor_pointer()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(GestuRadius::PILL))
+        .flex()
+        .flex_row()
+        .items_center()
+        .text_size(px(12.0))
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .on_click(move |_, _, app| on_click(app))
+        .child(label);
+    chip = if selected {
+        chip.bg(argb_to_hsla(palette.primary))
+            .text_color(argb_to_hsla(palette.on_primary))
+    } else {
+        chip.bg(argb_to_hsla(palette.surface_container))
+            .border_1()
+            .border_color(line)
+            .text_color(argb_to_hsla(palette.on_surface_variant))
+            .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+    };
+    chip.into_any_element()
+}
+
+fn schedule_kind_slug(kind: ScheduleKind) -> &'static str {
+    match kind {
+        ScheduleKind::EveryDay => "every-day",
+        ScheduleKind::Weekdays => "weekdays",
+        ScheduleKind::Weekly => "weekly",
+    }
+}
+
+/// S7b: Scheduled section under the task list (selected project):
+/// header, one row per project-bound scheduled task, then the always
+/// rendered (non-collapsible) add form. Delete is immediate — no
+/// confirm, no undo in v1: losing a schedule costs nothing but the
+/// schedule itself (see `ProjectsCallbacks::on_delete_scheduled`).
+fn scheduled_section(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    state: &ProjectsUiState,
+    callbacks: &ProjectsCallbacks,
+    project_id: &str,
+) -> AnyElement {
+    let line = hairline(palette);
+    let scheduled: Vec<ScheduledTask> = ctrl
+        .task_store
+        .list_tasks()
+        .into_iter()
+        .filter(|t| is_scheduled_for_project(t, project_id))
+        .collect();
+
+    let mut section = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(GestuSpacing::SM))
+        .child(
+            div()
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb_to_hsla(palette.on_background))
+                .child(SCHEDULED_SECTION_HEADER),
+        );
+
+    if scheduled.is_empty() {
+        section = section.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child(SCHEDULED_EMPTY_TEXT),
+        );
+    }
+    for task in &scheduled {
+        let on_delete = callbacks.on_delete_scheduled.clone();
+        let tid = task.id.clone();
+        let mut row = div()
+            .id(SharedString::from(format!("project-scheduled-row-{}", task.id)))
+            .w_full()
+            .min_w_0()
+            .px(px(GestuSpacing::MD))
+            .py(px(GestuSpacing::SM))
+            .rounded(px(GestuRadius::CARD))
+            .border_1()
+            .border_color(line)
+            .bg(argb_to_hsla(palette.surface_container_low))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(GestuSpacing::SM))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb_to_hsla(palette.on_background))
+                    .child(schedule_label(task)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child(task.prompt.clone()),
+            );
+        if let Some(preset) = task
+            .safety_preset
+            .as_deref()
+            .and_then(preset_label_for_id)
+        {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .bg(argb_to_hsla(palette.secondary_container))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb_to_hsla(palette.on_secondary_container))
+                    .child(preset),
+            );
+        }
+        row = row.child(
+            div()
+                .id(SharedString::from(format!(
+                    "project-scheduled-delete-{}",
+                    task.id
+                )))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(GestuRadius::SMALL))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                .on_click(move |_, _, app| on_delete(tid.clone(), app))
+                .child(icon(
+                    IconName::Trash,
+                    px(12.0),
+                    argb_to_hsla(palette.on_surface_variant),
+                )),
+        );
+        section = section.child(row);
+    }
+
+    section
+        .child(scheduled_form(palette, state, callbacks))
+        .into_any_element()
+}
+
+/// S7b: compact add form card (prompt, Runs chips, weekday chips when
+/// Weekly, time, preset chips + summary, inline error, Schedule).
+fn scheduled_form(
     palette: &GestuPalette,
     state: &ProjectsUiState,
     callbacks: &ProjectsCallbacks,
 ) -> AnyElement {
     let line = hairline(palette);
-    let on_start = callbacks.on_start_job.clone();
 
+    let mut kind_chips = div().flex().flex_row().gap(px(GestuSpacing::SM));
+    for kind in ScheduleKind::ALL.iter().copied() {
+        let on_kind = callbacks.on_scheduled_kind_change.clone();
+        kind_chips = kind_chips.child(form_chip(
+            palette,
+            format!("project-scheduled-kind-{}", schedule_kind_slug(kind)),
+            schedule_kind_label(kind),
+            kind == state.scheduled_kind,
+            Arc::new(move |app| on_kind(kind, app)),
+        ));
+    }
+    let runs_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(GestuSpacing::SM))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child(SCHEDULE_RUNS_LABEL),
+        )
+        .child(kind_chips);
+
+    let mut form = div()
+        .w_full()
+        .min_w_0()
+        .p(px(GestuSpacing::MD))
+        .rounded(px(GestuRadius::CARD))
+        .border_1()
+        .border_color(line)
+        .bg(argb_to_hsla(palette.surface_container_low))
+        .flex()
+        .flex_col()
+        .gap(px(GestuSpacing::SM))
+        .child(
+            div()
+                .w_full()
+                .rounded(px(GestuRadius::CONTROL))
+                .bg(argb_to_hsla(palette.surface_container))
+                .border_1()
+                .border_color(line)
+                .px(px(10.0))
+                .py(px(6.0))
+                .child(
+                    Textarea::new(&state.scheduled_prompt)
+                        .appearance(false)
+                        .bordered(false),
+                ),
+        )
+        .child(runs_row);
+
+    if state.scheduled_kind == ScheduleKind::Weekly {
+        let mut weekday_chips = div().flex().flex_row().gap(px(5.0));
+        for (dow, label) in SCHEDULE_WEEKDAYS {
+            let on_weekday = callbacks.on_scheduled_weekday_change.clone();
+            weekday_chips = weekday_chips.child(form_chip(
+                palette,
+                format!("project-scheduled-weekday-{dow}"),
+                label,
+                dow == state.scheduled_weekday,
+                Arc::new(move |app| on_weekday(dow, app)),
+            ));
+        }
+        form = form.child(weekday_chips);
+    }
+
+    let on_create = callbacks.on_create_scheduled.clone();
+    form = form
+        .child(
+            div()
+                .w(px(110.0))
+                .rounded(px(GestuRadius::SMALL))
+                .bg(argb_to_hsla(palette.surface_container))
+                .border_1()
+                .border_color(line)
+                .px(px(10.0))
+                .py(px(6.0))
+                .child(
+                    Input::new(&state.scheduled_time)
+                        .appearance(false)
+                        .bordered(false),
+                ),
+        )
+        .child(preset_chips(
+            palette,
+            state.scheduled_preset,
+            "project-scheduled-preset-",
+            callbacks.on_scheduled_preset_change.clone(),
+        ))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(11.5))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child(state.scheduled_preset.layman_summary()),
+        );
+
+    let mut bottom = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(GestuSpacing::SM));
+    if let Some(err) = &state.scheduled_error {
+        bottom = bottom.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11.5))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child(err.clone()),
+        );
+    } else {
+        bottom = bottom.child(div().flex_1());
+    }
+    bottom = bottom.child(
+        div()
+            .id("project-scheduled-submit")
+            .cursor_pointer()
+            .flex_shrink_0()
+            .px(px(14.0))
+            .py(px(7.0))
+            .rounded(px(GestuRadius::PILL))
+            .bg(argb_to_hsla(palette.primary))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(argb_to_hsla(palette.on_primary))
+            .hover(|s| s.opacity(0.90))
+            .on_click(move |_, window, app| on_create(window, app))
+            .child(SCHEDULE_SUBMIT_LABEL),
+    );
+    form.child(bottom).into_any_element()
+}
+
+/// S7b: preset chip row shared by the new-job and scheduled forms
+/// (same rendering; each form keeps its own selected preset + callback).
+fn preset_chips(
+    palette: &GestuPalette,
+    selected: SafetyPreset,
+    id_prefix: &str,
+    on_change: Arc<dyn Fn(SafetyPreset, &mut App) + 'static>,
+) -> AnyElement {
+    let line = hairline(palette);
     let mut chips = div().flex().flex_row().gap(px(GestuSpacing::SM));
     for preset in SafetyPreset::ALL.iter().copied() {
-        let is_selected = preset == state.preset;
-        let on_preset = callbacks.on_preset_change.clone();
+        let is_selected = preset == selected;
+        let on_preset = on_change.clone();
         let mut chip = div()
-            .id(SharedString::from(format!("project-preset-{}", preset.id())))
+            .id(SharedString::from(format!("{id_prefix}{}", preset.id())))
             .cursor_pointer()
             .px(px(12.0))
             .py(px(5.0))
@@ -2198,6 +2770,23 @@ fn new_job_form(
         };
         chips = chips.child(chip);
     }
+    chips.into_any_element()
+}
+
+fn new_job_form(
+    palette: &GestuPalette,
+    state: &ProjectsUiState,
+    callbacks: &ProjectsCallbacks,
+) -> AnyElement {
+    let line = hairline(palette);
+    let on_start = callbacks.on_start_job.clone();
+
+    let chips = preset_chips(
+        palette,
+        state.preset,
+        "project-preset-",
+        callbacks.on_preset_change.clone(),
+    );
 
     div()
         .w_full()
@@ -2592,6 +3181,142 @@ index 666..000
         let f = build_untracked_file("raw.bin", b"a\0b\n");
         assert!(f.is_binary);
         assert!(f.hunks.is_empty());
+    }
+
+    fn scheduled(cron: Option<&str>, project_id: Option<&str>) -> ScheduledTask {
+        use gestu_storage::models::{TaskStatus, TaskTrigger};
+        ScheduledTask {
+            id: "s1".to_string(),
+            description: "Nightly".to_string(),
+            prompt: "tidy".to_string(),
+            scheduled_at_epoch_ms: 0,
+            created_at_epoch_ms: 0,
+            cron: cron.map(str::to_string),
+            trigger: TaskTrigger::Cron,
+            status: TaskStatus::Pending,
+            last_result: None,
+            consecutive_failures: 0,
+            running_since_epoch_ms: 0,
+            recent_executions: Vec::new(),
+            is_hidden: false,
+            project_id: project_id.map(str::to_string),
+            safety_preset: None,
+        }
+    }
+
+    #[test]
+    fn scheduled_strings_are_exact() {
+        assert_eq!(SCHEDULED_SECTION_HEADER, "Scheduled");
+        assert_eq!(SCHEDULED_EMPTY_TEXT, "Nothing scheduled yet.");
+        assert_eq!(SCHEDULE_RUNS_LABEL, "Runs");
+        assert_eq!(schedule_kind_label(ScheduleKind::EveryDay), "Every day");
+        assert_eq!(schedule_kind_label(ScheduleKind::Weekdays), "Weekdays");
+        assert_eq!(schedule_kind_label(ScheduleKind::Weekly), "Weekly");
+        let weekdays: Vec<&str> = SCHEDULE_WEEKDAYS.iter().map(|(_, l)| *l).collect();
+        assert_eq!(weekdays, vec!["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
+        assert_eq!(SCHEDULE_TIME_PLACEHOLDER, "09:00");
+        assert_eq!(SCHEDULED_PROMPT_PLACEHOLDER, "What should happen?");
+        assert_eq!(SCHEDULE_SUBMIT_LABEL, "Schedule");
+        assert_eq!(SCHEDULE_TIME_ERROR, "Use 24-hour time like 09:30.");
+        assert_eq!(SCHEDULE_PROMPT_ERROR, "Tell Gestu what should happen.");
+    }
+
+    #[test]
+    fn schedule_label_table() {
+        let label = |cron: Option<&str>| schedule_label(&scheduled(cron, Some("p1")));
+        assert_eq!(label(Some("0 9 * * *")), "Every day 09:00");
+        assert_eq!(label(Some("30 9 * * 1-5")), "Weekdays 09:30");
+        assert_eq!(label(Some("5 9 * * 1")), "Weekly Mon 09:05");
+        assert_eq!(label(Some("0 0 * * *")), "Every day 00:00");
+        assert_eq!(label(Some("15 23 * * 6")), "Weekly Sat 23:15");
+        assert_eq!(label(Some("15 23 * * 0")), "Weekly Sun 23:15");
+        assert_eq!(label(Some("15 23 * * 7")), "Weekly Sun 23:15");
+        // Fallbacks: non-preset forms keep the stored expression.
+        assert_eq!(label(Some("*/15 9 * * 1")), "Cron */15 9 * * 1");
+        assert_eq!(label(Some("0 9 1 * *")), "Cron 0 9 1 * *");
+        assert_eq!(label(Some("0 9 * * 1,3")), "Cron 0 9 * * 1,3");
+        assert_eq!(label(Some("0 9 * *")), "Cron 0 9 * *");
+        assert_eq!(label(Some("60 9 * * *")), "Cron 60 9 * * *");
+        assert_eq!(label(Some("0 24 * * *")), "Cron 0 24 * * *");
+        assert_eq!(label(Some("garbage")), "Cron garbage");
+        assert_eq!(label(None), "Cron");
+    }
+
+    #[test]
+    fn schedule_builder_round_trips_through_label() {
+        let cases = [
+            (ScheduleKind::EveryDay, None, "09:00", "0 9 * * *", "Every day 09:00"),
+            (ScheduleKind::Weekdays, None, "09:30", "30 9 * * 1-5", "Weekdays 09:30"),
+            (ScheduleKind::Weekly, Some(1), "09:05", "5 9 * * 1", "Weekly Mon 09:05"),
+            (ScheduleKind::Weekly, Some(0), "00:00", "0 0 * * 0", "Weekly Sun 00:00"),
+            (ScheduleKind::Weekly, Some(6), "23:15", "15 23 * * 6", "Weekly Sat 23:15"),
+        ];
+        for (kind, weekday, time, cron, label) in cases {
+            let built = schedule_chip_to_cron(kind, weekday, time).expect("valid form");
+            assert_eq!(built, cron, "{kind:?}");
+            assert_eq!(schedule_label(&scheduled(Some(&built), Some("p1"))), label);
+        }
+    }
+
+    #[test]
+    fn schedule_builder_validation_errors_are_exact() {
+        for bad in ["9:00", "24:00", "09:60", "09:0", "0900", "ab:cd", "09:30:00", "", "  "] {
+            assert_eq!(
+                schedule_chip_to_cron(ScheduleKind::EveryDay, None, bad),
+                Err(SCHEDULE_TIME_ERROR.to_string()),
+                "time {bad:?}"
+            );
+        }
+        // Surrounding whitespace is trimmed before the strict check.
+        assert_eq!(
+            schedule_chip_to_cron(ScheduleKind::EveryDay, None, " 09:30 ").as_deref(),
+            Ok("30 9 * * *")
+        );
+        // Weekday required iff Weekly.
+        assert!(schedule_chip_to_cron(ScheduleKind::Weekly, None, "09:00").is_err());
+        assert!(schedule_chip_to_cron(ScheduleKind::Weekly, Some(7), "09:00").is_err());
+        assert!(schedule_chip_to_cron(ScheduleKind::EveryDay, Some(1), "09:00").is_err());
+        assert!(schedule_chip_to_cron(ScheduleKind::Weekdays, Some(1), "09:00").is_err());
+    }
+
+    #[test]
+    fn scheduled_form_cron_validates_prompt_then_time() {
+        assert_eq!(
+            scheduled_form_cron("  ", "09:00", ScheduleKind::EveryDay, None),
+            Err(SCHEDULE_PROMPT_ERROR.to_string())
+        );
+        // Prompt error wins over a bad time (untouched form).
+        assert_eq!(
+            scheduled_form_cron("", "bogus", ScheduleKind::EveryDay, None),
+            Err(SCHEDULE_PROMPT_ERROR.to_string())
+        );
+        assert_eq!(
+            scheduled_form_cron("tidy", "bogus", ScheduleKind::EveryDay, None),
+            Err(SCHEDULE_TIME_ERROR.to_string())
+        );
+        assert_eq!(
+            scheduled_form_cron("  tidy  ", "09:30", ScheduleKind::Weekdays, None),
+            Ok(("tidy".to_string(), "30 9 * * 1-5".to_string()))
+        );
+    }
+
+    #[test]
+    fn is_scheduled_for_project_matches_binding_only() {
+        assert!(is_scheduled_for_project(&scheduled(None, Some("p1")), "p1"));
+        assert!(!is_scheduled_for_project(&scheduled(None, Some("p2")), "p1"));
+        assert!(!is_scheduled_for_project(&scheduled(None, None), "p1"));
+        assert!(!is_scheduled_for_project(&scheduled(None, Some("p1")), ""));
+    }
+
+    #[test]
+    fn preset_label_for_id_maps_exact_ids_only() {
+        assert_eq!(preset_label_for_id("safe"), Some("Safe"));
+        assert_eq!(preset_label_for_id("standard"), Some("Standard"));
+        assert_eq!(preset_label_for_id("full_access"), Some("Full access"));
+        assert_eq!(preset_label_for_id(" safe "), Some("Safe"));
+        assert_eq!(preset_label_for_id("garbage"), None);
+        assert_eq!(preset_label_for_id(""), None);
+        assert_eq!(preset_label_for_id("SAFE"), None);
     }
 
     #[test]

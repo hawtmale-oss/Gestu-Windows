@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Local};
-use gestu_storage::models::{ChatRole, WorkTaskStatus};
+use gestu_storage::models::{ChatRole, TaskTrigger, WorkTaskStatus};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, Focusable as _,
@@ -31,7 +31,8 @@ use crate::ui::palette::{
 };
 use crate::ui::projects::{
     AnnotationTarget, PROMPT_PLACEHOLDER, ProjectsCallbacks, ProjectsUiState, REVIEW_NOTE_PLACEHOLDER,
-    ReviewUiAction, effective_selected_id, render_projects, title_from_prompt,
+    ReviewUiAction, SCHEDULED_PROMPT_PLACEHOLDER, SCHEDULE_TIME_PLACEHOLDER, ScheduleKind,
+    effective_selected_id, render_projects, scheduled_form_cron, title_from_prompt,
 };
 use crate::ui::settings::{SettingsInputs, render_settings};
 use crate::ui::sidebar::{
@@ -133,9 +134,19 @@ impl GestuShell {
         let browser_address = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::ui::projects::BROWSER_ADDRESS_PLACEHOLDER)
         });
+        let scheduled_prompt = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 5)
+                .placeholder(SCHEDULED_PROMPT_PLACEHOLDER)
+        });
+        let scheduled_time = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(SCHEDULE_TIME_PLACEHOLDER)
+        });
         let projects_state = Arc::new(Mutex::new(ProjectsUiState::new(
             projects_prompt.clone(),
             browser_address.clone(),
+            scheduled_prompt,
+            scheduled_time,
         )));
 
         let settings_inputs = SettingsInputs::new(&ctrl, window, cx);
@@ -853,6 +864,12 @@ impl Render for GestuShell {
         let pj_slot_finished = self.projects_state.clone();
         let pj_slot_pop = self.projects_state.clone();
         let ctrl_pj_toggle = ctrl.clone();
+        let pj_slot_sched_create = self.projects_state.clone();
+        let ctrl_pj_sched_create = ctrl.clone();
+        let pj_slot_sched_kind = self.projects_state.clone();
+        let pj_slot_sched_weekday = self.projects_state.clone();
+        let pj_slot_sched_preset = self.projects_state.clone();
+        let ctrl_pj_sched_delete = ctrl.clone();
 
         let projects_callbacks = ProjectsCallbacks {
             on_select_project: Arc::new(move |pid, app| {
@@ -959,6 +976,83 @@ impl Render for GestuShell {
                     let mut g = pj_slot_finished.lock().expect("projects");
                     g.show_finished = !g.show_finished;
                 }
+                app.refresh_windows();
+            }),
+            // S7b: validate the scheduled form (pure helper in
+            // projects.rs) and create the project-bound task; the
+            // prompt is cleared only on success, like `on_start_job`.
+            on_create_scheduled: Arc::new(move |window, app| {
+                let (pid, prompt_ent, time_ent, kind, weekday, preset) = {
+                    let g = pj_slot_sched_create.lock().expect("projects");
+                    (
+                        effective_selected_id(
+                            &ctrl_pj_sched_create.projects_snapshot(),
+                            g.selected_project_id.as_deref(),
+                        ),
+                        g.scheduled_prompt.clone(),
+                        g.scheduled_time.clone(),
+                        g.scheduled_kind,
+                        g.scheduled_weekday,
+                        g.scheduled_preset,
+                    )
+                };
+                let Some(pid) = pid else { return };
+                let prompt_text = prompt_ent.read(app).value().to_string();
+                let time_text = time_ent.read(app).value().to_string();
+                let weekday_opt = match kind {
+                    ScheduleKind::Weekly => Some(weekday),
+                    _ => None,
+                };
+                let validated =
+                    scheduled_form_cron(&prompt_text, &time_text, kind, weekday_opt);
+                match validated {
+                    Err(e) => {
+                        let mut g = pj_slot_sched_create.lock().expect("projects");
+                        g.scheduled_error = Some(e);
+                    }
+                    Ok((prompt, cron)) => {
+                        ctrl_pj_sched_create.task_store.create_scheduled_task(
+                            &title_from_prompt(&prompt),
+                            &prompt,
+                            Some(&cron),
+                            TaskTrigger::Cron,
+                            Some(&pid),
+                            Some(preset.id()),
+                        );
+                        {
+                            let mut g = pj_slot_sched_create.lock().expect("projects");
+                            g.scheduled_error = None;
+                        }
+                        prompt_ent.update(app, |st, c| st.set_value("", window, c));
+                    }
+                }
+                app.refresh_windows();
+            }),
+            // S7b: immediate delete (no confirm/undo in v1 — see
+            // `ProjectsCallbacks::on_delete_scheduled`).
+            on_delete_scheduled: Arc::new(move |task_id, app| {
+                ctrl_pj_sched_delete.task_store.remove_task(&task_id);
+                app.refresh_windows();
+            }),
+            on_scheduled_kind_change: Arc::new(move |kind, app| {
+                let mut g = pj_slot_sched_kind.lock().expect("projects");
+                g.scheduled_kind = kind;
+                g.scheduled_error = None;
+                drop(g);
+                app.refresh_windows();
+            }),
+            on_scheduled_weekday_change: Arc::new(move |weekday, app| {
+                let mut g = pj_slot_sched_weekday.lock().expect("projects");
+                g.scheduled_weekday = weekday;
+                g.scheduled_error = None;
+                drop(g);
+                app.refresh_windows();
+            }),
+            on_scheduled_preset_change: Arc::new(move |preset, app| {
+                let mut g = pj_slot_sched_preset.lock().expect("projects");
+                g.scheduled_preset = preset;
+                g.scheduled_error = None;
+                drop(g);
                 app.refresh_windows();
             }),
             on_new_project: Arc::new(move |app| {

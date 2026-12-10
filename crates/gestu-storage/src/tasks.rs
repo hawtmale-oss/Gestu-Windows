@@ -60,6 +60,66 @@ impl TaskStore {
             return AddTaskResult::AlreadyPresent(existing.clone());
         }
 
+        let task = Self::build_task(
+            description,
+            prompt,
+            scheduled_at_epoch_ms,
+            cron,
+            trigger,
+            None,
+            None,
+            now,
+        );
+        current.push(task.clone());
+        self.write_tasks(&current);
+        AddTaskResult::Added(task)
+    }
+
+    /// S7b: create a scheduled task, optionally project-bound
+    /// (`project_id`) and carrying a safety preset id
+    /// (`safety_preset`, see `SafetyPreset::id`). The first fire time is
+    /// computed from `cron` exactly as in [`Self::add_task_if_absent`]
+    /// (heartbeat tasks never fire on a wall-clock schedule). Unlike
+    /// `add_task_if_absent` there is no dedupe check — the Projects
+    /// form validates before calling and always wants a new row.
+    pub fn create_scheduled_task(
+        &self,
+        description: &str,
+        prompt: &str,
+        cron: Option<&str>,
+        trigger: TaskTrigger,
+        project_id: Option<&str>,
+        safety_preset: Option<&str>,
+    ) -> ScheduledTask {
+        let _g = self.lock.lock().expect("task lock poisoned");
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut current = self.read_tasks();
+        let task = Self::build_task(
+            description,
+            prompt,
+            0,
+            cron,
+            trigger,
+            project_id,
+            safety_preset,
+            now,
+        );
+        current.push(task.clone());
+        self.write_tasks(&current);
+        task
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_task(
+        description: &str,
+        prompt: &str,
+        scheduled_at_epoch_ms: i64,
+        cron: Option<&str>,
+        trigger: TaskTrigger,
+        project_id: Option<&str>,
+        safety_preset: Option<&str>,
+        now: i64,
+    ) -> ScheduledTask {
         let effective_scheduled = if trigger == TaskTrigger::Heartbeat {
             0
         } else if scheduled_at_epoch_ms > 0 {
@@ -72,7 +132,7 @@ impl TaskStore {
             now
         };
 
-        let task = ScheduledTask {
+        ScheduledTask {
             id: uuid::Uuid::new_v4().to_string(),
             description: description.to_string(),
             prompt: prompt.to_string(),
@@ -86,12 +146,9 @@ impl TaskStore {
             running_since_epoch_ms: 0,
             recent_executions: Vec::new(),
             is_hidden: false,
-            project_id: None,
-            safety_preset: None,
-        };
-        current.push(task.clone());
-        self.write_tasks(&current);
-        AddTaskResult::Added(task)
+            project_id: project_id.map(str::to_string),
+            safety_preset: safety_preset.map(str::to_string),
+        }
     }
 
     pub fn update_task(
