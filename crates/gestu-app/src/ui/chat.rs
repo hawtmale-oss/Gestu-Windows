@@ -176,6 +176,14 @@ mod mention_tests {
     }
 
     #[test]
+    fn approval_depth_suffix_table() {
+        assert_eq!(approval_depth_suffix(0), "");
+        assert_eq!(approval_depth_suffix(1), "");
+        assert_eq!(approval_depth_suffix(2), " (+1 more waiting)");
+        assert_eq!(approval_depth_suffix(5), " (+4 more waiting)");
+    }
+
+    #[test]
     fn filter_mentions_case_insensitive_and_capped() {
         let files = vec!["src/Main.rs".to_string(), "docs/readme.md".into(), "src/util.rs".into()];
         assert_eq!(filter_mentions(&files, "MAIN", 6), vec!["src/Main.rs"]);
@@ -1494,7 +1502,11 @@ pub fn render_chat(
             el.child(approval_banner(
                 "gate-action",
                 palette,
-                &format!("Confirm action: {}", req.title),
+                &format!(
+                    "Confirm action: {}{}",
+                    req.title,
+                    approval_depth_suffix(ctrl.gates.action.pending_count())
+                ),
                 &req.target_name,
                 move || {
                     g_allow.respond(req_id, true);
@@ -1511,7 +1523,10 @@ pub fn render_chat(
             el.child(approval_banner(
                 "gate-root",
                 palette,
-                "Administrator shell approval",
+                &format!(
+                    "Administrator shell approval{}",
+                    approval_depth_suffix(ctrl.gates.root.pending_count())
+                ),
                 &req.command,
                 move || {
                     g_allow.respond(req_id, true);
@@ -1533,7 +1548,10 @@ pub fn render_chat(
             el.child(approval_banner(
                 "gate-memory",
                 palette,
-                "Memory update approval",
+                &format!(
+                    "Memory update approval{}",
+                    approval_depth_suffix(ctrl.gates.memory.pending_count())
+                ),
                 &format!("{}: {}", req.key, req.content),
                 move || {
                     g_allow.respond(req_id, outcome);
@@ -1553,7 +1571,11 @@ pub fn render_chat(
             el.child(approval_banner(
                 "gate-plan",
                 palette,
-                &format!("Approve plan: {}", req.title),
+                &format!(
+                    "Approve plan: {}{}",
+                    req.title,
+                    approval_depth_suffix(ctrl.gates.plan.pending_count())
+                ),
                 &format_plan_steps(&req.steps),
                 move || {
                     g_allow.respond(
@@ -1573,7 +1595,10 @@ pub fn render_chat(
             el.child(approval_banner(
                 "gate-soul",
                 palette,
-                "Soul update approval",
+                &format!(
+                    "Soul update approval{}",
+                    approval_depth_suffix(ctrl.gates.soul.pending_count())
+                ),
                 &req.addition,
                 move || {
                     g_allow.respond(req_id, true);
@@ -2473,6 +2498,16 @@ fn horizon_shortcut(
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(label),
         )
+}
+
+/// S23: depth suffix for Chat approval banners when more than the head is
+/// queued on the same gate (the banner shows only the head; #2..n wait behind it).
+pub fn approval_depth_suffix(pending: usize) -> String {
+    if pending > 1 {
+        format!(" (+{} more waiting)", pending - 1)
+    } else {
+        String::new()
+    }
 }
 
 /// S12: numbered plan steps for the plan banner detail (max 8 + …).
