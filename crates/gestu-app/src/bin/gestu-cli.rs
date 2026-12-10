@@ -235,11 +235,15 @@ fn approve_body(gate: &str, id: u64, approved: bool) -> String {
     json!({ "gate": gate, "id": id, "approve": approved }).to_string()
 }
 
-fn print_json_pretty(body: &str) {
+fn json_pretty(body: &str) -> String {
     match serde_json::from_str::<Value>(body) {
-        Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_else(|_| body.to_string())),
-        Err(_) => println!("{body}"),
+        Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| body.to_string()),
+        Err(_) => body.to_string(),
     }
+}
+
+fn print_json_pretty(body: &str) {
+    println!("{}", json_pretty(body));
 }
 
 fn fmt_projects(body: &str) -> String {
@@ -294,6 +298,16 @@ fn fmt_needs_you(body: &str) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+fn approve_outcome_text(approved: bool, resolved: bool) -> &'static str {
+    if !resolved {
+        "That request is no longer waiting."
+    } else if approved {
+        "Request approved."
+    } else {
+        "Request denied."
+    }
 }
 
 fn main() {
@@ -373,10 +387,10 @@ fn main() {
             let id = v.get("task_id").and_then(|x| x.as_str()).unwrap_or("");
             println!("Job started: {id}");
         }
-        Command::Approve { .. } => {
+        Command::Approve { approved, .. } => {
             let v: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
             let resolved = v.get("resolved").and_then(|x| x.as_bool()).unwrap_or(false);
-            println!("Approved request answered: {resolved}");
+            println!("{}", approve_outcome_text(*approved, resolved));
         }
         Command::Goto(_) => {
             let v: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
@@ -477,6 +491,35 @@ mod tests {
         assert!(fmt_needs_you(r#"{"approvals":0,"awaiting_review":0,"pending":[]}"#).contains("All clear"));
         let n = fmt_needs_you(r#"{"approvals":1,"awaiting_review":2,"pending":[{"gate":"action","id":5,"summary":"Run command"}]}"#);
         assert!(n.contains("1 waiting") && n.contains("2 ready") && n.contains("[action #5]"), "{n}");
+    }
+
+    #[test]
+    fn approve_outcome_text_matches_intent() {
+        assert_eq!(approve_outcome_text(true, true), "Request approved.");
+        assert_eq!(approve_outcome_text(false, true), "Request denied.");
+        assert_eq!(approve_outcome_text(true, false), "That request is no longer waiting.");
+        assert_eq!(approve_outcome_text(false, false), "That request is no longer waiting.");
+    }
+
+    #[test]
+    fn approve_json_shape_unchanged() {
+        // --json mode prints the server body pretty-printed but otherwise
+        // verbatim: {ok, resolved} with `resolved` as a bool.
+        for (body, resolved) in [
+            (r#"{"ok":true,"resolved":true}"#, true),
+            (r#"{"ok":true,"resolved":false}"#, false),
+        ] {
+            let pretty = json_pretty(body);
+            let v: Value = serde_json::from_str(&pretty).unwrap();
+            assert_eq!(v, serde_json::from_str::<Value>(body).unwrap(), "{pretty}");
+            assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true), "{pretty}");
+            assert_eq!(v.get("resolved").and_then(|x| x.as_bool()), Some(resolved), "{pretty}");
+        }
+        // Request body shape is also unchanged.
+        assert_eq!(
+            approve_body("action", 42, false),
+            r#"{"gate":"action","id":42,"approve":false}"#
+        );
     }
 
     #[test]
