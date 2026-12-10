@@ -13,9 +13,9 @@ use gestu_llm::local_engines::{
 };
 use gestu_llm::local_llama::{LocalEngineState, find_llama_server_executable};
 use gestu_llm::local_models::{LocalModelFormat, find_sibling_basalt_pack};
-use gestu_llm::stream::ThinkingDepth;
 use gestu_storage::models::LocalEngineLaunchConfig;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
     Div, FontWeight, InteractiveElement, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, div, prelude::FluentBuilder as _, px,
@@ -131,15 +131,13 @@ fn render_providers_card(
 ) -> Div {
     let instances = ctrl.settings.configured_service_instances();
     let cur_id = ctrl.settings.current_service_id();
-    let active_inst = ctrl.active_service_instance();
     let all_defs = ctrl.all_provider_defs();
     let total_instances = instances.len();
     let line = hairline(palette);
-
-    let ctrl_save = ctrl.clone();
-    let k_ent = inputs.provider_api_key.clone();
-    let m_ent = inputs.provider_model.clone();
-    let b_ent = inputs.provider_base_url.clone();
+    // Expand state follows the existing selected-instance state: the current
+    // instance's card is expanded (its option fields live inside its card),
+    // every other card is collapsed to its header row.
+    let add_open = *read_recover(&inputs.provider_add_open);
 
     settings_card_with(
         palette,
@@ -163,6 +161,7 @@ fn render_providers_card(
                 let iid = inst.instance_id.clone();
                 let sid = inst.service_id.clone();
                 let is_active = iid == cur_id;
+                let expanded = is_active;
                 let enabled = ctrl.settings.service_instance_enabled(&iid);
                 let model_eff = ctrl.settings.instance_effective_model_id(&iid);
                 let label = format!(
@@ -175,6 +174,10 @@ fn render_providers_card(
                         model_eff.as_str()
                     }
                 );
+                let cached_models = read_recover(&ctrl.fetched_models_cache)
+                    .get(&iid)
+                    .cloned()
+                    .unwrap_or_default();
 
                 let c_sel = ctrl.clone();
                 let iid_sel = iid.clone();
@@ -182,12 +185,29 @@ fn render_providers_card(
                 let m_load = inputs.provider_model.clone();
                 let b_load = inputs.provider_base_url.clone();
 
+                let c_exp = ctrl.clone();
+                let iid_exp = iid.clone();
+                let k_exp = inputs.provider_api_key.clone();
+                let m_exp = inputs.provider_model.clone();
+                let b_exp = inputs.provider_base_url.clone();
+
                 let c_en = ctrl.clone();
                 let iid_en = iid.clone();
                 let c_up = ctrl.clone();
                 let iid_up = iid.clone();
                 let c_dn = ctrl.clone();
                 let iid_dn = iid.clone();
+
+                let c_save = ctrl.clone();
+                let iid_save = iid.clone();
+                let k_ent = inputs.provider_api_key.clone();
+                let m_ent = inputs.provider_model.clone();
+                let b_ent = inputs.provider_base_url.clone();
+                let c_fetch = ctrl.clone();
+                let iid_fetch = iid.clone();
+                let sid_fetch = sid.clone();
+                let c_del = ctrl.clone();
+                let iid_del = iid.clone();
 
                 div()
                     .w_full()
@@ -206,289 +226,300 @@ fn render_providers_card(
                         argb_to_hsla(palette.surface_container)
                     })
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
+                    .flex_col()
+                    .gap(px(10.0))
                     .child(
                         div()
-                            .id(SharedString::from(format!("inst-sel-{iid}")))
-                            .flex_1()
+                            .w_full()
                             .min_w_0()
-                            .cursor_pointer()
-                            .truncate()
-                            .text_size(px(13.0))
-                            .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if is_active {
-                                argb_to_hsla(palette.on_secondary_container)
-                            } else {
-                                argb_to_hsla(palette.on_background)
-                            })
-                            .on_click(move |_, window, cx| {
-                                c_sel.settings.set_current_service_id(&iid_sel);
-                                let key = c_sel.settings.instance_api_key(&iid_sel);
-                                let model = c_sel.settings.instance_model_id(&iid_sel);
-                                let base = c_sel.settings.instance_base_url(&iid_sel);
-                                k_load.update(cx, |s, c| s.set_value(key, window, c));
-                                m_load.update(cx, |s, c| s.set_value(model, window, c));
-                                b_load.update(cx, |s, c| s.set_value(base, window, c));
-                                cx.refresh_windows();
-                            })
-                            .child(label),
-                    )
-                    .child(
-                        div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
-                            .flex_shrink_0()
-                            .child(pill_switch(
-                                format!("inst-en-{iid}"),
-                                enabled,
-                                palette,
-                                move |_, cx| {
-                                    c_en.settings.set_service_instance_enabled(&iid_en, !enabled);
-                                    cx.refresh_windows();
-                                },
-                            ))
-                            .when(idx > 0, |e| {
-                                e.child(action_pill_icon(
-                                    format!("inst-up-{iid}"),
-                                    Some(IconName::ArrowUp),
-                                    "",
-                                    false,
-                                    false,
-                                    palette,
-                                    move |_, cx| {
-                                        c_up.reorder_service_instance(&iid_up, -1);
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("inst-sel-{iid}")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .cursor_pointer()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_active {
+                                        argb_to_hsla(palette.on_secondary_container)
+                                    } else {
+                                        argb_to_hsla(palette.on_background)
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        c_sel.settings.set_current_service_id(&iid_sel);
+                                        let key = c_sel.settings.instance_api_key(&iid_sel);
+                                        let model = c_sel.settings.instance_model_id(&iid_sel);
+                                        let base = c_sel.settings.instance_base_url(&iid_sel);
+                                        k_load.update(cx, |s, c| s.set_value(key, window, c));
+                                        m_load.update(cx, |s, c| s.set_value(model, window, c));
+                                        b_load.update(cx, |s, c| s.set_value(base, window, c));
                                         cx.refresh_windows();
-                                    },
-                                ))
-                            })
-                            .when(idx + 1 < total_instances, |e| {
-                                e.child(action_pill_icon(
-                                    format!("inst-dn-{iid}"),
-                                    Some(IconName::ArrowDown),
-                                    "",
-                                    false,
-                                    false,
-                                    palette,
-                                    move |_, cx| {
-                                        c_dn.reorder_service_instance(&iid_dn, 1);
-                                        cx.refresh_windows();
-                                    },
-                                ))
-                            }),
-                    )
-            }))
-            .when_some(active_inst, |el, inst| {
-                let iid = inst.instance_id.clone();
-                let sid = inst.service_id.clone();
-                let iid_fetch = iid.clone();
-                let sid_fetch = sid.clone();
-                let iid_del = iid.clone();
-                let c_fetch = ctrl.clone();
-                let c_del = ctrl.clone();
-                let cached_models = read_recover(&ctrl
-                    .fetched_models_cache
-                    )
-                    .get(&iid)
-                    .cloned()
-                    .unwrap_or_default();
-                let cur_thinking = ctrl.settings.instance_thinking_mode(&iid);
-
-                el.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .p(px(14.0))
-                        .rounded(px(GestuRadius::CHIP))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.primary))
-                                .child(format!(
-                                    "Editing: {} ({iid})",
-                                    service_by_id(&sid).display_name
-                                )),
-                        )
-                        .child(themed_input_box(
-                            palette,
-                            Input::new(&inputs.provider_api_key).mask_toggle(),
-                        ))
-                        .child(themed_input_box(
-                            palette,
-                            Input::new(&inputs.provider_model),
-                        ))
-                        .child(themed_input_box(
-                            palette,
-                            Input::new(&inputs.provider_base_url),
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .children(
-                                    ["", "low", "medium", "high", "xhigh", "none"]
-                                        .into_iter()
-                                        .map(|wire| {
-                                            let label = if wire.is_empty() { "Default" } else { wire };
-                                            let is_sel = ThinkingDepth::from_wire(&cur_thinking)
-                                                == ThinkingDepth::from_wire(wire);
-                                            let c_th = ctrl.clone();
-                                            let iid_th = iid.clone();
-                                            chip_pill(
-                                                format!("think-{label}"),
-                                                format!("Think: {label}"),
-                                                is_sel,
-                                                palette,
-                                                move |_, cx| {
-                                                    c_th.settings
-                                                        .set_instance_thinking_mode(&iid_th, wire);
-                                                    cx.refresh_windows();
-                                                },
-                                            )
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(8.0))
-                                .child(action_pill_icon(
-                                    "save-provider-btn",
-                                    Some(IconName::Save),
-                                    "Save Credentials",
-                                    true,
-                                    false,
-                                    palette,
-                                    move |_, cx| {
-                                        let key = k_ent.read(cx).value().to_string();
-                                        let model = m_ent.read(cx).value().to_string();
-                                        let base = b_ent.read(cx).value().to_string();
-                                        ctrl_save.settings.set_instance_api_key(&iid, key.trim());
-                                        ctrl_save.settings.set_instance_model_id(&iid, model.trim());
-                                        ctrl_save.settings.set_instance_base_url(&iid, base.trim());
-                                        let _ = ctrl_save.ui_tx.send(UiNotification::StatusMessage(
-                                            "Saved provider configuration".into(),
-                                        ));
-                                        cx.refresh_windows();
-                                    },
-                                ))
-                                .child(action_pill_icon(
-                                    "fetch-models-btn",
-                                    Some(IconName::RefreshCw),
-                                    "Fetch Models",
-                                    false,
-                                    false,
-                                    palette,
-                                    move |_, _| {
-                                        c_fetch.fetch_models_for_instance(
-                                            iid_fetch.clone(),
-                                            sid_fetch.clone(),
-                                        );
-                                    },
-                                ))
-                                .child(action_pill_icon(
-                                    "remove-provider-btn",
-                                    Some(IconName::Trash),
-                                    "Remove",
-                                    false,
-                                    true,
-                                    palette,
-                                    move |_, cx| {
-                                        c_del.remove_service_instance(&iid_del);
-                                        cx.refresh_windows();
-                                    },
-                                )),
-                        )
-                        .when(!cached_models.is_empty(), |inner| {
-                            let m_pick = inputs.provider_model.clone();
-                            let iid_pick = inst.instance_id.clone();
-                            let c_pick = ctrl.clone();
-                            inner.child(
+                                    })
+                                    .child(label),
+                            )
+                            .child(
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(5.0))
-                                    .children(cached_models.into_iter().take(18).map(|m| {
-                                        let mid = m.id.clone();
-                                        let mp = m_pick.clone();
-                                        let cp = c_pick.clone();
-                                        let ip = iid_pick.clone();
-                                        chip_pill(
-                                            format!("mdl-{}", m.id),
-                                            m.id,
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .child(pill_switch(
+                                        format!("inst-en-{iid}"),
+                                        enabled,
+                                        palette,
+                                        move |_, cx| {
+                                            c_en.settings.set_service_instance_enabled(&iid_en, !enabled);
+                                            cx.refresh_windows();
+                                        },
+                                    ))
+                                    .when(idx > 0, |e| {
+                                        e.child(action_pill_icon(
+                                            format!("inst-up-{iid}"),
+                                            Some(IconName::ArrowUp),
+                                            "",
+                                            false,
                                             false,
                                             palette,
-                                            move |window, cx| {
-                                                cp.settings.set_instance_model_id(&ip, &mid);
-                                                mp.update(cx, |s, c| {
-                                                    s.set_value(mid.clone(), window, c)
-                                                });
+                                            move |_, cx| {
+                                                c_up.reorder_service_instance(&iid_up, -1);
                                                 cx.refresh_windows();
                                             },
-                                        )
-                                    })),
-                            )
-                        }),
-                )
-            })
-            .child(field_label(
-                "Add Provider (Local On-Device & Cloud):",
-                palette,
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .children(all_defs.into_iter().map(|def| {
-                        let c_add = ctrl.clone();
-                        let sid = def.id;
-                        let k_add = inputs.provider_api_key.clone();
-                        let m_add = inputs.provider_model.clone();
-                        let b_add = inputs.provider_base_url.clone();
-                        let chip_label = if def.is_on_device {
-                            format!("+ {} (Local AI)", def.display_name)
-                        } else {
-                            format!("+ {}", def.display_name)
-                        };
-                        chip_pill(
-                            format!("add-svc-{sid}"),
-                            chip_label,
-                            false,
-                            palette,
-                            move |window, cx| {
-                                let new_inst = c_add.add_service_instance(sid);
-                                let mid = c_add.settings.instance_model_id(&new_inst.instance_id);
-                                k_add.update(cx, |s, c| s.set_value("", window, c));
-                                m_add.update(cx, |s, c| s.set_value(mid, window, c));
-                                b_add.update(cx, |s, c| s.set_value("", window, c));
-                                cx.refresh_windows();
-                            },
+                                        ))
+                                    })
+                                    .when(idx + 1 < total_instances, |e| {
+                                        e.child(action_pill_icon(
+                                            format!("inst-dn-{iid}"),
+                                            Some(IconName::ArrowDown),
+                                            "",
+                                            false,
+                                            false,
+                                            palette,
+                                            move |_, cx| {
+                                                c_dn.reorder_service_instance(&iid_dn, 1);
+                                                cx.refresh_windows();
+                                            },
+                                        ))
+                                    })
+                                    .child(action_pill_icon(
+                                        format!("inst-exp-{iid}"),
+                                        Some(if expanded {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        }),
+                                        "",
+                                        false,
+                                        false,
+                                        palette,
+                                        move |window, cx| {
+                                            if !expanded {
+                                                c_exp.settings.set_current_service_id(&iid_exp);
+                                                let key = c_exp.settings.instance_api_key(&iid_exp);
+                                                let model = c_exp.settings.instance_model_id(&iid_exp);
+                                                let base = c_exp.settings.instance_base_url(&iid_exp);
+                                                k_exp.update(cx, |s, c| s.set_value(key, window, c));
+                                                m_exp.update(cx, |s, c| s.set_value(model, window, c));
+                                                b_exp.update(cx, |s, c| s.set_value(base, window, c));
+                                            }
+                                            cx.refresh_windows();
+                                        },
+                                    )),
+                            ),
+                    )
+                    .when(expanded, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(themed_input_box(
+                                    palette,
+                                    Input::new(&inputs.provider_api_key).mask_toggle(),
+                                ))
+                                .child(themed_input_box(
+                                    palette,
+                                    Input::new(&inputs.provider_model),
+                                ))
+                                .child(themed_input_box(
+                                    palette,
+                                    Input::new(&inputs.provider_base_url),
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(8.0))
+                                        .child(action_pill_icon(
+                                            "save-provider-btn",
+                                            Some(IconName::Save),
+                                            "Save Credentials",
+                                            true,
+                                            false,
+                                            palette,
+                                            move |_, cx| {
+                                                let key = k_ent.read(cx).value().to_string();
+                                                let model = m_ent.read(cx).value().to_string();
+                                                let base = b_ent.read(cx).value().to_string();
+                                                c_save.settings.set_instance_api_key(&iid_save, key.trim());
+                                                c_save.settings.set_instance_model_id(&iid_save, model.trim());
+                                                c_save.settings.set_instance_base_url(&iid_save, base.trim());
+                                                let _ = c_save.ui_tx.send(UiNotification::StatusMessage(
+                                                    "Saved provider configuration".into(),
+                                                ));
+                                                cx.refresh_windows();
+                                            },
+                                        ))
+                                        .child(action_pill_icon(
+                                            "fetch-models-btn",
+                                            Some(IconName::RefreshCw),
+                                            "Fetch Models",
+                                            false,
+                                            false,
+                                            palette,
+                                            move |_, _| {
+                                                c_fetch.fetch_models_for_instance(
+                                                    iid_fetch.clone(),
+                                                    sid_fetch.clone(),
+                                                );
+                                            },
+                                        ))
+                                        .child(action_pill_icon(
+                                            "remove-provider-btn",
+                                            Some(IconName::Trash),
+                                            "Remove",
+                                            false,
+                                            true,
+                                            palette,
+                                            move |_, cx| {
+                                                c_del.remove_service_instance(&iid_del);
+                                                cx.refresh_windows();
+                                            },
+                                        )),
+                                )
+                                .when(!cached_models.is_empty(), |inner| {
+                                    let m_pick = inputs.provider_model.clone();
+                                    let iid_pick = iid.clone();
+                                    let c_pick = ctrl.clone();
+                                    inner.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(5.0))
+                                            .children(cached_models.into_iter().take(18).map(|m| {
+                                                let mid = m.id.clone();
+                                                let mp = m_pick.clone();
+                                                let cp = c_pick.clone();
+                                                let ip = iid_pick.clone();
+                                                chip_pill(
+                                                    format!("mdl-{}", m.id),
+                                                    m.id,
+                                                    false,
+                                                    palette,
+                                                    move |window, cx| {
+                                                        cp.settings.set_instance_model_id(&ip, &mid);
+                                                        mp.update(cx, |s, c| {
+                                                            s.set_value(mid.clone(), window, c)
+                                                        });
+                                                        cx.refresh_windows();
+                                                    },
+                                                )
+                                            })),
+                                    )
+                                }),
                         )
-                    })),
-            )
+                    })
+            }))
+            .child({
+                let add_slot_toggle = inputs.provider_add_open.clone();
+                div()
+                    .relative()
+                    .child(action_pill_icon(
+                        "add-provider-btn",
+                        Some(if add_open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        }),
+                        "Add provider",
+                        false,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            let mut slot = write_recover(&add_slot_toggle);
+                            *slot = !*slot;
+                            drop(slot);
+                            cx.refresh_windows();
+                        },
+                    ))
+                    .when(add_open, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(38.0))
+                                .left_0()
+                                .w(px(340.0))
+                                .max_h(px(280.0))
+                                .overflow_y_scrollbar()
+                                .p(px(6.0))
+                                .rounded(px(GestuRadius::CARD))
+                                .border_1()
+                                .border_color(argb_to_hsla(palette.outline_variant))
+                                .bg(argb_to_hsla(palette.surface_container))
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children(all_defs.into_iter().map(|def| {
+                                    let c_add = ctrl.clone();
+                                    let sid = def.id;
+                                    let k_add = inputs.provider_api_key.clone();
+                                    let m_add = inputs.provider_model.clone();
+                                    let b_add = inputs.provider_base_url.clone();
+                                    let add_slot = inputs.provider_add_open.clone();
+                                    let entry_label = if def.is_on_device {
+                                        format!("+ {} (Local AI)", def.display_name)
+                                    } else {
+                                        format!("+ {}", def.display_name)
+                                    };
+                                    div()
+                                        .id(SharedString::from(format!("add-svc-{sid}")))
+                                        .cursor_pointer()
+                                        .w_full()
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(GestuRadius::CONTROL))
+                                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                        .text_size(px(12.5))
+                                        .text_color(argb_to_hsla(palette.on_background))
+                                        .on_click(move |_, window, cx| {
+                                            let new_inst = c_add.add_service_instance(sid);
+                                            let mid = c_add.settings.instance_model_id(&new_inst.instance_id);
+                                            k_add.update(cx, |s, c| s.set_value("", window, c));
+                                            m_add.update(cx, |s, c| s.set_value(mid, window, c));
+                                            b_add.update(cx, |s, c| s.set_value("", window, c));
+                                            *write_recover(&add_slot) = false;
+                                            cx.refresh_windows();
+                                        })
+                                        .child(entry_label)
+                                })),
+                        )
+                    })
+            })
         },
     )
 }
@@ -663,7 +694,7 @@ fn render_local_models_card(
                         let f_rm = f.clone();
                         chip_pill(
                             format!("model-folder-{f}"),
-                            format!("{f}  ×"),
+                            format!("{f}  Ã—"),
                             true,
                             palette,
                             move |_, cx| {
@@ -678,7 +709,7 @@ fn render_local_models_card(
                     div()
                         .text_size(px(12.5))
                         .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child("No local models found yet. Add a folder such as E:\\Models — GGUF, Basalt (.basalt), and HF SafeTensors folders run directly in place."),
+                        .child("No local models found yet. Add a folder such as E:\\Models â€” GGUF, Basalt (.basalt), and HF SafeTensors folders run directly in place."),
                 )
             })
             .children(models.into_iter().map(|m| {
@@ -712,7 +743,7 @@ fn render_local_models_card(
                     .architecture
                     .as_deref()
                     .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("basalt"))
-                    .map(|a| format!(" · {a}"))
+                    .map(|a| format!(" Â· {a}"))
                     .unwrap_or_default();
 
                 div()
@@ -778,7 +809,7 @@ fn render_local_models_card(
                                     .font_family("JetBrains Mono")
                                     .text_color(argb_to_hsla(palette.on_surface_variant))
                                     .child(format!(
-                                        "{} · {}{arch_suffix}",
+                                        "{} Â· {}{arch_suffix}",
                                         m.file_name,
                                         format_bytes(m.size_bytes)
                                     )),
@@ -870,7 +901,7 @@ fn render_local_engines_card(
     let timing_suffix = status
         .last_timings
         .as_ref()
-        .map(|t| format!(" · {:.1} tok/s", t.tokens_per_second))
+        .map(|t| format!(" Â· {:.1} tok/s", t.tokens_per_second))
         .unwrap_or_default();
 
     let ctx_presets: &[(i32, &str)] = &[
@@ -1000,7 +1031,7 @@ fn render_local_engines_card(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(argb_to_hsla(palette.on_background))
                                     .child(format!(
-                                        "Active: {} · Context: {} tok{timing_suffix}",
+                                        "Active: {} Â· Context: {} tok{timing_suffix}",
                                         status.active_model_id.as_deref().unwrap_or("None"),
                                         status.context_window_tokens
                                     )),
@@ -1043,7 +1074,7 @@ fn render_local_engines_card(
                             .as_ref()
                             .map(|p| p.display().to_string())
                             .as_deref(),
-                        "Not found on PATH or default folders — set path or external loopback URL below.",
+                        "Not found on PATH or default folders â€” set path or external loopback URL below.",
                         palette,
                     ))
                     .child(field_label("Context Window Size:", palette))
@@ -1149,7 +1180,7 @@ fn render_local_engines_card(
                             "gguf-kv-in-ram",
                             Some(IconName::Cpu),
                             "Keep KV Cache in RAM (-nkvo)",
-                            "Keeps model weights fast on GPU while placing large 64k–128k KV caches into system RAM.",
+                            "Keeps model weights fast on GPU while placing large 64kâ€“128k KV caches into system RAM.",
                             kv_in_ram,
                             palette,
                             move |_, cx| {
@@ -1661,13 +1692,13 @@ fn render_free_and_pro_card(
                     .gap(px(10.0))
                     .child(plan_tile(
                         ProBilling::Yearly,
-                        "Pro · Yearly",
+                        "Pro Â· Yearly",
                         "Two months free compared with monthly.",
                         true,
                     ))
                     .child(plan_tile(
                         ProBilling::Monthly,
-                        "Pro · Monthly",
+                        "Pro Â· Monthly",
                         "Cancel any time.",
                         false,
                     )),
@@ -1757,4 +1788,17 @@ fn render_free_and_pro_card(
                     ))
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn services_editor_pins_add_provider_dropdown_and_no_think_chips() {
+        let src = include_str!("sections_services.rs");
+        assert!(src.contains("\"Add provider\""));
+        let think_pat = ["Thi", "nk: {label}"].concat();
+        assert!(!src.contains(&think_pat));
+        let old_label = ["Add Provider (Local", " On-Device & Cloud):"].concat();
+        assert!(!src.contains(&old_label));
+    }
 }

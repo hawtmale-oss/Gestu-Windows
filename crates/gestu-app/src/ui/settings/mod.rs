@@ -12,7 +12,7 @@ mod sections_platform;
 mod sections_services;
 mod theme_picker;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use crate::turn_runtime::{read_recover};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -62,6 +62,10 @@ pub struct SettingsInputs {
     pub mcp_cmd: Entity<InputState>,
     pub mcp_args: Entity<InputState>,
     pub mcp_transport_stdio: Arc<RwLock<bool>>,
+    /// Services: open state of the "Add provider" dropdown panel.
+    pub provider_add_open: Arc<RwLock<bool>>,
+    /// Integrations/MCP: open state of the "Add popular server" dropdown panel.
+    pub mcp_preset_open: Arc<RwLock<bool>>,
     pub backup_sections: Arc<RwLock<BTreeSet<ImportSection>>>,
     pub backup_passphrase: Entity<InputState>,
     pub custom_canvas_hex: Entity<InputState>,
@@ -73,6 +77,14 @@ pub struct SettingsInputs {
     pub update_state: Arc<RwLock<UpdateUiState>>,
     pub pairing_info: Arc<RwLock<Option<String>>>,
     pub local_engine_probe: Arc<RwLock<Option<LocalEngineProbeSnapshot>>>,
+    /// Per-slider drag state (`components::settings_slider`), keyed by slider id.
+    /// Must live here (not in a render-local Arc) so a drag survives the
+    /// re-render that every quantized step triggers.
+    pub slider_drags:
+        Arc<RwLock<BTreeMap<String, components::SharedSliderDragState>>>,
+    /// Which settings dropdown panel is open (`Some("voice")` / `Some("ui-scale")`),
+    /// or `None`. Single slot: at most one dropdown panel open at a time.
+    pub open_dropdown: Arc<RwLock<Option<&'static str>>>,
 }
 
 impl SettingsInputs {
@@ -174,6 +186,8 @@ impl SettingsInputs {
                 InputState::new(window, cx).placeholder("Args (e.g. -y @modelcontextprotocol/server)")
             }),
             mcp_transport_stdio: Arc::new(RwLock::new(false)),
+            provider_add_open: Arc::new(RwLock::new(false)),
+            mcp_preset_open: Arc::new(RwLock::new(false)),
             backup_sections: Arc::new(RwLock::new(all_backup)),
             backup_passphrase: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -205,6 +219,8 @@ impl SettingsInputs {
             update_state: Arc::new(RwLock::new(UpdateUiState::Idle)),
             pairing_info: Arc::new(RwLock::new(None)),
             local_engine_probe: Arc::new(RwLock::new(None)),
+            slider_drags: Arc::new(RwLock::new(BTreeMap::new())),
+            open_dropdown: Arc::new(RwLock::new(None)),
         }
     }
 

@@ -1,6 +1,6 @@
 //! Settings Sections: General, Theme & Canvas, Agent/Soul/Memory, and Voice & Audio.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use crate::turn_runtime::{read_recover, write_recover};
 use std::sync::atomic::Ordering;
 
@@ -10,7 +10,7 @@ use gestu_storage::models::{CanvasBackground, ThemeMode};
 use gestu_storage::settings::DEFAULT_SOUL;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::{
-    Div, FontWeight, ParentElement, Styled, div, prelude::FluentBuilder as _, px,
+    App, Div, FontWeight, ParentElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::icons::{IconName, icon};
@@ -20,13 +20,46 @@ use crate::ui::tokens::{GestuRadius, GestuSemantics, page_header, pill_switch};
 
 use super::backup_crypto::{decrypt_backup_bytes, encrypt_backup_gss1};
 use super::components::{
-    BadgeTone, action_pill, action_pill_icon, card_header, chip_pill, field_label,
-    settings_card_with, status_badge, themed_input_box, themed_textarea_box, toggle_row,
+    BadgeTone, DropdownOption, action_pill, action_pill_icon, card_header, chip_pill,
+    field_label, settings_card_with, settings_dropdown, settings_slider, slider_drag_state,
+    status_badge, themed_input_box, themed_textarea_box, toggle_row,
 };
 use super::rail::section_meta;
 use super::search::card_ids;
 use super::theme_picker::render_theme_gallery;
 use super::{SettingsInputs, strip_explorer_quotes};
+
+/// Toggle the shared Settings dropdown slot: opening this dropdown closes any
+/// other; clicking its button again closes it.
+fn dropdown_toggle(
+    slot: Arc<RwLock<Option<&'static str>>>,
+    id: &'static str,
+) -> impl Fn(&mut Window, &mut App) + 'static {
+    move |_, cx| {
+        {
+            let mut current = write_recover(&slot);
+            *current = if *current == Some(id) { None } else { Some(id) };
+        }
+        cx.refresh_windows();
+    }
+}
+
+fn close_dropdown(slot: &Arc<RwLock<Option<&'static str>>>) {
+    *write_recover(slot) = None;
+}
+
+/// Voice speed/pitch value label, e.g. `1.0x`, `1.25x`, `0.75x` — the former
+/// chip labels' numeric core without their preset annotations.
+fn format_multiplier(v: f32) -> String {
+    let raw = format!("{v:.2}");
+    let trimmed = raw.trim_end_matches('0');
+    let base = if trimmed.ends_with('.') {
+        format!("{trimmed}0")
+    } else {
+        trimmed.to_string()
+    };
+    format!("{base}x")
+}
 
 // ============================================================================
 // 1. GENERAL (Shared Folders, Privacy & Display, Full Access, Startup & .gss1 Backup)
@@ -865,6 +898,13 @@ pub fn render_theme(
         (1.10, "110%"),
         (1.25, "125%"),
     ];
+    let scale_dropdown_open = *read_recover(&inputs.open_dropdown) == Some("ui-scale");
+    let scale_current_label = scale_presets
+        .iter()
+        .find(|(scale, _)| (cur_scale - *scale).abs() < 0.03)
+        .map(|(_, lbl)| (*lbl).to_string())
+        .unwrap_or_else(|| format!("{:.0}%", cur_scale * 100.0));
+    let scale_dropdown_slot = inputs.open_dropdown.clone();
 
     div()
         .w_full()
@@ -889,28 +929,33 @@ pub fn render_theme(
                     Some("Text size & interface density"),
                     palette,
                 ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .children(scale_presets.iter().copied().map(|(scale, lbl)| {
-                            let c_sc = ctrl.clone();
-                            let active = (cur_scale - scale).abs() < 0.03;
-                            chip_pill(
-                                format!("ui-scale-{lbl}"),
-                                lbl,
-                                active,
-                                palette,
-                                move |_, cx| {
-                                    c_sc.settings.set_ui_scale(scale);
-                                    let _ = c_sc.ui_tx.send(UiNotification::ThemeChanged);
-                                    cx.refresh_windows();
-                                },
-                            )
-                        })),
-                )
+                .child(settings_dropdown(
+                    "ui-scale",
+                    scale_current_label,
+                    scale_dropdown_open,
+                    scale_presets
+                        .iter()
+                        .map(|(scale, lbl)| DropdownOption {
+                            label: (*lbl).to_string(),
+                            active: (cur_scale - *scale).abs() < 0.03,
+                        })
+                        .collect(),
+                    palette,
+                    dropdown_toggle(scale_dropdown_slot.clone(), "ui-scale"),
+                    {
+                        let c_sc = ctrl.clone();
+                        let slot = scale_dropdown_slot.clone();
+                        let presets: Vec<(f32, &'static str)> = scale_presets.to_vec();
+                        Arc::new(move |i, _, cx| {
+                            if let Some((scale, _)) = presets.get(i) {
+                                c_sc.settings.set_ui_scale(*scale);
+                                let _ = c_sc.ui_tx.send(UiNotification::ThemeChanged);
+                            }
+                            close_dropdown(&slot);
+                            cx.refresh_windows();
+                        })
+                    },
+                ))
             },
         ))
         // Canvas Background Card
@@ -1099,14 +1144,11 @@ pub fn render_agent(
     let c_hb_prompt = ctrl.clone();
     let hb_prompt_in = inputs.heartbeat_prompt.clone();
 
-    let hb_start_dec = hb.clone();
-    let hb_start_inc = hb.clone();
-    let hb_end_dec = hb.clone();
-    let hb_end_inc = hb.clone();
-    let c_sd = ctrl.clone();
-    let c_si = ctrl.clone();
-    let c_ed = ctrl.clone();
-    let c_ei = ctrl.clone();
+    // Slider on_change closures (below) clone `hb` fresh from the store at
+    // emit time, so toggling one heartbeat field preserves the others.
+    let c_hb_int = ctrl.clone();
+    let c_hb_start = ctrl.clone();
+    let c_hb_end = ctrl.clone();
 
     div()
         .w_full()
@@ -1309,96 +1351,60 @@ pub fn render_agent(
                     },
                 ))
                 .child(field_label("Heartbeat Interval (minutes):", palette))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .children([15_i32, 30, 60, 120].into_iter().map(|mins| {
-                            let c_int = ctrl.clone();
-                            let hb_cur = hb.clone();
-                            chip_pill(
-                                format!("hb-int-{mins}"),
-                                format!("{mins} min"),
-                                hb.interval_minutes == mins,
-                                palette,
-                                move |_, cx| {
-                                    let mut next = hb_cur.clone();
-                                    next.interval_minutes = mins;
-                                    c_int.heartbeat_store.set_config(&next);
-                                    cx.refresh_windows();
-                                },
-                            )
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(field_label(
-                            &format!(
-                                "Active Hours: {:02}:00 – {:02}:00",
-                                hb.active_hours_start, hb.active_hours_end
-                            ),
-                            palette,
-                        ))
-                        .child(action_pill(
-                            "hb-start-dec",
-                            "Start -1h",
-                            false,
-                            false,
-                            palette,
-                            move |_, cx| {
-                                let mut next = hb_start_dec.clone();
-                                next.active_hours_start = (next.active_hours_start - 1).clamp(0, 23);
-                                c_sd.heartbeat_store.set_config(&next);
-                                cx.refresh_windows();
-                            },
-                        ))
-                        .child(action_pill(
-                            "hb-start-inc",
-                            "Start +1h",
-                            false,
-                            false,
-                            palette,
-                            move |_, cx| {
-                                let mut next = hb_start_inc.clone();
-                                next.active_hours_start = (next.active_hours_start + 1).clamp(0, 23);
-                                c_si.heartbeat_store.set_config(&next);
-                                cx.refresh_windows();
-                            },
-                        ))
-                        .child(action_pill(
-                            "hb-end-dec",
-                            "End -1h",
-                            false,
-                            false,
-                            palette,
-                            move |_, cx| {
-                                let mut next = hb_end_dec.clone();
-                                next.active_hours_end = (next.active_hours_end - 1).clamp(0, 23);
-                                c_ed.heartbeat_store.set_config(&next);
-                                cx.refresh_windows();
-                            },
-                        ))
-                        .child(action_pill(
-                            "hb-end-inc",
-                            "End +1h",
-                            false,
-                            false,
-                            palette,
-                            move |_, cx| {
-                                let mut next = hb_end_inc.clone();
-                                next.active_hours_end = (next.active_hours_end + 1).clamp(0, 23);
-                                c_ei.heartbeat_store.set_config(&next);
-                                cx.refresh_windows();
-                            },
-                        )),
-                )
+                .child(settings_slider(
+                    "hb-interval",
+                    hb.interval_minutes as f32,
+                    15.0,
+                    720.0,
+                    15.0,
+                    |v| format!("{} min", v.round() as i32),
+                    palette,
+                    slider_drag_state(&inputs.slider_drags, "hb-interval"),
+                    Arc::new(move |v| {
+                        let mut next = c_hb_int.heartbeat_store.config();
+                        next.interval_minutes = v.round() as i32;
+                        c_hb_int.heartbeat_store.set_config(&next);
+                    }),
+                ))
+                .child(field_label(
+                    &format!(
+                        "Active Hours: {:02}:00 – {:02}:00",
+                        hb.active_hours_start, hb.active_hours_end
+                    ),
+                    palette,
+                ))
+                .child(field_label("Start:", palette))
+                .child(settings_slider(
+                    "hb-active-start",
+                    hb.active_hours_start as f32,
+                    0.0,
+                    23.0,
+                    1.0,
+                    |v| format!("{:02}:00", v.round() as i32),
+                    palette,
+                    slider_drag_state(&inputs.slider_drags, "hb-active-start"),
+                    Arc::new(move |v| {
+                        let mut next = c_hb_start.heartbeat_store.config();
+                        next.active_hours_start = (v.round() as i32).clamp(0, 23);
+                        c_hb_start.heartbeat_store.set_config(&next);
+                    }),
+                ))
+                .child(field_label("End:", palette))
+                .child(settings_slider(
+                    "hb-active-end",
+                    hb.active_hours_end as f32,
+                    0.0,
+                    23.0,
+                    1.0,
+                    |v| format!("{:02}:00", v.round() as i32),
+                    palette,
+                    slider_drag_state(&inputs.slider_drags, "hb-active-end"),
+                    Arc::new(move |v| {
+                        let mut next = c_hb_end.heartbeat_store.config();
+                        next.active_hours_end = (v.round() as i32).clamp(0, 23);
+                        c_hb_end.heartbeat_store.set_config(&next);
+                    }),
+                ))
                 .child(field_label("Heartbeat Prompt:", palette))
                 .child(themed_textarea_box(
                     palette,
@@ -1502,21 +1508,18 @@ pub fn render_voice(
     let c_stop = ctrl.clone();
     let c_dict = ctrl.clone();
 
-    let speed_presets: &[(f32, &str)] = &[
-        (0.6, "0.6x (-4)"),
-        (0.8, "0.8x (-2)"),
-        (1.0, "1.0x (0)"),
-        (1.25, "1.25x (+2)"),
-        (1.5, "1.5x (+3)"),
-        (1.8, "1.8x (+4)"),
-    ];
-    let pitch_presets: &[(f32, &str)] = &[
-        (0.75, "Low (0.75x)"),
-        (0.9, "Warm (0.9x)"),
-        (1.0, "Default (1.0x)"),
-        (1.15, "Bright (1.15x)"),
-        (1.3, "High (1.3x)"),
-    ];
+    // Slider ranges span the former preset chips exactly (speed 0.6–1.8,
+    // pitch 0.75–1.3); step 0.05 keeps every former preset value reachable.
+    // (The storage setters clamp wider — 0.5–2.0 — unchanged.)
+    let voice_dropdown_open = *read_recover(&inputs.open_dropdown) == Some("voice");
+    let voice_dropdown_slot = inputs.open_dropdown.clone();
+    let voice_current_label = if cur_voice.trim().is_empty() {
+        "System Default".to_string()
+    } else {
+        cur_voice.clone()
+    };
+    let c_voice_spd = ctrl.clone();
+    let c_voice_pitch = ctrl.clone();
 
     div()
         .w_full()
@@ -1577,83 +1580,63 @@ pub fn render_voice(
                         )),
                 )
                 .child(field_label("Installed Windows Voices:", palette))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .child({
-                            let c_def = ctrl.clone();
-                            chip_pill(
-                                "voice-pick-default",
-                                "System Default",
-                                cur_voice.trim().is_empty(),
-                                palette,
-                                move |_, cx| {
-                                    c_def.settings.set_tts_voice("");
-                                    cx.refresh_windows();
-                                },
-                            )
+                .child(settings_dropdown(
+                    "voice",
+                    voice_current_label,
+                    voice_dropdown_open,
+                    {
+                        let mut opts = vec![DropdownOption {
+                            label: "System Default".to_string(),
+                            active: cur_voice.trim().is_empty(),
+                        }];
+                        opts.extend(voices.iter().map(|v| DropdownOption {
+                            label: v.clone(),
+                            active: cur_voice.eq_ignore_ascii_case(v),
+                        }));
+                        opts
+                    },
+                    palette,
+                    dropdown_toggle(voice_dropdown_slot.clone(), "voice"),
+                    {
+                        let c_v = ctrl.clone();
+                        let slot = voice_dropdown_slot.clone();
+                        let voice_options: Vec<String> = voices.clone();
+                        Arc::new(move |i, _, cx| {
+                            match voice_options.get(i.wrapping_sub(1)) {
+                                // Index 0 = "System Default", 1.. = installed voices.
+                                _ if i == 0 => c_v.settings.set_tts_voice(""),
+                                Some(v) => c_v.settings.set_tts_voice(v),
+                                None => {}
+                            }
+                            close_dropdown(&slot);
+                            cx.refresh_windows();
                         })
-                        .children(voices.into_iter().enumerate().map(|(i, v)| {
-                            let active = cur_voice.eq_ignore_ascii_case(&v);
-                            let c_v = ctrl.clone();
-                            let v_set = v.clone();
-                            chip_pill(
-                                format!("voice-pick-{i}"),
-                                v,
-                                active,
-                                palette,
-                                move |_, cx| {
-                                    c_v.settings.set_tts_voice(&v_set);
-                                    cx.refresh_windows();
-                                },
-                            )
-                        })),
-                )
+                    },
+                ))
                 .child(field_label("Speech Speed:", palette))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .children(speed_presets.iter().copied().map(|(spd, lbl)| {
-                            let c_sp = ctrl.clone();
-                            chip_pill(
-                                format!("voice-spd-{lbl}"),
-                                lbl,
-                                (cur_speed - spd).abs() < 0.08,
-                                palette,
-                                move |_, cx| {
-                                    c_sp.settings.set_tts_speed(spd);
-                                    cx.refresh_windows();
-                                },
-                            )
-                        })),
-                )
+                .child(settings_slider(
+                    "voice-speed",
+                    cur_speed,
+                    0.6,
+                    1.8,
+                    0.05,
+                    format_multiplier,
+                    palette,
+                    slider_drag_state(&inputs.slider_drags, "voice-speed"),
+                    Arc::new(move |v| c_voice_spd.settings.set_tts_speed(v)),
+                ))
                 .child(field_label("Speech Pitch:", palette))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .children(pitch_presets.iter().copied().map(|(pt, lbl)| {
-                            let c_pt = ctrl.clone();
-                            chip_pill(
-                                format!("voice-pt-{lbl}"),
-                                lbl,
-                                (cur_pitch - pt).abs() < 0.06,
-                                palette,
-                                move |_, cx| {
-                                    c_pt.settings.set_tts_pitch(pt);
-                                    cx.refresh_windows();
-                                },
-                            )
-                        })),
-                )
+                .child(settings_slider(
+                    "voice-pitch",
+                    cur_pitch,
+                    0.75,
+                    1.3,
+                    0.05,
+                    format_multiplier,
+                    palette,
+                    slider_drag_state(&inputs.slider_drags, "voice-pitch"),
+                    Arc::new(move |v| c_voice_pitch.settings.set_tts_pitch(v)),
+                ))
             },
         ))
         .child(settings_card_with(

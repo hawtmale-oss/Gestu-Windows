@@ -563,6 +563,7 @@ fn render_mcp_card(
     let presets = ctrl.popular_mcp_list();
     let statuses = read_recover(&ctrl.mcp_statuses).clone();
     let is_stdio = *read_recover(&inputs.mcp_transport_stdio);
+    let preset_open = *read_recover(&inputs.mcp_preset_open);
     let stderr_map = ctrl.runtime.block_on(async {
         tokio::time::timeout(
             Duration::from_millis(15),
@@ -916,27 +917,72 @@ fn render_mcp_card(
                     )
             }))
             // Presets
-            .child(field_label("One-Click Popular Presets:", palette))
-            .child(
+            .child({
+                let preset_slot_toggle = inputs.mcp_preset_open.clone();
                 div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .children(presets.into_iter().map(|p| {
-                        let c_p = ctrl.clone();
-                        let name = p.name;
-                        chip_pill(
-                            format!("preset-{name}"),
-                            format!("+ {name}"),
-                            false,
-                            palette,
-                            move |_, _| {
-                                c_p.add_mcp_server(p.to_config(None), c_p.clone());
-                            },
+                    .relative()
+                    .child(action_pill_icon(
+                        "add-popular-mcp-btn",
+                        Some(if preset_open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        }),
+                        "Add popular server",
+                        false,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            let mut slot = write_recover(&preset_slot_toggle);
+                            *slot = !*slot;
+                            drop(slot);
+                            cx.refresh_windows();
+                        },
+                    ))
+                    .when(preset_open, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(38.0))
+                                .left_0()
+                                .w(px(340.0))
+                                .max_h(px(280.0))
+                                .overflow_y_scrollbar()
+                                .p(px(6.0))
+                                .rounded(px(GestuRadius::CARD))
+                                .border_1()
+                                .border_color(argb_to_hsla(palette.outline_variant))
+                                .bg(argb_to_hsla(palette.surface_container))
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children(presets.into_iter().map(|p| {
+                                    let c_p = ctrl.clone();
+                                    let name = p.name;
+                                    let preset_slot = inputs.mcp_preset_open.clone();
+                                    div()
+                                        .id(SharedString::from(format!("preset-{name}")))
+                                        .cursor_pointer()
+                                        .w_full()
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(GestuRadius::CONTROL))
+                                        .hover(|s| {
+                                            s.bg(argb_to_hsla(palette.surface_container_high))
+                                        })
+                                        .text_size(px(12.5))
+                                        .text_color(argb_to_hsla(palette.on_background))
+                                        .on_click(move |_, _, cx| {
+                                            c_p.add_mcp_server(p.to_config(None), c_p.clone());
+                                            *write_recover(&preset_slot) = false;
+                                            cx.refresh_windows();
+                                        })
+                                        .child(format!("+ {name}"))
+                                })),
                         )
-                    })),
-            )
+                    })
+            })
             // MCP Stderr Diagnostics (recessed terminal surface)
             .child(field_label("MCP Stderr Diagnostics:", palette))
             .child(
@@ -1892,5 +1938,16 @@ fn format_compact_tokens(n: i64) -> String {
         format!("{:.1}k", n as f64 / 1_000.0)
     } else {
         n.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mcp_presets_pin_add_popular_server_dropdown() {
+        let src = include_str!("sections_platform.rs");
+        assert!(src.contains("\"Add popular server\""));
+        let old_label = ["One-Click Popular", " Presets:"].concat();
+        assert!(!src.contains(&old_label));
     }
 }
