@@ -129,6 +129,7 @@ where
         return Err(LlmError::Cancelled);
     }
     let template = req.credentials.base_url.trim();
+    tracing::info!(template_len = template.len(), "cli_agent turn start");
     if template.is_empty() {
         return Err(LlmError::Generic(
             "Local CLI agent needs a command. Set it in Settings → Services (Base URL field).".to_string(),
@@ -151,6 +152,7 @@ where
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| {
+        tracing::warn!(program = %program, error = %e, "cli_agent spawn failed");
         LlmError::Connection(format!("Couldn't start the CLI agent ({program}): {e}"))
     })?;
 
@@ -328,11 +330,16 @@ mod tests {
 
     #[cfg(windows)]
     fn pwsh_program() -> Option<String> {
-        // Test processes may not inherit a PATH containing pwsh; use the
-        // standard install location when present and skip otherwise.
+        // Prefer PowerShell 7 at its standard install location; fall back to
+        // Windows PowerShell 5.1 by name (System32\WindowsPowerShell is on
+        // PATH) so these spawn tests genuinely run instead of skipping.
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
         let path = format!(r"{pf}\PowerShell\7\pwsh.exe");
-        std::path::Path::new(&path).exists().then_some(format!("\"{path}\""))
+        if std::path::Path::new(&path).exists() {
+            Some(format!("\"{path}\""))
+        } else {
+            Some("powershell".to_string())
+        }
     }
 
     #[cfg(windows)]
