@@ -753,12 +753,21 @@ async fn post_bot_reply(
     reply_ref: &str,
     text: &str,
 ) {
-    let _ = client
+    match client
         .post(format!("{RELAY_BASE_URL}/relay/bot/reply"))
         .bearer_auth(secret)
         .json(&json!({ "device_id": device_id, "reply_ref": reply_ref, "text": text }))
         .send()
-        .await;
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            tracing::warn!(status = %resp.status(), "bot reply POST failed");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "bot reply POST failed");
+        }
+    }
 }
 
 async fn drain_bot_queue(ctrl: &Arc<AppController>, client: &reqwest::Client, pairing: &RelayPairing) {
