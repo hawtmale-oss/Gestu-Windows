@@ -79,6 +79,12 @@ Envelope wire format (both directions): `b64(ephemeral_pubkey(32) ‖
 nonce(12) ‖ ciphertext+tag)`. The relay stores only SHA-256(secret)
 for bearer auth and never sees codes, secrets, or plaintext.
 
+Deploy (one time, from `Gestu/cloudflare/pro-proxy`):
+`npx wrangler deploy`. Smoke-test the five endpoints with curl
+(pair/start → pair/complete → pair/claim → send → inbox → ack)
+using the shapes above; handlers are covered by `test/relay.test.ts`
+(fake-KV, through the real `worker.fetch`) in CI.
+
 ## Client guidance
 
 - Show "Needs you" count as a badge/tab; poll `needs-you` while
