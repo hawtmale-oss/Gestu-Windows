@@ -1088,6 +1088,24 @@ pub struct PairedDevice {
     pub name: String,
     pub token_hash: String,
     pub created_at_epoch_ms: i64,
+    /// S16: "lan" (direct HTTP pairing) or "relay" (E2E via gestu.ca).
+    #[serde(default = "default_pairing_transport")]
+    pub transport: String,
+}
+
+fn default_pairing_transport() -> String {
+    "lan".to_string()
+}
+
+/// S16: active relay pairing state (secret lives in the DPAPI-backed
+/// settings store like every other secret here).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayPairing {
+    pub device_id: String,
+    pub secret: String,
+    pub phone_pubkey_b64: String,
+    pub phone_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

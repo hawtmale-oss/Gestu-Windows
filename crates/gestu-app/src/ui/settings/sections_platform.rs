@@ -1594,6 +1594,33 @@ pub fn render_developer(
                         Some("Enter the code in Gestu mobile."),
                         palette,
                     ))
+                    .child({
+                        let c_relay = ctrl.clone();
+                        let slot_relay = inputs.pairing_info.clone();
+                        action_pill_icon(
+                            "dev-pair-relay-btn",
+                            Some(IconName::Key),
+                            "Pair via relay",
+                            false,
+                            false,
+                            palette,
+                            move |_, cx| {
+                                let c_bg = c_relay.clone();
+                                let slot_bg = slot_relay.clone();
+                                c_relay.runtime.spawn(async move {
+                                    let text = match c_bg.start_relay_pairing().await {
+                                        Ok(code) => format!(
+                                            "In Gestu mobile, connect via relay with code {code} (valid 5 minutes)."
+                                        ),
+                                        Err(e) => e,
+                                    };
+                                    *slot_bg.write().expect("pair") = Some(text);
+                                    let _ = c_bg.ui_tx.send(UiNotification::Refresh);
+                                });
+                                cx.refresh_windows();
+                            },
+                        )
+                    })
                     .child(action_pill_icon(
                         "dev-pair-phone-btn",
                         Some(IconName::Key),

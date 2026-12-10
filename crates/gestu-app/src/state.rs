@@ -756,6 +756,8 @@ pub struct AppController {
     /// Latest available-update result from a silent/manual check (badge source).
     pub update_available: Arc<RwLock<Option<UpdateCheckResult>>>,
     pub mobile_pairing: Arc<crate::mobile_server::MobilePairing>,
+    /// S16: relay inbox poller running guard.
+    pub relay_poller_running: std::sync::atomic::AtomicBool,
     /// S9d: ephemeral side-chat (quick ask, never persisted).
     pub side_chat: Arc<SideChatState>,
 }
@@ -1487,6 +1489,7 @@ impl AppController {
             browser_design_mode: AtomicBool::new(false),
             update_available: Arc::new(RwLock::new(None)),
             mobile_pairing: Arc::new(crate::mobile_server::MobilePairing::default()),
+            relay_poller_running: std::sync::atomic::AtomicBool::new(false),
             side_chat: Arc::new(SideChatState::default()),
         };
 
@@ -1542,6 +1545,8 @@ impl AppController {
         arc_ctrl.runtime.spawn(async move {
             spawn_scheduler_with_db(sched_deps, Some(sched_db), shutdown_rx);
         });
+        // S16: resume relay inbox polling when already paired.
+        crate::relay_client::start_relay_poller_if_paired(&arc_ctrl);
 
         // Silent startup update check (opt-in, privacy-gated, <=1/day;
         // errors log only and never block startup).
@@ -3874,6 +3879,13 @@ impl AppController {
         self.settings.revoke_paired_device(device_id)
     }
 
+    /// S16: start relay pairing (Settings → Developer → "Pair via
+    /// relay"). Returns the 6-digit code to show the user; the claim
+    /// poller inside completes pairing when the phone finishes.
+    pub async fn start_relay_pairing(self: &Arc<Self>) -> Result<String, String> {
+        crate::relay_client::start_relay_pairing(self).await
+    }
+
     // --- S9d: side chat (ephemeral quick ask) ----------------------------
 
     pub fn side_chat_set_open(&self, open: bool) {
@@ -4987,19 +4999,8 @@ impl DebugBridge for ControllerDebugBridge {
     }
 
     fn needs_you(&self) -> Value {
-        self.with_ctrl(|c| {
-            json!({
-                "approvals": c.pending_approvals_count(),
-                "awaiting_review": c.awaiting_review_count(),
-                "pending": c
-                    .gates
-                    .pending_queue()
-                    .iter()
-                    .map(|e| json!({ "gate": e.kind, "id": e.id, "summary": e.summary }))
-                    .collect::<Vec<_>>(),
-            })
-        })
-        .unwrap_or_else(|| json!({ "ok": false, "error": "Controller unavailable" }))
+        self.with_ctrl(|c| needs_you_value(c))
+            .unwrap_or_else(|| json!({ "ok": false, "error": "Controller unavailable" }))
     }
 
     fn start_dispatch(
@@ -5033,36 +5034,60 @@ impl DebugBridge for ControllerDebugBridge {
     }
 
     fn approve(&self, gate: &str, id: u64, approved: bool) -> Result<bool, String> {
-        let kind = approve_gate_kind(gate)?;
         let ctrl = self
             .with_ctrl(|c| c.clone())
             .ok_or_else(|| "Controller unavailable".to_string())?;
-        // Decision mapping reuses ui/approvals.rs (the canonical UI path):
-        // memory deny is always Dismiss (never destructive Forget); plan
-        // approve is one-shot ApproveOnce.
-        let is_forget = ctrl
+        approve_on_ctrl(&ctrl, gate, id, approved)
+    }
+}
+
+/// S16: shared needs-you payload (debug bridge + relay poller).
+pub fn needs_you_value(ctrl: &AppController) -> Value {
+    json!({
+        "approvals": ctrl.pending_approvals_count(),
+        "awaiting_review": ctrl.awaiting_review_count(),
+        "pending": ctrl
+            .gates
+            .pending_queue()
+            .iter()
+            .map(|e| json!({ "gate": e.kind, "id": e.id, "summary": e.summary }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// S16: shared approve path (debug bridge + relay poller). Decision
+/// mapping reuses ui/approvals.rs (the canonical UI path): memory
+/// deny is always Dismiss (never destructive Forget); plan approve
+/// is one-shot ApproveOnce.
+pub fn approve_on_ctrl(
+    ctrl: &AppController,
+    gate: &str,
+    id: u64,
+    approved: bool,
+) -> Result<bool, String> {
+    let kind = approve_gate_kind(gate)?;
+    let is_forget = ctrl
+        .gates
+        .memory
+        .pending_requests()
+        .iter()
+        .find(|r| r.id == id)
+        .map(|r| r.is_forget)
+        .unwrap_or(false);
+    let resolved = match kind {
+        ApproveGateKind::Action => ctrl.gates.action.resolve(id, approved),
+        ApproveGateKind::Root => ctrl.gates.root.resolve(id, approved),
+        ApproveGateKind::Memory => ctrl
             .gates
             .memory
-            .pending_requests()
-            .iter()
-            .find(|r| r.id == id)
-            .map(|r| r.is_forget)
-            .unwrap_or(false);
-        let resolved = match kind {
-            ApproveGateKind::Action => ctrl.gates.action.resolve(id, approved),
-            ApproveGateKind::Root => ctrl.gates.root.resolve(id, approved),
-            ApproveGateKind::Memory => ctrl
-                .gates
-                .memory
-                .resolve(id, crate::ui::approvals::memory_outcome(approved, is_forget)),
-            ApproveGateKind::Plan => ctrl
-                .gates
-                .plan
-                .resolve(id, crate::ui::approvals::plan_decision(approved)),
-            ApproveGateKind::Soul => ctrl.gates.soul.resolve(id, approved),
-        };
-        Ok(resolved)
-    }
+            .resolve(id, crate::ui::approvals::memory_outcome(approved, is_forget)),
+        ApproveGateKind::Plan => ctrl
+            .gates
+            .plan
+            .resolve(id, crate::ui::approvals::plan_decision(approved)),
+        ApproveGateKind::Soul => ctrl.gates.soul.resolve(id, approved),
+    };
+    Ok(resolved)
 }
 
 /// Strict preset parse for the agent CLI bridge (unlike

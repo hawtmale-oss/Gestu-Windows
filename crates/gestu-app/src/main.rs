@@ -2,6 +2,7 @@
 
 mod browser_pane;
 mod mobile_server;
+mod relay_client;
 mod dialogs;
 mod icons;
 mod inline_widget;

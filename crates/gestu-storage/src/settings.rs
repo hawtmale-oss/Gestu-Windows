@@ -73,6 +73,8 @@ pub const KEY_CONFIRM_DESTRUCTIVE_ACTIONS: &str = "confirm_destructive_actions";
 pub const KEY_SAFETY_PRESET: &str = "safety_preset";
 pub const KEY_DISMISSED_TIPS: &str = "dismissed_tips";
 pub const KEY_PAIRED_DEVICES: &str = "paired_devices";
+pub const KEY_RELAY_PRIVKEY: &str = "relay_identity_privkey";
+pub const KEY_RELAY_PAIRING: &str = "relay_pairing";
 
 pub const KEY_SHOW_THINKING_IN_CHAT: &str = "show_thinking_in_chat";
 pub const KEY_SHOW_TOOL_RUNS_IN_CHAT: &str = "show_tool_runs_in_chat";
@@ -483,11 +485,21 @@ impl AppSettings {
         }
     }
     pub fn add_paired_device(&self, name: &str, token_hash: &str) -> PairedDevice {
+        self.add_paired_device_with_transport(name, token_hash, "lan")
+    }
+
+    pub fn add_paired_device_with_transport(
+        &self,
+        name: &str,
+        token_hash: &str,
+        transport: &str,
+    ) -> PairedDevice {
         let device = PairedDevice {
             id: uuid::Uuid::new_v4().to_string(),
             name: name.trim().to_string(),
             token_hash: token_hash.to_string(),
             created_at_epoch_ms: chrono::Utc::now().timestamp_millis(),
+            transport: transport.to_string(),
         };
         let mut devices = self.paired_devices();
         devices.push(device.clone());
@@ -511,6 +523,31 @@ impl AppSettings {
         self.paired_devices()
             .into_iter()
             .find(|d| d.token_hash == token_hash)
+    }
+
+    // --- S16: relay identity + pairing (secret in DPAPI store) ---
+    pub fn relay_privkey(&self) -> Option<String> {
+        let raw = self.store.get_string(KEY_RELAY_PRIVKEY)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+    }
+    pub fn set_relay_privkey(&self, hex_key: &str) {
+        self.store.put_string(KEY_RELAY_PRIVKEY, hex_key);
+    }
+    pub fn relay_pairing(&self) -> Option<crate::models::RelayPairing> {
+        let raw = self.store.get_string(KEY_RELAY_PAIRING)?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        serde_json::from_str(&raw).ok()
+    }
+    pub fn set_relay_pairing(&self, pairing: &crate::models::RelayPairing) {
+        if let Ok(json) = serde_json::to_string(pairing) {
+            self.store.put_string(KEY_RELAY_PAIRING, &json);
+        }
+    }
+    pub fn clear_relay_pairing(&self) {
+        self.store.put_string(KEY_RELAY_PAIRING, "");
     }
 
     pub fn is_daemon_enabled(&self) -> bool {
@@ -928,6 +965,30 @@ mod tests {
     }
 
     #[test]
+    fn relay_pairing_round_trip_and_clear() {
+        let s = test_settings();
+        assert!(s.relay_pairing().is_none());
+        assert!(s.relay_privkey().is_none());
+        s.set_relay_privkey("ab12");
+        assert_eq!(s.relay_privkey().as_deref(), Some("ab12"));
+        let pairing = crate::models::RelayPairing {
+            device_id: "dev-1".into(),
+            secret: "sekret".into(),
+            phone_pubkey_b64: "pk".into(),
+            phone_name: "Pixel".into(),
+        };
+        s.set_relay_pairing(&pairing);
+        assert_eq!(s.relay_pairing(), Some(pairing));
+        s.clear_relay_pairing();
+        assert!(s.relay_pairing().is_none());
+        // PairedDevice transport defaults to lan for old JSON payloads.
+        let old: PairedDevice = serde_json::from_str(
+            r#"{"id":"d1","name":"P","tokenHash":"h","createdAtEpochMs":5}"#,
+        )
+        .unwrap();
+        assert_eq!(old.transport, "lan");
+    }
+
     fn paired_devices_round_trip_find_and_revoke() {
         let s = test_settings();
         assert!(s.paired_devices().is_empty());

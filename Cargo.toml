@@ -44,6 +44,8 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio_Endpoints",
 ] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+hkdf = "0.13.0"
 getrandom = "0.3"
 rand = "0.10"
 hex = "0.4"
