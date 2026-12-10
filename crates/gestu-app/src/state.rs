@@ -793,6 +793,18 @@ pub fn cap_side_context(
     kept
 }
 
+/// S17: cache ordering mirroring `list_conversations` SQL
+/// (pinned DESC, updatedAt DESC, createdAt DESC, id ASC).
+pub fn sort_conversations(cache: &mut Vec<Conversation>) {
+    cache.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 /// S3b: plain-words label for a dispatch/task status (Projects UI).
 /// Also exposed as `AppController::dispatch_status_label`.
 pub fn dispatch_status_label(status: &WorkTaskStatus) -> &'static str {
@@ -1832,8 +1844,8 @@ impl AppController {
         self.settings.set_current_conversation_id(&fresh.id);
         *self.current_conversation_id.write().expect("conv id") = fresh.id;
         *self.chat_messages.write().expect("msgs") = Arc::new(Vec::new());
-        *self.saved_conversations.write().expect("convs") =
-            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        let fresh_id = self.current_conversation_id.read().expect("conv id").clone();
+        self.refresh_saved_conversation(&fresh_id);
         *self.active_route.write().expect("route") = AppRoute::Chat;
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
@@ -1863,8 +1875,7 @@ impl AppController {
         let _ = self
             .conversations_db
             .set_conversation_archived(conv_id, archived);
-        *self.saved_conversations.write().expect("convs") =
-            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        self.refresh_saved_conversation(conv_id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
@@ -1878,8 +1889,7 @@ impl AppController {
         let conv_id = self.current_conversation_id.read().expect("conv id").clone();
         *self.pinned_notes.lock().expect("notes") = notes.to_string();
         let _ = self.conversations_db.set_pinned_notes(&conv_id, notes);
-        *self.saved_conversations.write().expect("convs") =
-            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        self.refresh_saved_conversation(&conv_id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
@@ -1891,22 +1901,44 @@ impl AppController {
         append_feedback_slot(&self.last_widget_report, &report.into());
     }
 
+    /// S17: targeted cache refresh for one conversation (replaces the
+    /// O(all-conversations) reload after single-row mutations).
+    /// Re-sorts with the storage ORDER BY (pinned DESC, updatedAt
+    /// DESC, createdAt DESC, id ASC). Store errors keep the cache.
+    pub fn refresh_saved_conversation(&self, id: &str) {
+        match self.conversations_db.get_conversation(id) {
+            Ok(Some(fresh)) => {
+                let mut guard = self.saved_conversations.write().expect("convs");
+                let vec = Arc::make_mut(&mut guard);
+                if let Some(slot) = vec.iter_mut().find(|c| c.id == id) {
+                    *slot = fresh;
+                } else {
+                    vec.push(fresh);
+                }
+                sort_conversations(vec);
+            }
+            Ok(None) => {
+                let mut guard = self.saved_conversations.write().expect("convs");
+                Arc::make_mut(&mut guard).retain(|c| c.id != id);
+            }
+            Err(_) => {}
+        }
+    }
+
     pub fn rename_conversation(&self, id: &str, new_title: &str) {
         let trimmed = new_title.trim();
         if trimmed.is_empty() {
             return;
         }
         let _ = self.conversations_db.rename_conversation(id, trimmed);
-        *self.saved_conversations.write().expect("convs") =
-            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        self.refresh_saved_conversation(id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
     pub fn toggle_pin_conversation(&self, id: &str) {
         let cur_pinned = self.is_conversation_pinned(id);
         let _ = self.conversations_db.set_conversation_pinned(id, !cur_pinned);
-        *self.saved_conversations.write().expect("convs") =
-            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        self.refresh_saved_conversation(id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
@@ -1921,8 +1953,7 @@ impl AppController {
 
     pub fn set_conversation_folder(&self, id: &str, folder_id: Option<&str>) {
         let _ = self.conversations_db.set_conversation_folder(id, folder_id);
-        *self.saved_conversations.write().expect("convs") =
-            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        self.refresh_saved_conversation(id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
@@ -1945,15 +1976,16 @@ impl AppController {
             .filter(|c| c.folder_id.as_deref() == Some(folder_id))
             .map(|c| c.id.clone())
             .collect();
-        for cid in to_clear {
-            let _ = self.conversations_db.set_conversation_folder(&cid, None);
+        for cid in &to_clear {
+            let _ = self.conversations_db.set_conversation_folder(cid, None);
         }
         let _ = self.settings.delete_folder(folder_id);
         if self.selected_folder_id.read().expect("sf").as_deref() == Some(folder_id) {
             *self.selected_folder_id.write().expect("sf") = None;
         }
-        *self.saved_conversations.write().expect("convs") =
-            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        for cid in &to_clear {
+            self.refresh_saved_conversation(cid);
+        }
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
@@ -5207,6 +5239,38 @@ mod tests {
         assert_eq!(err, "Unknown preset 'yolo'. Use safe, standard or full_access.");
         assert!(parse_preset_arg("").is_err());
         assert!(parse_preset_arg("FULL_ACCESS").is_err());
+    }
+
+    #[test]
+    fn sort_conversations_mirrors_sql_order() {
+        fn conv(id: &str, pinned: bool, updated: i64, created: i64) -> Conversation {
+            Conversation {
+                id: id.into(),
+                messages: Vec::new(),
+                created_at: created,
+                updated_at: updated,
+                title: id.into(),
+                r#type: "chat".into(),
+                shell_transcript: Vec::new(),
+                pinned,
+                folder_id: None,
+                archived: false,
+                pinned_notes: String::new(),
+                project_id: None,
+                worktree_id: None,
+                work_task_id: None,
+            }
+        }
+        let mut v = vec![
+            conv("b", false, 300, 100),
+            conv("a", true, 100, 50),
+            conv("c", false, 300, 200),
+            conv("d", false, 400, 10),
+        ];
+        sort_conversations(&mut v);
+        let ids: Vec<&str> = v.iter().map(|c| c.id.as_str()).collect();
+        // pinned first; then updatedAt desc; tie broken by createdAt desc.
+        assert_eq!(ids, vec!["a", "d", "c", "b"]);
     }
 
     #[test]
