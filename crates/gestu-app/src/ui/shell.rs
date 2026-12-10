@@ -1358,10 +1358,18 @@ impl Render for GestuShell {
                 Arc::new(move |action, window, app| {
                     match action {
                         ReviewUiAction::Open(id) => {
-                            let mut g = lock_recover(&slot_r);
-                            g.review_task_id = Some(id);
-                            g.review_error = None;
-                            g.annotation_target = None;
+                            let fh = {
+                                let mut g = lock_recover(&slot_r);
+                                g.review_task_id = Some(id);
+                                g.review_error = None;
+                                g.annotation_target = None;
+                                g.review_focus.clone()
+                            };
+                            // Focus the review root so Esc (shell capture handler)
+                            // reaches us with no input focused.
+                            if let Some(fh) = fh {
+                                fh.focus(window, app);
+                            }
                         }
                         ReviewUiAction::Close => {
                             let mut g = lock_recover(&slot_r);
@@ -1715,7 +1723,10 @@ impl Render for GestuShell {
             )
             .into_any_element(),
             AppRoute::Projects => {
-                let pj_guard = lock_recover(&self.projects_state);
+                let mut pj_guard = lock_recover(&self.projects_state);
+                if pj_guard.review_focus.is_none() {
+                    pj_guard.review_focus = Some(cx.focus_handle());
+                }
                 render_projects(&ctrl, &palette, &pj_guard, &projects_callbacks, cx)
                     .into_any_element()
             }

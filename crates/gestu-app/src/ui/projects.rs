@@ -18,8 +18,8 @@ use gestu_storage::models::{
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, App, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _,
     px,
 };
@@ -534,6 +534,7 @@ pub struct ProjectsUiState {
     /// S6a: show finished (Done/Cancelled) tasks in the list.
     pub show_finished: bool,
     pub clear_finished_pending: bool,
+    pub review_focus: Option<FocusHandle>,
     /// S7b: scheduled-task prompt (mirrors the new-job `prompt`
     /// construction: a `TextareaState` owned by the shell).
     pub scheduled_prompt: Entity<TextareaState>,
@@ -578,6 +579,7 @@ impl ProjectsUiState {
             annotation_input: None,
             show_finished: false,
             clear_finished_pending: false,
+            review_focus: None,
             scheduled_prompt,
             scheduled_time,
             scheduled_kind: ScheduleKind::EveryDay,
@@ -2026,7 +2028,13 @@ fn review_view(
         .min_h_0()
         .w_full()
         .flex()
-        .flex_col()
+        .flex_col();
+    // Tracked focus so the shell's capture_key_down (Esc → back to jobs)
+    // receives keys while the review is open with no input focused.
+    if let Some(handle) = &state.review_focus {
+        root = root.track_focus(handle);
+    }
+    root = root
         .child(
             div()
                 .w_full()
