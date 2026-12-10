@@ -401,7 +401,27 @@ async fn route(req: &Request, state: &Arc<ServerState>) -> (u16, String) {
             let gate = v.get("gate").and_then(|x| x.as_str()).unwrap_or("");
             let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
             let approved = v.get("approve").and_then(|x| x.as_bool()).unwrap_or(false);
-            match bridge.approve(gate, id, approved) {
+            // S54: edited plan approvals (phone editor over LAN too).
+            let edited_steps: Vec<String> = v
+                .get("edited_steps")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let result = if gate == "plan" && approved && !edited_steps.is_empty() {
+                let edited_title = v
+                    .get("edited_title")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                bridge.approve_edited(gate, id, edited_title, edited_steps)
+            } else {
+                bridge.approve(gate, id, approved)
+            };
+            match result {
                 Ok(resolved) => (200, json!({ "ok": true, "resolved": resolved }).to_string()),
                 Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
             }

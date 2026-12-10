@@ -5463,6 +5463,33 @@ impl DebugBridge for ControllerDebugBridge {
         approve_on_ctrl(&ctrl, gate, id, approved)
     }
 
+    fn approve_edited(
+        &self,
+        gate: &str,
+        id: u64,
+        title: &str,
+        steps: Vec<String>,
+    ) -> Result<bool, String> {
+        if gate != "plan" {
+            return Err("Only plan approvals can be edited.".to_string());
+        }
+        let ctrl = self
+            .with_ctrl(|c| c.clone())
+            .ok_or_else(|| "Controller unavailable".to_string())?;
+        let title = if title.trim().is_empty() {
+            ctrl.gates
+                .plan
+                .pending_requests()
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.title.clone())
+                .unwrap_or_default()
+        } else {
+            title.to_string()
+        };
+        Ok(ctrl.gates.plan.resolve_edited(id, title, steps))
+    }
+
     fn relay_pair_start(&self) -> Result<String, String> {
         let ctrl = self
             .with_ctrl(|c| c.clone())
@@ -5473,6 +5500,15 @@ impl DebugBridge for ControllerDebugBridge {
 
 /// S16: shared needs-you payload (debug bridge + relay poller).
 pub fn needs_you_value(ctrl: &AppController) -> Value {
+    // S54: plan entries carry title + steps so phone/desktop editors can
+    // prefill the real plan (additive fields; older clients ignore them).
+    let plan_by_id: std::collections::HashMap<u64, gestu_tools::gates::PlanApprovalRequest> =
+        ctrl.gates
+            .plan
+            .pending_requests()
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
     json!({
         "approvals": ctrl.pending_approvals_count(),
         "awaiting_review": ctrl.awaiting_review_count(),
@@ -5480,7 +5516,16 @@ pub fn needs_you_value(ctrl: &AppController) -> Value {
             .gates
             .pending_queue()
             .iter()
-            .map(|e| json!({ "gate": e.kind, "id": e.id, "summary": e.summary }))
+            .map(|e| {
+                let mut v = json!({ "gate": e.kind, "id": e.id, "summary": e.summary });
+                if e.kind == "plan" {
+                    if let Some(req) = plan_by_id.get(&e.id) {
+                        v["title"] = json!(req.title);
+                        v["steps"] = json!(req.steps);
+                    }
+                }
+                v
+            })
             .collect::<Vec<_>>(),
     })
 }

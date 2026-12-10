@@ -62,6 +62,16 @@ pub trait DebugBridge: Send + Sync {
     fn approve(&self, _gate: &str, _id: u64, _approved: bool) -> Result<bool, String> {
         Err("approve not implemented on this bridge".into())
     }
+    /// S54: approve a plan gate with amended title/steps (phone edit).
+    fn approve_edited(
+        &self,
+        _gate: &str,
+        _id: u64,
+        _title: &str,
+        _steps: Vec<String>,
+    ) -> Result<bool, String> {
+        Err("editing plan approvals not implemented on this bridge".into())
+    }
     /// S22: begin relay pairing; returns the 6-digit code to display.
     fn relay_pair_start(&self) -> Result<String, String> {
         Err("relay pairing not implemented on this bridge".into())
