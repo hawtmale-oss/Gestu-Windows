@@ -87,6 +87,23 @@ pub fn apply_mention(draft: &str, token_start: usize, path: &str) -> String {
     out
 }
 
+/// S9f: split dropped paths — existing directories become `@mentions`
+/// (the agent explores them), everything else attaches as a file.
+pub fn partition_dropped_paths(
+    paths: &[std::path::PathBuf],
+) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let mut attach = Vec::new();
+    let mut mention = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            mention.push(p.clone());
+        } else {
+            attach.push(p.clone());
+        }
+    }
+    (attach, mention)
+}
+
 pub fn filter_mentions(files: &[String], query: &str, cap: usize) -> Vec<String> {
     let q = query.to_ascii_lowercase();
     files
@@ -131,6 +148,18 @@ mod mention_tests {
             "fix @src/logger.rs "
         );
         assert_eq!(apply_mention("@x", 0, "a/b.rs"), "@a/b.rs ");
+    }
+
+    #[test]
+    fn partition_dropped_paths_splits_dirs_from_files() {
+        let dir = std::env::temp_dir();
+        let file = dir.join("gestu-drop-probe.txt");
+        std::fs::write(&file, "x").unwrap();
+        let (attach, mention) =
+            partition_dropped_paths(&[dir.clone(), file.clone(), dir.join("missing-xyz")]);
+        assert_eq!(mention, vec![dir.clone()]);
+        assert_eq!(attach.len(), 2);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
@@ -394,6 +423,27 @@ pub fn render_chat(
         .flex_shrink_0()
         .flex()
         .flex_col()
+        // S9f: dropped files attach; dropped folders insert @mentions.
+        .on_drop({
+            let ctrl_drop = ctrl_chip.clone();
+            let comp_drop = comp_for_send.clone();
+            move |paths: &gpui_kit::ExternalPaths, window, cx| {
+                let (attach, mention) = partition_dropped_paths(&paths.0);
+                for p in &attach {
+                    let _ = ctrl_drop.add_attachment_from_path(p);
+                }
+                if !mention.is_empty() {
+                    let insert: String =
+                        mention.iter().map(|p| format!("@{} ", p.display())).collect();
+                    comp_drop.update(cx, |st, cx_in| {
+                        let cur = st.value().to_string();
+                        let next = format!("{cur}{insert}");
+                        st.set_value(&next, window, cx_in);
+                    });
+                }
+                cx.refresh_windows();
+            }
+        })
         // S9b: queued steering chips — click loads back into the composer
         // for editing, × discards. No labels; the chips are the messages.
         .when(!queued_steering.is_empty(), |el| {
