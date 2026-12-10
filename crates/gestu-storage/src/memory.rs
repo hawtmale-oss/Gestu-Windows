@@ -2,7 +2,10 @@ use std::sync::Mutex;
 
 use crate::db::lock_recover;
 use crate::models::{MemoryCategory, MemoryEntry};
-use crate::settings::{AppSettings, KEY_AGENT_EVICTED_MEMORIES, KEY_AGENT_MEMORIES};
+use crate::settings::{
+    parse_json_or_backup, AppSettings, KEY_AGENT_EVICTED_MEMORIES, KEY_AGENT_MEMORIES,
+    KEY_DAILY_MEMORY_LOG, KEY_PENDING_MEMORY_CONSENT_QUEUE,
+};
 
 pub const MAX_MEMORY_ENTRIES: usize = 50;
 
@@ -158,7 +161,12 @@ impl MemoryStore {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_AGENT_MEMORIES,
+            |k| self.settings.get_string(k),
+            |k, v| self.settings.put_string(k, v),
+        )
     }
 
     fn write_memories(&self, list: &[MemoryEntry]) {
@@ -175,7 +183,12 @@ impl MemoryStore {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_AGENT_EVICTED_MEMORIES,
+            |k| self.settings.get_string(k),
+            |k, v| self.settings.put_string(k, v),
+        )
     }
 
     fn write_evicted(&self, list: &[MemoryEntry]) {
@@ -343,7 +356,12 @@ impl DailyMemoryLogStore {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_DAILY_MEMORY_LOG,
+            |k| self.settings.get_string(k),
+            |k, v| self.settings.put_string(k, v),
+        )
     }
 
     fn write_entries(&self, entries: &[DailyMemoryEntry]) {
@@ -659,12 +677,50 @@ impl MemoryConsentQueueStore {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_PENDING_MEMORY_CONSENT_QUEUE,
+            |k| self.settings.get_string(k),
+            |k, v| self.settings.put_string(k, v),
+        )
     }
 
     fn write_items(&self, items: &[QueuedMemoryProposal]) {
         if let Ok(json) = serde_json::to_string(items) {
             self.settings.set_pending_memory_consent_queue_json(&json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gestu_crypto::InMemorySettings;
+    use std::sync::Arc;
+
+    #[test]
+    fn corrupt_memories_json_is_backed_up_once() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let backup = "agent_memories.corrupt-backup";
+        let store = MemoryStore::new(settings.clone());
+        // Absent key: default, no backup.
+        assert!(store.get_all_memories().is_empty());
+        assert_eq!(settings.get_string(backup), None);
+
+        // Corrupt value: default, exact bytes backed up.
+        settings.put_string(KEY_AGENT_MEMORIES, "corrupt-memories!!");
+        assert!(store.get_all_memories().is_empty());
+        assert_eq!(
+            settings.get_string(backup).as_deref(),
+            Some("corrupt-memories!!")
+        );
+
+        // Second different corrupt value: backup not overwritten.
+        settings.put_string(KEY_AGENT_MEMORIES, "corrupt-again!!");
+        assert!(store.get_all_memories().is_empty());
+        assert_eq!(
+            settings.get_string(backup).as_deref(),
+            Some("corrupt-memories!!")
+        );
     }
 }

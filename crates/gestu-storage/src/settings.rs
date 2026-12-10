@@ -101,6 +101,57 @@ pub const DEFAULT_CUSTOM_THEME_BACKGROUND_HEX: &str = "#10131A";
 
 pub const DEFAULT_SOUL: &str = "You are Gestu, a thoughtful, privacy-first personal AI assistant running locally on Windows. Be concise, direct, honest, and proactive.";
 
+/// Parse a JSON settings blob, preserving corrupt bytes instead of losing them.
+///
+/// S23: readers used `serde_json::from_str(&raw).unwrap_or_default()`, so a
+/// corrupt value and an absent key both yielded the default — and the next
+/// writer then overwrote the corrupt blob with a fresh list, silently
+/// destroying every other entry with no evidence kept. This helper keeps the
+/// corrupt bytes under `"{key}.corrupt-backup"` (backup-once: an existing
+/// backup is never overwritten, so the *first* corrupt value is the evidence
+/// retained) and returns `T::default()`.
+///
+/// Signature choice: the helper takes both a backup getter and a backup
+/// writer so the absent-check (backup-once) lives in exactly one place,
+/// regardless of whether the caller holds an `AppSettings`, a
+/// `SettingsStore`, or another wrapper exposing `get_string`/`put_string`.
+/// Callers keep the absent/empty fast path themselves: only call this with a
+/// non-empty `raw`, so absent keys never create a backup. The corrupt
+/// contents are never logged — only the key names.
+pub(crate) fn parse_json_or_backup<T, G, P>(
+    raw: &str,
+    key: &str,
+    get_backup: G,
+    put_backup: P,
+) -> T
+where
+    T: serde::de::DeserializeOwned + Default,
+    G: FnOnce(&str) -> Option<String>,
+    P: FnOnce(&str, &str),
+{
+    match serde_json::from_str::<T>(raw) {
+        Ok(value) => value,
+        Err(_) => {
+            let backup_key = format!("{key}.corrupt-backup");
+            if get_backup(&backup_key).is_none() {
+                put_backup(&backup_key, raw);
+                tracing::warn!(
+                    key = %key,
+                    backup_key = %backup_key,
+                    "corrupt JSON preserved to backup key"
+                );
+            } else {
+                tracing::warn!(
+                    key = %key,
+                    backup_key = %backup_key,
+                    "corrupt JSON found; existing backup key kept (backup-once)"
+                );
+            }
+            T::default()
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppSettings {
     store: Arc<dyn SettingsStore>,
@@ -144,9 +195,12 @@ impl AppSettings {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
-            return Vec::new();
-        };
+        let items: Vec<Value> = parse_json_or_backup(
+            &raw,
+            KEY_CONFIGURED_SERVICES,
+            |k| self.store.get_string(k),
+            |k, v| self.store.put_string(k, v),
+        );
         items
             .into_iter()
             .filter_map(|el| match el {
@@ -450,7 +504,12 @@ impl AppSettings {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_SHARED_FOLDERS,
+            |k| self.store.get_string(k),
+            |k, v| self.store.put_string(k, v),
+        )
     }
     pub fn set_shared_folders(&self, folders: &[SharedFolderConfig]) {
         if let Ok(json) = serde_json::to_string(folders) {
@@ -463,7 +522,12 @@ impl AppSettings {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_MCP_SERVERS,
+            |k| self.store.get_string(k),
+            |k, v| self.store.put_string(k, v),
+        )
     }
     pub fn set_mcp_servers(&self, servers: &[McpServerConfig]) {
         if let Ok(json) = serde_json::to_string(servers) {
@@ -477,7 +541,12 @@ impl AppSettings {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_PAIRED_DEVICES,
+            |k| self.store.get_string(k),
+            |k, v| self.store.put_string(k, v),
+        )
     }
     pub fn set_paired_devices(&self, devices: &[PairedDevice]) {
         if let Ok(json) = serde_json::to_string(devices) {
@@ -539,7 +608,12 @@ impl AppSettings {
         if raw.trim().is_empty() {
             return None;
         }
-        serde_json::from_str(&raw).ok()
+        parse_json_or_backup(
+            &raw,
+            KEY_RELAY_PAIRING,
+            |k| self.store.get_string(k),
+            |k, v| self.store.put_string(k, v),
+        )
     }
     pub fn set_relay_pairing(&self, pairing: &crate::models::RelayPairing) {
         if let Ok(json) = serde_json::to_string(pairing) {
@@ -615,7 +689,12 @@ impl AppSettings {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_DISMISSED_TIPS,
+            |k| self.store.get_string(k),
+            |k, v| self.store.put_string(k, v),
+        )
     }
 
     pub fn set_dismissed_tips(&self, ids: &[String]) {
@@ -663,7 +742,12 @@ impl AppSettings {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_CONVERSATION_FOLDERS,
+            |k| self.store.get_string(k),
+            |k, v| self.store.put_string(k, v),
+        )
     }
 
     pub fn set_folders(&self, folders: &[ConversationFolder]) {
@@ -703,9 +787,13 @@ impl AppSettings {
         if raw.trim().is_empty() {
             return LocalEngineLaunchConfig::default();
         }
-        serde_json::from_str::<LocalEngineLaunchConfig>(&raw)
-            .map(|c| c.normalized())
-            .unwrap_or_default()
+        let parsed: LocalEngineLaunchConfig = parse_json_or_backup(
+            &raw,
+            KEY_LOCAL_ENGINE_LAUNCH_CONFIG,
+            |k| self.store.get_string(k),
+            |k, v| self.store.put_string(k, v),
+        );
+        parsed.normalized()
     }
 
     pub fn set_local_engine_launch_config(
@@ -868,7 +956,12 @@ impl AppSettings {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_DISABLED_SKILLS,
+            |k| self.store.get_string(k),
+            |k, v| self.store.put_string(k, v),
+        )
     }
 
     pub fn set_disabled_skills(&self, ids: &[String]) {
@@ -915,7 +1008,12 @@ impl AppSettings {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_RESPONSE_STATS,
+            |k| self.store.get_string(k),
+            |k, v| self.store.put_string(k, v),
+        )
     }
 
     pub fn append_response_stat(&self, stat: ResponseStat) {
@@ -1096,5 +1194,86 @@ mod tests {
         // Dismissing after corruption overwrites with a clean list.
         settings.dismiss_tip("tip-9");
         assert_eq!(settings.dismissed_tips(), vec!["tip-9".to_string()]);
+    }
+
+    fn backup_key(key: &str) -> String {
+        format!("{key}.corrupt-backup")
+    }
+
+    #[test]
+    fn corrupt_json_is_backed_up_once_and_absent_or_valid_write_no_backup() {
+        let settings = test_settings();
+        let backup = backup_key(KEY_PAIRED_DEVICES);
+
+        // (d) Absent key: default, no backup created.
+        assert!(settings.paired_devices().is_empty());
+        assert_eq!(settings.get_string(&backup), None);
+
+        // (c) Valid value: parses, no backup created.
+        settings.add_paired_device("Pixel", "hash1");
+        assert_eq!(settings.paired_devices().len(), 1);
+        assert_eq!(settings.get_string(&backup), None);
+
+        // (a) Corrupt value: reader returns default, backup holds exact bytes.
+        settings.put_string(KEY_PAIRED_DEVICES, "not json!!");
+        assert!(settings.paired_devices().is_empty());
+        assert_eq!(
+            settings.get_string(&backup).as_deref(),
+            Some("not json!!")
+        );
+
+        // The next writer still overwrites the main key with a fresh list,
+        // but the corrupt bytes survive under the backup key.
+        settings.add_paired_device("Tablet", "hash2");
+        assert_eq!(settings.paired_devices().len(), 1);
+        assert_eq!(
+            settings.get_string(&backup).as_deref(),
+            Some("not json!!")
+        );
+
+        // (b) A second, different corrupt value must not overwrite the backup.
+        settings.put_string(KEY_PAIRED_DEVICES, "different-corrupt{{");
+        assert!(settings.paired_devices().is_empty());
+        assert_eq!(
+            settings.get_string(&backup).as_deref(),
+            Some("not json!!")
+        );
+    }
+
+    #[test]
+    fn parse_json_or_backup_helper_backup_once_semantics() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        let store: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+        let get = |k: &str| store.borrow().get(k).cloned();
+        let parse = |raw: &str| {
+            parse_json_or_backup::<Vec<String>, _, _>(
+                raw,
+                "some_key",
+                |k| get(k),
+                |k, v| {
+                    store.borrow_mut().insert(k.to_string(), v.to_string());
+                },
+            )
+        };
+
+        // Valid value parses and writes no backup.
+        assert_eq!(parse(r#"["a"]"#), vec!["a".to_string()]);
+        assert!(store.borrow().get("some_key.corrupt-backup").is_none());
+
+        // Corrupt value returns default and backs up the exact bytes.
+        assert!(parse("bogus!!").is_empty());
+        assert_eq!(
+            store.borrow().get("some_key.corrupt-backup").map(String::as_str),
+            Some("bogus!!")
+        );
+
+        // A second corrupt value leaves the first backup untouched.
+        assert!(parse("bogus-2").is_empty());
+        assert_eq!(
+            store.borrow().get("some_key.corrupt-backup").map(String::as_str),
+            Some("bogus!!")
+        );
     }
 }

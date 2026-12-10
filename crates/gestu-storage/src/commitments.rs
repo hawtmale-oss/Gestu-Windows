@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use crate::db::lock_recover;
 use crate::models::{Commitment, CommitmentBasis, CommitmentStatus};
-use crate::settings::{AppSettings, KEY_COMMITMENTS};
+use crate::settings::{AppSettings, KEY_COMMITMENTS, parse_json_or_backup};
 
 pub struct CommitmentStore {
     settings: AppSettings,
@@ -99,16 +99,57 @@ impl CommitmentStore {
     }
 
     fn read(&self) -> Vec<Commitment> {
-        let raw = self.settings.get_string(KEY_COMMITMENTS).unwrap_or_default();
+        let raw = self
+            .settings
+            .get_string(KEY_COMMITMENTS)
+            .unwrap_or_default();
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_COMMITMENTS,
+            |k| self.settings.get_string(k),
+            |k, v| self.settings.put_string(k, v),
+        )
     }
 
     fn write(&self, list: &[Commitment]) {
         if let Ok(json) = serde_json::to_string(list) {
             self.settings.put_string(KEY_COMMITMENTS, &json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gestu_crypto::InMemorySettings;
+    use std::sync::Arc;
+
+    #[test]
+    fn corrupt_commitments_json_is_backed_up_once() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let backup = "commitments.corrupt-backup";
+        let store = CommitmentStore::new(settings.clone());
+        // Absent key: default, no backup.
+        assert!(store.list().is_empty());
+        assert_eq!(settings.get_string(backup), None);
+
+        // Corrupt value: default, exact bytes backed up.
+        settings.put_string(KEY_COMMITMENTS, "corrupt-commitments!!");
+        assert!(store.list().is_empty());
+        assert_eq!(
+            settings.get_string(backup).as_deref(),
+            Some("corrupt-commitments!!")
+        );
+
+        // Second different corrupt value: backup not overwritten.
+        settings.put_string(KEY_COMMITMENTS, "corrupt-again!!");
+        assert!(store.list().is_empty());
+        assert_eq!(
+            settings.get_string(backup).as_deref(),
+            Some("corrupt-commitments!!")
+        );
     }
 }

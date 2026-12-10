@@ -4,7 +4,7 @@ use tokio::sync::watch;
 use crate::cron::CronExpression;
 use crate::db::lock_recover;
 use crate::models::{ScheduledTask, TaskExecutionLogEntry, TaskStatus, TaskTrigger};
-use crate::settings::{AppSettings, KEY_SCHEDULED_TASKS};
+use crate::settings::{AppSettings, KEY_SCHEDULED_TASKS, parse_json_or_backup};
 
 pub const STALE_RUN_CLAIM_MS: i64 = 10 * 60_000;
 const MAX_EXECUTION_LOG: usize = 8;
@@ -294,11 +294,19 @@ impl TaskStore {
     }
 
     fn read_tasks(&self) -> Vec<ScheduledTask> {
-        let raw = self.settings.get_string(KEY_SCHEDULED_TASKS).unwrap_or_default();
+        let raw = self
+            .settings
+            .get_string(KEY_SCHEDULED_TASKS)
+            .unwrap_or_default();
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        let mut decoded: Vec<ScheduledTask> = serde_json::from_str(&raw).unwrap_or_default();
+        let mut decoded: Vec<ScheduledTask> = parse_json_or_backup(
+            &raw,
+            KEY_SCHEDULED_TASKS,
+            |k| self.settings.get_string(k),
+            |k, v| self.settings.put_string(k, v),
+        );
         for task in &mut decoded {
             if task.trigger == TaskTrigger::Time && task.cron.is_some() {
                 task.trigger = TaskTrigger::Cron;
@@ -313,5 +321,38 @@ impl TaskStore {
             let next = *self.rev_tx.borrow() + 1;
             let _ = self.rev_tx.send(next);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gestu_crypto::InMemorySettings;
+    use std::sync::Arc;
+
+    #[test]
+    fn corrupt_tasks_json_is_backed_up_once() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let backup = "scheduled_tasks.corrupt-backup";
+        // Absent key: default, no backup.
+        let store = TaskStore::new(settings.clone());
+        assert!(store.list_tasks().is_empty());
+        assert_eq!(settings.get_string(backup), None);
+
+        // Corrupt value: default, exact bytes backed up.
+        settings.put_string(KEY_SCHEDULED_TASKS, "corrupt-tasks!!");
+        assert!(store.list_tasks().is_empty());
+        assert_eq!(
+            settings.get_string(backup).as_deref(),
+            Some("corrupt-tasks!!")
+        );
+
+        // Second different corrupt value: backup not overwritten.
+        settings.put_string(KEY_SCHEDULED_TASKS, "corrupt-again!!");
+        assert!(store.list_tasks().is_empty());
+        assert_eq!(
+            settings.get_string(backup).as_deref(),
+            Some("corrupt-tasks!!")
+        );
     }
 }
