@@ -62,9 +62,11 @@
 //!   `ToolRegistry::with_context` (S0 F3: scoped-fs tools are re-rooted to
 //!   `ctx.workspace_dir`, shell cwd follows it). Callers must build the
 //!   registry for `scope.root` — `AppController::run_dispatch` does.
-//! * **No child dispatches in v0.** There is no dispatch-as-a-tool today;
-//!   when one appears it must be denied at depth ≥ 1 (or counted against a
-//!   depth field added to [`DispatchScope`]).
+//! * **Depth ≤ 1 (enforced).** Dispatch-as-a-tool ids (`dispatch` /
+//!   `run_dispatch`) are denied at `scope.depth >= 1` in [`enforce_tool`]
+//!   (independent of preset), and [`DispatchScope::child_scope`] refuses to
+//!   nest past depth 1. At depth 0 these ids keep the ordinary preset-matrix
+//!   behaviour (they are not registered tools today).
 //! * **No mid-turn token budget.** The engine has no token-budget hook yet;
 //!   wallclock is the v0 budget (enforced by the caller via `TurnRuntime`
 //!   cancel). See `run_dispatch` in `gestu-app`.
@@ -92,6 +94,11 @@ pub struct DispatchScope {
     pub max_wallclock_s: u64,
     /// `true` when no human is present to answer consent gates.
     pub unattended: bool,
+    /// Dispatch nesting depth: `0` for a top-level dispatch, `1` for a
+    /// dispatch started from inside one. [`DispatchScope::child_scope`]
+    /// refuses to create a scope deeper than 1, and [`enforce_tool`] denies
+    /// dispatch-as-a-tool ids at depth ≥ 1.
+    pub depth: u32,
 }
 
 impl DispatchScope {
@@ -102,8 +109,26 @@ impl DispatchScope {
             root,
             max_wallclock_s,
             unattended: false,
+            depth: 0,
         }
     }
+
+    /// Scope for a dispatch nested inside this one: same preset/root/
+    /// budget/attendedness, `depth + 1`. Errs when already at depth ≥ 1 —
+    /// dispatches never nest deeper than one level.
+    pub fn child_scope(&self) -> Result<DispatchScope, String> {
+        if self.depth >= 1 {
+            return Err("Nested dispatches aren't allowed.".to_string());
+        }
+        let mut child = self.clone();
+        child.depth += 1;
+        Ok(child)
+    }
+}
+
+/// Dispatch-as-a-tool ids: denied at nested depth (see [`enforce_tool`]).
+fn is_dispatch_tool(canonical: &str) -> bool {
+    matches!(canonical, "dispatch" | "run_dispatch")
 }
 
 /// Shell tools (deny by id: shell is `World` today, but the id check keeps
@@ -181,7 +206,9 @@ fn is_local_state_tool(canonical: &str) -> bool {
 /// Human-readable category for deny messages, so the error a user/model
 /// sees says *what kind* of thing was refused, not just a tool id.
 fn category_label(canonical: &str, effect: ToolEffect) -> &'static str {
-    if is_shell_tool(canonical) {
+    if is_dispatch_tool(canonical) {
+        "start a nested dispatch"
+    } else if is_shell_tool(canonical) {
         "run commands"
     } else if is_desktop_tool(canonical) {
         "control the screen"
@@ -224,6 +251,19 @@ pub fn enforce_tool(
     let canonical_owned = canonicalize_tool_id(tool_id);
     let canonical = canonical_owned.as_str();
     let preset = scope.preset;
+
+    // Depth rule, independent of preset (checked before the FullAccess
+    // allow-all below): a dispatch running inside a dispatch may not start
+    // another one. At depth 0 these ids fall through to the ordinary
+    // preset matrix exactly as before.
+    if scope.depth >= 1 && is_dispatch_tool(canonical) {
+        return Err(deny(
+            scope,
+            canonical,
+            effect,
+            "Nested dispatches aren't allowed.",
+        ));
+    }
 
     // FullAccess: allow all at this layer (all predicates true, attended or
     // not). Existing consent gates inside the tools and the registry's own
@@ -442,6 +482,7 @@ mod tests {
             root: PathBuf::from("C:\\dispatch-root"),
             max_wallclock_s: 60,
             unattended,
+            depth: 0,
         }
     }
 
@@ -1347,5 +1388,138 @@ mod tests {
         assert!(!denied.succeeded);
         assert!(denied.content.contains("policy_denied"), "enumerate≠execute: {}", denied.content);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ── Depth ≤ 1 rule (S32) ─────────────────────────────────────────────
+    // `child_scope` is the only way to nest; dispatch-as-a-tool ids are
+    // denied at depth ≥ 1 regardless of preset.
+
+    #[test]
+    fn child_scope_depth0_ok_preserves_fields() {
+        let parent = scope(SafetyPreset::Standard, true);
+        assert_eq!(parent.depth, 0);
+        let child = parent.child_scope().expect("depth 0 must nest to depth 1");
+        assert_eq!(child.depth, 1);
+        assert_eq!(child.preset, parent.preset);
+        assert_eq!(child.root, parent.root);
+        assert_eq!(child.max_wallclock_s, parent.max_wallclock_s);
+        assert_eq!(child.unattended, parent.unattended);
+        // Parent unchanged (child_scope takes &self).
+        assert_eq!(parent.depth, 0);
+    }
+
+    #[test]
+    fn child_scope_depth1_err_exact_string() {
+        let parent = scope(SafetyPreset::Safe, false);
+        let child = parent.child_scope().unwrap();
+        assert_eq!(
+            child.child_scope(),
+            Err("Nested dispatches aren't allowed.".to_string())
+        );
+        // Any depth ≥ 1 refuses, not just exactly 1.
+        let mut deep = scope(SafetyPreset::FullAccess, false);
+        deep.depth = 2;
+        assert_eq!(
+            deep.child_scope(),
+            Err("Nested dispatches aren't allowed.".to_string())
+        );
+    }
+
+    #[test]
+    fn enforce_tool_denies_dispatch_ids_at_depth1_even_full_access() {
+        // FullAccess proves the depth check is independent of preset: it
+        // must fire before the FullAccess allow-all. No alias resolves to
+        // `dispatch`/`run_dispatch` (`resolve_tool_alias` only maps
+        // fetch_url/get_local_time), so the variants exercised are the
+        // casing/whitespace forms the canonicalizer folds onto them.
+        let depth1 = scope(SafetyPreset::FullAccess, false).child_scope().unwrap();
+        assert_eq!(depth1.depth, 1);
+        for id in [
+            "dispatch",
+            "run_dispatch",
+            "DISPATCH",
+            "Dispatch",
+            " dispatch ",
+            "RUN_DISPATCH",
+            "Run_Dispatch",
+            " run_dispatch",
+        ] {
+            for effect in [ToolEffect::ReadOnly, ToolEffect::World] {
+                let err = enforce_tool(&depth1, id, effect)
+                    .expect_err(&format!("{id:?} ({effect:?}) must be denied at depth 1"));
+                assert!(
+                    err.contains("Nested dispatches aren't allowed."),
+                    "{id:?} deny must carry the nested-dispatch reason: {err}"
+                );
+                assert!(
+                    err.contains("safety preset"),
+                    "{id:?} deny must use the matrix deny shape: {err}"
+                );
+            }
+        }
+        // Non-dispatch tools are unaffected at depth 1.
+        assert!(enforce_tool(&depth1, "fs_list", ToolEffect::ReadOnly).is_ok());
+        assert!(enforce_tool(&depth1, "fs_write", ToolEffect::World).is_ok());
+    }
+
+    #[test]
+    fn enforce_tool_depth0_dispatch_ids_keep_preset_matrix() {
+        // Depth-0 reality today (unchanged by this guard): `dispatch` /
+        // `run_dispatch` are not special-cased, so the plain matrix
+        // decides — ReadOnly passes every preset; World is denied by Safe
+        // and unattended Standard, allowed by attended Standard and
+        // FullAccess. (The ids are unregistered tools, so a real registry
+        // would still unknown-tool them downstream; the predicate itself
+        // behaved this way before the depth field existed.)
+        for id in ["dispatch", "run_dispatch"] {
+            for preset in SafetyPreset::ALL.iter().copied() {
+                for unattended in [false, true] {
+                    let sc = scope(preset, unattended);
+                    assert_eq!(sc.depth, 0);
+                    assert!(
+                        enforce_tool(&sc, id, ToolEffect::ReadOnly).is_ok(),
+                        "{id} ReadOnly at depth 0 must keep matrix allow ({preset:?} unattended={unattended})"
+                    );
+                }
+            }
+            assert!(enforce_tool(&scope(SafetyPreset::Safe, false), id, ToolEffect::World).is_err());
+            assert!(enforce_tool(&scope(SafetyPreset::Safe, true), id, ToolEffect::World).is_err());
+            assert!(enforce_tool(&scope(SafetyPreset::Standard, true), id, ToolEffect::World).is_err());
+            assert!(enforce_tool(&scope(SafetyPreset::Standard, false), id, ToolEffect::World).is_ok());
+            assert!(enforce_tool(&scope(SafetyPreset::FullAccess, true), id, ToolEffect::World).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_executor_depth1_full_access_denies_dispatch_before_inner() {
+        let inner = CountingExecutor::new(&[
+            ("dispatch", false),
+            ("run_dispatch", false),
+            ("fs_list", false),
+        ]);
+        let calls = Arc::clone(&inner.calls);
+        let depth1 = scope(SafetyPreset::FullAccess, false).child_scope().unwrap();
+        let exec = scoped_policy(inner, depth1);
+
+        let names: Vec<String> = exec.tool_schemas().into_iter().map(|s| s.name).collect();
+        assert!(!names.contains(&"dispatch".to_string()), "dispatch leaked into depth-1 schemas");
+        assert!(!names.contains(&"run_dispatch".to_string()), "run_dispatch leaked into depth-1 schemas");
+        assert!(names.contains(&"fs_list".to_string()));
+
+        for id in ["dispatch", "run_dispatch"] {
+            let out = exec.execute_tool(&call(id)).await;
+            assert!(!out.succeeded, "{id} must be denied at depth 1: {}", out.content);
+            assert!(out.content.contains("policy_denied"), "{id} deny shape: {}", out.content);
+            assert!(
+                out.content.contains("Nested dispatches aren't allowed."),
+                "{id} deny reason: {}",
+                out.content
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "denied dispatch ids must never reach inner");
+
+        let ok = exec.execute_tool(&call("fs_list")).await;
+        assert!(ok.succeeded, "non-dispatch tool unaffected at depth 1: {}", ok.content);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

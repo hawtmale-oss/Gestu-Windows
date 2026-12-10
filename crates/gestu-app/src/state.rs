@@ -4928,6 +4928,7 @@ impl AppController {
             root: worktree_path.clone(),
             max_wallclock_s: Self::DISPATCH_MAX_WALLCLOCK_S,
             unattended,
+            depth: 0,
         };
         let scoped = ScopedExecutor::new(registry, scope);
 
