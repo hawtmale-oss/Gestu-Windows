@@ -101,11 +101,11 @@ pwsh -File scripts/build-msi.ps1 -IncludeLlama:$false
 
 Notes:
 
-- Only the main `gestu` binary goes into the MSI (`wix\Product.wxs` packages
-  `Gestu.exe` + `gestu.ico`). `--bins` also builds `gestu-cli.exe`, which is
-  **not** packaged.
+- Both binaries go into the MSI (`wix\Product.wxs` packages `Gestu.exe` +
+  `gestu-cli.exe` + `gestu.ico`). Stage both in `dist\` first (CI does).
 - Useful script parameters: `-Version` (override, defaults to the Cargo
   workspace version), `-BinaryPath` (defaults to `dist\Gestu.exe`),
+  `-CliPath` (defaults to `dist\gestu-cli.exe`),
   `-OutputDir` (defaults to `dist\`), `-CompressionLevel`
   (`none|low|medium|high|mszip`, default `mszip`).
 
@@ -360,9 +360,9 @@ modified for this doc). Line refs are to the script as of this writing:
   `$false`; here `$true` is set explicitly. `-IncludeLlama:$false` works,
   but omitting the parameter means “try to bundle”, which is what makes the
   hard-coded fallback above matter.
-- **CLI binary not packaged:** `--bins` builds `gestu-cli.exe`, but the MSI
-  contains only `Gestu.exe` (`wix\Product.wxs`, `GestuExe` file) — by
-  design unless someone extends `Product.wxs`.
+- **CLI binary packaged (fixed):** `gestu-cli.exe` now rides in the MSI
+  (`GestuCliExe` file in `Product.wxs`, `-CliPath` in the script, staged +
+  signed in CI). The script throws if `dist\gestu-cli.exe` is missing.
 - **No signing/hashing in the script:** it prints only path/size (L239–244).
   Signing and SHA256 happen in CI / step 3–4 of this runbook, never inside
   the packaging script.

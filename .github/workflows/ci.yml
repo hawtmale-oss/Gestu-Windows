@@ -120,17 +120,17 @@ jobs:
       - name: Build release binaries
         run: cargo build --release -p gestu-app --bins
 
-      # scripts/build-msi.ps1 does NOT build the binary itself: it expects a
-      # prebuilt dist\Gestu.exe and throws if it is missing. Cargo emits
-      # target\release\gestu.exe, so stage it where the script looks.
-      # (Only the main gestu binary is packaged into the MSI; gestu-cli.exe
-      # is built by --bins but is not included by Product.wxs.)
+      # scripts/build-msi.ps1 does NOT build the binaries itself: it expects
+      # prebuilt dist\Gestu.exe + dist\gestu-cli.exe and throws if either is
+      # missing. Cargo emits target\release\gestu.exe + gestu-cli.exe, so
+      # stage both where the script looks.
       - name: Stage Gestu.exe for MSI packaging
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Copy-Item -Path "target\release\gestu.exe" -Destination "dist\Gestu.exe" -Force
-          Get-Item "dist\Gestu.exe"
+          Copy-Item -Path "target\release\gestu-cli.exe" -Destination "dist\gestu-cli.exe" -Force
+          Get-Item "dist\Gestu.exe", "dist\gestu-cli.exe"
 
       # Import the optional code-signing certificate into the per-user cert
       # store and publish its thumbprint + the signtool path for later steps.
@@ -165,6 +165,10 @@ jobs:
           & $env:SIGNTOOL_PATH sign /fd SHA256 /sha1 $env:SIGN_THUMBPRINT /tr http://timestamp.digicert.com /td SHA256 "dist\Gestu.exe"
           if ($LASTEXITCODE -ne 0) {
             throw "signtool failed for Gestu.exe with exit code $LASTEXITCODE"
+          }
+          & $env:SIGNTOOL_PATH sign /fd SHA256 /sha1 $env:SIGN_THUMBPRINT /tr http://timestamp.digicert.com /td SHA256 "dist\gestu-cli.exe"
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool failed for gestu-cli.exe with exit code $LASTEXITCODE"
           }
 
       # build-msi.ps1 needs WiX Toolset v3 (candle.exe / light.exe). Install

@@ -3,7 +3,7 @@
     Builds a standalone Windows MSI installer for Gestu (Gestu-Windows-Rs) using WiX Toolset v3.
 
 .DESCRIPTION
-    Packages dist\Gestu.exe, assets\icons\gestu.ico, Start Menu & Desktop shortcuts,
+    Packages dist\Gestu.exe, dist\gestu-cli.exe, assets\icons\gestu.ico, Start Menu & Desktop shortcuts,
     Add/Remove Programs metadata, and (by default when present) the local llama.cpp
     runtime (llama\llama-server.exe + CUDA/CPU DLLs + app-local MSVC runtime DLLs)
     into dist\Gestu-<version>.msi.
@@ -13,6 +13,9 @@
 
 .PARAMETER BinaryPath
     Path to the compiled Gestu.exe binary. Defaults to dist\Gestu.exe.
+
+.PARAMETER CliPath
+    Path to the compiled gestu-cli.exe binary. Defaults to dist\gestu-cli.exe.
 
 .PARAMETER LlamaDir
     Path to a directory containing llama-server.exe and its DLLs.
@@ -32,6 +35,7 @@
 param(
     [string]$Version,
     [string]$BinaryPath,
+    [string]$CliPath,
     [string]$LlamaDir,
     [switch]$IncludeLlama = $true,
     [string]$OutputDir,
@@ -52,6 +56,9 @@ $LlamaXsltPath = Join-Path $WixSourceDir "peruser-registry-keypath.xslt"
 
 if (-not $BinaryPath) {
     $BinaryPath = Join-Path $RepoRoot "dist\Gestu.exe"
+}
+if (-not $CliPath) {
+    $CliPath = Join-Path $RepoRoot "dist\gestu-cli.exe"
 }
 if (-not $OutputDir) {
     $OutputDir = Join-Path $RepoRoot "dist"
@@ -76,6 +83,9 @@ if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
 
 if (-not (Test-Path $BinaryPath)) {
     throw "Release binary not found at '$BinaryPath'. Build Gestu.exe first."
+}
+if (-not (Test-Path $CliPath)) {
+    throw "gestu-cli binary not found at '$CliPath'. Build it first (cargo build --release -p gestu-app --bins)."
 }
 if (-not (Test-Path $IconPath)) {
     throw "Icon file not found at '$IconPath'."
@@ -150,6 +160,7 @@ $CandleArgs = @(
     "-ext", "WixUIExtension",
     "-dProductVersion=$Version",
     "-dGestuExePath=$BinaryPath",
+    "-dGestuCliPath=$CliPath",
     "-dIconPath=$IconPath",
     "-dLicenseRtfPath=$LicenseRtfPath",
     "-dCompressionLevel=$CompressionLevel"
