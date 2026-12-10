@@ -18,8 +18,9 @@ use gestu_storage::models::{
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _,
+    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _,
     px,
 };
 
@@ -449,6 +450,46 @@ pub fn build_untracked_file(path: &str, bytes: &[u8]) -> ReviewFile {
     }
 }
 
+/// Browser right-pane width bounds (logical px), mirroring the
+/// harness split-preview clamp so the two splitters feel alike.
+pub const BROWSER_PANE_DEFAULT_WIDTH: f32 = 460.0;
+pub const BROWSER_PANE_MIN_WIDTH: f32 = 260.0;
+pub const BROWSER_PANE_MAX_WIDTH: f32 = 760.0;
+
+/// Clamp a browser pane width into [260, 760]; non-finite input falls
+/// back to the default rather than poisoning layout.
+pub fn clamp_browser_pane_width(w: f32) -> f32 {
+    if !w.is_finite() {
+        BROWSER_PANE_DEFAULT_WIDTH
+    } else {
+        w.clamp(BROWSER_PANE_MIN_WIDTH, BROWSER_PANE_MAX_WIDTH)
+    }
+}
+
+/// Pane width for a divider drag. The browser is the RIGHT pane, so
+/// dragging the divider right shrinks it: width = start - dx (the
+/// harness split-preview convention).
+pub fn browser_width_for_drag(start_width: f32, start_x: f32, mouse_x: f32) -> f32 {
+    clamp_browser_pane_width(start_width - (mouse_x - start_x))
+}
+
+#[cfg(test)]
+mod browser_pane_width_tests {
+    use super::*;
+
+    #[test]
+    fn browser_pane_width_clamps_and_drags() {
+        assert_eq!(clamp_browser_pane_width(100.0), BROWSER_PANE_MIN_WIDTH);
+        assert_eq!(clamp_browser_pane_width(9000.0), BROWSER_PANE_MAX_WIDTH);
+        assert_eq!(clamp_browser_pane_width(f32::NAN), BROWSER_PANE_DEFAULT_WIDTH);
+        assert_eq!(clamp_browser_pane_width(f32::INFINITY), BROWSER_PANE_DEFAULT_WIDTH);
+        // Drag right shrinks the right pane; drag left grows it.
+        assert_eq!(browser_width_for_drag(460.0, 500.0, 560.0), 400.0);
+        assert_eq!(browser_width_for_drag(460.0, 500.0, 440.0), 520.0);
+        assert_eq!(browser_width_for_drag(460.0, 500.0, 900.0), BROWSER_PANE_MIN_WIDTH);
+    }
+}
+
 /// UI-owned state for the Projects screen. Lives in `GestuShell` behind
 /// `Arc<Mutex<..>>` (the sidebar rename-slot precedent); the prompt entity
 /// follows the composer/harness-prompt ownership pattern.
@@ -466,6 +507,10 @@ pub struct ProjectsUiState {
     /// false whenever the Browser view closes (toggle/pick) and on
     /// project switch (both paths dock the host pane first).
     pub browser_popped: bool,
+    /// Browser right-pane width (logical px) and the active divider
+    /// drag `(start_mouse_x, start_width)` while one is in flight.
+    pub browser_pane_width: f32,
+    pub browser_drag_start: Option<(f32, f32)>,
     /// S4: address bar (Enter navigates; shell subscribes PressEnter).
     pub browser_address: Entity<InputState>,
     /// S5: review view replaces the task-list area for this task.
@@ -514,6 +559,8 @@ impl ProjectsUiState {
             form_error: None,
             browser_open: false,
             browser_popped: false,
+            browser_pane_width: BROWSER_PANE_DEFAULT_WIDTH,
+            browser_drag_start: None,
             browser_address,
             review_task_id: None,
             review_error: None,
@@ -583,6 +630,12 @@ pub struct ProjectsCallbacks {
     /// S4b: toggle pop-out/dock for the browser pane (shell flips
     /// `browser_popped` and calls `browser_pane::pop_out()/dock()`).
     pub on_pop_out_toggle: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
+    /// Browser right-pane divider drag (shell owns the state slot;
+    /// mouse x in window logical px). Move/end report whether they
+    /// changed anything so the shell can refresh.
+    pub on_browser_drag_start: Arc<dyn Fn(f32, &mut App) + 'static>,
+    pub on_browser_drag_move: Arc<dyn Fn(f32, &mut App) + 'static>,
+    pub on_browser_drag_end: Arc<dyn Fn(&mut App) + 'static>,
     /// S5: review open/close/annotate/keep/ask/undo (shell owns the
     /// state slot + async gate spawns; see `ReviewUiAction`).
     pub on_review_action: Arc<dyn Fn(ReviewUiAction, &mut Window, &mut App) + 'static>,
@@ -1363,21 +1416,88 @@ pub fn render_projects(
             .review_task_id
             .as_deref()
             .and_then(|rid| tasks.iter().find(|t| t.id == rid));
-        if let Some(task) = review_task {
-            // S5: the Review view replaces the task list AND the new-job
-            // form (same in-place slot the Browser view uses).
-            right = right.child(review_view(ctrl, palette, state, callbacks, task));
-        } else if state.browser_open {
-            // S4: the Browser view replaces the task list AND the new-job
-            // form (a Design Mode pick closes it again to reveal the
-            // prompt it just filled — see shell's BrowserPick handler).
-            if browser_hint_visible(ctrl) {
-                right = right.child(browser_hint(ctrl, palette));
-            }
-            right = right.child(browser_view(ctrl, palette, state, callbacks));
+        // Main column: the Review view when a job is open, else the
+        // task list + new-job form.
+        let main_content: AnyElement = if let Some(task) = review_task {
+            review_view(ctrl, palette, state, callbacks, task).into_any_element()
         } else {
-            right = right.child(task_list);
-            right = right.child(new_job_form(palette, state, callbacks));
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(task_list)
+                .child(new_job_form(palette, state, callbacks))
+                .into_any_element()
+        };
+        if state.browser_open {
+            // The Browser gets its own adjustable RIGHT pane beside the
+            // main content (job list / review stay usable on the left),
+            // split by a drag divider like the harness preview. It
+            // collapses when deselected: toggling it off hides eagerly,
+            // and any other unmount (route switch, covered frame) is
+            // caught by browser_pane's stale-report detection.
+            let mut browser_col = div()
+                .w(px(state.browser_pane_width))
+                .flex_shrink_0()
+                .min_h_0()
+                .flex()
+                .flex_col();
+            if browser_hint_visible(ctrl) {
+                browser_col = browser_col.child(browser_hint(ctrl, palette));
+            }
+            browser_col = browser_col.child(browser_view(ctrl, palette, state, callbacks));
+            let drag_start = callbacks.on_browser_drag_start.clone();
+            let drag_move = callbacks.on_browser_drag_move.clone();
+            let drag_end_move = callbacks.on_browser_drag_end.clone();
+            let drag_end_up = callbacks.on_browser_drag_end.clone();
+            let drag_end_out = callbacks.on_browser_drag_end.clone();
+            let hover_line = argb_alpha(palette.secondary, 0.35);
+            right = right.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .on_mouse_move(move |ev, _, cx| {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            drag_end_move(cx);
+                        } else {
+                            drag_move(f32::from(ev.position.x), cx);
+                        }
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_, _, cx| drag_end_up(cx))
+                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| drag_end_out(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(main_content),
+                    )
+                    .child(
+                        div()
+                            .id("project-browser-divider")
+                            .w(px(9.0))
+                            .flex_shrink_0()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .justify_center()
+                            .cursor_col_resize()
+                            .hover(move |s| s.bg(hover_line))
+                            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                drag_start(f32::from(ev.position.x), cx);
+                                cx.stop_propagation();
+                            })
+                            .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(line)),
+                    )
+                    .child(browser_col),
+            );
+        } else {
+            right = right.child(main_content);
         }
     }
 

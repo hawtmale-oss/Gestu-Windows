@@ -18,7 +18,7 @@
 //! new-window requests load in-pane, downloads denied (v1), and an
 //! always-installed-but-inert picker script armed from the host.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::turn_runtime::{lock_recover};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -446,6 +446,13 @@ static SUPPRESSED: AtomicBool = AtomicBool::new(false);
 /// episode instead of every frame (diagnostic for stale-canvas
 /// repaints after close).
 static REPORT_BLOCK_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Bumped by every unblocked `report()`. `end_frame` compares it
+/// against the sequence it last flushed: no bump since then means the
+/// placeholder canvas did not paint this frame (route switch, review
+/// takeover, any unmount) — the pane must collapse THIS frame instead
+/// of waiting for a second idle frame that may never come.
+static REPORT_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_FLUSH_SEQ: Mutex<u64> = Mutex::new(0);
 
 fn token() -> &'static str {
     TOKEN.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
@@ -531,6 +538,7 @@ pub fn report(bounds: Bounds<Pixels>, window: &Window) {
         return;
     }
     *lock_recover(&FRAME) = Some(Placement { owner, rect, clip });
+    REPORT_SEQ.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Explicitly hide the pane NOW (no frame inference). Idempotent and
@@ -594,6 +602,22 @@ pub fn hide() {
 pub fn end_frame(covered: bool) {
     let mut frame = lock_recover(&FRAME).take();
     let suppressed = SUPPRESSED.load(Ordering::SeqCst);
+    // Stale-frame collapse: no `report()` since the last flush means
+    // the placeholder did not paint this frame (the Browser view was
+    // deselected — route switch or another view took its slot). The
+    // queued placement is from a previous frame, so treat this frame
+    // as empty and hide NOW: waiting for the next frame to notice can
+    // strand the native window forever once GPUI goes idle.
+    let seq = REPORT_SEQ.load(Ordering::SeqCst);
+    let fresh = {
+        let mut seen = lock_recover(&LAST_FLUSH_SEQ);
+        let was = *seen;
+        *seen = seq;
+        seq != was
+    };
+    if !fresh {
+        frame = None;
+    }
     if covered || suppressed {
         frame = None;
     }

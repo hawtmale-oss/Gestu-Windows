@@ -33,8 +33,8 @@ use crate::ui::palette::{
 use crate::ui::projects::{
     AnnotationTarget, PROMPT_PLACEHOLDER, ProjectsCallbacks, ProjectsUiState, REVIEW_NOTE_PLACEHOLDER,
     ReviewUiAction, SCHEDULED_PROMPT_PLACEHOLDER, SCHEDULE_TIME_PLACEHOLDER, ScheduleKind,
-    effective_selected_id, render_projects, scheduled_edit_prefill, scheduled_form_cron,
-    title_from_prompt,
+    browser_width_for_drag, effective_selected_id, render_projects, scheduled_edit_prefill,
+    scheduled_form_cron, title_from_prompt,
 };
 use crate::ui::settings::{SettingsInputs, render_settings};
 use crate::ui::sidebar::{
@@ -1031,6 +1031,49 @@ impl Render for GestuShell {
                 }
                 app.refresh_windows();
             }),
+            // Browser right-pane divider drag (same clamp convention
+            // as the harness splitter; browser is the right pane, so
+            // dragging right shrinks it).
+            on_browser_drag_start: {
+                let slot = self.projects_state.clone();
+                Arc::new(move |mouse_x: f32, app: &mut App| {
+                    let mut g = lock_recover(&slot);
+                    g.browser_drag_start = Some((mouse_x, g.browser_pane_width));
+                    app.refresh_windows();
+                })
+            },
+            on_browser_drag_move: {
+                let slot = self.projects_state.clone();
+                Arc::new(move |mouse_x: f32, app: &mut App| {
+                    let changed = {
+                        let mut g = lock_recover(&slot);
+                        match g.browser_drag_start {
+                            Some((start_x, start_width)) => {
+                                let next = browser_width_for_drag(start_width, start_x, mouse_x);
+                                if next != g.browser_pane_width {
+                                    g.browser_pane_width = next;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            None => false,
+                        }
+                    };
+                    if changed {
+                        app.refresh_windows();
+                    }
+                })
+            },
+            on_browser_drag_end: {
+                let slot = self.projects_state.clone();
+                Arc::new(move |app: &mut App| {
+                    let was = lock_recover(&slot).browser_drag_start.take().is_some();
+                    if was {
+                        app.refresh_windows();
+                    }
+                })
+            },
             // S6a: finished-filter toggle (Done/Cancelled visibility).
             on_toggle_finished: Arc::new(move |app| {
                 {
