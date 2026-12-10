@@ -23,7 +23,16 @@ gestu-cli needs-you
 gestu-cli dispatch <project_id> <prompt...> [--title T] [--preset safe|standard|full_access]
 gestu-cli approve <gate> <id> yes|no
 gestu-cli goto <route>
+gestu-cli browser navigate <url>
+gestu-cli bot hook-url
 ```
+
+`browser navigate` switches to Projects and navigates the built-in
+browser pane (open the pane with the Browser toggle for the page to
+be visible; the URL is stored either way). `bot hook-url` prints
+this desktop's relay bot-ingress URL — replace
+`<BOT_SHARED_SECRET>` with the secret set on the Worker to get the
+postable hook (Slack/GitHub/generic; see `MOBILE-PAIRING.md`).
 
 Add `--json` anywhere for the server's raw JSON instead of the
 human-readable tables.
@@ -60,6 +69,8 @@ gestu-cli approve action 42 yes
 - `POST /dispatch` `{project_id, prompt, title?, preset?}` → `202 {ok, task_id}`
 - `POST /approve` `{gate, id, approve}` → `200 {ok, resolved}`
 - `POST /navigate` `{route}` → `200 {ok, activeRoute}`
+- `POST /browser/navigate` `{url}` → `200 {ok, url}` (400 on invalid URL)
+- `GET /bot/hook-url` → `200 {ok, hook_url}`
 
 Errors are `{ok:false, error:"..."}` with a plain-language message
 suitable to relay to the user verbatim.

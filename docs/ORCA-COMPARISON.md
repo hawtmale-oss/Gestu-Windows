@@ -18,13 +18,13 @@ non-goal, not an oversight).
 | Parallel worktrees | Every job gets an isolated worktree + branch; cleanup on discard/clear. | Parity |
 | Design Mode browser picker → paste HTML/styles/selector into agent chat | Built-in WebView2 browser pane (right, resizable) with Design Mode element picker that fills the chat prompt. | Parity |
 | GitHub & Linear native: tasks in one place, workspace per task | Local projects/jobs only. GitHub arrives via webhook (bot ingress) and the updater; no issues/tasks panel. | Gap |
-| Orca CLI: create worktrees, start workers, drive browser/apps, schedule from PSI | `gestu-cli` operates a running desktop: projects, dispatch jobs (with presets), approvals, scheduled tasks (see `docs/AGENT-CLI.md`). No CLI browser driving. | Partial |
+| Orca CLI: create worktrees, start workers, drive browser/apps, schedule from PSI | `gestu-cli` operates a running desktop: projects, dispatch jobs (with presets), approvals, scheduled tasks, route switching, browser navigation, bot hook URL (see `docs/AGENT-CLI.md`). No CLI desktop-app driving beyond the bridge's tool/UI actions. | Partial |
 | Plugins marketplace (themes, editors, languages, panels) | None. | Gap (deliberate v1 scope) |
 | Split anything: agents/terminals/browsers/diffs side by side | Harness split preview, browser right pane, side chat. No general pane manager. | Partial |
 | Mobile emulator beside the agent (tap/type the emulator itself) | Physical-phone companion app instead; emulator explicitly not used in development or product flow. | Gap (deliberate) |
 | Computer use: drive desktop apps and external browsers | Harness desktop-control toolset (screen/window/keyboard/mouse actions) available to agents under the same consent gates. | Parity (scope differs) |
 | Usage/accounts: subscription quota + reset tracking | Ledger with token throughput and costs; no subscription-quota windows. | Partial |
-| Rich previews + drag files onto agents | Harness file previews (code/image/text), chat attachments via picker; OS drag-onto-compose is limited. | Partial |
+| Rich previews + drag files onto agents | Harness file previews (code/image/text); drag-and-drop onto the composer (files attach, folders become @mentions) plus clipboard file paths. | Parity |
 | Jump anywhere (quick-open) | Ctrl+K command palette + full Settings search (pairing is findable). | Parity |
 | Voice | Hands-free voice loop (F9: listen → answer aloud → re-listen) plus mic dictation. | Ahead |
 | Automations: scheduled prompts | Scheduled tasks (cron-style + heartbeat active-hours sliders) and loopback webhook triggers with a ledger trail. | Parity |
