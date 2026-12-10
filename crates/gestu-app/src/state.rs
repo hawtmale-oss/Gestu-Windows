@@ -3669,7 +3669,7 @@ impl AppController {
             "- Active workspace directory: {}\n- Sandbox mode: {}\n- Plan mode: {}\n",
             workspace_root.display(),
             sandbox.label(),
-            if plan_mode { "ON (propose a concrete plan before modifying files)" } else { "OFF" }
+            if plan_mode { "ON (call submit_plan with your steps and wait for approval before modifying files)" } else { "OFF" }
         ));
         if matches!(sandbox, HarnessSandboxMode::ReadOnly) {
             sys_prompt.push_str(

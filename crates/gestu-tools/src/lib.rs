@@ -95,6 +95,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn submit_plan_tool_round_trips_gate_decision() {
+        use crate::registry::Tool as _;
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let gates = Arc::new(crate::gates::ConsentGates::new(settings.clone(), None));
+        let ws = std::env::temp_dir();
+        let ctx = Arc::new(ToolContext {
+            settings: settings.clone(),
+            data_dir: ws.clone(),
+            workspace_dir: ws,
+            conversation_id: Some("conv-1".into()),
+            unattended: false,
+            pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(MemoryStore::new(settings.clone())),
+            task_store: Arc::new(TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
+            gates: Some(gates.clone()),
+            attach_child_pid: None,
+        });
+        let tool = crate::common::SubmitPlanTool;
+        let ctx2 = ctx.clone();
+        let handle = tokio::spawn(async move {
+            tool.execute(json!({ "title": "T", "steps": ["one", "two"] }), &ctx2).await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let req = gates.plan.current_pending().expect("plan pending");
+        assert_eq!(req.title, "T");
+        assert_eq!(req.steps, vec!["one".to_string(), "two".to_string()]);
+        assert!(gates
+            .plan
+            .resolve(req.id, crate::gates::PlanApprovalDecision::ApproveOnce));
+        let out = handle.await.unwrap();
+        assert_eq!(out["success"], true);
+        assert!(out["message"].as_str().unwrap().contains("Plan approved"));
+        // Validation: empty steps never reaches the gate.
+        let out2 = crate::common::SubmitPlanTool
+            .execute(json!({ "title": "T", "steps": [] }), &ctx)
+            .await;
+        assert_eq!(out2["success"], false);
+        assert_eq!(gates.plan.pending_count(), 0);
+    }
+
+    #[tokio::test]
     async fn confirmation_gate_clears_pending_on_cancel_and_timeout() {
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
         let gate = Arc::new(

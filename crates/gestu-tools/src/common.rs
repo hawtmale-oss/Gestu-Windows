@@ -12,7 +12,7 @@ use gestu_storage::{CronExpression, DailyMemoryLogStore};
 use serde_json::{Value, json};
 use url::{Host, Url};
 
-use crate::gates::DestructiveActionType;
+use crate::gates::{DestructiveActionType, PlanApprovalDecision};
 use crate::registry::{Tool, ToolContext, ToolEffect};
 use crate::tool_results::{DEFAULT_READ_RESULT_LENGTH, ToolResultStore};
 
@@ -936,6 +936,59 @@ impl Tool for MemoryStoreTool {
     }
 }
 
+/// S37: submit a step-by-step plan for the user's approval before
+/// making changes. Blocks on the plan consent gate (deny-by-timeout);
+/// the decision text tells the model whether it may proceed.
+pub struct SubmitPlanTool;
+impl Tool for SubmitPlanTool {
+    fn id(&self) -> &'static str { "submit_plan" }
+    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "Submit a step-by-step plan for the user's approval before making changes. Wait for their answer, then follow the approved steps.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "steps": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["title", "steps"]
+            }),
+        }
+    }
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let steps: Vec<String> = args
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|s| s.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+                .unwrap_or_default();
+            if title.is_empty() || steps.is_empty() {
+                return json!({ "success": false, "error": "title and at least one step are required" });
+            }
+            let Some(gates) = ctx.gates.clone() else {
+                return json!({ "success": false, "error": "Plan approval is unavailable here." });
+            };
+            match gates.plan.request_plan(title, steps).await {
+                PlanApprovalDecision::ApproveOnce => json!({
+                    "success": true, "decision": "approved",
+                    "message": "Plan approved. Proceed with the steps."
+                }),
+                PlanApprovalDecision::ApproveWorkspaceForTurn => json!({
+                    "success": true, "decision": "approved_workspace",
+                    "message": "Plan approved for this workspace turn. Proceed with the steps."
+                }),
+                PlanApprovalDecision::Cancel => json!({
+                    "success": false, "decision": "cancelled",
+                    "message": "Plan was not approved. Do not proceed with these steps."
+                }),
+            }
+        })
+    }
+}
+
 pub struct MemoryLearnTool;
 impl Tool for MemoryLearnTool {
     fn id(&self) -> &'static str { "memory_learn" }
@@ -1778,6 +1831,7 @@ pub fn common_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(WebSearchTool),
         Arc::new(OpenUrlTool),
         Arc::new(MemoryStoreTool),
+        Arc::new(SubmitPlanTool),
         Arc::new(MemoryLearnTool),
         Arc::new(MemoryReinforceTool),
         Arc::new(MemoryForgetTool),
