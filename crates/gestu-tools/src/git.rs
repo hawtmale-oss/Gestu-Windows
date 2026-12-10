@@ -344,6 +344,23 @@ pub fn delete_branch(repo: &Path, branch: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Merge `branch` into HEAD with an explicit merge commit
+/// (`git merge --no-ff -m <message>`). Fallback for when ff-only is
+/// impossible because the base branch advanced with unrelated commits
+/// since the job branch forked. Caller must abort on failure.
+pub fn merge_no_ff(repo: &Path, branch: &str, message: &str) -> Result<(), String> {
+    validate_ref_arg(branch, "branch")?;
+    let args = strings_to_args(&["merge", "--no-ff", "-m", message, branch]);
+    git_stdout(repo, &args)?;
+    Ok(())
+}
+
+/// Aborts an in-progress merge (`git merge --abort`), best-effort.
+pub fn merge_abort(repo: &Path) {
+    let args = strings_to_args(&["merge", "--abort"]);
+    let _ = run_git(repo, &args, MAX_STDOUT_BYTES);
+}
+
 pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
     let mut args: Vec<OsString> = strings_to_args(&["worktree", "remove"]);
     if force {

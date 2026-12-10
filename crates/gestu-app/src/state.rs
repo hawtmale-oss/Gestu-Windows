@@ -4614,7 +4614,9 @@ impl AppController {
         match git::commit(&worktree_path, &format!("Gestu: {}", task.title)) {
             Ok(()) => {}
             Err(e) if e == "nothing to commit" => {
-                return Err("There are no changes to keep.".to_string());
+                // Already committed by an earlier Keep attempt whose merge
+                // was skipped — fall through and merge the existing commit
+                // instead of dead-ending the retry.
             }
             Err(_) => {
                 return Err(
@@ -4662,9 +4664,21 @@ impl AppController {
             }
             match git::merge_ff_only(original, &job_branch) {
                 Ok(()) => None,
-                Err(_) => Some(
-                    "Your folder moved on since this job started (or has conflicts).",
-                ),
+                Err(_) => {
+                    // The base branch moved on (unrelated commits since the
+                    // job forked): a clean no-ff merge still lands the job's
+                    // changes; abort on any conflict and report the skip.
+                    let msg = format!("Gestu keep: {}", task.title);
+                    match git::merge_no_ff(original, &job_branch, &msg) {
+                        Ok(()) => None,
+                        Err(_) => {
+                            git::merge_abort(original);
+                            Some(
+                                "Your folder moved on since this job started (or has conflicts).",
+                            )
+                        }
+                    }
+                }
             }
         })();
         // Done even when the merge was skipped: the commit is safe on
