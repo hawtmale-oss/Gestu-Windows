@@ -287,6 +287,31 @@ Pour les utiliser :
 3. Choisissez un modèle dans la liste au démarrage d'une
    discussion ou d'un travail.
 
+### Emportez votre propre agent CLI (Claude Code, Codex…)
+
+Si vous utilisez déjà un agent de codage en ligne de commande, vous
+pouvez l'exécuter comme modèle de discussion Gestu plutôt que de
+changer d'application :
+
+1. Installez le CLI de l'agent et vérifiez qu'il fonctionne dans un
+   terminal (par exemple `claude` ou `codex`).
+2. Dans **Services & Local AI**, ouvrez **Add provider** et choisissez
+   **Local CLI agent**.
+3. Dans son champ **Custom Base URL**, saisissez la commande que
+   Gestu doit exécuter, par exemple `claude -p {prompt}` ou
+   `codex exec {prompt}`. Enregistrez les identifiants.
+4. Choisissez **Local CLI agent** dans le menu du modèle de
+   discussion et discutez comme d'habitude.
+
+Comment ça fonctionne : sans `{prompt}`, Gestu écrit la conversation
+sur l'entrée standard de l'agent ; avec `{prompt}`, le texte de la
+conversation est placé là où se trouve le marqueur. L'agent effectue
+son propre travail sur les fichiers et les commandes en interne —
+les outils de Gestu ne sont pas transmis — et sa réponse imprimée
+devient la réplique. Arrêter une réponse arrête aussi le processus de
+l'agent. Les tâches exécutées par un agent CLI suivent le même preset
+et les mêmes validations que n'importe quelle tâche.
+
 ### Local Engines
 
 La section **Local Engines** configure les programmes qui

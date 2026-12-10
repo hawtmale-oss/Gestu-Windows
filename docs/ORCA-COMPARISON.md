@@ -23,7 +23,7 @@ non-goal, not an oversight).
 | Split anything: agents/terminals/browsers/diffs side by side | Harness split preview, browser right pane, side chat. No general pane manager. | Partial |
 | Mobile emulator beside the agent (tap/type the emulator itself) | Physical-phone companion app instead; emulator explicitly not used in development or product flow. | Gap (deliberate) |
 | Computer use: drive desktop apps and external browsers | Harness desktop-control toolset (screen/window/keyboard/mouse actions) available to agents under the same consent gates. | Parity (scope differs) |
-| Usage/accounts: subscription quota + reset tracking | Ledger with token throughput and costs; no subscription-quota windows. | Partial |
+| Usage/accounts: subscription quota + reset tracking | Ledger with token throughput and costs; Gestu Pro plan card shows managed-route quota (used/limit from relay response headers). Third-party subscription plan limits (e.g. Claude/Codex plan quotas) are not tracked. | Partial |
 | Rich previews + drag files onto agents | Harness file previews (code/image/text); drag-and-drop onto the composer (files attach, folders become @mentions) plus clipboard file paths. | Parity |
 | Jump anywhere (quick-open) | Ctrl+K command palette + full Settings search (pairing is findable). | Parity |
 | Voice | Hands-free voice loop (F9: listen → answer aloud → re-listen) plus mic dictation. | Ahead |

@@ -264,6 +264,28 @@ To use them:
    from that folder; it does not copy gigabytes of files.
 3. Pick a model from the list when you start a chat or job.
 
+### Bring your own CLI agent (Claude Code, Codex…)
+
+If you already use a command-line coding agent, you can run it as a
+Gestu chat model instead of switching apps:
+
+1. Install the agent CLI and make sure it runs in a terminal (for
+   example `claude` or `codex`).
+2. In **Services & Local AI**, open **Add provider** and choose
+   **Local CLI agent**.
+3. In its **Custom Base URL** field, type the command Gestu should
+   run, for example `claude -p {prompt}` or `codex exec {prompt}`.
+   Save credentials.
+4. Pick **Local CLI agent** in the chat model menu and chat as usual.
+
+How it works: without `{prompt}`, Gestu writes the conversation to
+the agent's stdin; with `{prompt}`, the conversation text is put
+where the placeholder sits. The agent does its own file and command
+work internally — Gestu's tools are not passed through — and its
+printed answer becomes the reply. Stopping a reply also stops the
+agent process. Jobs run by a CLI agent follow the same preset and
+approval gates as any other job.
+
 ### Local Engines
 
 The **Local Engines** section configures the programs that
