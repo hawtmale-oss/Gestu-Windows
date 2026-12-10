@@ -16,7 +16,8 @@ use gestu_win::updater::{UpdateCheckError, UpdateCheckResult, check_for_update};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    App, Div, FontWeight, ParentElement, Styled, div, prelude::FluentBuilder as _, px,
+    App, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::icons::IconName;
@@ -1153,6 +1154,7 @@ pub fn render_developer(
     let logs = ctrl.diagnostics.snapshot();
     let update_state = inputs.update_state.read().expect("update").clone();
     let pairing_info = inputs.pairing_info.read().expect("pair").clone();
+    let paired_devices = ctrl.settings.paired_devices();
     let line = hairline(palette);
 
     let c_stats = ctrl.clone();
@@ -1486,6 +1488,72 @@ pub fn render_developer(
                         .text_color(argb_to_hsla(palette.on_surface_variant))
                         .child(info),
                 )
+            })
+            .when(!paired_devices.is_empty(), |card| {
+                let mut col = card.child(
+                    div()
+                        .w_full()
+                        .mt(px(10.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0)),
+                );
+                for dev in &paired_devices {
+                    let c_revoke = ctrl.clone();
+                    let dev_id = dev.id.clone();
+                    let date = chrono::DateTime::from_timestamp_millis(dev.created_at_epoch_ms)
+                        .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+                        .unwrap_or_default();
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(argb_to_hsla(palette.on_background))
+                                            .child(dev.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                                            .child(date),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("dev-revoke-{}", dev.id)))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(GestuRadius::CONTROL))
+                                    .border_1()
+                                    .border_color(line)
+                                    .bg(argb_to_hsla(palette.surface_container))
+                                    .text_size(px(12.0))
+                                    .text_color(argb_to_hsla(palette.error))
+                                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                                    .on_click(move |_, _, cx| {
+                                        c_revoke.revoke_mobile_device(&dev_id);
+                                        cx.refresh_windows();
+                                    })
+                                    .child("Revoke"),
+                            ),
+                    );
+                }
+                col
             })
         }))
         // Diagnostics Log Viewer Card
