@@ -941,8 +941,9 @@ impl CanvasBackground {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyPreset {
-    Safe,
+    /// S51: default for new installs (Read-Only first-run posture).
     #[default]
+    Safe,
     Standard,
     FullAccess,
 }
@@ -960,12 +961,13 @@ impl SafetyPreset {
     }
 
     /// Inverse of [`SafetyPreset::id`]; unknown/corrupt values fall back to
-    /// [`SafetyPreset::Standard`] (also tolerates a JSON-quoted string).
+    /// [`SafetyPreset::Safe`] (also tolerates a JSON-quoted string).
     pub fn from_name(raw: &str) -> Self {
         match raw.trim().trim_matches('"') {
             "safe" => Self::Safe,
+            "standard" => Self::Standard,
             "full_access" => Self::FullAccess,
-            _ => Self::Standard,
+            _ => Self::Safe,
         }
     }
 
@@ -1394,8 +1396,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn safety_preset_default_is_standard() {
-        assert_eq!(SafetyPreset::default(), SafetyPreset::Standard);
+    fn safety_preset_default_is_safe() {
+        assert_eq!(SafetyPreset::default(), SafetyPreset::Safe);
     }
 
     #[test]
@@ -1420,10 +1422,10 @@ mod tests {
     }
 
     #[test]
-    fn safety_preset_from_name_falls_back_to_standard_on_corrupt() {
-        assert_eq!(SafetyPreset::from_name(""), SafetyPreset::Standard);
-        assert_eq!(SafetyPreset::from_name("garbage!!"), SafetyPreset::Standard);
-        assert_eq!(SafetyPreset::from_name("FULL_ACCESS"), SafetyPreset::Standard);
+    fn safety_preset_from_name_falls_back_to_safe_on_corrupt() {
+        assert_eq!(SafetyPreset::from_name(""), SafetyPreset::Safe);
+        assert_eq!(SafetyPreset::from_name("garbage!!"), SafetyPreset::Safe);
+        assert_eq!(SafetyPreset::from_name("FULL_ACCESS"), SafetyPreset::Safe);
     }
 
     #[test]

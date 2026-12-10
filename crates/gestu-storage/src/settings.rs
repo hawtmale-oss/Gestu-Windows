@@ -1179,14 +1179,14 @@ mod tests {
     }
 
     #[test]
-    fn safety_preset_corrupt_value_falls_back_to_standard() {
+    fn safety_preset_corrupt_value_falls_back_to_safe() {
         let settings = test_settings();
         settings.put_string(KEY_SAFETY_PRESET, "not-a-preset!!");
-        assert_eq!(settings.safety_preset(), SafetyPreset::Standard);
+        assert_eq!(settings.safety_preset(), SafetyPreset::Safe);
         settings.put_string(KEY_SAFETY_PRESET, "");
-        assert_eq!(settings.safety_preset(), SafetyPreset::Standard);
+        assert_eq!(settings.safety_preset(), SafetyPreset::Safe);
         settings.put_string(KEY_SAFETY_PRESET, "{\"preset\":123}");
-        assert_eq!(settings.safety_preset(), SafetyPreset::Standard);
+        assert_eq!(settings.safety_preset(), SafetyPreset::Safe);
     }
 
     #[test]

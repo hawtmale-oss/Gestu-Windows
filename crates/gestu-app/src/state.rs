@@ -5970,7 +5970,7 @@ mod tests {
         );
         assert_eq!(
             AppController::dispatch_preset_for(Some("garbage"), SafetyPreset::Safe),
-            SafetyPreset::Standard
+            SafetyPreset::Safe
         );
     }
 

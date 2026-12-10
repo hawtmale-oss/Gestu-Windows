@@ -524,7 +524,7 @@ impl ProjectsUiState {
             scheduled_time,
             scheduled_kind: ScheduleKind::EveryDay,
             scheduled_weekday: 1,
-            scheduled_preset: SafetyPreset::Standard,
+            scheduled_preset: SafetyPreset::Safe,
             scheduled_error: None,
             editing_scheduled_id: None,
         }
@@ -812,7 +812,7 @@ pub fn scheduled_edit_prefill(task: &ScheduledTask) -> ScheduledEditPrefill {
         .safety_preset
         .as_deref()
         .map(SafetyPreset::from_name)
-        .unwrap_or(SafetyPreset::Standard);
+        .unwrap_or(SafetyPreset::Safe);
     let fallback_time = if task.scheduled_at_epoch_ms > 0 {
         DateTime::from_timestamp_millis(task.scheduled_at_epoch_ms)
             .map(|dt| {
@@ -3301,7 +3301,7 @@ mod tests {
             ]
         );
         // Defaults: Standard preset, nothing selected, no errors.
-        assert_eq!(SafetyPreset::default(), SafetyPreset::Standard);
+        assert_eq!(SafetyPreset::default(), SafetyPreset::Safe);
     }
 
     #[test]
@@ -3707,8 +3707,8 @@ index 666..000
         assert_eq!(prefill.kind, ScheduleKind::Weekly);
         assert_eq!(prefill.weekday, 0);
         assert_eq!(prefill.time, "23:15");
-        // Unknown stored preset ids fall back to Standard, like dispatch.
-        assert_eq!(prefill.preset, SafetyPreset::Standard);
+        // Unknown/absent stored preset ids fall back to Safe, like dispatch.
+        assert_eq!(prefill.preset, SafetyPreset::Safe);
     }
 
     #[test]

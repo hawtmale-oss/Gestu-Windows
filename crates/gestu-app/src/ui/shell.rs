@@ -1088,7 +1088,7 @@ impl Render for GestuShell {
                                         g.editing_scheduled_id = None;
                                         g.scheduled_kind = ScheduleKind::EveryDay;
                                         g.scheduled_weekday = 1;
-                                        g.scheduled_preset = SafetyPreset::Standard;
+                                        g.scheduled_preset = SafetyPreset::Safe;
                                     }
                                     prompt_ent.update(app, |st, c| st.set_value("", window, c));
                                     time_ent.update(app, |st, c| st.set_value("", window, c));
@@ -1188,7 +1188,7 @@ impl Render for GestuShell {
                     g.scheduled_error = None;
                     g.scheduled_kind = ScheduleKind::EveryDay;
                     g.scheduled_weekday = 1;
-                    g.scheduled_preset = SafetyPreset::Standard;
+                    g.scheduled_preset = SafetyPreset::Safe;
                     (g.scheduled_prompt.clone(), g.scheduled_time.clone())
                 };
                 prompt_ent.update(app, |st, c| st.set_value("", window, c));
