@@ -89,8 +89,9 @@ pub fn seal_to(recipient_pubkey_b64: &str, plaintext: &[u8]) -> Result<String, S
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "cipher init failed".to_string())?;
     let mut nonce = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce);
+    let nonce_ref = Nonce::try_from(nonce.as_slice()).map_err(|_| "nonce failed".to_string())?;
     let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .encrypt(&nonce_ref, plaintext)
         .map_err(|_| "encrypt failed".to_string())?;
     let mut envelope = Vec::with_capacity(32 + 12 + ct.len());
     envelope.extend_from_slice(&PublicKey::from(&eph_secret).to_bytes());
@@ -116,9 +117,41 @@ pub fn open_from(priv_bytes: &[u8; 32], envelope_b64: &str) -> Result<Vec<u8>, S
         .to_bytes();
     let key = session_key(&shared);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "cipher init failed".to_string())?;
+    let nonce_ref = Nonce::try_from(nonce).map_err(|_| "nonce failed".to_string())?;
     cipher
-        .decrypt(Nonce::from_slice(nonce), ct)
+        .decrypt(&nonce_ref, ct)
         .map_err(|_| "decrypt failed".to_string())
+}
+
+/// Parsed + decrypted claim payload (phone -> desktop pairing).
+#[derive(Debug, PartialEq)]
+pub struct ClaimData {
+    pub device_id: String,
+    pub secret: String,
+    pub phone_pubkey: String,
+    pub phone_name: String,
+}
+
+/// Parse a `/relay/pair/claim` response and open its envelope.
+/// `None` on any malformed/mismatched step (caller keeps polling).
+pub fn parse_claim(v: &Value, priv_bytes: &[u8; 32]) -> Option<ClaimData> {
+    let envelope = v.get("envelope_b64").and_then(|x| x.as_str())?;
+    let opened = open_from(priv_bytes, envelope).ok()?;
+    let payload: Value = serde_json::from_slice(&opened).ok()?;
+    Some(ClaimData {
+        device_id: payload.get("device_id")?.as_str()?.to_string(),
+        secret: payload.get("secret")?.as_str()?.to_string(),
+        phone_pubkey: v
+            .get("phone_pubkey")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        phone_name: v
+            .get("phone_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("Phone")
+            .to_string(),
+    })
 }
 
 /// Start relay pairing: registers the code hash + pubkey, spawns the
@@ -165,37 +198,21 @@ pub async fn start_relay_pairing(ctrl: &Arc<AppController>) -> Result<String, St
                 continue;
             }
             let Ok(v) = resp.json::<Value>().await else { continue };
-            let Some(envelope) = v.get("envelope_b64").and_then(|x| x.as_str()) else { continue };
-            let Ok(opened) = open_from(&priv_bytes, envelope) else {
+            let Some(claim) = parse_claim(&v, &priv_bytes) else {
                 tracing::warn!("relay claim envelope did not decrypt");
                 continue;
             };
-            let Ok(payload) = serde_json::from_slice::<Value>(&opened) else { continue };
-            let (Some(secret), Some(device_id)) = (
-                payload.get("secret").and_then(|x| x.as_str()),
-                payload.get("device_id").and_then(|x| x.as_str()),
-            ) else {
-                continue;
-            };
-            let phone_pubkey = v
-                .get("phone_pubkey")
-                .and_then(|x| x.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let phone_name = v
-                .get("phone_name")
-                .and_then(|x| x.as_str())
-                .unwrap_or("Phone")
-                .to_string();
+            let phone_name = claim.phone_name.clone();
+            let secret = claim.secret.clone();
             ctrl_claim.settings.set_relay_pairing(&RelayPairing {
-                device_id: device_id.to_string(),
-                secret: secret.to_string(),
-                phone_pubkey_b64: phone_pubkey,
-                phone_name: phone_name.clone(),
+                device_id: claim.device_id,
+                secret: claim.secret,
+                phone_pubkey_b64: claim.phone_pubkey,
+                phone_name: claim.phone_name,
             });
             ctrl_claim
                 .settings
-                .add_paired_device_with_transport(&phone_name, &hash_token(secret), "relay");
+                .add_paired_device_with_transport(&phone_name, &hash_token(&secret), "relay");
             let _ = ctrl_claim.ui_tx.send(crate::state::UiNotification::Refresh);
             start_relay_poller(&ctrl_claim);
             break;
@@ -353,6 +370,29 @@ mod tests {
         rand::rng().fill_bytes(&mut bytes);
         let secret = StaticSecret::from(bytes);
         (bytes, B64.encode(PublicKey::from(&secret).to_bytes()))
+    }
+
+    #[test]
+    fn parse_claim_round_trip_and_rejections() {
+        let (priv_bytes, pub_b64) = make_identity();
+        let payload = json!({ "secret": "s3cr3t", "device_id": "dev-1" });
+        let envelope = seal_to(&pub_b64, &serde_json::to_vec(&payload).unwrap()).unwrap();
+        let claim_json = json!({
+            "envelope_b64": envelope,
+            "phone_pubkey": "pk-b64",
+            "phone_name": "Pixel",
+        });
+        let claim = parse_claim(&claim_json, &priv_bytes).expect("claim parses");
+        assert_eq!(claim.device_id, "dev-1");
+        assert_eq!(claim.secret, "s3cr3t");
+        assert_eq!(claim.phone_pubkey, "pk-b64");
+        assert_eq!(claim.phone_name, "Pixel");
+        // Wrong key, missing envelope, malformed payload all reject.
+        let (other_priv, _) = make_identity();
+        assert!(parse_claim(&claim_json, &other_priv).is_none());
+        assert!(parse_claim(&json!({}), &priv_bytes).is_none());
+        let bad_env = seal_to(&pub_b64, b"{}").unwrap();
+        assert!(parse_claim(&json!({ "envelope_b64": bad_env }), &priv_bytes).is_none());
     }
 
     #[test]
