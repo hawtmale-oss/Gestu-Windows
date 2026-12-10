@@ -685,17 +685,27 @@ fn resolve_contained_path(
         });
     }
 
-    // Symlink check: canonicalize the nearest existing ancestor too, so a
-    // non-existent leaf under a symlinked/junction dir cannot escape (F4).
-    // Dangling symlink leaves are rejected outright (scoped_fs parity).
-    if let Ok(meta) = fs::symlink_metadata(&clean)
-        && meta.file_type().is_symlink()
-        && !clean.exists()
-    {
-        return Err(PatchError::Apply { path: rel.to_string(), line_number, reason: "Dangling symlink not allowed".into() });
-    }
+    // Symlink check (scoped_fs::realish parity): walk the non-existent tail
+    // component by component, canonicalize the nearest existing ancestor,
+    // and reject the path if ANY tail component is a symlink/junction
+    // visible to symlink_metadata — including DANGLING intermediate links
+    // (a junction whose target does not exist reports exists()==false just
+    // like a missing dir, so checking only the leaf lets create_dir_all +
+    // fs::write create/traverse through it outside the root). Existing
+    // (non-dangling) symlinks terminate the walk: they are canonicalized
+    // below and subject to the same containment check, preserving the
+    // existing policy for in-root links.
     let mut ancestor = clean.clone();
-    while !ancestor.exists() && !ancestor.pop() {}
+    while !ancestor.exists() {
+        if let Ok(meta) = fs::symlink_metadata(&ancestor)
+            && meta.file_type().is_symlink()
+        {
+            return Err(PatchError::Apply { path: rel.to_string(), line_number, reason: "Dangling symlink not allowed".into() });
+        }
+        if !ancestor.pop() {
+            break;
+        }
+    }
     if let Ok(canon) = fs::canonicalize(&ancestor) {
         let ck = canonical_path_key(&canon);
         if ck != root_key && !ck.starts_with(&prefix) {
@@ -1514,4 +1524,204 @@ pub fn render_workspace_instructions(workspace_dir: &Path) -> Option<String> {
         .map(|doc| format!("## Workspace Instructions ({})\n{}", doc.file_name, doc.content))
         .collect();
     Some(sections.join("\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("gestu-harness-{name}-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Windows-only junction helper (same `cmd /C mklink /J` pattern as
+    /// dispatch.rs tests). Success requires symlink_metadata to see the
+    /// reparse point — `exists()` alone would miss DANGLING links, which
+    /// are exactly what these tests exercise.
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) -> bool {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output();
+        matches!(out, Ok(o) if o.status.success())
+            && fs::symlink_metadata(link)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+    }
+
+    #[cfg(windows)]
+    fn remove_junction(link: &Path) {
+        // remove_dir on a junction removes the link itself, not its target.
+        let _ = fs::remove_dir(link);
+    }
+
+    fn err_reason(err: &PatchError) -> &str {
+        match err {
+            PatchError::Apply { reason, .. } => reason,
+            PatchError::Parse { reason, .. } => reason,
+        }
+    }
+
+    /// Regression (S23 Major): a DANGLING intermediate junction inside the
+    /// root (target does not exist) must be rejected — previously it was
+    /// popped as "non-existing" and returned still containing the link,
+    /// letting create_dir_all + fs::write escape through it.
+    #[cfg(windows)]
+    #[test]
+    fn dangling_intermediate_junction_rejected() {
+        let tmp = temp_root("dangling-intermediate");
+        let root = tmp.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let root_canon = fs::canonicalize(&root).unwrap();
+        // Target deliberately never created.
+        let outside_missing = tmp.join("outside_missing");
+        let link = root.join("dangling");
+        if !make_junction(&link, &outside_missing) || link.exists() {
+            eprintln!("SKIPPED: dangling_intermediate_junction_rejected — mklink /J unavailable or junction not dangling; case NOT exercised");
+            remove_junction(&link);
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        let err = resolve_contained_path(&root_canon, "dangling/pwned.txt", 1).unwrap_err();
+        assert!(
+            err_reason(&err).contains("Dangling symlink not allowed"),
+            "expected dangling-symlink rejection, got: {err:?}"
+        );
+
+        let patch = "*** Begin Patch\n*** Add File: dangling/pwned.txt\n+pwned\n*** End Patch";
+        let err = apply_patch_to_dir(&root, patch, None).unwrap_err();
+        assert!(
+            err_reason(&err).contains("Dangling symlink not allowed"),
+            "expected dangling-symlink rejection from apply_patch_to_dir, got: {err:?}"
+        );
+        assert!(
+            !outside_missing.exists(),
+            "apply_patch_to_dir created the dangling junction's target outside root"
+        );
+
+        remove_junction(&link);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Dangling LEAF symlink/junction: previously the only covered shape;
+    /// kept so the tail walk (not just a leaf check) still rejects it.
+    #[cfg(windows)]
+    #[test]
+    fn dangling_leaf_junction_rejected() {
+        let tmp = temp_root("dangling-leaf");
+        let root = tmp.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let root_canon = fs::canonicalize(&root).unwrap();
+        let missing_target = tmp.join("missing_target");
+        let link = root.join("dangling_leaf");
+        if !make_junction(&link, &missing_target) || link.exists() {
+            eprintln!("SKIPPED: dangling_leaf_junction_rejected — mklink /J unavailable or junction not dangling; case NOT exercised");
+            remove_junction(&link);
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        let err = resolve_contained_path(&root_canon, "dangling_leaf", 1).unwrap_err();
+        assert!(
+            err_reason(&err).contains("Dangling symlink not allowed"),
+            "expected dangling-symlink rejection, got: {err:?}"
+        );
+
+        let patch = "*** Begin Patch\n*** Add File: dangling_leaf\n+pwned\n*** End Patch";
+        assert!(apply_patch_to_dir(&root, patch, None).is_err());
+        assert!(!missing_target.exists());
+
+        remove_junction(&link);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Existing (non-dangling) junction pointing INSIDE the root: current
+    /// semantics allow it (canonicalized ancestor stays contained) — this
+    /// fix must not change that policy.
+    #[cfg(windows)]
+    #[test]
+    fn existing_junction_inside_root_still_ok() {
+        let tmp = temp_root("junction-inside");
+        let root = tmp.join("root");
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let root_canon = fs::canonicalize(&root).unwrap();
+        let link = root.join("link");
+        if !make_junction(&link, &real) {
+            eprintln!("SKIPPED: existing_junction_inside_root_still_ok — mklink /J unavailable; case NOT exercised");
+            remove_junction(&link);
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        assert!(
+            resolve_contained_path(&root_canon, "link/new.txt", 1).is_ok(),
+            "in-root existing junction must remain Ok per existing semantics"
+        );
+
+        let patch = "*** Begin Patch\n*** Add File: link/via_junction.txt\n+hello\n*** End Patch";
+        apply_patch_to_dir(&root, patch, None).expect("in-root junction apply must succeed");
+        assert_eq!(
+            fs::read_to_string(real.join("via_junction.txt")).unwrap(),
+            "hello\n"
+        );
+
+        remove_junction(&link);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Existing (non-dangling) junction pointing OUTSIDE the root: already
+    /// rejected (canonicalized ancestor escapes) — guard against regression.
+    #[cfg(windows)]
+    #[test]
+    fn existing_junction_outside_root_rejected() {
+        let tmp = temp_root("junction-outside");
+        let root = tmp.join("root");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let root_canon = fs::canonicalize(&root).unwrap();
+        let link = root.join("link");
+        if !make_junction(&link, &outside) {
+            eprintln!("SKIPPED: existing_junction_outside_root_rejected — mklink /J unavailable; case NOT exercised");
+            remove_junction(&link);
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        let err = resolve_contained_path(&root_canon, "link/pwned.txt", 1).unwrap_err();
+        assert!(
+            err_reason(&err).contains("Symlink resolves outside workspace root"),
+            "expected outside-root symlink rejection, got: {err:?}"
+        );
+
+        remove_junction(&link);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn normal_new_nested_file_ok_and_apply_succeeds() {
+        let tmp = temp_root("normal-nested");
+        let root = tmp.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let root_canon = fs::canonicalize(&root).unwrap();
+
+        assert!(resolve_contained_path(&root_canon, "a/b/c/new.txt", 1).is_ok());
+
+        let patch = "*** Begin Patch\n*** Add File: a/b/c/new.txt\n+hello\n*** End Patch";
+        let summary = apply_patch_to_dir(&root, patch, None).expect("normal nested apply must succeed");
+        assert_eq!(summary.added, vec!["a/b/c/new.txt".to_string()]);
+        assert_eq!(
+            fs::read_to_string(root.join("a/b/c/new.txt")).unwrap(),
+            "hello\n"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

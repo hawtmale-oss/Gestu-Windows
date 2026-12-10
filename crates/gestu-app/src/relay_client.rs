@@ -85,6 +85,9 @@ pub fn seal_to(recipient_pubkey_b64: &str, plaintext: &[u8]) -> Result<String, S
     let shared = eph_secret
         .diffie_hellman(&PublicKey::from(pk))
         .to_bytes();
+    if shared == [0u8; 32] {
+        return Err("invalid recipient public key (low-order point)".into());
+    }
     let key = session_key(&shared);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "cipher init failed".to_string())?;
     let mut nonce = [0u8; 12];
@@ -115,6 +118,9 @@ pub fn open_from(priv_bytes: &[u8; 32], envelope_b64: &str) -> Result<Vec<u8>, S
     let shared = StaticSecret::from(*priv_bytes)
         .diffie_hellman(&PublicKey::from(eph))
         .to_bytes();
+    if shared == [0u8; 32] {
+        return Err("invalid envelope (low-order point)".into());
+    }
     let key = session_key(&shared);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "cipher init failed".to_string())?;
     let nonce_ref = Nonce::try_from(nonce).map_err(|_| "nonce failed".to_string())?;
@@ -360,6 +366,22 @@ pub fn start_relay_poller(ctrl: &Arc<AppController>) {
     });
 }
 
+/// Revoke a relay pairing server-side (desktop-initiated).
+pub async fn revoke_relay(pairing: &RelayPairing) -> Result<(), String> {
+    let resp = relay_client()
+        .post(format!("{RELAY_BASE_URL}/relay/revoke"))
+        .bearer_auth(&pairing.secret)
+        .json(&json!({ "device_id": pairing.device_id }))
+        .send()
+        .await
+        .map_err(|e| format!("relay revoke failed: {e}"))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("relay revoke HTTP {}", resp.status()))
+    }
+}
+
 /// Entry point used by the controller at startup (no-op unless paired).
 pub fn start_relay_poller_if_paired(ctrl: &Arc<AppController>) {
     if ctrl.settings.relay_pairing().is_some() {
@@ -399,6 +421,23 @@ mod tests {
         assert!(parse_claim(&json!({}), &priv_bytes).is_none());
         let bad_env = seal_to(&pub_b64, b"{}").unwrap();
         assert!(parse_claim(&json!({ "envelope_b64": bad_env }), &priv_bytes).is_none());
+    }
+
+    #[test]
+    fn low_order_points_are_rejected() {
+        // All-zero X25519 public key is a low-order point: DH output is
+        // all-zero, which would make the session key publicly derivable.
+        let zero_pub_b64 = B64.encode([0u8; 32]);
+        let err = seal_to(&zero_pub_b64, b"x").unwrap_err();
+        assert!(err.contains("low-order"), "seal must reject: {err}");
+        // Forged envelope with a low-order ephemeral public key.
+        let (priv_bytes, _) = make_identity();
+        let mut forged = Vec::new();
+        forged.extend_from_slice(&[0u8; 32]); // ephemeral pubkey = low-order
+        forged.extend_from_slice(&[1u8; 12]); // nonce
+        forged.extend_from_slice(&[2u8; 16]); // ciphertext (garbage)
+        let err = open_from(&priv_bytes, &B64.encode(forged)).unwrap_err();
+        assert!(err.contains("low-order"), "open must reject: {err}");
     }
 
     #[test]

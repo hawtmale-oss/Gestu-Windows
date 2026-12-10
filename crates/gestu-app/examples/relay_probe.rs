@@ -33,6 +33,9 @@ fn seal_to(pubkey_b64: &str, plaintext: &[u8]) -> Result<String, String> {
     rand::rng().fill_bytes(&mut eph_bytes);
     let eph_secret = StaticSecret::from(eph_bytes);
     let shared = eph_secret.diffie_hellman(&PublicKey::from(pk)).to_bytes();
+    if shared == [0u8; 32] {
+        return Err("low-order recipient".into());
+    }
     let key = session_key(&shared);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "cipher".to_string())?;
     let mut nonce = [0u8; 12];
@@ -60,6 +63,9 @@ fn open_from(priv_bytes: &[u8; 32], envelope_b64: &str) -> Result<Vec<u8>, Strin
     let shared = StaticSecret::from(*priv_bytes)
         .diffie_hellman(&PublicKey::from(eph))
         .to_bytes();
+    if shared == [0u8; 32] {
+        return Err("low-order ephemeral".into());
+    }
     let key = session_key(&shared);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "cipher".to_string())?;
     let nonce_ref = Nonce::try_from(nonce).map_err(|_| "nonce".to_string())?;

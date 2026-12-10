@@ -454,6 +454,28 @@ pub fn commit(repo: &Path, message: &str) -> Result<(), String> {
     Err(error_from_output(&out, &args))
 }
 
+/// Whether `repo` has any uncommitted changes (staged, unstaged, or
+/// untracked), via `status --porcelain` (S24 keep-changes merge gate).
+pub fn is_dirty(repo: &Path) -> Result<bool, String> {
+    Ok(!status_porcelain(repo)?.is_empty())
+}
+
+/// Fast-forward `repo`'s current branch to `branch`
+/// (`git merge --ff-only <branch>`, S24 keep-changes). Succeeds only
+/// when `branch` is a strict descendant of HEAD; a diverged branch
+/// fails and leaves HEAD untouched. Raw git stderr is returned at this
+/// layer — callers map it to layman text.
+pub fn merge_ff_only(repo: &Path, branch: &str) -> Result<(), String> {
+    validate_ref_arg(branch, "branch")?;
+    let args = strings_to_args(&["merge", "--ff-only", branch]);
+    let out = run_git(repo, &args, MAX_STDOUT_BYTES)?;
+    if out.success {
+        Ok(())
+    } else {
+        Err(error_from_output(&out, &args))
+    }
+}
+
 /// Discard every uncommitted change in `repo` (S5 undo): unstages and
 /// restores tracked files (`git restore --staged --worktree .`), then
 /// deletes untracked files/directories (`git clean -fd`; ignored files
@@ -913,6 +935,86 @@ mod tests {
         assert!(add_all(&plain).is_err());
         assert!(commit(&plain, "x").is_err());
         assert!(restore_worktree(&plain).is_err());
+        cleanup(&base);
+    }
+
+    #[test]
+    fn merge_ff_only_updates_original_head() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_merge_ff");
+        let wt_path = base.join("wt-merge-ff");
+        create_worktree(&repo, &wt_path, "gestu/job", None).expect("create worktree");
+
+        // Extra commit on the job branch (via its worktree).
+        std::fs::write(wt_path.join("hello.txt"), "line1\nJOB_EDIT\n").unwrap();
+        add_all(&wt_path).expect("stage job change");
+        commit(&wt_path, "Gestu: job edit").expect("commit job change");
+        assert!(!is_dirty(&wt_path).unwrap(), "job worktree clean after commit");
+        let branch_head = head_sha(&wt_path).unwrap();
+        assert_ne!(head_sha(&repo).unwrap(), branch_head, "main not yet moved");
+        assert!(!is_dirty(&repo).unwrap(), "original clean before merge");
+        std::fs::write(repo.join("scratch.txt"), "dirty\n").unwrap();
+        assert!(is_dirty(&repo).unwrap(), "dirty original detected");
+        std::fs::remove_file(repo.join("scratch.txt")).unwrap();
+
+        merge_ff_only(&repo, "gestu/job").expect("ff-only merge into original");
+        assert_eq!(head_sha(&repo).unwrap(), branch_head, "original HEAD fast-forwarded");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "line1\nJOB_EDIT\n",
+            "original folder now carries the job change"
+        );
+
+        remove_worktree(&repo, &wt_path, false).expect("cleanup worktree");
+        cleanup(&base);
+    }
+
+    #[test]
+    fn merge_ff_only_diverged_branch_errors_and_head_unchanged() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_merge_diverged");
+        let wt_path = base.join("wt-merge-diverged");
+        create_worktree(&repo, &wt_path, "gestu/diverged", None).expect("create worktree");
+        std::fs::write(wt_path.join("hello.txt"), "line1\nJOB_EDIT\n").unwrap();
+        add_all(&wt_path).expect("stage job change");
+        commit(&wt_path, "Gestu: job edit").expect("commit job change");
+
+        // Original moves on independently, so the branches diverge.
+        std::fs::write(repo.join("hello.txt"), "line1\nMAIN_EDIT\n").unwrap();
+        run_git_ok(&repo, &["add", "hello.txt"]);
+        run_git_ok(&repo, &["commit", "-m", "main moves on"]);
+        let head_before = head_sha(&repo).unwrap();
+
+        let err = merge_ff_only(&repo, "gestu/diverged")
+            .expect_err("diverged branch must not fast-forward");
+        assert!(!err.is_empty(), "merge failure carries git stderr");
+        assert_eq!(head_sha(&repo).unwrap(), head_before, "HEAD unchanged on failure");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "line1\nMAIN_EDIT\n",
+            "original file untouched by failed merge"
+        );
+
+        remove_worktree(&repo, &wt_path, false).expect("cleanup worktree");
+        cleanup(&base);
+    }
+
+    #[test]
+    fn merge_ff_only_rejects_invalid_branch_name() {
+        // Validation must fire before any git spawn: even a non-repo
+        // path yields the validation error, not a spawn/git failure.
+        let base = tempfile_dir("git_merge_invalid");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let err = merge_ff_only(&plain, "-x").expect_err("invalid branch must be rejected");
+        assert!(
+            err.contains("must not start with '-'"),
+            "validation error expected before spawn, got: {err}"
+        );
         cleanup(&base);
     }
 
