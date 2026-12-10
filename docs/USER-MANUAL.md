@@ -1172,7 +1172,7 @@ there is no plugin marketplace in Gestu.
 ## 14. Updating Gestu
 
 Gestu updates itself from its GitHub releases page
-(`gestu-ai/gestu-windows`). The update only ever moves **forward**
+(`hawtmale-oss/Gestu-Windows`). The update only ever moves **forward**
 to a newer version; there is no in-app downgrade.
 
 ### Check now

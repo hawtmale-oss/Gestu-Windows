@@ -807,7 +807,7 @@ fn main() { println!(\"no code\"); }
 
         let release_json = r###"{
             "tag_name": "v2.9.0",
-            "html_url": "https://github.com/gestu-ai/gestu-windows/releases/tag/v2.9.0",
+            "html_url": "https://github.com/hawtmale-oss/Gestu-Windows/releases/tag/v2.9.0",
             "body": "## Highlights\n- Today Panel\n- Interactive Studio",
             "assets": [
                 {"name": "checksums.txt", "browser_download_url": "https://example.com/checksums.txt"},

@@ -1271,7 +1271,7 @@ il n'y a aucun marketplace de plugins dans Gestu.
 ## 14. Mettre à jour Gestu
 
 Gestu se met à jour depuis sa page de releases GitHub
-(`gestu-ai/gestu-windows`). La mise à jour avance **toujours**
+(`hawtmale-oss/Gestu-Windows`). La mise à jour avance **toujours**
 vers une version plus récente ; il n'y a aucun retour en arrière
 dans l'application.
 

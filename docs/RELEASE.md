@@ -7,13 +7,13 @@ certificate is configured the same pipeline produces an unsigned MSI and
 everything below still works, just with a SmartScreen warning (see
 [Signing](#signing-users-certificate)).
 
-- Repository: `gestu-ai/gestu-windows`
+- Repository: `hawtmale-oss/Gestu-Windows`
 - Installer: `dist\Gestu-<version>.msi` (WiX v3, per-user, see `wix\Product.wxs`)
 - CI: `.github/workflows/ci.yml` — the `release` job runs **only on tags
   `v*`** and uploads the MSI + its SHA256 as a workflow artifact. It does not
   create the GitHub Release for you; publishing is step 5 below.
 - In-app updater: polls
-  `https://api.github.com/repos/gestu-ai/gestu-windows/releases/latest`,
+  `https://api.github.com/repos/hawtmale-oss/Gestu-Windows/releases/latest`,
   picks the first release asset whose name ends in `.msi` (case-insensitive),
   and — when the asset carries a `sha256:` digest — verifies the download
   against it before handing it to the installer.
@@ -233,7 +233,7 @@ work with a plain-language error. You never type the digest anywhere:
   Compare with the release asset's digest:
 
   ```powershell
-  gh api repos/gestu-ai/gestu-windows/releases/tags/v2.9.0 `
+  gh api repos/hawtmale-oss/Gestu-Windows/releases/tags/v2.9.0 `
     --jq '.assets[] | select(.name | endswith(".msi")) | .digest'
   # expected output: sha256:<the same 64 hex chars>
   ```
@@ -252,7 +252,7 @@ purpose — it is the point of no return for the in-app updater.
 
 1. On the `v<version>` tag run in **Actions**, download the
    `Gestu-v<version>-msi` artifact (MSI + `.sha256` file).
-2. Create the release in **`gestu-ai/gestu-windows`**:
+2. Create the release in **`hawtmale-oss/Gestu-Windows`**:
 
    - Tag: `v<version>` (must already exist from step 1).
    - Title: `v<version>` (e.g. `v2.9.0`).
@@ -266,7 +266,7 @@ purpose — it is the point of no return for the in-app updater.
 
      ```powershell
      gh release create v2.9.0 dist\Gestu-2.9.0.msi `
-       --repo gestu-ai/gestu-windows --title "v2.9.0" --notes "..."
+       --repo hawtmale-oss/Gestu-Windows --title "v2.9.0" --notes "..."
      ```
 
 3. **Prerelease marking:**
@@ -296,7 +296,7 @@ prior Gestu install) with the exact MSI you are about to publish:
 - [ ] **Push / open a PR** from the app against a throwaway repo/branch.
 - [ ] Close and relaunch from the shortcut; project data persists.
 - [ ] **Updater check:** with this build installed, confirm the in-app
-      update check against `gestu-ai/gestu-windows` behaves — if this
+      update check against `hawtmale-oss/Gestu-Windows` behaves — if this
       release is already published as “latest”, it should offer the new
       version (or correctly report “up to date” when you are on it); use a
       previous-version install to test the actual upgrade path.

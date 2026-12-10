@@ -103,7 +103,7 @@ install→launch→uninstall cycle.
 
 Remaining (user-gated): hands-on visual review pass, real-phone
 pairing test, code-signing certificate, version bump + tag, and
-creating/pushing the `gestu-ai/gestu-windows` releases repo that the
+creating/pushing the `hawtmale-oss/Gestu-Windows` releases repo that the
 updater polls.
 
 ## Audit closeout (S23 audits, remediated S23–S37)

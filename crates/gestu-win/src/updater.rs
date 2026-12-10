@@ -3,7 +3,7 @@ use thiserror::Error;
 
 /// Default GitHub Releases API endpoint for Gestu Windows desktop releases.
 pub const DEFAULT_GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/gestu-ai/gestu-windows/releases/latest";
+    "https://api.github.com/repos/hawtmale-oss/Gestu-Windows/releases/latest";
 
 /// Result of checking GitHub Releases for a newer desktop version (ports Android `AppUpdateContract.kt`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
