@@ -134,3 +134,17 @@ on-device resolving `approved_edited` on desktop; desktop banner /
 Approve Center plan editing verified locally (6.9s loop); relay inbox
 poll tightened 20s→5s. Still user-gated: visual click-through verdict
 and phone push credentials (FCM/APNs).
+
+Post-release Android Settings polish (foss release 2.9.0, physical
+phone CPH2749): the shared Settings button and chip renderers were
+flattened (solid fill, thin uniform border, chip radius, 40dp,
+no gradient/sheen/shadow) to match the surrounding cards, right-aligned
+Settings icons enlarged 16-20dp to 24dp with glyphs unchanged, and the
+Voice test-phrase section fixed (it emitted siblings into an anchor
+Box, stacking the Test voice button over the text field; it is now one
+Column with the button below the field). Pairing Refresh/Unpair pinned
+to the screen bottom, and push settled on the in-app relay wake poller
+(UnifiedPush distributor removed; Worker wake long-poll deployed).
+Verified on-device by screenshot in General, Voice and Integrations;
+pairing bottom-bar visual check and live wake delivery re-check stay
+pending while the phone is in daily use.
