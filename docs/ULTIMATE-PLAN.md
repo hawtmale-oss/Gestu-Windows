@@ -126,6 +126,11 @@ Final evidence at this commit: 434 workspace tests green; live
 production-relay probe PASS; real Android app pair/refresh/unpair/
 re-pair + Approve-tap resolving a desktop plan gate (57.5s, approved);
 first-run walkthrough 12/12 on a fresh profile; release MSI rebuilt
-and COM-verified with both executables. Still user-gated: visual
-click-through verdict, physical-phone sanity, signing certificate,
-version bump/tag, releases repo creation.
+and COM-verified with both executables. Post-release systems test on
+the physical phone (CPH2749, Android 17, foss release 2.9.0): relay
+pairing from scratch, Settings-search pairing entry, single centered
+spinner in all pairing states, plan Edit with prefilled steps amended
+on-device resolving `approved_edited` on desktop; desktop banner /
+Approve Center plan editing verified locally (6.9s loop); relay inbox
+poll tightened 20s→5s. Still user-gated: visual click-through verdict
+and phone push credentials (FCM/APNs).
