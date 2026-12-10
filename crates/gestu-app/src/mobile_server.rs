@@ -1,0 +1,528 @@
+//! S8b: phone pairing + approve/view API (desktop side).
+//!
+//! Threat model (v1, honest): a loopback-era debug bridge is NOT
+//! reused here because phones are on the LAN, not loopback. Instead:
+//! - The listener binds `0.0.0.0` ONLY after the user presses
+//!   "Pair phone" in Settings; it stays up for the app's lifetime
+//!   once started (abort with the controller).
+//! - Pairing requires a fresh 6-digit code shown on the desktop,
+//!   valid 3 minutes, 5 attempts max, one successful use.
+//! - After pairing, every request needs `Authorization: Bearer
+//!   <token>` where the token is 32 random bytes; only its SHA-256
+//!   hash is stored (settings `paired_devices`). Revoke anytime in
+//!   Settings (removing the row kills the token immediately).
+//! - All operations go through the same `DebugBridge` surface as the
+//!   loopback CLI, so phone and CLI have identical semantics
+//!   (presets + gates included). No separate privileged path.
+//! Known limits: plain HTTP on the trusted LAN (use Tailscale/VPN
+//! for untrusted networks); no per-device scopes yet (approve +
+//! dispatch share one token); QR rendering is a follow-up — the
+//! desktop shows IP:port + code as text for manual entry.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gestu_storage::settings::AppSettings;
+use gestu_win::debug_server::DebugBridge;
+use rand::Rng;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::AbortHandle;
+
+pub const MOBILE_PORT_FILENAME: &str = "mobile.port";
+pub const PAIR_WINDOW_SECS: u64 = 180;
+pub const PAIR_MAX_ATTEMPTS: u8 = 5;
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_HEADER_LINES: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct PairWindow {
+    pub code: String,
+    pub expires: Instant,
+    pub attempts: u8,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PairOutcome {
+    Success,
+    Wrong { remaining: u8 },
+    Closed,
+}
+
+/// One pairing attempt against an open window. Wrong codes burn an
+/// attempt; reaching the cap (or expiry) closes the window.
+pub fn pair_attempt(window: &mut PairWindow, entered: &str, now: Instant) -> PairOutcome {
+    if now >= window.expires || window.attempts >= PAIR_MAX_ATTEMPTS {
+        return PairOutcome::Closed;
+    }
+    if gestu_win::single_instance::constant_time_eq(entered.as_bytes(), window.code.as_bytes()) {
+        return PairOutcome::Success;
+    }
+    window.attempts += 1;
+    if window.attempts >= PAIR_MAX_ATTEMPTS {
+        PairOutcome::Closed
+    } else {
+        PairOutcome::Wrong {
+            remaining: PAIR_MAX_ATTEMPTS - window.attempts,
+        }
+    }
+}
+
+pub fn gen_code() -> String {
+    let mut bytes = [0u8; 4];
+    rand::rng().fill_bytes(&mut bytes);
+    format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000)
+}
+
+pub fn gen_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+pub fn hash_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// Best-effort LAN IP of the primary outbound interface.
+pub fn lan_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    Some(sock.local_addr().ok()?.ip().to_string())
+}
+
+/// Controller-held pairing state: current window + listener abort.
+#[derive(Default)]
+pub struct MobilePairing {
+    window: AsyncMutex<Option<PairWindow>>,
+    abort: AsyncMutex<Option<AbortHandle>>,
+}
+
+struct ServerState {
+    bridge: Arc<dyn DebugBridge>,
+    settings: AppSettings,
+    pairing: Arc<MobilePairing>,
+}
+
+/// Start (or restart) pairing: bind 0.0.0.0 ephemeral, mint a code,
+/// write `mobile.port`, spawn the accept loop on the controller
+/// runtime. Returns (port, code, lan_ip).
+pub fn start_pairing(
+    ctrl: &Arc<crate::state::AppController>,
+    bridge: Arc<dyn DebugBridge>,
+    data_dir: &Path,
+) -> Result<(u16, String, Option<String>), String> {
+    let pairing = ctrl.mobile_pairing.clone();
+    let settings = ctrl.settings.clone();
+    let data_dir = data_dir.to_path_buf();
+    ctrl.runtime.block_on(async move {
+        let listener = TcpListener::bind("0.0.0.0:0")
+            .await
+            .map_err(|e| format!("Couldn't start phone pairing: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Couldn't start phone pairing: {e}"))?
+            .port();
+        let code = gen_code();
+        {
+            let mut w = pairing.window.lock().await;
+            *w = Some(PairWindow {
+                code: code.clone(),
+                expires: Instant::now() + Duration::from_secs(PAIR_WINDOW_SECS),
+                attempts: 0,
+            });
+        }
+        let ip = lan_ip();
+        let _ = std::fs::create_dir_all(&data_dir);
+        let port_file = data_dir.join(MOBILE_PORT_FILENAME);
+        let _ = std::fs::write(
+            &port_file,
+            format!(
+                "PORT={port}\nCODE={code}\nIP={}\n",
+                ip.as_deref().unwrap_or("")
+            ),
+        );
+        let state = Arc::new(ServerState {
+            bridge,
+            settings,
+            pairing: pairing.clone(),
+        });
+        let join = tokio::spawn(async move {
+            loop {
+                let accepted = listener.accept().await;
+                match accepted {
+                    Ok((stream, _)) => {
+                        let st = state.clone();
+                        tokio::spawn(handle_connection(stream, st));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut abort_slot = pairing.abort.lock().await;
+        if let Some(old) = abort_slot.take() {
+            old.abort();
+        }
+        *abort_slot = Some(join.abort_handle());
+        Ok((port, code, ip))
+    })
+}
+
+async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
+    let _ = stream.set_nodelay(true);
+    let (status, body) = match read_request(&mut stream).await {
+        Some(req) => route(&req, &state).await,
+        None => (400, json!({ "error": "bad request" }).to_string()),
+    };
+    write_response(&mut stream, status, &body).await;
+}
+
+#[derive(Debug)]
+struct Request {
+    method: String,
+    path: String,
+    query: String,
+    auth: Option<String>,
+    body: Vec<u8>,
+}
+
+async fn read_request(stream: &mut TcpStream) -> Option<Request> {
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut first = String::new();
+    if reader.read_line(&mut first).await.ok()? == 0 {
+        return None;
+    }
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
+    let mut content_length = 0usize;
+    let mut auth: Option<String> = None;
+    for _ in 0..MAX_HEADER_LINES {
+        let mut line = String::new();
+        match reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let t = line.trim_end_matches(['\r', '\n']);
+                if t.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = t.split_once(':') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    if kl == "content-length" {
+                        content_length = v.trim().parse::<usize>().unwrap_or(0);
+                    } else if kl == "authorization" {
+                        auth = Some(v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    if content_length > MAX_BODY_BYTES {
+        // Drain nothing: respond 400 via oversized sentinel body read
+        // capped — signal by returning a request with a marker path.
+        return Some(Request {
+            method,
+            path: "/__too_large".into(),
+            query,
+            auth,
+            body: Vec::new(),
+        });
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).await.ok()?;
+    }
+    Some(Request {
+        method,
+        path,
+        query,
+        auth,
+        body,
+    })
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == key {
+            Some(v.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn bearer_token(auth: &Option<String>) -> Option<String> {
+    auth.as_deref()?.strip_prefix("Bearer ").map(|t| t.trim().to_string())
+}
+
+fn authed(state: &ServerState, auth: &Option<String>) -> bool {
+    let Some(token) = bearer_token(auth) else {
+        return false;
+    };
+    state
+        .settings
+        .find_paired_device_by_token_hash(&hash_token(&token))
+        .is_some()
+}
+
+async fn route(req: &Request, state: &Arc<ServerState>) -> (u16, String) {
+    if req.path == "/__too_large" {
+        return (400, json!({ "error": "request too large" }).to_string());
+    }
+    // Pairing is the only pre-auth route.
+    if req.method == "POST" && req.path == "/pair" {
+        return handle_pair(req, state).await;
+    }
+    if !authed(state, &req.auth) {
+        return (401, json!({ "error": "unauthorized" }).to_string());
+    }
+    let bridge = &state.bridge;
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/needs-you") => (200, bridge.needs_you().to_string()),
+        ("GET", "/projects") => (
+            200,
+            json!({ "ok": true, "projects": bridge.projects() }).to_string(),
+        ),
+        ("GET", "/tasks") => {
+            let pid = query_param(&req.query, "project_id").unwrap_or_default();
+            (200, json!({ "ok": true, "tasks": bridge.tasks(&pid) }).to_string())
+        }
+        ("POST", "/dispatch") => {
+            let v: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
+            let pid = v.get("project_id").and_then(|x| x.as_str()).unwrap_or("");
+            let prompt = v.get("prompt").and_then(|x| x.as_str()).unwrap_or("");
+            let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("");
+            let preset = v.get("preset").and_then(|x| x.as_str()).map(|s| s.to_string());
+            match bridge.start_dispatch(pid, title, prompt, preset) {
+                Ok(task_id) => (202, json!({ "ok": true, "task_id": task_id }).to_string()),
+                Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
+            }
+        }
+        ("POST", "/approve") => {
+            let v: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
+            let gate = v.get("gate").and_then(|x| x.as_str()).unwrap_or("");
+            let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+            let approved = v.get("approve").and_then(|x| x.as_bool()).unwrap_or(false);
+            match bridge.approve(gate, id, approved) {
+                Ok(resolved) => (200, json!({ "ok": true, "resolved": resolved }).to_string()),
+                Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
+            }
+        }
+        _ => (404, json!({ "error": "not found" }).to_string()),
+    }
+}
+
+async fn handle_pair(req: &Request, state: &Arc<ServerState>) -> (u16, String) {
+    let v: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
+    let entered = v.get("code").and_then(|x| x.as_str()).unwrap_or("");
+    let device_name = v
+        .get("device_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Phone")
+        .to_string();
+    let mut guard = state.pairing.window.lock().await;
+    let Some(mut window) = guard.take() else {
+        return (404, json!({ "error": "pairing window closed" }).to_string());
+    };
+    match pair_attempt(&mut window, entered, Instant::now()) {
+        PairOutcome::Success => {
+            // One-shot: window consumed.
+            let token = gen_token();
+            let device = state.settings.add_paired_device(&device_name, &hash_token(&token));
+            (
+                200,
+                json!({ "ok": true, "token": token, "device_id": device.id }).to_string(),
+            )
+        }
+        PairOutcome::Wrong { remaining } => {
+            *guard = Some(window);
+            (
+                401,
+                json!({ "error": "wrong code", "attempts_remaining": remaining }).to_string(),
+            )
+        }
+        PairOutcome::Closed => (404, json!({ "error": "pairing window closed" }).to_string()),
+    }
+}
+
+async fn write_response(stream: &mut TcpStream, status: u16, body: &str) {
+    let status_text = match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes()).await;
+    let _ = stream.write_all(body.as_bytes()).await;
+    let _ = stream.flush().await;
+    // Graceful close (same RST-avoidance as the webhook listener).
+    let _ = stream.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gestu_win::debug_server::DebugBridge;
+
+    fn window(attempts: u8, expires_in_secs: u64) -> PairWindow {
+        PairWindow {
+            code: "123456".into(),
+            expires: Instant::now() + Duration::from_secs(expires_in_secs),
+            attempts,
+        }
+    }
+
+    #[test]
+    fn pair_attempt_success_wrong_and_limits() {
+        let now = Instant::now();
+        let mut w = window(0, 60);
+        assert_eq!(pair_attempt(&mut w, "123456", now), PairOutcome::Success);
+        assert_eq!(
+            pair_attempt(&mut w, "000000", now),
+            PairOutcome::Wrong { remaining: 4 }
+        );
+        // Exhaust attempts: 4 more wrongs close it.
+        for _ in 0..3 {
+            assert!(matches!(pair_attempt(&mut w, "000000", now), PairOutcome::Wrong { .. }));
+        }
+        assert_eq!(pair_attempt(&mut w, "000000", now), PairOutcome::Closed);
+        // Correct code after close still closed; expired window closed.
+        assert_eq!(pair_attempt(&mut w, "123456", now), PairOutcome::Closed);
+        let mut expired = window(0, 0);
+        assert_eq!(pair_attempt(&mut expired, "123456", Instant::now()), PairOutcome::Closed);
+    }
+
+    #[test]
+    fn code_and_token_shapes() {
+        let c = gen_code();
+        assert_eq!(c.len(), 6);
+        assert!(c.chars().all(|ch| ch.is_ascii_digit()), "{c}");
+        let t = gen_token();
+        assert_eq!(t.len(), 64);
+        assert_ne!(gen_token(), gen_token());
+    }
+
+    #[test]
+    fn token_hash_is_stable_hex() {
+        let h = hash_token("abc");
+        assert_eq!(h.len(), 64);
+        assert_eq!(h, hash_token("abc"));
+        assert_ne!(h, hash_token("abd"));
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    struct FakeBridge;
+    impl DebugBridge for FakeBridge {
+        fn snapshot_state(&self) -> Value { json!({}) }
+        fn active_route(&self) -> String { "chat".into() }
+        fn navigate(&self, _r: &str) -> Result<(), String> { Ok(()) }
+        fn set_theme(&self, _t: &str) -> Result<(), String> { Ok(()) }
+        fn list_conversations(&self) -> Value { json!([]) }
+        fn invoke_tool(&self, _n: &str, _a: Value) -> Value { json!({}) }
+        fn request_quit(&self) {}
+        fn needs_you(&self) -> Value {
+            json!({ "ok": true, "approvals": 1, "awaiting_review": 0, "pending": [] })
+        }
+    }
+
+    async fn raw_request(port: u16, req: &str) -> (u16, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+        s.write_all(req.as_bytes()).await.expect("write");
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.expect("read");
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let status: u16 = text.split_whitespace().nth(1).and_then(|x| x.parse().ok()).expect("status line");
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (status, body)
+    }
+
+    fn post(path: &str, token: Option<&str>, body: &str) -> String {
+        let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn pair_then_authed_needs_you_flow() {
+        let settings = AppSettings::new(Arc::new(gestu_crypto::InMemorySettings::new()));
+        let pairing = Arc::new(MobilePairing::default());
+        {
+            let mut w = pairing.window.lock().await;
+            *w = Some(PairWindow {
+                code: "654321".into(),
+                expires: Instant::now() + Duration::from_secs(60),
+                attempts: 0,
+            });
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(ServerState {
+            bridge: Arc::new(FakeBridge),
+            settings: settings.clone(),
+            pairing: pairing.clone(),
+        });
+        let server = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let st = state.clone();
+                        tokio::spawn(handle_connection(stream, st));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // No token -> 401 on protected route.
+        let (status, _) = raw_request(port, "GET /needs-you HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(status, 401);
+        // Wrong code -> 401 with remaining attempts.
+        let (status, body) = raw_request(port, &post("/pair", None, r#"{"code":"000000","device_name":"Pixel"}"#)).await;
+        assert_eq!(status, 401, "{body}");
+        assert!(body.contains("attempts_remaining"), "{body}");
+        // Right code -> token issued (window consumed).
+        let (status, body) = raw_request(port, &post("/pair", None, r#"{"code":"654321","device_name":"Pixel"}"#)).await;
+        assert_eq!(status, 200, "{body}");
+        let token = serde_json::from_str::<Value>(&body).unwrap()["token"].as_str().unwrap().to_string();
+        assert_eq!(token.len(), 64);
+        // Re-pair with same code -> window closed 404.
+        let (status, _) = raw_request(port, &post("/pair", None, r#"{"code":"654321","device_name":"Again"}"#)).await;
+        assert_eq!(status, 404);
+        // Authed needs-you works; bad token does not.
+        let (status, body) = raw_request(
+            port,
+            &format!("GET /needs-you HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"),
+        ).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"approvals\""), "{body}");
+        let (status, _) = raw_request(
+            port,
+            "GET /needs-you HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer deadbeef\r\nConnection: close\r\n\r\n",
+        ).await;
+        assert_eq!(status, 401);
+        // Device persisted by hash only.
+        let devices = settings.paired_devices();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].token_hash, hash_token(&token));
+        assert_ne!(devices[0].token_hash, token);
+
+        server.abort();
+    }
+}

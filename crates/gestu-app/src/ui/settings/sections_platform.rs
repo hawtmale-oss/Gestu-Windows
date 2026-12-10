@@ -1152,6 +1152,7 @@ pub fn render_developer(
     let total_tokens = total_in.saturating_add(total_out);
     let logs = ctrl.diagnostics.snapshot();
     let update_state = inputs.update_state.read().expect("update").clone();
+    let pairing_info = inputs.pairing_info.read().expect("pair").clone();
     let line = hairline(palette);
 
     let c_stats = ctrl.clone();
@@ -1160,6 +1161,8 @@ pub fn render_developer(
     let c_clear = ctrl.clone();
     let c_export = ctrl.clone();
     let c_onboard = ctrl.clone();
+    let c_pair = ctrl.clone();
+    let pair_slot = inputs.pairing_info.clone();
 
     div()
         .w_full()
@@ -1435,6 +1438,56 @@ pub fn render_developer(
                 )
             },
         ))
+        // Pair Phone Card (S8b: mobile pairing code + LAN endpoint)
+        .child(settings_card_with(palette, false, |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(card_header(
+                        IconName::Key,
+                        "Pair phone",
+                        Some("Show a code, then enter it in Gestu mobile on the same network."),
+                        palette,
+                    ))
+                    .child(action_pill_icon(
+                        "dev-pair-phone-btn",
+                        Some(IconName::Key),
+                        "Pair phone",
+                        true,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            let text = match c_pair.start_mobile_pairing() {
+                                Ok((port, code, ip)) => format!(
+                                    "In Gestu mobile, connect to {}:{} and enter code {} (valid 3 minutes).",
+                                    ip.as_deref().unwrap_or("this PC"),
+                                    port,
+                                    code
+                                ),
+                                Err(e) => e,
+                            };
+                            *pair_slot.write().expect("pair") = Some(text);
+                            cx.refresh_windows();
+                        },
+                    )),
+            )
+            .when_some(pairing_info, |card, info| {
+                card.child(
+                    div()
+                        .w_full()
+                        .mt(px(8.0))
+                        .text_size(px(12.5))
+                        .text_color(argb_to_hsla(palette.on_surface))
+                        .child(info),
+                )
+            })
+        }))
         // Diagnostics Log Viewer Card
         .child(settings_card_with(
             palette,

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browser_pane;
+mod mobile_server;
 mod dialogs;
 mod icons;
 mod inline_widget;

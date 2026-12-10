@@ -3,7 +3,8 @@ use serde_json::Value;
 use std::sync::Arc;
 
 use crate::models::{
-    CanvasBackground, ConversationFolder, LocalEngineLaunchConfig, McpServerConfig, ResponseStat,
+    CanvasBackground, ConversationFolder, LocalEngineLaunchConfig, McpServerConfig, PairedDevice,
+    ResponseStat,
     SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode,
 };
 
@@ -69,6 +70,7 @@ pub const KEY_FULL_ACCESS_MODE: &str = "full_access_mode";
 pub const KEY_CONFIRM_DESTRUCTIVE_ACTIONS: &str = "confirm_destructive_actions";
 pub const KEY_SAFETY_PRESET: &str = "safety_preset";
 pub const KEY_DISMISSED_TIPS: &str = "dismissed_tips";
+pub const KEY_PAIRED_DEVICES: &str = "paired_devices";
 
 pub const KEY_SHOW_THINKING_IN_CHAT: &str = "show_thinking_in_chat";
 pub const KEY_SHOW_TOOL_RUNS_IN_CHAT: &str = "show_tool_runs_in_chat";
@@ -463,6 +465,50 @@ impl AppSettings {
         if let Ok(json) = serde_json::to_string(servers) {
             self.store.put_string(KEY_MCP_SERVERS, &json);
         }
+    }
+
+    // --- S8b: paired mobile devices (token hashes only, never tokens) ---
+    pub fn paired_devices(&self) -> Vec<PairedDevice> {
+        let raw = self.store.get_string(KEY_PAIRED_DEVICES).unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Vec::new();
+        }
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+    pub fn set_paired_devices(&self, devices: &[PairedDevice]) {
+        if let Ok(json) = serde_json::to_string(devices) {
+            self.store.put_string(KEY_PAIRED_DEVICES, &json);
+        }
+    }
+    pub fn add_paired_device(&self, name: &str, token_hash: &str) -> PairedDevice {
+        let device = PairedDevice {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.trim().to_string(),
+            token_hash: token_hash.to_string(),
+            created_at_epoch_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let mut devices = self.paired_devices();
+        devices.push(device.clone());
+        self.set_paired_devices(&devices);
+        device
+    }
+    pub fn revoke_paired_device(&self, device_id: &str) -> bool {
+        let devices = self.paired_devices();
+        let kept: Vec<PairedDevice> = devices
+            .iter()
+            .filter(|d| d.id != device_id)
+            .cloned()
+            .collect();
+        if kept.len() == devices.len() {
+            return false;
+        }
+        self.set_paired_devices(&kept);
+        true
+    }
+    pub fn find_paired_device_by_token_hash(&self, token_hash: &str) -> Option<PairedDevice> {
+        self.paired_devices()
+            .into_iter()
+            .find(|d| d.token_hash == token_hash)
     }
 
     pub fn is_daemon_enabled(&self) -> bool {
@@ -863,6 +909,26 @@ mod tests {
     }
 
     #[test]
+    fn paired_devices_round_trip_find_and_revoke() {
+        let s = test_settings();
+        assert!(s.paired_devices().is_empty());
+        let d1 = s.add_paired_device("Pixel", "hash1");
+        let d2 = s.add_paired_device("Tablet", "hash2");
+        assert_eq!(s.paired_devices().len(), 2);
+        assert_eq!(
+            s.find_paired_device_by_token_hash("hash2").map(|d| d.id),
+            Some(d2.id.clone())
+        );
+        assert!(s.find_paired_device_by_token_hash("nope").is_none());
+        assert!(s.revoke_paired_device(&d1.id));
+        assert!(!s.revoke_paired_device(&d1.id));
+        let left = s.paired_devices();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, d2.id);
+        assert_eq!(left[0].name, "Tablet");
+        assert_eq!(left[0].token_hash, "hash2");
+    }
+
     fn safety_preset_defaults_to_standard_when_unset() {
         assert_eq!(test_settings().safety_preset(), SafetyPreset::Standard);
     }

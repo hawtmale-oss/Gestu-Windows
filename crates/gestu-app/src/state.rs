@@ -735,6 +735,8 @@ pub struct AppController {
     pub browser_url_by_project: RwLock<HashMap<String, String>>,
     /// S4: Design Mode armed in the built-in browser pane.
     pub browser_design_mode: AtomicBool,
+    /// S8b: phone-pairing window + listener handle for status.
+    pub mobile_pairing: Arc<crate::mobile_server::MobilePairing>,
 }
 
 /// S3b: plain-words label for a dispatch/task status (Projects UI).
@@ -1425,6 +1427,7 @@ impl AppController {
             start_minimized,
             browser_url_by_project: RwLock::new(HashMap::new()),
             browser_design_mode: AtomicBool::new(false),
+            mobile_pairing: Arc::new(crate::mobile_server::MobilePairing::default()),
         };
 
         let arc_tmp = Arc::new(controller);
@@ -3766,6 +3769,25 @@ impl AppController {
         self.spawn_dispatch_run_inner(&task_id, true);
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(task_id)
+    }
+
+    /// S8b: start phone pairing (Settings → Developer → "Pair phone").
+    /// Returns (port, 6-digit code, lan_ip). The mobile server shares
+    /// this controller's debug-bridge implementation, so phone and
+    /// CLI semantics (presets, gates) are identical by construction.
+    pub fn start_mobile_pairing(
+        self: &Arc<Self>,
+    ) -> Result<(u16, String, Option<String>), String> {
+        let weak_slot: Arc<RwLock<Option<std::sync::Weak<Self>>>> =
+            Arc::new(RwLock::new(Some(Arc::downgrade(self))));
+        let bridge: Arc<dyn DebugBridge> = Arc::new(ControllerDebugBridge { target: weak_slot });
+        let data_dir = WindowsHost::data_dir();
+        crate::mobile_server::start_pairing(self, bridge, &data_dir)
+    }
+
+    /// S8b: revoke a paired phone (its token stops working instantly).
+    pub fn revoke_mobile_device(&self, device_id: &str) -> bool {
+        self.settings.revoke_paired_device(device_id)
     }
 
     /// Queued consent-gate requests across all five gates (the

@@ -1076,6 +1076,18 @@ pub struct TaskExecutionLogEntry {
     pub message: Option<String>,
 }
 
+/// A phone paired with this desktop for approve/view control (S8b).
+/// Only the SHA-256 hash of the device token is stored — never the
+/// token itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedDevice {
+    pub id: String,
+    pub name: String,
+    pub token_hash: String,
+    pub created_at_epoch_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduledTask {

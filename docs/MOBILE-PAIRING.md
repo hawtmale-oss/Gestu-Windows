@@ -1,0 +1,64 @@
+# Phone pairing protocol (desktop side, S8b)
+
+Gestu Desktop can pair with the Gestu mobile app so a phone can see
+"needs you" items and answer approvals away from the desk. This doc
+is the contract for the Android/iOS client (client follows in a
+later slice; the desktop server is complete and tested).
+
+## Flow
+
+1. Desktop: Settings → Developer → **Pair phone**. The desktop
+   shows `IP:port` + a 6-digit code (valid 3 minutes, 5 attempts).
+2. Phone opens the pairing URL `http://<ip>:<port>/pair` form (or
+   future QR) and submits code + device name.
+3. Desktop returns a 256-bit bearer token **once**. The phone
+   stores it in platform secure storage. The desktop stores only
+   its SHA-256 hash (Settings store, key `paired_devices`).
+4. Revocation: delete the device on the desktop (Settings →
+   Developer → paired devices — list/revoke UI follows in the UX
+   pass; `AppSettings::revoke_paired_device` is the API today).
+   The token dies immediately.
+
+## Transport
+
+Plain HTTP on the trusted LAN. **Use Tailscale or a VPN on
+untrusted networks.** The listener binds `0.0.0.0` only after the
+user presses Pair phone in Settings; it runs until app exit.
+
+Port + code + IP are also written to `<data_dir>/mobile.port`
+(`PORT=`, `CODE=`, `IP=` lines) for tooling/debugging. Treat that
+file as secret while the window is open.
+
+## Endpoints (all JSON)
+
+Pairing (pre-auth, only during the 3-minute window):
+
+```
+POST /pair        {"code":"123456","device_name":"Pixel 9"}
+→ 200 {"ok":true,"token":"<64 hex>","device_id":"<uuid>"}
+→ 401 {"error":"wrong code","attempts_remaining":4}
+→ 404 {"error":"pairing window closed"}
+```
+
+Authenticated (`Authorization: Bearer <token>`):
+
+```
+GET  /needs-you   → {approvals, awaiting_review, pending:[{gate,id,summary}]}
+GET  /projects    → {ok, projects:[{id,name,root_path}]}
+GET  /tasks?project_id=… → {ok, tasks:[{id,title,status,safety_preset,conversation_id}]}
+POST /approve     {"gate":"action","id":42,"approve":true}  → {ok, resolved}
+POST /dispatch    {"project_id":"…","prompt":"…","title"?,"preset"?} → 202 {task_id}
+```
+
+Semantics are identical to `gestu-cli` (same bridge): presets and
+consent gates apply exactly as on desktop. Errors are
+`{error:"plain-language message"}` — display verbatim.
+
+## Client guidance
+
+- Show "Needs you" count as a badge/tab; poll `needs-you` while
+  foregrounded (no push in v1; the desktop already fires Windows
+  toasts).
+- Approving from the phone writes the same ledger entries as a
+  desktop approval — there is no separate trust path.
+- Store only the token; on 401, prompt re-pairing.

@@ -70,6 +70,7 @@ pub struct SettingsInputs {
     pub rail_collapsed: Arc<RwLock<bool>>,
     pub highlighted_card: Arc<RwLock<Option<(String, Instant)>>>,
     pub update_state: Arc<RwLock<UpdateUiState>>,
+    pub pairing_info: Arc<RwLock<Option<String>>>,
     pub local_engine_probe: Arc<RwLock<Option<LocalEngineProbeSnapshot>>>,
 }
 
@@ -201,6 +202,7 @@ impl SettingsInputs {
             rail_collapsed: Arc::new(RwLock::new(false)),
             highlighted_card: Arc::new(RwLock::new(None)),
             update_state: Arc::new(RwLock::new(UpdateUiState::Idle)),
+            pairing_info: Arc::new(RwLock::new(None)),
             local_engine_probe: Arc::new(RwLock::new(None)),
         }
     }
