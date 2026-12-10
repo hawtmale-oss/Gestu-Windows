@@ -833,6 +833,7 @@ pub fn render_chat(
                         .py(px(12.0))
                         .flex()
                         .flex_col()
+                        .relative()
                         .gap(px(8.0))
                         .when(!pending_views.is_empty(), |el| {
                             let mut row = div()
@@ -940,15 +941,8 @@ pub fn render_chat(
                             el.child(row)
                         })
                         .child(
-                            div().w_full().min_w_0().child(
-                                Textarea::new(composer)
-                                    .appearance(false)
-                                    .bordered(false),
-                            ),
-                        )
-                        .child({
-                            let mut left = div()
-                                .flex_1()
+                            div()
+                                .w_full()
                                 .min_w_0()
                                 .flex()
                                 .flex_row()
@@ -972,6 +966,29 @@ pub fn render_chat(
                                         );
                                     },
                                 ))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Textarea::new(composer)
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(8.0))
+                                .right(px(12.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(4.0))
+                                .py(px(2.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .bg(argb_to_hsla(palette.surface_container))
+                                .border_1()
+                                .border_color(line)
                                 .child(crate::ui::composer::icon_button(
                                     "mic-dictate-btn",
                                     if is_dictating {
@@ -998,8 +1015,16 @@ pub fn render_chat(
                                             cx.refresh_windows();
                                         },
                                     )
-                                })
-                                .child(div().w(px(4.0)))
+                                }),
+                        )
+                        .child({
+                            let mut left = div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
                                 .child(crate::ui::composer::model_chip(ctrl, palette));
                             if let Some(th) = crate::ui::composer::thinking_chip(ctrl, palette) {
                                 left = left.child(th);
@@ -1008,6 +1033,7 @@ pub fn render_chat(
                             {
                                 left = left.child(pill);
                             }
+                            left = left.child(crate::ui::composer::turbo_chip(ctrl, palette));
                             div()
                                 .w_full()
                                 .flex()
@@ -3914,6 +3940,7 @@ fn render_created_file_card(
         .to_string();
     let path_open = cf.path.clone();
     let path_reveal = cf.path.clone();
+    let path_ctx = cf.path.clone();
 
     div()
         .px(px(12.0))
@@ -3926,6 +3953,9 @@ fn render_created_file_card(
         .flex_row()
         .items_center()
         .gap(px(10.0))
+        .on_mouse_down(MouseButton::Right, move |_, _, _| {
+            let _ = reveal_in_explorer(&path_ctx);
+        })
         .child(icon(
             IconName::FileText,
             px(16.0),
@@ -3986,7 +4016,7 @@ fn render_created_file_card(
         )
 }
 
-fn open_path_default(path: &str) -> std::io::Result<()> {
+pub(crate) fn open_path_default(path: &str) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
@@ -4004,7 +4034,7 @@ fn open_path_default(path: &str) -> std::io::Result<()> {
     }
 }
 
-fn reveal_in_explorer(path: &str) -> std::io::Result<()> {
+pub(crate) fn reveal_in_explorer(path: &str) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;

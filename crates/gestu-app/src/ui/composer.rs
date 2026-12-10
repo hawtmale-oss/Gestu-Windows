@@ -591,6 +591,52 @@ pub fn thinking_chip(ctrl: &Arc<AppController>, palette: &GestuPalette) -> Optio
     )
 }
 
+/// Turbo (Full Access) toggle beside the tok/s readout: one click flips the same
+/// bool + safety preset pair the phone PM toggle drives (`set_pm_turbo`), so the
+/// compose bar, Settings switch, and phone always agree. On-state reads as a
+/// caution (error container), matching the Full Access warning card.
+pub fn turbo_chip(ctrl: &Arc<AppController>, palette: &GestuPalette) -> AnyElement {
+    let on = ctrl.settings.is_full_access_mode();
+    let c = ctrl.clone();
+    let (bg, fg) = if on {
+        (
+            argb_to_hsla(palette.error_container),
+            argb_to_hsla(palette.error),
+        )
+    } else {
+        (
+            argb_to_hsla(palette.surface_container),
+            argb_to_hsla(palette.on_surface_variant),
+        )
+    };
+    div()
+        .id("composer-turbo-chip")
+        .cursor_pointer()
+        .flex_shrink_0()
+        .h(px(28.0))
+        .px(px(9.0))
+        .rounded(px(GestuRadius::PILL))
+        .bg(bg)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .hover(|s| s.opacity(0.90))
+        .on_click(move |_, _, cx| {
+            crate::state::set_pm_turbo(&c, !on);
+            cx.refresh_windows();
+        })
+        .child(icon(IconName::Zap, px(13.0), fg))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(if on { "Turbo · On" } else { "Turbo · Off" }),
+        )
+        .into_any_element()
+}
+
 /// The local engine's readout beside the chips: loading time, speed, or the failure.
 pub fn local_engine_pill(ctrl: &Arc<AppController>, palette: &GestuPalette) -> Option<AnyElement> {
     let sem = GestuSemantics::for_palette(palette);

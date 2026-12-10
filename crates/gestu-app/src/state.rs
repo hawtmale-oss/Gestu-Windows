@@ -4353,6 +4353,13 @@ impl AppController {
 
     // -- S5: review backend ---------------------------------------------------
 
+    /// Contained worktree root for a job (review file reveal paths).
+    pub fn review_worktree_path(&self, task_id: &str) -> Option<PathBuf> {
+        resolve_review_worktree_in(&self.conversations_db, task_id)
+            .ok()
+            .map(|(_, _, p)| p)
+    }
+
     /// Parsed diff for the review view: tracked changes vs the task's
     /// `base_sha` (or HEAD), plus synthesized views of untracked files
     /// (bounded reads, canonical containment vs the worktree). All file

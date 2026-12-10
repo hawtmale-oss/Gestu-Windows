@@ -2061,6 +2061,8 @@ fn review_view(
         .flex_col()
         .gap(px(GestuSpacing::LG));
 
+    let worktree_root = ctrl.review_worktree_path(&task.id);
+
     match ctrl.task_review_diff(&task.id) {
         Err(e) => {
             body = body.child(
@@ -2101,6 +2103,12 @@ fn review_view(
 
             for file in &diff.files {
                 let mut section = div().w_full().flex().flex_col().gap(px(2.0));
+                // Right-click reveals the file in Explorer (absolute
+                // path in the job worktree; deleted files simply have
+                // nothing to select and Explorer still opens).
+                let reveal_path = worktree_root
+                    .as_ref()
+                    .map(|root| root.join(&file.path).to_string_lossy().into_owned());
                 // File row: name + counts / New chip / Binary file.
                 let mut file_row = div()
                     .id(SharedString::from(format!(
@@ -2113,6 +2121,11 @@ fn review_view(
                     .flex_row()
                     .items_center()
                     .gap(px(GestuSpacing::SM))
+                    .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                        if let Some(p) = &reveal_path {
+                            let _ = crate::ui::chat::reveal_in_explorer(p);
+                        }
+                    })
                     .child(
                         div()
                             .min_w_0()

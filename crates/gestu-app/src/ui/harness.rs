@@ -1818,6 +1818,7 @@ fn render_left_explorer_pane(
                     let st_click = state.clone();
                     let p_click = entry.path.clone();
                     let p_reveal = entry.path.clone();
+                    let p_ctx = entry.path.clone();
                     let is_dir = entry.is_dir;
                     let is_code = !is_dir && !detect_lang_for_path(&entry.path).is_empty();
                     let file_icon = if is_dir {
@@ -1867,6 +1868,15 @@ fn render_left_explorer_pane(
                                         st_click.open_file_preview(&p_click);
                                     }
                                     cx.refresh_windows();
+                                })
+                                .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                                    if is_dir {
+                                        let _ = crate::ui::chat::open_path_default(
+                                            &p_ctx.to_string_lossy(),
+                                        );
+                                    } else {
+                                        reveal_in_explorer(&p_ctx);
+                                    }
                                 })
                                 .child(icon(file_icon, px(13.5), argb_to_hsla(icon_tint)))
                                 .child(
