@@ -717,6 +717,8 @@ struct BotMessage {
     #[serde(default)]
     project_id: Option<String>,
     #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
     ts: i64,
 }
 
@@ -819,7 +821,12 @@ fn dispatch_bot_message(
         return;
     };
     let title = pm_task_title("", msg.text.trim());
-    match start_pm_task(ctrl, &project.id, &title, msg.text.trim(), None) {
+    let preset = msg
+        .preset
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(SafetyPreset::from_name);
+    match start_pm_task(ctrl, &project.id, &title, msg.text.trim(), preset) {
         Ok(task_id) => {
             record_phone_pm_event(
                 ctrl,
@@ -1033,7 +1040,7 @@ mod tests {
         let v = json!({
             "ok": true,
             "messages": [
-                {"id": "1", "source": "slack", "text": "fix it", "reply_ref": "https://hooks.slack.com/x", "project_id": null, "ts": 5},
+                {"id": "1", "source": "slack", "text": "fix it", "reply_ref": "https://hooks.slack.com/x", "project_id": null, "preset": "standard", "ts": 5},
                 {"id": "2", "text": "  "},
                 {"id": "3", "text": "github thing"}
             ]
@@ -1042,6 +1049,7 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].source, "slack");
         assert_eq!(msgs[0].reply_ref.as_deref(), Some("https://hooks.slack.com/x"));
+        assert_eq!(msgs[0].preset.as_deref(), Some("standard"));
         assert_eq!(msgs[1].source, "webhook");
         assert!(parse_bot_messages(&json!({"ok": true})).is_empty());
     }
