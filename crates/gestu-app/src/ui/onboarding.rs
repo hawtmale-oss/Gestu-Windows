@@ -135,6 +135,8 @@ fn set_mode(mode: ModelRunMode) {
 pub struct OnboardingDraft {
     pub total_privacy: bool,
     pub read_replies_aloud: bool,
+    /// S50: opt-in daily update check, chosen during setup (default off).
+    pub auto_update_check: bool,
     pub prefer_local: bool,
     pub api_key_provider: Option<String>,
 }
@@ -155,6 +157,12 @@ impl OnboardingDraft {
     pub fn with_read_replies_aloud(&self, enabled: bool) -> Self {
         let mut next = self.clone();
         next.read_replies_aloud = enabled;
+        next
+    }
+
+    pub fn with_auto_update_check(&self, enabled: bool) -> Self {
+        let mut next = self.clone();
+        next.auto_update_check = enabled;
         next
     }
 
@@ -614,8 +622,10 @@ fn render_privacy_step(
 ) -> AnyElement {
     let cb_local = on_draft.clone();
     let cb_hybrid = on_draft.clone();
+    let cb_updates = on_draft.clone();
     let d_local = draft.with_total_privacy(true);
     let d_hybrid = draft.with_total_privacy(false);
+    let d_updates = draft.with_auto_update_check(!draft.auto_update_check);
 
     div()
         .w_full()
@@ -651,6 +661,18 @@ fn render_privacy_step(
             move |cx| {
                 set_mode(ModelRunMode::Local);
                 cb_local(d_local.clone(), cx);
+            },
+        ))
+        .child(choice_card(
+            "onboarding-auto-update",
+            IconName::RefreshCw,
+            "Automatic update checks",
+            Some("Optional"),
+            "Once a day Gestu quietly checks for a new version and shows a badge when one is ready. Downloads always need your tap.",
+            draft.auto_update_check,
+            palette,
+            move |cx| {
+                cb_updates(d_updates.clone(), cx);
             },
         ))
         .into_any_element()

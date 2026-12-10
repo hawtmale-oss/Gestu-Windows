@@ -170,6 +170,7 @@ impl GestuShell {
         let initial_onboarding_draft = OnboardingDraft {
             total_privacy: ctrl.settings.total_privacy_mode(),
             read_replies_aloud: ctrl.settings.read_replies_aloud(),
+            auto_update_check: ctrl.settings.update_check_enabled(),
             prefer_local: ctrl.settings.total_privacy_mode(),
             api_key_provider: None,
         };
@@ -374,6 +375,10 @@ impl GestuShell {
                                                 .ctrl
                                                 .settings
                                                 .read_replies_aloud(),
+                                            auto_update_check: this
+                                                .ctrl
+                                                .settings
+                                                .update_check_enabled(),
                                             prefer_local: this.ctrl.settings.total_privacy_mode(),
                                             api_key_provider: None,
                                         };

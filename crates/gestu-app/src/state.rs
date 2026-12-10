@@ -923,9 +923,10 @@ pub fn build_scheduled_work_task_in(
     }
     let prompt = validate_dispatch_prompt(prompt)?;
     // Never inherit the interactive settings preset silently (see above).
+    // S50: absent preset defaults to Safe (Read-Only first-run posture).
     let preset = preset_id
         .map(SafetyPreset::from_name)
-        .unwrap_or(SafetyPreset::Standard);
+        .unwrap_or(SafetyPreset::Safe);
     let mut task = build_dispatch_work_task(project_id, title, prompt, Some(preset));
     if title.trim().is_empty() {
         task.title = "Scheduled job".to_string();
@@ -1403,6 +1404,17 @@ impl AppController {
         let harness = HarnessWorkspaceState::new(harness_root, runtime.handle().clone());
         harness.set_attach_child_pid(attach_job);
         harness.set_skills_context(settings.clone(), data_dir.clone());
+        // S50: sandbox mode persists across launches (new installs start
+        // Read-Only via the settings default).
+        {
+            let persist_settings = settings.clone();
+            harness.set_sandbox_mode_change_callback(Arc::new(move |mode| {
+                persist_settings.set_harness_sandbox_mode_id(mode.id());
+            }));
+            harness.set_sandbox_mode(crate::ui::harness::HarnessSandboxMode::from_id(Some(
+                &settings.harness_sandbox_mode_id(),
+            )));
+        }
         let ui_tx_harness = ui_tx.clone();
         harness.set_on_refresh(Arc::new(move || {
             let _ = ui_tx_harness.send(UiNotification::Refresh);
@@ -3595,6 +3607,9 @@ impl AppController {
     pub fn apply_onboarding(&self, draft: &OnboardingDraft) {
         self.settings.set_total_privacy_mode(draft.total_privacy);
         self.settings.set_read_replies_aloud(draft.read_replies_aloud);
+        // S50: update checks are an explicit setup choice (opt-in during
+        // onboarding); the startup check picks this up on next launch.
+        self.settings.set_update_check_enabled(draft.auto_update_check);
         self.settings.set_first_night_completed(true);
 
         if (draft.prefer_local || draft.total_privacy)
@@ -4062,7 +4077,7 @@ impl AppController {
         let prompt = validate_dispatch_prompt(prompt)?;
         let preset = preset_id
             .map(SafetyPreset::from_name)
-            .unwrap_or(SafetyPreset::Standard);
+            .unwrap_or(SafetyPreset::Safe);
         let Some(mut task) = self
             .task_store
             .list_tasks()

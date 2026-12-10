@@ -58,6 +58,24 @@ impl HarnessSandboxMode {
         }
     }
 
+    /// S50: stable persisted id (settings key `harness_sandbox_mode`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    /// Unknown/absent ids fall back to ReadOnly (safe first-run default).
+    pub fn from_id(id: Option<&str>) -> Self {
+        match id.map(|s| s.trim()) {
+            Some("workspace_write") | Some("workspace") => Self::WorkspaceWrite,
+            Some("full_access") => Self::FullAccess,
+            _ => Self::ReadOnly,
+        }
+    }
+
     #[allow(dead_code)]
     pub fn allows_file_writes(self) -> bool {
         !matches!(self, Self::ReadOnly)
@@ -166,6 +184,9 @@ pub struct HarnessWorkspaceState {
     skills_context: RwLock<Option<(AppSettings, PathBuf)>>,
     on_agent_prompt: RwLock<Option<AgentPromptCallback>>,
     on_refresh: RwLock<Option<HarnessRefreshCallback>>,
+    /// S50: notified on sandbox-mode changes so the controller can persist.
+    on_sandbox_mode_change:
+        RwLock<Option<Arc<dyn Fn(HarnessSandboxMode) + Send + Sync>>>,
 }
 
 /// S15: split-preview width bounds (px) for the center split divider drag.
@@ -218,7 +239,7 @@ impl HarnessWorkspaceState {
             workspace_root: RwLock::new(initial_dir.clone()),
             current_browse_dir: RwLock::new(initial_dir),
             active_tab: RwLock::new(HarnessTab::Agent),
-            sandbox_mode: RwLock::new(HarnessSandboxMode::WorkspaceWrite),
+            sandbox_mode: RwLock::new(HarnessSandboxMode::ReadOnly),
             plan_mode: RwLock::new(false),
             follow_enabled: RwLock::new(false),
             last_followed: RwLock::new(None),
@@ -256,6 +277,7 @@ impl HarnessWorkspaceState {
             skills_context: RwLock::new(None),
             on_agent_prompt: RwLock::new(None),
             on_refresh: RwLock::new(None),
+            on_sandbox_mode_change: RwLock::new(None),
         });
         state.reload_workspace_metadata();
         state
@@ -383,6 +405,17 @@ impl HarnessWorkspaceState {
     pub fn set_sandbox_mode(&self, mode: HarnessSandboxMode) {
         *write_recover(&self.sandbox_mode) = mode;
         self.trigger_refresh();
+        let cb = read_recover(&self.on_sandbox_mode_change).clone();
+        if let Some(cb) = cb {
+            cb(mode);
+        }
+    }
+
+    pub fn set_sandbox_mode_change_callback(
+        &self,
+        cb: Arc<dyn Fn(HarnessSandboxMode) + Send + Sync>,
+    ) {
+        *write_recover(&self.on_sandbox_mode_change) = Some(cb);
     }
 
     pub fn plan_mode(&self) -> bool {

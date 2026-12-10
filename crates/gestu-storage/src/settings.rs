@@ -71,6 +71,7 @@ pub const KEY_ROOT_ALWAYS_ALLOWED_UNTIL: &str = "root_always_allowed_until";
 pub const KEY_FULL_ACCESS_MODE: &str = "full_access_mode";
 pub const KEY_CONFIRM_DESTRUCTIVE_ACTIONS: &str = "confirm_destructive_actions";
 pub const KEY_SAFETY_PRESET: &str = "safety_preset";
+pub const KEY_HARNESS_SANDBOX_MODE: &str = "harness_sandbox_mode";
 pub const KEY_DISMISSED_TIPS: &str = "dismissed_tips";
 pub const KEY_PAIRED_DEVICES: &str = "paired_devices";
 pub const KEY_RELAY_PRIVKEY: &str = "relay_identity_privkey";
@@ -683,10 +684,23 @@ impl AppSettings {
         self.store
             .get_string(KEY_SAFETY_PRESET)
             .map(|s| SafetyPreset::from_name(&s))
-            .unwrap_or(SafetyPreset::Standard)
+            .unwrap_or(SafetyPreset::Safe)
     }
     pub fn set_safety_preset(&self, preset: SafetyPreset) {
         self.store.put_string(KEY_SAFETY_PRESET, preset.id());
+    }
+
+    /// S50: persisted harness sandbox mode id. New installs default to
+    /// "read_only" (Read-Only first run); the app maps ids via
+    /// `HarnessSandboxMode::from_id`.
+    pub fn harness_sandbox_mode_id(&self) -> String {
+        self.store
+            .get_string(KEY_HARNESS_SANDBOX_MODE)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "read_only".to_string())
+    }
+    pub fn set_harness_sandbox_mode_id(&self, id: &str) {
+        self.store.put_string(KEY_HARNESS_SANDBOX_MODE, id);
     }
 
     pub fn dismissed_tips(&self) -> Vec<String> {
@@ -1139,8 +1153,16 @@ mod tests {
     }
 
     #[test]
-    fn safety_preset_defaults_to_standard_when_unset() {
-        assert_eq!(test_settings().safety_preset(), SafetyPreset::Standard);
+    fn safety_preset_defaults_to_safe_when_unset() {
+        assert_eq!(test_settings().safety_preset(), SafetyPreset::Safe);
+    }
+
+    #[test]
+    fn harness_sandbox_mode_defaults_read_only_and_round_trips() {
+        let settings = test_settings();
+        assert_eq!(settings.harness_sandbox_mode_id(), "read_only");
+        settings.set_harness_sandbox_mode_id("workspace_write");
+        assert_eq!(settings.harness_sandbox_mode_id(), "workspace_write");
     }
 
     #[test]
