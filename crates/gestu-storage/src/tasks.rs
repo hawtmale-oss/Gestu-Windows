@@ -2,6 +2,7 @@ use std::sync::Mutex;
 use tokio::sync::watch;
 
 use crate::cron::CronExpression;
+use crate::db::lock_recover;
 use crate::models::{ScheduledTask, TaskExecutionLogEntry, TaskStatus, TaskTrigger};
 use crate::settings::{AppSettings, KEY_SCHEDULED_TASKS};
 
@@ -37,7 +38,7 @@ impl TaskStore {
     }
 
     pub fn list_tasks(&self) -> Vec<ScheduledTask> {
-        let _g = self.lock.lock().expect("task lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read_tasks()
     }
 
@@ -53,7 +54,7 @@ impl TaskStore {
     where
         F: Fn(&ScheduledTask) -> bool,
     {
-        let _g = self.lock.lock().expect("task lock poisoned");
+        let _g = lock_recover(&self.lock);
         let now = chrono::Utc::now().timestamp_millis();
         let mut current = self.read_tasks();
         if let Some(existing) = current.iter().find(|t| matches(t)) {
@@ -91,7 +92,7 @@ impl TaskStore {
         project_id: Option<&str>,
         safety_preset: Option<&str>,
     ) -> ScheduledTask {
-        let _g = self.lock.lock().expect("task lock poisoned");
+        let _g = lock_recover(&self.lock);
         let now = chrono::Utc::now().timestamp_millis();
         let mut current = self.read_tasks();
         let task = Self::build_task(
@@ -160,7 +161,7 @@ impl TaskStore {
         cron: Option<Option<&str>>,
         trigger: Option<TaskTrigger>,
     ) -> Option<ScheduledTask> {
-        let _g = self.lock.lock().expect("task lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut current = self.read_tasks();
         let task = current.iter_mut().find(|t| t.id == task_id)?;
         if let Some(d) = description {
@@ -184,7 +185,7 @@ impl TaskStore {
     }
 
     pub fn remove_task(&self, task_id: &str) -> bool {
-        let _g = self.lock.lock().expect("task lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut current = self.read_tasks();
         let before = current.len();
         current.retain(|t| t.id != task_id);
@@ -197,7 +198,7 @@ impl TaskStore {
     }
 
     pub fn claim_due_tasks(&self, now_epoch_ms: i64) -> Vec<ScheduledTask> {
-        let _g = self.lock.lock().expect("task lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut current = self.read_tasks();
         let mut claimed = Vec::new();
         for task in &mut current {
@@ -224,7 +225,7 @@ impl TaskStore {
         success: bool,
         result_summary: &str,
     ) {
-        let _g = self.lock.lock().expect("task lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut current = self.read_tasks();
         let Some(task) = current.iter_mut().find(|t| t.id == task_id) else {
             return;

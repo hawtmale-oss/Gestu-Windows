@@ -1,5 +1,6 @@
 use std::sync::Mutex;
 
+use crate::db::lock_recover;
 use crate::models::{Commitment, CommitmentBasis, CommitmentStatus};
 use crate::settings::{AppSettings, KEY_COMMITMENTS};
 
@@ -17,12 +18,12 @@ impl CommitmentStore {
     }
 
     pub fn list(&self) -> Vec<Commitment> {
-        let _g = self.lock.lock().expect("commitment lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read()
     }
 
     pub fn add(&self, text: &str, due_at_epoch_ms: i64, basis: CommitmentBasis) -> Commitment {
-        let _g = self.lock.lock().expect("commitment lock poisoned");
+        let _g = lock_recover(&self.lock);
         let now = chrono::Utc::now().timestamp_millis();
         let mut all = self.read();
         let entry = Commitment {
@@ -57,7 +58,7 @@ impl CommitmentStore {
     }
 
     pub fn due_unnotified(&self, now_epoch_ms: i64) -> Vec<Commitment> {
-        let _g = self.lock.lock().expect("commitment lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read()
             .into_iter()
             .filter(|c| {
@@ -69,7 +70,7 @@ impl CommitmentStore {
     }
 
     pub fn mark_notified(&self, id: &str, now_epoch_ms: i64, delivered: bool) {
-        let _g = self.lock.lock().expect("commitment lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut all = self.read();
         if let Some(c) = all.iter_mut().find(|c| c.id == id) {
             c.last_delivery_attempt_at_epoch_ms = Some(now_epoch_ms);
@@ -83,7 +84,7 @@ impl CommitmentStore {
     }
 
     fn set_status(&self, id: &str, status: CommitmentStatus) -> bool {
-        let _g = self.lock.lock().expect("commitment lock poisoned");
+        let _g = lock_recover(&self.lock);
         let now = chrono::Utc::now().timestamp_millis();
         let mut all = self.read();
         if let Some(c) = all.iter_mut().find(|c| c.id == id && c.status == CommitmentStatus::Open) {

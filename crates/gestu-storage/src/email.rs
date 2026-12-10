@@ -2,6 +2,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::db::lock_recover;
 use crate::settings::AppSettings;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,7 +207,7 @@ impl EmailAccountStore {
     }
 
     pub fn list(&self) -> Vec<EmailAccountConfig> {
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = lock_recover(&self.lock);
         self.read_accounts()
     }
 
@@ -235,7 +236,7 @@ impl EmailAccountStore {
     }
 
     pub fn upsert(&self, mut config: EmailAccountConfig) -> EmailAccountConfig {
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = lock_recover(&self.lock);
         let mut all = self.read_accounts();
         if config.id.trim().is_empty() {
             config.id = uuid::Uuid::new_v4().to_string();
@@ -269,7 +270,7 @@ impl EmailAccountStore {
     }
 
     pub fn remove(&self, id_or_email: &str) -> bool {
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = lock_recover(&self.lock);
         let needle = id_or_email.trim();
         let mut all = self.read_accounts();
         let before = all.len();

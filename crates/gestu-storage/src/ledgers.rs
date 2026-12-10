@@ -1,5 +1,6 @@
 use std::sync::Mutex;
 
+use crate::db::lock_recover;
 use crate::models::{HeartbeatConfig, HeartbeatLogEntry, RunRecord, TrustLedgerEntry};
 use crate::settings::{
     AppSettings, KEY_HEARTBEAT_CONFIG, KEY_HEARTBEAT_LOG, KEY_HEARTBEAT_PROMPT, KEY_RUN_LEDGER,
@@ -24,7 +25,7 @@ impl RunLedgerStore {
     }
 
     pub fn records(&self) -> Vec<RunRecord> {
-        let _g = self.lock.lock().expect("run ledger lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read()
     }
 
@@ -33,7 +34,7 @@ impl RunLedgerStore {
     }
 
     pub fn append(&self, record: RunRecord) {
-        let _g = self.lock.lock().expect("run ledger lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut all = self.read();
         all.insert(0, record);
         all.truncate(MAX_RUN_RECORDS);
@@ -65,12 +66,12 @@ impl TrustLedgerStore {
     }
 
     pub fn entries(&self) -> Vec<TrustLedgerEntry> {
-        let _g = self.lock.lock().expect("trust ledger lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read()
     }
 
     pub fn append(&self, entry: TrustLedgerEntry) {
-        let _g = self.lock.lock().expect("trust ledger lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut all = self.read();
         all.insert(0, entry);
         all.truncate(MAX_TRUST_EVENTS);
@@ -102,7 +103,7 @@ impl HeartbeatStore {
     }
 
     pub fn config(&self) -> HeartbeatConfig {
-        let _g = self.lock.lock().expect("heartbeat lock poisoned");
+        let _g = lock_recover(&self.lock);
         let raw = self
             .settings
             .get_string(KEY_HEARTBEAT_CONFIG)
@@ -114,7 +115,7 @@ impl HeartbeatStore {
     }
 
     pub fn set_config(&self, cfg: &HeartbeatConfig) {
-        let _g = self.lock.lock().expect("heartbeat lock poisoned");
+        let _g = lock_recover(&self.lock);
         if let Ok(json) = serde_json::to_string(cfg) {
             self.settings.put_string(KEY_HEARTBEAT_CONFIG, &json);
         }
@@ -131,7 +132,7 @@ impl HeartbeatStore {
     }
 
     pub fn logs(&self) -> Vec<HeartbeatLogEntry> {
-        let _g = self.lock.lock().expect("heartbeat lock poisoned");
+        let _g = lock_recover(&self.lock);
         let raw = self.settings.get_string(KEY_HEARTBEAT_LOG).unwrap_or_default();
         if raw.trim().is_empty() {
             return Vec::new();
@@ -140,7 +141,7 @@ impl HeartbeatStore {
     }
 
     pub fn append_log(&self, entry: HeartbeatLogEntry) {
-        let _g = self.lock.lock().expect("heartbeat lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut all = {
             let raw = self.settings.get_string(KEY_HEARTBEAT_LOG).unwrap_or_default();
             if raw.trim().is_empty() {

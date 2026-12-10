@@ -4,6 +4,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::db::lock_recover;
 use crate::settings::{AppSettings, KEY_SAVED_INTERACTIVE_APPS};
 
 /// Maximum number of saved interactive apps retained (newest-first).
@@ -50,20 +51,20 @@ impl SavedAppsStore {
 
     /// Returns all saved apps in newest-first order.
     pub fn list(&self) -> Vec<SavedInteractiveApp> {
-        let _g = self.lock.lock().expect("saved apps lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read()
     }
 
     /// Looks up a saved app by `id`.
     pub fn get(&self, id: &str) -> Option<SavedInteractiveApp> {
-        let _g = self.lock.lock().expect("saved apps lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read().into_iter().find(|a| a.id == id)
     }
 
     /// Inserts a new app or updates an existing app with the same `id`, moving it to the front
     /// (newest-first) and enforcing the 30-item cap by dropping the oldest entries.
     pub fn save_or_update(&self, mut app: SavedInteractiveApp) -> SavedInteractiveApp {
-        let _g = self.lock.lock().expect("saved apps lock poisoned");
+        let _g = lock_recover(&self.lock);
         let now = Utc::now().timestamp_millis();
 
         app.id = app.id.trim().to_string();
@@ -107,7 +108,7 @@ impl SavedAppsStore {
 
     /// Removes the saved app with `id`. Returns `true` if an entry was removed.
     pub fn remove(&self, id: &str) -> bool {
-        let _g = self.lock.lock().expect("saved apps lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut all = self.read();
         let before = all.len();
         all.retain(|a| a.id != id);

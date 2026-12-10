@@ -9,7 +9,7 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::db::{ConversationStore, DbError};
+use crate::db::{ConversationStore, DbError, lock_recover};
 use crate::models::{
     Project, ReviewAnnotation, WorkTask, WorkTaskStatus, Worktree, WorktreeStatus,
 };
@@ -106,13 +106,13 @@ impl ConversationStore {
     // -- Projects -----------------------------------------------------------
 
     pub fn create_project(&self, project: &Project) -> Result<Project, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         insert_project(&conn, project)?;
         Ok(project.clone())
     }
 
     pub fn get_project(&self, id: &str) -> Result<Option<Project>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let sql = format!("SELECT {PROJECT_COLS} FROM projectEntity WHERE id = ?1");
         let project = conn
             .query_row(&sql, params![id], project_from_row)
@@ -121,7 +121,7 @@ impl ConversationStore {
     }
 
     pub fn list_projects(&self, include_archived: bool) -> Result<Vec<Project>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let sql = if include_archived {
             format!("SELECT {PROJECT_COLS} FROM projectEntity ORDER BY createdAt ASC, id ASC")
         } else {
@@ -140,7 +140,7 @@ impl ConversationStore {
 
     /// Marks the project archived (soft delete). Returns `true` if a row matched.
     pub fn archive_project(&self, id: &str) -> Result<bool, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let n = conn.execute(
             "UPDATE projectEntity SET archived = 1, updatedAt = ?1 WHERE id = ?2",
             params![now_epoch_ms(), id],
@@ -151,7 +151,7 @@ impl ConversationStore {
     // -- Worktrees ----------------------------------------------------------
 
     pub fn create_worktree(&self, worktree: &Worktree) -> Result<Worktree, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         conn.execute(
             "INSERT INTO worktreeEntity (id, projectId, path, branch, baseRef, status, createdAt)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -169,7 +169,7 @@ impl ConversationStore {
     }
 
     pub fn list_worktrees(&self, project_id: &str) -> Result<Vec<Worktree>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let sql = format!(
             "SELECT {WORKTREE_COLS} FROM worktreeEntity WHERE projectId = ?1 ORDER BY createdAt ASC, id ASC"
         );
@@ -188,7 +188,7 @@ impl ConversationStore {
         id: &str,
         status: WorktreeStatus,
     ) -> Result<bool, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let n = conn.execute(
             "UPDATE worktreeEntity SET status = ?1 WHERE id = ?2",
             params![status.as_name(), id],
@@ -199,13 +199,13 @@ impl ConversationStore {
     // -- Work tasks ---------------------------------------------------------
 
     pub fn create_work_task(&self, task: &WorkTask) -> Result<WorkTask, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         insert_work_task(&conn, task)?;
         Ok(task.clone())
     }
 
     pub fn get_work_task(&self, id: &str) -> Result<Option<WorkTask>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let sql = format!("SELECT {WORK_TASK_COLS} FROM workTaskEntity WHERE id = ?1");
         let task = conn
             .query_row(&sql, params![id], work_task_from_row)
@@ -218,7 +218,7 @@ impl ConversationStore {
         project_id: &str,
         status: Option<WorkTaskStatus>,
     ) -> Result<Vec<WorkTask>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let mut out = Vec::new();
         match status {
             Some(status) => {
@@ -252,7 +252,7 @@ impl ConversationStore {
         id: &str,
         status: WorkTaskStatus,
     ) -> Result<bool, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let n = conn.execute(
             "UPDATE workTaskEntity SET status = ?1, updatedAt = ?2 WHERE id = ?3",
             params![status.as_name(), now_epoch_ms(), id],
@@ -273,7 +273,7 @@ impl ConversationStore {
         pr_number: Option<i64>,
         base_sha: Option<&str>,
     ) -> Result<bool, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let n = conn.execute(
             "UPDATE workTaskEntity SET conversationId = ?1, worktreeId = ?2, prUrl = ?3, prNumber = ?4, baseSha = ?5, updatedAt = ?6 WHERE id = ?7",
             params![
@@ -301,7 +301,7 @@ impl ConversationStore {
         model_id: Option<&str>,
         thinking_depth: Option<&str>,
     ) -> Result<bool, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let n = conn.execute(
             "UPDATE workTaskEntity SET safetyPreset = ?1, modelInstanceId = ?2, modelId = ?3, thinkingDepth = ?4, updatedAt = ?5 WHERE id = ?6",
             params![
@@ -320,7 +320,7 @@ impl ConversationStore {
 
     /// S13: record a successful git push timestamp (and bump `updatedAt`).
     pub fn mark_work_task_pushed(&self, id: &str, pushed_at: i64) -> Result<bool, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let n = conn.execute(
             "UPDATE workTaskEntity SET pushedAt = ?1, updatedAt = ?2 WHERE id = ?3",
             params![pushed_at, now_epoch_ms(), id],
@@ -332,7 +332,7 @@ impl ConversationStore {
         &self,
         annotation: &ReviewAnnotation,
     ) -> Result<ReviewAnnotation, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         conn.execute(
             "INSERT INTO reviewAnnotationEntity (id, workTaskId, path, line, side, body, resolved, createdAt)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -355,7 +355,7 @@ impl ConversationStore {
         work_task_id: &str,
         include_resolved: bool,
     ) -> Result<Vec<ReviewAnnotation>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let sql = if include_resolved {
             format!(
                 "SELECT {ANNOTATION_COLS} FROM reviewAnnotationEntity WHERE workTaskId = ?1 ORDER BY createdAt ASC, id ASC"
@@ -376,7 +376,7 @@ impl ConversationStore {
 
     /// Marks the annotation resolved. Returns `true` if a row matched.
     pub fn resolve_annotation(&self, id: &str) -> Result<bool, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let n = conn.execute(
             "UPDATE reviewAnnotationEntity SET resolved = 1 WHERE id = ?",
             params![id],

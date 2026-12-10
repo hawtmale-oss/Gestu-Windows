@@ -25,6 +25,39 @@ pub enum DbError {
     Migration(String),
 }
 
+// Poison-recovery lock helpers (house pattern from gestu-app `gates.rs` /
+// `turn_runtime.rs`, mirrored exactly in semantics). Recovery is safe here:
+// the SQLCipher connection is guarded by a single `Mutex` and every call site
+// either runs one autocommit statement (WAL/SQLCipher rolls back a
+// transaction interrupted by a panicking holder when its guard drops) or a
+// short read-modify-write over `AppSettings` guarded by `Mutex<()>`.
+// Poisoned therefore means "a holder panicked mid-statement", not corrupted
+// ownership invariants: `into_inner()` hands the next caller the guard
+// instead of wedging every later lock on a dead holder's panic.
+pub(crate) fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+// No `RwLock` in this crate yet; kept for parity with the gestu-app helpers.
+#[allow(dead_code)]
+pub(crate) fn read_recover<T>(r: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    match r.read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_recover<T>(r: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    match r.write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
 /// Encrypted SQLCipher 4 conversation store matching `conversation.sq` schema (`user_version = 5`).
 pub struct ConversationStore {
     pub(crate) conn: Mutex<Connection>,
@@ -62,7 +95,7 @@ impl ConversationStore {
     }
 
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let mut stmt = conn.prepare(
             "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId, archived, pinnedNotes, projectId, worktreeId, workTaskId
              FROM conversationEntity
@@ -127,7 +160,7 @@ impl ConversationStore {
     }
 
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let mut stmt = conn.prepare(
             "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId, archived, pinnedNotes, projectId, worktreeId, workTaskId
              FROM conversationEntity WHERE id = ?",
@@ -171,7 +204,7 @@ impl ConversationStore {
     }
 
     pub fn upsert_conversation(&self, conv: &Conversation) -> Result<(), DbError> {
-        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let mut conn = lock_recover(&self.conn);
         let tx = conn.transaction()?;
         let transcript_json = serde_json::to_string(&conv.shell_transcript)?;
         let pinned_int = if conv.pinned { 1i64 } else { 0i64 };
@@ -236,7 +269,7 @@ impl ConversationStore {
         order_index: i64,
         msg: &PersistedMessage,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let msg_json = serde_json::to_string(msg)?;
         conn.execute(
             "INSERT OR REPLACE INTO messageEntity (conversationId, orderIndex, messageJson)
@@ -251,7 +284,7 @@ impl ConversationStore {
         conversation_id: &str,
         from_index: i64,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         conn.execute(
             "DELETE FROM messageEntity WHERE conversationId = ?1 AND orderIndex >= ?2",
             params![conversation_id, from_index],
@@ -260,7 +293,7 @@ impl ConversationStore {
     }
 
     pub fn delete_conversation(&self, id: &str) -> Result<(), DbError> {
-        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let mut conn = lock_recover(&self.conn);
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM messageEntity WHERE conversationId = ?1", params![id])?;
         tx.execute("DELETE FROM conversationEntity WHERE id = ?1", params![id])?;
@@ -269,7 +302,7 @@ impl ConversationStore {
     }
 
     pub fn rename_conversation(&self, id: &str, title: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         conn.execute(
             "UPDATE conversationEntity SET title = ?1 WHERE id = ?2",
             params![title, id],
@@ -278,7 +311,7 @@ impl ConversationStore {
     }
 
     pub fn set_conversation_pinned(&self, id: &str, pinned: bool) -> Result<(), DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let pinned_int = if pinned { 1i64 } else { 0i64 };
         conn.execute(
             "UPDATE conversationEntity SET pinned = ?1 WHERE id = ?2",
@@ -292,7 +325,7 @@ impl ConversationStore {
         id: &str,
         folder_id: Option<&str>,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let cleaned = folder_id.map(str::trim).filter(|s| !s.is_empty());
         conn.execute(
             "UPDATE conversationEntity SET folderId = ?1 WHERE id = ?2",
@@ -302,7 +335,7 @@ impl ConversationStore {
     }
 
     pub fn set_conversation_archived(&self, id: &str, archived: bool) -> Result<(), DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let archived_int = if archived { 1i64 } else { 0i64 };
         conn.execute(
             "UPDATE conversationEntity SET archived = ?1 WHERE id = ?2",
@@ -312,7 +345,7 @@ impl ConversationStore {
     }
 
     pub fn get_pinned_notes(&self, id: &str) -> Result<String, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         let mut stmt =
             conn.prepare("SELECT pinnedNotes FROM conversationEntity WHERE id = ?1")?;
         let mut rows = stmt.query([id])?;
@@ -324,7 +357,7 @@ impl ConversationStore {
     }
 
     pub fn set_pinned_notes(&self, id: &str, notes: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let conn = lock_recover(&self.conn);
         conn.execute(
             "UPDATE conversationEntity SET pinnedNotes = ?1 WHERE id = ?2",
             params![notes, id],
@@ -690,4 +723,28 @@ fn migrate_plaintext_to_sqlcipher(db_path: &Path, hex_key: &str) -> Result<(), D
         return Err(DbError::Io(err));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lock_recover;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn lock_recover_returns_guard_after_holder_panics() {
+        let mutex = Arc::new(Mutex::new(7));
+        let holder = Arc::clone(&mutex);
+        let joined = std::thread::spawn(move || {
+            let _g = holder.lock().unwrap();
+            panic!("simulated holder panic mid-statement");
+        })
+        .join();
+        assert!(joined.is_err(), "holder thread must have panicked");
+        assert!(mutex.lock().is_err(), "mutex must be poisoned");
+
+        let mut guard = lock_recover(&mutex);
+        assert_eq!(*guard, 7);
+        *guard = 42;
+        assert_eq!(*guard, 42);
+    }
 }

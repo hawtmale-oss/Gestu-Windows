@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::db::lock_recover;
 use crate::settings::{AppSettings, KEY_DAILY_FOCUS_ITEMS};
 
 /// Maximum length of a focus item's text in Unicode scalar values, measured after trimming.
@@ -66,13 +67,13 @@ impl DailyFocusStore {
 
     /// Returns all focus items in insertion order (never auto-resets at midnight).
     pub fn list_all(&self) -> Vec<DailyFocusItem> {
-        let _g = self.lock.lock().expect("daily focus lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read()
     }
 
     /// Returns unfinished (open) focus items in insertion order.
     pub fn open_items(&self) -> Vec<DailyFocusItem> {
-        let _g = self.lock.lock().expect("daily focus lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read().into_iter().filter(|i| !i.completed).collect()
     }
 
@@ -83,7 +84,7 @@ impl DailyFocusStore {
         if target.is_empty() {
             return Vec::new();
         }
-        let _g = self.lock.lock().expect("daily focus lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut matched: Vec<DailyFocusItem> = self
             .read()
             .into_iter()
@@ -128,7 +129,7 @@ impl DailyFocusStore {
             });
         }
 
-        let _g = self.lock.lock().expect("daily focus lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut all = self.read();
         let open_count = all.iter().filter(|i| !i.completed).count();
         if open_count >= MAX_UNFINISHED_DAILY_FOCUS {
@@ -163,7 +164,7 @@ impl DailyFocusStore {
         id: &str,
         now_ms: i64,
     ) -> Result<Option<DailyFocusItem>, DailyFocusError> {
-        let _g = self.lock.lock().expect("daily focus lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut all = self.read();
         let Some(idx) = all.iter().position(|i| i.id == id) else {
             return Ok(None);
@@ -186,7 +187,7 @@ impl DailyFocusStore {
 
     /// Removes the item with `id`. Returns `true` if an item was removed.
     pub fn remove(&self, id: &str) -> bool {
-        let _g = self.lock.lock().expect("daily focus lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut all = self.read();
         let before = all.len();
         all.retain(|i| i.id != id);
@@ -200,7 +201,7 @@ impl DailyFocusStore {
 
     /// Removes all completed items and returns how many were cleared.
     pub fn clear_completed(&self) -> usize {
-        let _g = self.lock.lock().expect("daily focus lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut all = self.read();
         let before = all.len();
         all.retain(|i| !i.completed);

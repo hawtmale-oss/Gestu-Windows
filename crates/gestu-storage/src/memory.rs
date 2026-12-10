@@ -1,5 +1,6 @@
 use std::sync::Mutex;
 
+use crate::db::lock_recover;
 use crate::models::{MemoryCategory, MemoryEntry};
 use crate::settings::{AppSettings, KEY_AGENT_EVICTED_MEMORIES, KEY_AGENT_MEMORIES};
 
@@ -19,17 +20,17 @@ impl MemoryStore {
     }
 
     pub fn get_all_memories(&self) -> Vec<MemoryEntry> {
-        let _g = self.lock.lock().expect("memory lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read_memories()
     }
 
     pub fn get_evicted_memories(&self) -> Vec<MemoryEntry> {
-        let _g = self.lock.lock().expect("memory lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read_evicted()
     }
 
     pub fn clear_evicted_memories(&self) {
-        let _g = self.lock.lock().expect("memory lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.write_evicted(&[]);
     }
 
@@ -40,7 +41,7 @@ impl MemoryStore {
         category: MemoryCategory,
         source: Option<&str>,
     ) -> MemoryEntry {
-        let _g = self.lock.lock().expect("memory lock poisoned");
+        let _g = lock_recover(&self.lock);
         let now = now_epoch_ms();
         let mut current = self.read_memories();
         let trimmed = content.trim();
@@ -109,7 +110,7 @@ impl MemoryStore {
     }
 
     pub fn update_content(&self, key: &str, content: &str) -> Option<MemoryEntry> {
-        let _g = self.lock.lock().expect("memory lock poisoned");
+        let _g = lock_recover(&self.lock);
         let now = now_epoch_ms();
         let mut current = self.read_memories();
         let entry = current.iter_mut().find(|m| m.key == key)?;
@@ -121,7 +122,7 @@ impl MemoryStore {
     }
 
     pub fn reinforce(&self, key: &str) -> Option<MemoryEntry> {
-        let _g = self.lock.lock().expect("memory lock poisoned");
+        let _g = lock_recover(&self.lock);
         let now = now_epoch_ms();
         let mut current = self.read_memories();
         let entry = current.iter_mut().find(|m| m.key == key)?;
@@ -133,7 +134,7 @@ impl MemoryStore {
     }
 
     pub fn forget(&self, key: &str) -> bool {
-        let _g = self.lock.lock().expect("memory lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut current = self.read_memories();
         let before = current.len();
         current.retain(|m| m.key != key);
@@ -233,7 +234,7 @@ impl DailyMemoryLogStore {
         tags: &[String],
         now_ms: Option<i64>,
     ) -> DailyMemoryEntry {
-        let _g = self.lock.lock().expect("daily log lock poisoned");
+        let _g = lock_recover(&self.lock);
         let ts = now_ms.unwrap_or_else(now_epoch_ms);
         let trimmed: String = content.trim().chars().take(MAX_DAILY_LOG_ENTRY_CHARS).collect();
         let mut clean_tags = Vec::new();
@@ -264,12 +265,12 @@ impl DailyMemoryLogStore {
     }
 
     pub fn get_all(&self) -> Vec<DailyMemoryEntry> {
-        let _g = self.lock.lock().expect("daily log lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read_entries()
     }
 
     pub fn recent(&self, days: i32, limit: usize, now_ms: Option<i64>) -> Vec<DailyMemoryEntry> {
-        let _g = self.lock.lock().expect("daily log lock poisoned");
+        let _g = lock_recover(&self.lock);
         let safe_days = i64::from(days.clamp(1, 365));
         let safe_limit = limit.clamp(1, 50);
         let cutoff = now_ms.unwrap_or_else(now_epoch_ms) - safe_days * MILLIS_PER_DAY;
@@ -288,7 +289,7 @@ impl DailyMemoryLogStore {
         limit: usize,
         now_ms: Option<i64>,
     ) -> Vec<DailyMemoryEntry> {
-        let _g = self.lock.lock().expect("daily log lock poisoned");
+        let _g = lock_recover(&self.lock);
         let safe_limit = limit.clamp(1, 50);
         let ts = now_ms.unwrap_or_else(now_epoch_ms);
         let cutoff = days.map(|d| ts - i64::from(d.clamp(1, 365)) * MILLIS_PER_DAY);
@@ -333,7 +334,7 @@ impl DailyMemoryLogStore {
     }
 
     pub fn clear(&self) {
-        let _g = self.lock.lock().expect("daily log lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.write_entries(&[]);
     }
 
@@ -616,7 +617,7 @@ impl MemoryConsentQueueStore {
     }
 
     pub fn enqueue(&self, key: &str, content: &str, category: MemoryCategory) -> QueuedMemoryProposal {
-        let _g = self.lock.lock().expect("memory queue lock poisoned");
+        let _g = lock_recover(&self.lock);
         let proposal = QueuedMemoryProposal {
             id: uuid::Uuid::new_v4().to_string(),
             key: key.to_string(),
@@ -636,12 +637,12 @@ impl MemoryConsentQueueStore {
     }
 
     pub fn list(&self) -> Vec<QueuedMemoryProposal> {
-        let _g = self.lock.lock().expect("memory queue lock poisoned");
+        let _g = lock_recover(&self.lock);
         self.read_items()
     }
 
     pub fn remove(&self, id: &str) -> bool {
-        let _g = self.lock.lock().expect("memory queue lock poisoned");
+        let _g = lock_recover(&self.lock);
         let mut items = self.read_items();
         let before = items.len();
         items.retain(|p| p.id != id);
