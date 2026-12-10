@@ -54,6 +54,31 @@ Semantics are identical to `gestu-cli` (same bridge): presets and
 consent gates apply exactly as on desktop. Errors are
 `{error:"plain-language message"}` — display verbatim.
 
+## Relay transport (implemented)
+
+Queue/claim flow (`src/relay.ts` in pro-proxy; desktop client
+`relay_client.rs`):
+
+1. Desktop registers `POST /relay/pair/start {desktop_id,
+   desktop_pubkey, code_hash}` (code generated locally, only its
+   SHA-256 leaves the machine; record TTL 5 min).
+2. Phone: `GET /relay/pair/pubkey?code_hash=…` → `{desktop_pubkey}`
+   (rate-limited; pubkey is public by design).
+3. Phone mints `device_id` + mailbox secret, seals
+   `{secret, device_id}` to the desktop pubkey (ephemeral X25519 +
+   HKDF-SHA256(`gestu-relay-v1`) + AES-256-GCM), then
+   `POST /relay/pair/complete {code, phone_name, phone_pubkey,
+   envelope_b64, secret_hash, device_id}`.
+4. Desktop claims by code (`POST /relay/pair/claim`), decrypts,
+   stores the pairing; inbox polling (20 s) carries sealed commands
+   (`approve`, `needs_you`) and sealed replies. `POST /relay/ack`
+   deletes processed messages; `POST /relay/revoke` deletes the
+   device record.
+
+Envelope wire format (both directions): `b64(ephemeral_pubkey(32) ‖
+nonce(12) ‖ ciphertext+tag)`. The relay stores only SHA-256(secret)
+for bearer auth and never sees codes, secrets, or plaintext.
+
 ## Client guidance
 
 - Show "Needs you" count as a badge/tab; poll `needs-you` while
