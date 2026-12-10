@@ -132,3 +132,31 @@ Quota note: the relay allows 600 sends/device/hour. Poll history
 no faster than ~15s, bound each exchange's inbox attempts, and
 back off for several minutes on a 429 "too many messages" instead
 of retrying in a tight loop. Manual Refresh always retries now.
+
+## Bot ingress (Slack / GitHub / generic → harness jobs)
+
+Third-party services reach the desktop through the relay — your PC
+never listens on the public internet:
+
+- Hook URL: `POST https://api.gestu.ca/relay/bot/hook/{alias}/{secret}`
+  where `{alias}` is this desktop's bot alias (generated on first
+  relay poll; find it in the desktop log line `relay bot hook:`)
+  and `{secret}` is the Worker's `BOT_SHARED_SECRET`.
+- Auth (any one): secret in the URL path, `x-gestu-bot-secret`
+  header, Slack's legacy verification `token` form field, or a
+  GitHub `x-hub-signature-256` HMAC when `BOT_GITHUB_SECRET` is set.
+  Unset secrets answer 503 — ingress is never open by default.
+- Payloads: Slack slash commands (form-encoded; answers
+  immediately with an ephemeral "working on it", then posts the
+  result back to `response_url` when the job settles), GitHub
+  webhook JSON (event + PR/issue title + URL composed into the job
+  prompt), or generic JSON `{text, source?, reply_ref?, project_id?}`.
+- The desktop drains the queue on its normal relay poll, starts
+  each message as a PM job (named project via `project_id`, else
+  the first project), and records a `[Slack]`/`[GitHub]`/`[Bot]`
+  audit note in the PM conversation. Bot job text rides in the
+  clear through the relay KV queue (TTL 1h) — Slack/GitHub already
+  hold that text; phone↔desktop E2E sealing is unchanged.
+- Operator setup: `wrangler secret put BOT_SHARED_SECRET`
+  (optionally `BOT_GITHUB_SECRET` for GitHub HMAC), then point the
+  Slack app / GitHub webhook at the hook URL above.

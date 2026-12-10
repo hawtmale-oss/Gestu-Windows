@@ -765,6 +765,10 @@ async fn drain_bot_queue(ctrl: &Arc<AppController>, client: &reqwest::Client, pa
         _ => {
             let a = uuid::Uuid::new_v4().to_string();
             ctrl.settings.set_relay_bot_alias(&a);
+            tracing::info!(
+                alias = %a,
+                "relay bot hook: POST https://api.gestu.ca/relay/bot/hook/{alias}/<BOT_SHARED_SECRET> (Slack/GitHub/generic)"
+            );
             a
         }
     };
