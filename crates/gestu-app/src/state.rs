@@ -3926,8 +3926,28 @@ impl AppController {
     }
 
     /// S8b: revoke a paired phone (its token stops working instantly).
-    pub fn revoke_mobile_device(&self, device_id: &str) -> bool {
-        self.settings.revoke_paired_device(device_id)
+    pub fn revoke_mobile_device(self: &Arc<Self>, device_id: &str) -> bool {
+        let device = self
+            .settings
+            .paired_devices()
+            .into_iter()
+            .find(|d| d.id == device_id);
+        let revoked = self.settings.revoke_paired_device(device_id);
+        // S23 audit fix: a relay device must also die server-side —
+        // deleting the local row alone left a live mailbox secret.
+        if revoked && device.map(|d| d.transport == "relay").unwrap_or(false) {
+            if let Some(pairing) = self.settings.relay_pairing() {
+                if pairing.device_id.len() > 0 {
+                    self.settings.clear_relay_pairing();
+                    self.runtime.spawn(async move {
+                        if let Err(e) = crate::relay_client::revoke_relay(&pairing).await {
+                            tracing::warn!("relay revoke on device revoke failed: {e}");
+                        }
+                    });
+                }
+            }
+        }
+        revoked
     }
 
     /// S16: start relay pairing (Settings → Developer → "Pair via
@@ -4341,11 +4361,15 @@ impl AppController {
 
     /// "Keep changes": consent-gate FIRST (mirrors the `fs_write`
     /// confirmation pattern in `scoped_fs::confirm_fs_write`), then
-    /// `git add -A` + commit `"Gestu: <task title>"` in the WORKTREE.
-    /// Async because the gate is; the UI spawns it on the runtime.
-    /// Success lands the task in `Done`. (Storage has no worktree-head
-    /// field, so no head is recorded — the commit stays reachable via
-    /// the worktree branch.)
+    /// `git add -A` + commit `"Gestu: <task title>"` in the WORKTREE,
+    /// then fast-forward merge the job branch into the checked-out
+    /// branch of the ORIGINAL folder (S24) so the kept work lands in
+    /// the user's project, not only in the job copy. Async because
+    /// the gate is; the UI spawns it on the runtime. The task lands
+    /// in `Done` either way once the commit succeeds (retrying Keep
+    /// would hit "nothing to commit"); if the merge is skipped or
+    /// fails, the returned error says so in plain language (no raw
+    /// git stderr) and the commit stays reachable via the job branch.
     pub async fn keep_changes(&self, task_id: &str) -> Result<(), String> {
         let (task, project, worktree_path) =
             resolve_review_worktree_in(&self.conversations_db, task_id)?;
@@ -4381,11 +4405,64 @@ impl AppController {
                 );
             }
         }
+        // S24: merge the job branch back into the original folder.
+        // `Some(reason)` = merge skipped/failed with a plain-language
+        // reason; `None` = merged (or already up to date via ff-only).
+        // Raw git errors are discarded here — never shown to the user.
+        let original = Path::new(&project.root_path);
+        let merge_skip_reason: Option<&'static str> = (|| {
+            let job_branch = match git::current_branch(&worktree_path) {
+                Ok(Some(b)) => b,
+                Ok(None) => return Some("Your original folder has no branch checked out."),
+                Err(_) => {
+                    return Some(
+                        "Your folder moved on since this job started (or has conflicts).",
+                    );
+                }
+            };
+            let target_branch = match git::current_branch(original) {
+                Ok(Some(b)) => b,
+                Ok(None) => return Some("Your original folder has no branch checked out."),
+                Err(_) => {
+                    return Some(
+                        "Your folder moved on since this job started (or has conflicts).",
+                    );
+                }
+            };
+            if job_branch == target_branch {
+                return Some(
+                    "Your folder moved on since this job started (or has conflicts).",
+                );
+            }
+            match git::is_dirty(original) {
+                Ok(true) => return Some("Your original folder has unsaved changes."),
+                Ok(false) => {}
+                Err(_) => {
+                    return Some(
+                        "Your folder moved on since this job started (or has conflicts).",
+                    );
+                }
+            }
+            match git::merge_ff_only(original, &job_branch) {
+                Ok(()) => None,
+                Err(_) => Some(
+                    "Your folder moved on since this job started (or has conflicts).",
+                ),
+            }
+        })();
+        // Done even when the merge was skipped: the commit is safe on
+        // the job branch, and retrying Keep would hit the
+        // "nothing to commit" trap.
         let _ = self
             .conversations_db
             .update_work_task_status(task_id, WorkTaskStatus::Done);
         let _ = self.ui_tx.send(UiNotification::Refresh);
-        Ok(())
+        match merge_skip_reason {
+            None => Ok(()),
+            Some(reason) => Err(format!(
+                "Changes are saved in the job copy, but they were not merged into your folder yet. {reason} Your work is safe — open the job branch in your folder's Git tools to merge it manually."
+            )),
+        }
     }
 
     /// "Undo…": consent-gate first, then discard every uncommitted

@@ -86,3 +86,21 @@ TDD Route: off → skipped (project mode off; no strict RED mandate).
 Every slice: `cargo test --workspace` green + slice falsifier tests +
 `cargo check`. UI slices also screenshot-verified. No completion claim
 without fresh evidence (verification-before-completion).
+
+## Status addendum (2026-12-10)
+
+Landed beyond the original S0–S8 sketch: storage v6 + push/PR loop,
+scheduled UI, side-chat, steering chips, @-mentions, drag-and-drop,
+follow-mode, split view + draggable divider, editable Harness
+preview, in-app updater download with SHA-256 verification,
+secret-gated MSI signing in CI, targeted conversation-cache refresh,
+and the E2E phone relay (Worker `relay.ts` deployed to api.gestu.ca;
+desktop `relay_client.rs`; Android pairing client in the Gestu repo).
+Verified live: production relay smoke (7 endpoints), desktop↔relay
+probe E2E (`examples/relay_probe.rs` RESULT PASS), release MSI
+install→launch→uninstall cycle.
+
+Remaining (user-gated): hands-on visual review pass, real-phone
+pairing test, code-signing certificate, version bump + tag, and
+creating/pushing the `gestu-ai/gestu-windows` releases repo that the
+updater polls.
