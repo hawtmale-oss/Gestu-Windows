@@ -123,13 +123,13 @@ pub fn recipes() -> &'static [Entry] {
         },
         Entry {
             term: "Review before keeping",
-            body: "Finished jobs wait in Projects under Needs review. Open one to read what Gestu did.",
-            keywords: "review finished needs review read keeping",
+            body: "Finished jobs wait in Projects under Needs review. Open one to read the diff, leave notes for the agent, then Keep, Ask for changes, or Undo.",
+            keywords: "review finished needs review read keeping undo ask",
         },
         Entry {
             term: "Run something every day",
-            body: "Today can schedule recurring jobs. Gestu runs them only within the access level you pick.",
-            keywords: "schedule recurring daily today access",
+            body: "In Projects, the Scheduled section runs jobs on a timetable. Gestu runs them only within the access level you pick.",
+            keywords: "schedule recurring daily projects access",
         },
     ]
 }
@@ -435,11 +435,11 @@ mod tests {
         );
         assert_eq!(
             by_term("Review before keeping"),
-            "Finished jobs wait in Projects under Needs review. Open one to read what Gestu did."
+            "Finished jobs wait in Projects under Needs review. Open one to read the diff, leave notes for the agent, then Keep, Ask for changes, or Undo."
         );
         assert_eq!(
             by_term("Run something every day"),
-            "Today can schedule recurring jobs. Gestu runs them only within the access level you pick."
+            "In Projects, the Scheduled section runs jobs on a timetable. Gestu runs them only within the access level you pick."
         );
     }
 

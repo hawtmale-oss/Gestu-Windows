@@ -2,28 +2,33 @@
 
 Gestu Desktop can pair with the Gestu mobile app so a phone can see
 "needs you" items and answer approvals away from the desk. This doc
-is the contract for the Android/iOS client (client follows in a
-later slice; the desktop server is complete and tested).
+is the contract for the Android client (shipped in the Gestu repo:
+LAN + relay modes, Settings → Experimental → Pair with computer;
+the desktop server is complete and tested). There is no web form —
+pairing happens inside the app.
 
 ## Flow
 
 1. Desktop: Settings → Developer → **Pair phone**. The desktop
    shows `IP:port` + a 6-digit code (valid 3 minutes, 5 attempts).
-2. Phone opens the pairing URL `http://<ip>:<port>/pair` form (or
-   future QR) and submits code + device name.
+2. Phone: in the Gestu app, open Pair with computer → On my network,
+   enter the address and code, and submit code + device name
+   (`POST /pair`).
 3. Desktop returns a 256-bit bearer token **once**. The phone
    stores it in platform secure storage. The desktop stores only
    its SHA-256 hash (Settings store, key `paired_devices`).
 4. Revocation: delete the device on the desktop (Settings →
-   Developer → paired devices — list/revoke UI follows in the UX
-   pass; `AppSettings::revoke_paired_device` is the API today).
-   The token dies immediately.
+   Developer → paired devices list, Revoke button — for relay
+   devices this also revokes server-side). The LAN token dies
+   immediately; tokens also expire 90 days after pairing.
 
 ## Transport
 
 Plain HTTP on the trusted LAN. **Use Tailscale or a VPN on
 untrusted networks.** The listener binds `0.0.0.0` only after the
-user presses Pair phone in Settings; it runs until app exit.
+user presses Pair phone in Settings; it closes itself when the
+pairing window expires unused, and stays up after a successful
+pairing to serve the paired phone.
 
 Port + code + IP are also written to `<data_dir>/mobile.port`
 (`PORT=`, `CODE=`, `IP=` lines) for tooling/debugging. Treat that

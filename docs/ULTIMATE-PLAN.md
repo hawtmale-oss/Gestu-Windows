@@ -39,8 +39,9 @@ One-at-a-time dismissible tips (persisted), `?` Help with layman glossary +
 recipes, teaching empty states, progressive disclosure.
 
 Browser: full-pane tab in Projects (slice S4) via generalized
-`inline_widget.rs` owned-WebView2 host (`browser_pane.rs`), per-project
-profile dir, Design Mode picker after.
+`inline_widget.rs` owned-WebView2 host (`browser_pane.rs`), shared
+WebView2 profile (per-project profiles deferred — S23 audit
+correction), Design Mode picker after.
 
 ## Slices (each leaves tree green; falsifiers gate progression)
 
