@@ -1850,7 +1850,7 @@ impl AppController {
             worktree_id: None,
             work_task_id: None,
         };
-        let _ = self.conversations_db.upsert_conversation(&fresh);
+        let create_result = self.conversations_db.upsert_conversation(&fresh);
         sync_pinned_notes_on_switch(
             &self.conversations_db,
             &self.pinned_notes,
@@ -1859,6 +1859,9 @@ impl AppController {
         );
         *write_recover(&self.last_ui_issues) = None;
         *write_recover(&self.last_widget_report) = None;
+        if let Err(e) = create_result {
+            self.report_db_error("create conversation", &e);
+        }
         self.settings.set_current_conversation_id(&fresh.id);
         *write_recover(&self.current_conversation_id) = fresh.id;
         *write_recover(&self.chat_messages) = Arc::new(Vec::new());
@@ -1890,9 +1893,12 @@ impl AppController {
 
     #[allow(dead_code)]
     pub fn set_conversation_archived(&self, conv_id: &str, archived: bool) {
-        let _ = self
+        if let Err(e) = self
             .conversations_db
-            .set_conversation_archived(conv_id, archived);
+            .set_conversation_archived(conv_id, archived)
+        {
+            self.report_db_error("set conversation archived", &e);
+        }
         self.refresh_saved_conversation(conv_id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
@@ -1906,13 +1912,23 @@ impl AppController {
     pub fn set_current_pinned_notes(&self, notes: &str) {
         let conv_id = read_recover(&self.current_conversation_id).clone();
         *lock_recover(&self.pinned_notes) = notes.to_string();
-        let _ = self.conversations_db.set_pinned_notes(&conv_id, notes);
+        if let Err(e) = self.conversations_db.set_pinned_notes(&conv_id, notes) {
+            self.report_db_error("set pinned notes", &e);
+        }
         self.refresh_saved_conversation(&conv_id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
     pub fn record_ui_issue(&self, issue: impl Into<String>) {
         append_feedback_slot(&self.last_ui_issues, &issue.into());
+    }
+
+    /// S23: surface a conversation-store write/read failure instead of
+    /// silently swallowing it. Callers keep their existing cache/UI
+    /// refresh logic (no rollback) — only visibility changes.
+    fn report_db_error(&self, what: &str, err: &dyn std::fmt::Display) {
+        tracing::warn!(what = %what, error = %err, "conversation store error");
+        self.record_ui_issue("Couldn't save your changes. Please try again.");
     }
 
     pub fn record_widget_report(&self, report: impl Into<String>) {
@@ -1939,7 +1955,9 @@ impl AppController {
                 let mut guard = write_recover(&self.saved_conversations);
                 Arc::make_mut(&mut guard).retain(|c| c.id != id);
             }
-            Err(_) => {}
+            Err(e) => {
+                self.report_db_error("refresh conversation cache", &e);
+            }
         }
     }
 
@@ -1948,14 +1966,18 @@ impl AppController {
         if trimmed.is_empty() {
             return;
         }
-        let _ = self.conversations_db.rename_conversation(id, trimmed);
+        if let Err(e) = self.conversations_db.rename_conversation(id, trimmed) {
+            self.report_db_error("rename conversation", &e);
+        }
         self.refresh_saved_conversation(id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
     pub fn toggle_pin_conversation(&self, id: &str) {
         let cur_pinned = self.is_conversation_pinned(id);
-        let _ = self.conversations_db.set_conversation_pinned(id, !cur_pinned);
+        if let Err(e) = self.conversations_db.set_conversation_pinned(id, !cur_pinned) {
+            self.report_db_error("toggle conversation pinned", &e);
+        }
         self.refresh_saved_conversation(id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
@@ -1969,7 +1991,9 @@ impl AppController {
     }
 
     pub fn set_conversation_folder(&self, id: &str, folder_id: Option<&str>) {
-        let _ = self.conversations_db.set_conversation_folder(id, folder_id);
+        if let Err(e) = self.conversations_db.set_conversation_folder(id, folder_id) {
+            self.report_db_error("set conversation folder", &e);
+        }
         self.refresh_saved_conversation(id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
@@ -1993,7 +2017,9 @@ impl AppController {
             .map(|c| c.id.clone())
             .collect();
         for cid in &to_clear {
-            let _ = self.conversations_db.set_conversation_folder(cid, None);
+            if let Err(e) = self.conversations_db.set_conversation_folder(cid, None) {
+                self.report_db_error("clear conversation folder on folder delete", &e);
+            }
         }
         let _ = self.settings.delete_folder(folder_id);
         if read_recover(&self.selected_folder_id).as_deref() == Some(folder_id) {
@@ -2186,10 +2212,18 @@ impl AppController {
 
     #[allow(dead_code)]
     pub fn delete_conversation(&self, id: &str) {
-        let _ = self.conversations_db.delete_conversation(id);
-        let list = self.conversations_db.list_conversations().unwrap_or_default();
+        if let Err(e) = self.conversations_db.delete_conversation(id) {
+            self.report_db_error("delete conversation", &e);
+        }
         let was_current = *read_recover(&self.current_conversation_id) == id;
-        *write_recover(&self.saved_conversations) = Arc::new(list);
+        match self.conversations_db.list_conversations() {
+            Ok(list) => {
+                *write_recover(&self.saved_conversations) = Arc::new(list);
+            }
+            Err(e) => {
+                self.report_db_error("reload conversation list after delete", &e);
+            }
+        }
         if was_current {
             if let Some(first) = read_recover(&self.saved_conversations).first().cloned() {
                 self.select_conversation(&first.id);
@@ -2240,9 +2274,17 @@ impl AppController {
             && Instant::now() <= item.expires_at
         {
             let id = item.conversation.id.clone();
-            let _ = self.conversations_db.upsert_conversation(&item.conversation);
-            *write_recover(&self.saved_conversations) =
-                Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+            if let Err(e) = self.conversations_db.upsert_conversation(&item.conversation) {
+                self.report_db_error("undo conversation delete", &e);
+            }
+            match self.conversations_db.list_conversations() {
+                Ok(list) => {
+                    *write_recover(&self.saved_conversations) = Arc::new(list);
+                }
+                Err(e) => {
+                    self.report_db_error("reload conversation list after undo delete", &e);
+                }
+            }
             if item.was_current {
                 self.select_conversation(&id);
             } else {
@@ -2509,14 +2551,25 @@ impl AppController {
         };
 
         let next_idx = (history_snapshot.len() - 1) as i64;
-        let _ = self
+        if let Err(e) = self
             .conversations_db
-            .upsert_message(&conv_id, next_idx, &user_msg.to_persisted());
+            .upsert_message(&conv_id, next_idx, &user_msg.to_persisted())
+        {
+            self.report_db_error("save user message", &e);
+        }
         if history_snapshot.len() == 1 && !trimmed.is_empty() {
             let title: String = trimmed.chars().take(48).collect();
-            let _ = self.conversations_db.rename_conversation(&conv_id, &title);
-            *write_recover(&self.saved_conversations) =
-                Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+            if let Err(e) = self.conversations_db.rename_conversation(&conv_id, &title) {
+                self.report_db_error("auto-rename conversation from first message", &e);
+            }
+            match self.conversations_db.list_conversations() {
+                Ok(list) => {
+                    *write_recover(&self.saved_conversations) = Arc::new(list);
+                }
+                Err(e) => {
+                    self.report_db_error("reload conversation list after auto-rename", &e);
+                }
+            }
         }
 
         self.spawn_turn_from_history(conv_id, history_snapshot, None);
@@ -2651,11 +2704,13 @@ impl AppController {
                 return;
             }
         }
-        let _ = self.conversations_db.upsert_message(
+        if let Err(e) = self.conversations_db.upsert_message(
             &conv_id,
             msg_index as i64,
             &chosen.to_persisted(),
-        );
+        ) {
+            self.report_db_error("save switched message version", &e);
+        }
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
@@ -2678,7 +2733,7 @@ impl AppController {
         let msgs = Arc::clone(&*read_recover(&self.chat_messages));
         let branched = build_branched_conversation(&source_title, &msgs, msg_index)?;
         let new_id = branched.id.clone();
-        let _ = self.conversations_db.upsert_conversation(&branched);
+        let branch_result = self.conversations_db.upsert_conversation(&branched);
         sync_pinned_notes_on_switch(
             &self.conversations_db,
             &self.pinned_notes,
@@ -2687,6 +2742,9 @@ impl AppController {
         );
         *write_recover(&self.last_ui_issues) = None;
         *write_recover(&self.last_widget_report) = None;
+        if let Err(e) = branch_result {
+            self.report_db_error("create branched conversation", &e);
+        }
         self.settings.set_current_conversation_id(&new_id);
         *write_recover(&self.current_conversation_id) = new_id.clone();
         *write_recover(&self.chat_messages) = Arc::new(
@@ -2696,8 +2754,14 @@ impl AppController {
                 .map(|m| m.to_chat_message())
                 .collect(),
         );
-        *write_recover(&self.saved_conversations) =
-            Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
+        match self.conversations_db.list_conversations() {
+            Ok(list) => {
+                *write_recover(&self.saved_conversations) = Arc::new(list);
+            }
+            Err(e) => {
+                self.report_db_error("reload conversation list after branch", &e);
+            }
+        }
         *write_recover(&self.active_route) = AppRoute::Chat;
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Some(new_id)
@@ -2707,7 +2771,9 @@ impl AppController {
         if let Ok(Some(mut conv)) = self.conversations_db.get_conversation(conv_id) {
             conv.messages = messages.iter().map(|m| m.to_persisted()).collect();
             conv.updated_at = Utc::now().timestamp_millis();
-            let _ = self.conversations_db.upsert_conversation(&conv);
+            if let Err(e) = self.conversations_db.upsert_conversation(&conv) {
+                self.report_db_error("rewrite persisted messages", &e);
+            }
         }
     }
 
@@ -2922,11 +2988,13 @@ impl AppController {
                                                     (*msg).clone(),
                                                 );
                                         }
-                                        let _ = this_ev.conversations_db.upsert_message(
+                                        if let Err(e) = this_ev.conversations_db.upsert_message(
                                             &conv_id,
                                             idx as i64,
                                             &msg.to_persisted(),
-                                        );
+                                        ) {
+                                            this_ev.report_db_error("save streamed message", &e);
+                                        }
                                         if let Some((mid, mtxt)) = speak_payload {
                                             this_ev.speak_message(mid, mtxt);
                                         }
@@ -2947,11 +3015,16 @@ impl AppController {
                                         this_ev.settings.append_response_stat(stat.clone());
                                         if let Some((idx, mut msg)) = last_assistant_entry.take() {
                                             msg.stat = Some(stat.clone());
-                                            let _ = this_ev.conversations_db.upsert_message(
-                                                &conv_id,
-                                                idx as i64,
-                                                &msg.to_persisted(),
-                                            );
+                                            if let Err(e) =
+                                                this_ev.conversations_db.upsert_message(
+                                                    &conv_id,
+                                                    idx as i64,
+                                                    &msg.to_persisted(),
+                                                )
+                                            {
+                                                this_ev
+                                                    .report_db_error("save message stats", &e);
+                                            }
                                             if *read_recover(&this_ev.current_conversation_id)
                                                 == conv_id
                                             {
@@ -3007,11 +3080,13 @@ impl AppController {
                                             (origin_base_len + turn_appended) as i64
                                         };
                                         turn_appended += 1;
-                                        let _ = this_ev.conversations_db.upsert_message(
+                                        if let Err(e) = this_ev.conversations_db.upsert_message(
                                             &conv_id,
                                             idx,
                                             &err_note.to_persisted(),
-                                        );
+                                        ) {
+                                            this_ev.report_db_error("save error note", &e);
+                                        }
                                         immediate_refresh = true;
                                     }
                                 }
@@ -3105,8 +3180,14 @@ impl AppController {
             // Release only THIS turn's runtime slot (concurrent turns on
             // other conversations keep streaming).
             turn_rt.finish_turn();
-            *write_recover(&this.saved_conversations) =
-                Arc::new(this.conversations_db.list_conversations().unwrap_or_default());
+            match this.conversations_db.list_conversations() {
+                Ok(list) => {
+                    *write_recover(&this.saved_conversations) = Arc::new(list);
+                }
+                Err(e) => {
+                    this.report_db_error("reload conversation list after turn", &e);
+                }
+            }
             let _ = this.ui_tx.send(UiNotification::Refresh);
             // A turn that ended with nothing to read aloud still hands the floor back.
             this.resume_voice_listening();
@@ -4296,11 +4377,16 @@ impl AppController {
         let new_id = outcome.followup.id.clone();
         self.spawn_dispatch_run(&new_id);
         for ann_id in &outcome.annotation_ids {
-            let _ = self.conversations_db.resolve_annotation(ann_id);
+            if let Err(e) = self.conversations_db.resolve_annotation(ann_id) {
+                self.report_db_error("resolve consumed review annotation", &e);
+            }
         }
-        let _ = self
+        if let Err(e) = self
             .conversations_db
-            .update_work_task_status(task_id, WorkTaskStatus::ChangesRequested);
+            .update_work_task_status(task_id, WorkTaskStatus::ChangesRequested)
+        {
+            self.report_db_error("mark task changes requested", &e);
+        }
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(new_id)
     }
@@ -4340,10 +4426,12 @@ impl AppController {
         }
         git::push(&worktree_path, None, Some(&branch))
             .map_err(|_| "Push failed. Please try again.".to_string())?;
-        let _ = self.conversations_db.mark_work_task_pushed(
+        if let Err(e) = self.conversations_db.mark_work_task_pushed(
             task_id,
             chrono::Utc::now().timestamp_millis(),
-        );
+        ) {
+            self.report_db_error("mark task pushed", &e);
+        }
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(())
     }
@@ -4378,14 +4466,16 @@ impl AppController {
         let url = git::create_pr(&worktree_path, &task.title, &task.prompt)
             .map_err(|_| "Pull request creation failed. Please try again.".to_string())?;
         let number = url.rsplit('/').next().and_then(|s| s.parse::<i64>().ok());
-        let _ = self.conversations_db.update_work_task_links(
+        if let Err(e) = self.conversations_db.update_work_task_links(
             task_id,
             task.conversation_id.as_deref(),
             task.worktree_id.as_deref(),
             Some(&url),
             number.or(task.pr_number),
             task.base_sha.as_deref(),
-        );
+        ) {
+            self.report_db_error("save pull request link", &e);
+        }
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(url)
     }
@@ -4484,9 +4574,12 @@ impl AppController {
         // Done even when the merge was skipped: the commit is safe on
         // the job branch, and retrying Keep would hit the
         // "nothing to commit" trap.
-        let _ = self
+        if let Err(e) = self
             .conversations_db
-            .update_work_task_status(task_id, WorkTaskStatus::Done);
+            .update_work_task_status(task_id, WorkTaskStatus::Done)
+        {
+            self.report_db_error("mark task done after keep changes", &e);
+        }
         let _ = self.ui_tx.send(UiNotification::Refresh);
         match merge_skip_reason {
             None => Ok(()),
@@ -4521,9 +4614,12 @@ impl AppController {
         git::restore_worktree(&worktree_path).map_err(|_| {
             "Gestu couldn't undo those changes. Please try again.".to_string()
         })?;
-        let _ = self
+        if let Err(e) = self
             .conversations_db
-            .update_work_task_status(task_id, WorkTaskStatus::Cancelled);
+            .update_work_task_status(task_id, WorkTaskStatus::Cancelled)
+        {
+            self.report_db_error("mark task cancelled after undo", &e);
+        }
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(())
     }
@@ -4754,7 +4850,11 @@ impl AppController {
             created_files: Vec::new(),
         };
         let origin_base_len = history.len();
-        let _ = store.upsert_message(&conv_id, origin_base_len as i64, &user_msg.to_persisted());
+        if let Err(e) =
+            store.upsert_message(&conv_id, origin_base_len as i64, &user_msg.to_persisted())
+        {
+            self.report_db_error("save dispatch prompt message", &e);
+        }
         history.push(user_msg);
 
         // --- Registry + preset scope -------------------------------------------
@@ -4786,7 +4886,9 @@ impl AppController {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         turn_rt.set_cancel(cancel_tx);
 
-        let _ = store.update_work_task_status(task_id, WorkTaskStatus::Running);
+        if let Err(e) = store.update_work_task_status(task_id, WorkTaskStatus::Running) {
+            self.report_db_error("mark dispatch running", &e);
+        }
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
         // Wallclock budget: timer fires the runtime cancel; the engine's
@@ -4844,7 +4946,10 @@ impl AppController {
                         // conversation, and opening it reloads messages).
                         let idx = (origin_base_len + 1 + turn_appended) as i64;
                         turn_appended += 1;
-                        let _ = db_ev.upsert_message(&conv_id_ev, idx, &msg.to_persisted());
+                        if let Err(e) = db_ev.upsert_message(&conv_id_ev, idx, &msg.to_persisted())
+                        {
+                            tracing::warn!(what = "save dispatch message", error = %e, "conversation store error");
+                        }
                     }
                     TurnEvent::Failed(err_msg) => {
                         saw_failure_fwd.store(true, Ordering::SeqCst);
@@ -4865,7 +4970,11 @@ impl AppController {
                         // Origin-scoped index (see MessageAppended arm).
                         let idx = (origin_base_len + 1 + turn_appended) as i64;
                         turn_appended += 1;
-                        let _ = db_ev.upsert_message(&conv_id_ev, idx, &err_note.to_persisted());
+                        if let Err(e) =
+                            db_ev.upsert_message(&conv_id_ev, idx, &err_note.to_persisted())
+                        {
+                            tracing::warn!(what = "save dispatch error note", error = %e, "conversation store error");
+                        }
                     }
                     _ => {}
                 }
@@ -4935,9 +5044,17 @@ impl AppController {
         } else {
             WorkTaskStatus::Failed
         };
-        let _ = store.update_work_task_status(task_id, status);
-        *write_recover(&self.saved_conversations) =
-            Arc::new(store.list_conversations().unwrap_or_default());
+        if let Err(e) = store.update_work_task_status(task_id, status) {
+            self.report_db_error("settle dispatch status", &e);
+        }
+        match store.list_conversations() {
+            Ok(list) => {
+                *write_recover(&self.saved_conversations) = Arc::new(list);
+            }
+            Err(e) => {
+                self.report_db_error("reload conversation list after dispatch", &e);
+            }
+        }
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
         match &outcome {
