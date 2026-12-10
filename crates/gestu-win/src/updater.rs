@@ -190,9 +190,12 @@ pub fn parse_github_release_json(
         .assets
         .iter()
         .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"));
+    // Authenticity policy: only https:// asset URLs are accepted —
+    // anything else (http:, other schemes, empty) is dropped to None,
+    // exactly like the previous empty filter.
     let msi_asset_url = msi_asset
         .map(|a| a.browser_download_url.clone())
-        .filter(|u| !u.trim().is_empty());
+        .filter(|u| u.starts_with("https://"));
     let msi_sha256 = msi_asset.and_then(|a| parse_asset_digest(&a.digest));
 
     let update_available = is_newer_version(&current_clean, &latest_clean);
@@ -272,14 +275,21 @@ pub enum UpdateDownloadError {
     ChecksumMismatch { expected: String, actual: String },
     #[error("Downloaded file is incomplete")]
     Incomplete,
+    #[error("Couldn't verify this download. Please try again later.")]
+    UnverifiedDownload,
     #[error("Couldn't save the downloaded file: {0}")]
     Io(String),
 }
 
 /// Download `url` to `dest` (S15), streaming with SHA-256 verification
-/// when `expected_sha256` is present. Writes to a temp sibling first
+/// against `expected_sha256`. Writes to a temp sibling first
 /// and renames atomically on success; mismatches delete the temp file.
 /// `on_progress(downloaded_bytes, total_bytes)` fires per chunk.
+///
+/// Authenticity policy: a missing/blank `expected_sha256` is rejected
+/// with [`UpdateDownloadError::UnverifiedDownload`] BEFORE any network
+/// or file work. (Reqwest's default redirect handling is untouched;
+/// the digest, not the asset host, is the authenticity anchor.)
 pub async fn download_msi(
     url: &str,
     dest: &std::path::Path,
@@ -288,6 +298,11 @@ pub async fn download_msi(
 ) -> Result<(), UpdateDownloadError> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
+
+    let expected_sha256 = expected_sha256.filter(|s| !s.trim().is_empty());
+    if expected_sha256.is_none() {
+        return Err(UpdateDownloadError::UnverifiedDownload);
+    }
 
     let client = reqwest::Client::builder()
         .build()
@@ -366,6 +381,69 @@ mod tests {
         assert_eq!(parse_asset_digest(&Some("sha256:zz".into())), None);
         assert_eq!(parse_asset_digest(&Some("short".into())), None);
         assert_eq!(parse_asset_digest(&None), None);
+    }
+
+    fn release_json_with_asset_url(url: &str) -> String {
+        format!(
+            r#"{{"tag_name":"v1.2.3","html_url":"https://example.com/r","body":"notes","assets":[{{"name":"Gestu.msi","browser_download_url":"{url}","digest":"sha256:{}"}}]}}"#,
+            "ab".repeat(32)
+        )
+    }
+
+    #[test]
+    fn msi_asset_url_requires_https() {
+        let https = parse_github_release_json(
+            &release_json_with_asset_url("https://example.com/Gestu.msi"),
+            "0.1.0",
+        )
+        .expect("https asset parses");
+        assert_eq!(
+            https.msi_asset_url.as_deref(),
+            Some("https://example.com/Gestu.msi")
+        );
+
+        for rejected in [
+            "http://example.com/Gestu.msi",
+            "ftp://example.com/Gestu.msi",
+            "//example.com/Gestu.msi",
+            "",
+        ] {
+            let out = parse_github_release_json(
+                &release_json_with_asset_url(rejected),
+                "0.1.0",
+            )
+            .expect("release parses");
+            assert_eq!(
+                out.msi_asset_url, None,
+                "non-https asset URL must be dropped: {rejected:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn download_msi_without_digest_is_rejected_before_network() {
+        let dir = std::env::temp_dir().join(format!("gestu-upd-nodigest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("Gestu-unverified.msi");
+        // Closed/unroutable local address: any network attempt would
+        // surface as Network (or hang), never reach a server. The
+        // variant assertion proves rejection happened pre-network.
+        let url = "http://127.0.0.1:9/Gestu.msi";
+        for digest in [None, Some(""), Some("   ")] {
+            let err = download_msi(url, &dest, digest, &|_, _| {})
+                .await
+                .expect_err("missing/blank digest must fail");
+            assert!(
+                matches!(err, UpdateDownloadError::UnverifiedDownload),
+                "digest {digest:?}: got {err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "Couldn't verify this download. Please try again later."
+            );
+            assert!(!dest.exists(), "no file work must happen");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     async fn serve_once<F>(make_response: F) -> u16

@@ -245,6 +245,7 @@ pub fn spawn_scheduler_with_callbacks(
             // it must be spawned, not just called (futures are lazy).
             tokio::spawn(spawn_webhook_listener(
                 cb,
+                Some(deps.run_ledger.clone()),
                 deps.webhook_port_file.clone(),
                 shutdown.clone(),
             ));
@@ -702,8 +703,13 @@ struct WebhookTriggerRequest {
 /// `PORT=`/`TOKEN=` file shape as the debug server) and is compared
 /// in constant time. A bind failure warns and yields `None` — the
 /// scheduler itself keeps running without the webhook.
+///
+/// `run_ledger` (when set) receives one [`RunRecord`] per dispatch
+/// attempt, mirroring the project-bound scheduled path in
+/// `execute_scheduled_task`; ledgering never alters the response.
 pub async fn spawn_webhook_listener(
     callback: ScheduledDispatchFn,
+    run_ledger: Option<Arc<RunLedgerStore>>,
     port_file: Option<PathBuf>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Option<WebhookHandle> {
@@ -747,7 +753,8 @@ pub async fn spawn_webhook_listener(
                         Ok((stream, _)) => {
                             let token = token.clone();
                             let cb = cb.clone();
-                            tokio::spawn(handle_webhook_connection(stream, token, cb));
+                            let ledger = run_ledger.clone();
+                            tokio::spawn(handle_webhook_connection(stream, token, cb, ledger));
                         }
                         Err(e) => {
                             warn!(error = %e, "webhook accept failed");
@@ -832,6 +839,7 @@ async fn handle_webhook_connection(
     mut stream: TcpStream,
     token: String,
     callback: Option<ScheduledDispatchFn>,
+    run_ledger: Option<Arc<RunLedgerStore>>,
 ) {
     let read = tokio::time::timeout(
         Duration::from_secs(5),
@@ -846,7 +854,7 @@ async fn handle_webhook_connection(
             json!({ "error": "request too large" }).to_string(),
         ),
         Ok(WebhookRead::Request { method, path, body }) => {
-            route_webhook_trigger(&method, &path, &body, &token, callback).await
+            route_webhook_trigger(&method, &path, &body, &token, callback, run_ledger.as_deref()).await
         }
     };
     write_webhook_response(&mut stream, status, &body).await;
@@ -868,12 +876,61 @@ async fn handle_webhook_connection(
     .await;
 }
 
+/// Builds the ledger record for one webhook dispatch attempt.
+///
+/// Mirrors the project-bound scheduled path in `execute_scheduled_task`
+/// exactly, except `kind` is [`RunKind::Manual`] (webhook runs are
+/// manually triggered, not scheduled): the status/summary/error_kind
+/// are decided at acceptance time from the dispatch callback's return
+/// (`Ok` = dispatch started, recorded immediately — completion of the
+/// spawned WorkTask is NOT awaited or recorded here, just as the
+/// scheduled path records "dispatch started" rather than run
+/// completion), and the remaining fields are the scheduled path's
+/// (zero tool calls, no token counts, no notification).
+fn webhook_run_record(
+    task_id: Option<String>,
+    task_description: String,
+    started_at_epoch_ms: i64,
+    ended_at_epoch_ms: i64,
+    status: RunStatus,
+    summary: String,
+    error_kind: Option<String>,
+) -> RunRecord {
+    RunRecord {
+        id: Uuid::new_v4().to_string(),
+        task_id,
+        task_description,
+        kind: RunKind::Manual,
+        started_at_epoch_ms,
+        ended_at_epoch_ms,
+        status,
+        summary,
+        tool_call_count: 0,
+        input_tokens: None,
+        output_tokens: None,
+        error_kind,
+        notification_delivered: false,
+    }
+}
+
+/// Appends a webhook record when a ledger is wired. `RunLedgerStore::
+/// append` is infallible by contract (it swallows serialization/persist
+/// failures internally, like every scheduled-path append) and this
+/// helper adds no failure path of its own, so a ledger problem can
+/// never fail or alter the webhook response.
+fn ledger_webhook_run(run_ledger: Option<&RunLedgerStore>, record: RunRecord) {
+    if let Some(ledger) = run_ledger {
+        ledger.append(record);
+    }
+}
+
 async fn route_webhook_trigger(
     method: &str,
     path: &str,
     body: &[u8],
     token: &str,
     callback: Option<ScheduledDispatchFn>,
+    run_ledger: Option<&RunLedgerStore>,
 ) -> (u16, String) {
     // Route is exactly POST /trigger/<token>; anything else (wrong
     // token, other path, other method) is a flat 404 so the listener
@@ -901,22 +958,78 @@ async fn route_webhook_trigger(
             json!({ "error": "project_id and prompt are required" }).to_string(),
         );
     }
+    // Ledger description: the trigger title when present, else the
+    // prompt's first non-empty line (truncated), else a fixed label.
+    // Captured before `req` fields move into the callback below; the
+    // callback still receives the title exactly as before.
+    let title = req.title.clone().unwrap_or_default();
+    let task_description = if title.trim().is_empty() {
+        req.prompt
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| l.chars().take(120).collect::<String>())
+            .unwrap_or_else(|| "Webhook dispatch".to_string())
+    } else {
+        title.clone()
+    };
+    let started_ms = Utc::now().timestamp_millis();
     let Some(cb) = callback else {
+        ledger_webhook_run(
+            run_ledger,
+            webhook_run_record(
+                None,
+                task_description,
+                started_ms,
+                Utc::now().timestamp_millis(),
+                RunStatus::Failed,
+                "Webhook dispatch has no dispatch callback configured; failing closed."
+                    .to_string(),
+                Some("dispatch_unavailable".to_string()),
+            ),
+        );
         return (503, json!({ "error": "dispatch unavailable" }).to_string());
     };
     // Callback arg order: project_id, prompt, preset_id, title.
-    match cb(
-        req.project_id,
-        req.prompt,
-        req.preset,
-        req.title.unwrap_or_default(),
-    )
-    .await
-    {
-        Ok(task_id) => (202, json!({ "task_id": task_id }).to_string()),
+    let result = cb(req.project_id, req.prompt, req.preset, title).await;
+    let ended_ms = Utc::now().timestamp_millis();
+    match result {
+        Ok(task_id) => {
+            // Recorded at acceptance, mirroring the scheduled path:
+            // the dispatch has started; its eventual completion is
+            // not tracked here. `task_id` is the dispatch (WorkTask)
+            // id returned to the caller as `task_id` in the 202 body.
+            ledger_webhook_run(
+                run_ledger,
+                webhook_run_record(
+                    Some(task_id.clone()),
+                    task_description,
+                    started_ms,
+                    ended_ms,
+                    RunStatus::Ok,
+                    format!("Webhook dispatch {task_id} started"),
+                    None,
+                ),
+            );
+            (202, json!({ "task_id": task_id }).to_string())
+        }
         // Dispatch rejected the trigger (e.g. project gone) — a
         // client-visible validation failure, reported verbatim.
-        Err(e) => (400, json!({ "error": e }).to_string()),
+        Err(e) => {
+            ledger_webhook_run(
+                run_ledger,
+                webhook_run_record(
+                    None,
+                    task_description,
+                    started_ms,
+                    ended_ms,
+                    RunStatus::Failed,
+                    format!("Webhook dispatch failed to start: {e}"),
+                    Some("dispatch_error".to_string()),
+                ),
+            );
+            (400, json!({ "error": e }).to_string())
+        }
     }
 }
 
@@ -1265,8 +1378,13 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let port_file = dir.join(WEBHOOK_PORT_FILENAME);
         let (_tx, rx) = watch::channel(false);
+        // Real settings-backed ledger, mirroring `test_deps` above.
+        let ledger = Arc::new(RunLedgerStore::new(AppSettings::new(Arc::new(
+            InMemorySettings::new(),
+        ))));
         let handle = spawn_webhook_listener(
             recording_callback(calls.clone(), Ok("dispatch-99".into())),
+            Some(ledger.clone()),
             Some(port_file.clone()),
             rx,
         )
@@ -1295,6 +1413,22 @@ mod tests {
                 "T".to_string(),
             )]
         );
+
+        // Accepted webhook dispatch left a Manual ledger trail,
+        // mirroring the scheduled path's acceptance-time record.
+        let records = ledger.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, RunKind::Manual);
+        assert_eq!(records[0].status, Status::Ok);
+        assert_eq!(records[0].task_id.as_deref(), Some("dispatch-99"));
+        assert_eq!(records[0].task_description, "T");
+        assert!(
+            records[0].summary.contains("dispatch-99"),
+            "ledger summary must mention dispatch id: {}",
+            records[0].summary
+        );
+        assert_eq!(records[0].error_kind, None);
+        assert!(records[0].ended_at_epoch_ms >= records[0].started_at_epoch_ms);
 
         // Wrong token -> 404, callback untouched.
         let (status, _) =
@@ -1336,7 +1470,44 @@ mod tests {
         assert_eq!(status, 400, "oversize must be 400, got {status} {body}");
         assert!(body.contains("too large"), "got {body}");
 
+        // Pre-dispatch rejects above (wrong token/path, bad JSON,
+        // missing fields, oversize) wrote no ledger records.
+        assert_eq!(ledger.records().len(), 1);
+
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn webhook_failed_dispatch_ledgers_failure_and_keeps_400() {
+        let ledger = Arc::new(RunLedgerStore::new(AppSettings::new(Arc::new(
+            InMemorySettings::new(),
+        ))));
+        let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+        let body = r#"{"project_id":"gone","prompt":"hi","title":"T"}"#;
+        let (status, resp) = route_webhook_trigger(
+            "POST",
+            "/trigger/tok",
+            body.as_bytes(),
+            "tok",
+            Some(recording_callback(
+                calls,
+                Err("That project is no longer available.".into()),
+            )),
+            Some(&ledger),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(resp.contains("That project is no longer available."), "got {resp}");
+        let records = ledger.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, RunKind::Manual);
+        assert_eq!(records[0].status, Status::Failed);
+        assert_eq!(records[0].error_kind.as_deref(), Some("dispatch_error"));
+        assert_eq!(records[0].task_id, None);
+        assert_eq!(records[0].task_description, "T");
+        assert!(records[0]
+            .summary
+            .contains("That project is no longer available."));
     }
 }
