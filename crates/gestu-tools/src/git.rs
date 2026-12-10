@@ -410,6 +410,53 @@ pub fn diff_text(repo: &Path, base: Option<&str>) -> Result<String, String> {
     Ok(out)
 }
 
+/// Stage every change in `repo` (`git add -A`, S5 keep-changes).
+pub fn add_all(repo: &Path) -> Result<(), String> {
+    git_stdout(repo, &strings_to_args(&["add", "-A"]))?;
+    Ok(())
+}
+
+/// Commit staged changes in `repo` with `message` (`git commit -m`, S5).
+/// A clean tree fails with the sentinel error `"nothing to commit"` so
+/// callers can map it to layman text without string-matching git output
+/// at every layer.
+pub fn commit(repo: &Path, message: &str) -> Result<(), String> {
+    if message.trim().is_empty() {
+        return Err("commit message must not be empty".to_string());
+    }
+    let args = vec![
+        OsString::from("commit"),
+        OsString::from("-m"),
+        OsString::from(message),
+    ];
+    let out = run_git(repo, &args, MAX_STDOUT_BYTES)?;
+    if out.success {
+        return Ok(());
+    }
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if combined.contains("nothing to commit") {
+        return Err("nothing to commit".to_string());
+    }
+    Err(error_from_output(&out, &args))
+}
+
+/// Discard every uncommitted change in `repo` (S5 undo): unstages and
+/// restores tracked files (`git restore --staged --worktree .`), then
+/// deletes untracked files/directories (`git clean -fd`; ignored files
+/// are kept). Committed history is untouched.
+pub fn restore_worktree(repo: &Path) -> Result<(), String> {
+    git_stdout(
+        repo,
+        &strings_to_args(&["restore", "--staged", "--worktree", "."]),
+    )?;
+    git_stdout(repo, &strings_to_args(&["clean", "-fd"]))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -682,6 +729,88 @@ mod tests {
         assert!(create_worktree(&repo, &base.join("wt-bad"), "bad branch", None).is_err());
         assert!(create_worktree(&repo, &base.join("wt-bad"), "", None).is_err());
 
+        cleanup(&base);
+    }
+
+    #[test]
+    fn add_all_commit_round_trip_and_nothing_to_commit() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_add_commit");
+
+        // Clean tree: commit reports the sentinel.
+        assert_eq!(
+            commit(&repo, "Gestu: nothing").unwrap_err(),
+            "nothing to commit"
+        );
+        assert!(commit(&repo, "  ").is_err(), "blank message rejected");
+
+        std::fs::write(repo.join("hello.txt"), "line1\nKEPT\n").unwrap();
+        std::fs::write(repo.join("new.txt"), "fresh\n").unwrap();
+        add_all(&repo).expect("git add -A");
+        commit(&repo, "Gestu: keep this").expect("commit staged changes");
+        assert!(
+            status_porcelain(&repo).unwrap().is_empty(),
+            "tree clean after add+commit"
+        );
+        assert_eq!(
+            run_git_ok(&repo, &["log", "-1", "--format=%s"]),
+            "Gestu: keep this"
+        );
+        // Diff against the pre-change commit still shows the kept work.
+        let parent = run_git_ok(&repo, &["rev-parse", "HEAD~1"]);
+        assert!(diff_text(&repo, Some(&parent))
+            .unwrap()
+            .contains("+KEPT"));
+
+        cleanup(&base);
+    }
+
+    #[test]
+    fn restore_worktree_discards_modification_and_untracked() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_restore");
+
+        std::fs::write(repo.join("hello.txt"), "line1\nDISCARD\n").unwrap();
+        std::fs::write(repo.join("scratch.txt"), "temp\n").unwrap();
+        std::fs::create_dir_all(repo.join("scratch-dir")).unwrap();
+        std::fs::write(repo.join("scratch-dir/nested.txt"), "temp\n").unwrap();
+        add_all(&repo).expect("stage everything");
+        std::fs::write(repo.join("hello.txt"), "line1\nDISCARD2\n").unwrap();
+
+        restore_worktree(&repo).expect("restore worktree");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "line1\nline2\n",
+            "tracked modification discarded"
+        );
+        assert!(!repo.join("scratch.txt").exists(), "untracked removed");
+        assert!(
+            !repo.join("scratch-dir").exists(),
+            "untracked directory removed"
+        );
+        assert!(
+            status_porcelain(&repo).unwrap().is_empty(),
+            "tree clean after restore"
+        );
+
+        cleanup(&base);
+    }
+
+    #[test]
+    fn add_commit_restore_error_on_non_repo() {
+        if !git_available() {
+            return;
+        }
+        let base = tempfile_dir("git_nonrepo_helpers");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(add_all(&plain).is_err());
+        assert!(commit(&plain, "x").is_err());
+        assert!(restore_worktree(&plain).is_err());
         cleanup(&base);
     }
 

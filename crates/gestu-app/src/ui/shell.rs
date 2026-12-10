@@ -25,8 +25,8 @@ use crate::ui::onboarding::{
     OnboardingCallbacks, OnboardingDraft, OnboardingStep, render_onboarding,
 };
 use crate::ui::projects::{
-    PROMPT_PLACEHOLDER, ProjectsCallbacks, ProjectsUiState, effective_selected_id,
-    render_projects, title_from_prompt,
+    AnnotationTarget, PROMPT_PLACEHOLDER, ProjectsCallbacks, ProjectsUiState, REVIEW_NOTE_PLACEHOLDER,
+    ReviewUiAction, effective_selected_id, render_projects, title_from_prompt,
 };
 use crate::ui::settings::{SettingsInputs, render_settings};
 use crate::ui::sidebar::{
@@ -828,6 +828,143 @@ impl Render for GestuShell {
                     help_slot.lock().expect("help").open = true;
                     let fh = help_search_ent.read(app).focus_handle(app);
                     fh.focus(window, app);
+                    app.refresh_windows();
+                })
+            },
+            // S5: the ONLY review wiring in the shell — thin slot
+            // mutations + controller calls (async gate ops spawn on
+            // the controller runtime, mirroring other callbacks).
+            on_review_action: {
+                let slot_r = self.projects_state.clone();
+                let ctrl_r = ctrl.clone();
+                Arc::new(move |action, window, app| {
+                    match action {
+                        ReviewUiAction::Open(id) => {
+                            let mut g = slot_r.lock().expect("projects");
+                            g.review_task_id = Some(id);
+                            g.review_error = None;
+                            g.annotation_target = None;
+                        }
+                        ReviewUiAction::Close => {
+                            let mut g = slot_r.lock().expect("projects");
+                            g.review_task_id = None;
+                            g.review_error = None;
+                            g.annotation_target = None;
+                        }
+                        ReviewUiAction::Line { path, line, side } => {
+                            let existing = {
+                                let g = slot_r.lock().expect("projects");
+                                g.annotation_input.clone()
+                            };
+                            let ent = match existing {
+                                Some(e) => e,
+                                None => {
+                                    let e = app.new(|cx_in| {
+                                        InputState::new(window, cx_in)
+                                            .placeholder(REVIEW_NOTE_PLACEHOLDER)
+                                    });
+                                    slot_r.lock().expect("projects").annotation_input =
+                                        Some(e.clone());
+                                    e
+                                }
+                            };
+                            ent.update(app, |st, c| st.set_value("", window, c));
+                            {
+                                let mut g = slot_r.lock().expect("projects");
+                                g.annotation_target = Some(AnnotationTarget {
+                                    path,
+                                    line,
+                                    side,
+                                });
+                                g.review_error = None;
+                            }
+                            let fh = ent.read(app).focus_handle(app);
+                            fh.focus(window, app);
+                        }
+                        ReviewUiAction::AddNote { task_id } => {
+                            let (target, input_ent) = {
+                                let g = slot_r.lock().expect("projects");
+                                (g.annotation_target.clone(), g.annotation_input.clone())
+                            };
+                            if let (Some(t), Some(ent)) = (target, input_ent) {
+                                let body = ent.read(app).value().to_string();
+                                let result = ctrl_r.add_review_annotation(
+                                    &task_id,
+                                    Some(&t.path),
+                                    Some(t.line),
+                                    Some(&t.side),
+                                    &body,
+                                );
+                                let mut g = slot_r.lock().expect("projects");
+                                match result {
+                                    Ok(_) => {
+                                        g.annotation_target = None;
+                                        g.review_error = None;
+                                        drop(g);
+                                        ent.update(app, |st, c| st.set_value("", window, c));
+                                    }
+                                    Err(e) => {
+                                        g.review_error = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        ReviewUiAction::Resolve(id) => {
+                            let result = ctrl_r.remove_review_annotation(&id);
+                            let mut g = slot_r.lock().expect("projects");
+                            match result {
+                                Ok(()) => g.review_error = None,
+                                Err(e) => g.review_error = Some(e),
+                            }
+                        }
+                        ReviewUiAction::Ask { task_id } => {
+                            match ctrl_r.request_changes(&task_id) {
+                                Ok(_) => {
+                                    let mut g = slot_r.lock().expect("projects");
+                                    g.review_task_id = None;
+                                    g.annotation_target = None;
+                                    g.review_error = None;
+                                }
+                                Err(e) => {
+                                    slot_r.lock().expect("projects").review_error = Some(e);
+                                }
+                            }
+                        }
+                        ReviewUiAction::Keep { task_id } => {
+                            let ctrl_k = ctrl_r.clone();
+                            let slot_k = slot_r.clone();
+                            slot_r.lock().expect("projects").review_error = None;
+                            ctrl_k.clone().runtime.spawn(async move {
+                                let res = ctrl_k.keep_changes(&task_id).await;
+                                let mut g = slot_k.lock().expect("projects");
+                                match res {
+                                    Ok(()) => {
+                                        g.review_task_id = None;
+                                        g.annotation_target = None;
+                                        g.review_error = None;
+                                    }
+                                    Err(e) => g.review_error = Some(e),
+                                }
+                            });
+                        }
+                        ReviewUiAction::Undo { task_id } => {
+                            let ctrl_u = ctrl_r.clone();
+                            let slot_u = slot_r.clone();
+                            slot_r.lock().expect("projects").review_error = None;
+                            ctrl_u.clone().runtime.spawn(async move {
+                                let res = ctrl_u.undo_worktree_changes(&task_id).await;
+                                let mut g = slot_u.lock().expect("projects");
+                                match res {
+                                    Ok(()) => {
+                                        g.review_task_id = None;
+                                        g.annotation_target = None;
+                                        g.review_error = None;
+                                    }
+                                    Err(e) => g.review_error = Some(e),
+                                }
+                            });
+                        }
+                    }
                     app.refresh_windows();
                 })
             },

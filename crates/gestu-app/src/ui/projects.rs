@@ -7,11 +7,14 @@
 //! the empty-projects text below and each preset's own `layman_summary()`;
 //! error lines are the backend's layman errors verbatim.
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use chrono::{DateTime, Local};
-use gestu_storage::models::{Project, SafetyPreset, WorkTask, WorkTaskStatus};
+use gestu_storage::models::{
+    Project, ReviewAnnotation, SafetyPreset, WorkTask, WorkTaskStatus,
+};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
@@ -52,6 +55,315 @@ pub const DESIGN_MODE_ON_LABEL: &str = "Selecting\u{2026}";
 pub const BROWSER_HINT_ID: &str = "tip.browser_first";
 pub const BROWSER_HINT_TEXT: &str = "This is a mini web browser inside Gestu. Pages stay here. Press Esc in the page to come back to Gestu.";
 
+/// S5 review-view strings (UX law: every visible string is listed here).
+pub const REVIEW_BACK_LABEL: &str = "\u{2039} Jobs";
+pub const REVIEW_KEEP_LABEL: &str = "Keep changes";
+pub const REVIEW_ASK_LABEL: &str = "Ask for changes";
+pub const REVIEW_UNDO_LABEL: &str = "Undo\u{2026}";
+pub const REVIEW_NEW_LABEL: &str = "New";
+pub const REVIEW_BINARY_LABEL: &str = "Binary file";
+pub const REVIEW_ADD_NOTE_LABEL: &str = "Add note";
+pub const REVIEW_NOTE_PLACEHOLDER: &str = "What should change here?";
+
+/// Byte cap for the synthesized untracked-file view (mirrors the
+/// `diff_text` 512 KiB cap in `gestu_tools::git`).
+pub const MAX_UNTRACKED_BYTES: usize = 512 * 1024;
+
+// ---------------------------------------------------------------------------
+// S5: unified-diff parser (pure, UI-side rendering shapes)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewLine {
+    pub kind: ReviewLineKind,
+    /// Line content without the leading diff marker (`+`/`-`/` `).
+    pub content: String,
+    pub old_lineno: Option<u32>,
+    pub new_lineno: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewHunk {
+    /// Full `@@ ... @@` header line (muted in the UI).
+    pub header: String,
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub lines: Vec<ReviewLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub is_new: bool,
+    pub is_binary: bool,
+    pub additions: usize,
+    pub deletions: usize,
+    pub hunks: Vec<ReviewHunk>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewDiff {
+    pub files: Vec<ReviewFile>,
+}
+
+/// Annotation anchor the inline composer is attached to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationTarget {
+    pub path: String,
+    pub line: i64,
+    /// `"right"` for added lines, `"left"` for removed lines.
+    pub side: String,
+}
+
+fn parse_range(token: &str) -> (u32, u32) {
+    // `-a[,b]` / `+c[,d]`; b/d default to 1 when omitted.
+    let body = token.strip_prefix(['-', '+']).unwrap_or(token);
+    match body.split_once(',') {
+        Some((start, count)) => (
+            start.parse().unwrap_or(0),
+            count.parse().unwrap_or(1),
+        ),
+        None => (body.parse().unwrap_or(0), 1),
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
+    let mut tokens = line.split_whitespace();
+    let _open = tokens.next()?;
+    if _open != "@@" {
+        return None;
+    }
+    let (old_start, old_lines) = parse_range(tokens.next()?);
+    let (new_start, new_lines) = parse_range(tokens.next()?);
+    Some((old_start, old_lines, new_start, new_lines))
+}
+
+/// Strip the `a/`/`b/` prefix git puts on diff paths; `/dev/null` -> None.
+fn diff_path(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "/dev/null" {
+        return None;
+    }
+    let stripped = raw
+        .strip_prefix("a/")
+        .or_else(|| raw.strip_prefix("b/"))
+        .unwrap_or(raw);
+    // Git quotes unusual paths ("\"src/a b.rs\""); keep the inner text.
+    let stripped = stripped.trim_matches('"');
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+/// Parse `git diff` unified output into files/hunks/lines. Robust to
+/// file headers, hunk headers, binary markers, and the S2a truncation
+/// marker (unrecognized lines end the current hunk's line intake only
+/// when they start a new section; `\ No newline` lines are skipped).
+#[allow(unused_assignments)]
+pub fn parse_unified_diff(text: &str) -> ReviewDiff {
+    let mut files: Vec<ReviewFile> = Vec::new();
+    let mut current: Option<ReviewFile> = None;
+    let mut old_lineno: u32 = 0;
+    let mut new_lineno: u32 = 0;
+    let mut in_hunk = false;
+
+    macro_rules! flush {
+        () => {
+            if let Some(mut f) = current.take() {
+                let (mut adds, mut dels) = (0usize, 0usize);
+                for hunk in &f.hunks {
+                    for line in &hunk.lines {
+                        match line.kind {
+                            ReviewLineKind::Added => adds += 1,
+                            ReviewLineKind::Removed => dels += 1,
+                            ReviewLineKind::Context => {}
+                        }
+                    }
+                }
+                f.additions = adds;
+                f.deletions = dels;
+                files.push(f);
+            }
+            in_hunk = false;
+        };
+    }
+
+    for raw_line in text.lines() {
+        if let Some(rest) = raw_line.strip_prefix("diff --git ") {
+            flush!();
+            // `a/<path> b/<path>` — the ---/+++ lines below are
+            // authoritative; this is only the initial guess.
+            let guess = rest
+                .rsplit(" b/")
+                .next()
+                .and_then(diff_path)
+                .unwrap_or_else(|| rest.trim().to_string());
+            current = Some(ReviewFile {
+                path: guess,
+                old_path: None,
+                is_new: false,
+                is_binary: false,
+                additions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+            });
+            continue;
+        }
+        let Some(file) = current.as_mut() else {
+            continue;
+        };
+        if raw_line.starts_with("new file mode") {
+            file.is_new = true;
+            continue;
+        }
+        if raw_line.starts_with("Binary files ") && raw_line.contains(" differ") {
+            file.is_binary = true;
+            continue;
+        }
+        if let Some(rest) = raw_line.strip_prefix("--- ") {
+            file.old_path = diff_path(rest);
+            if file.old_path.is_none() {
+                file.is_new = true;
+            }
+            continue;
+        }
+        if let Some(rest) = raw_line.strip_prefix("+++ ") {
+            match diff_path(rest) {
+                Some(p) => file.path = p,
+                // Deleted file: +++ is /dev/null, keep the old path.
+                None => {
+                    if let Some(old) = &file.old_path {
+                        file.path = old.clone();
+                    }
+                }
+            }
+            continue;
+        }
+        if raw_line.starts_with("@@") {
+            let Some((os, ol, ns, nl)) = parse_hunk_header(raw_line) else {
+                continue;
+            };
+            old_lineno = os;
+            new_lineno = ns;
+            in_hunk = true;
+            file.hunks.push(ReviewHunk {
+                header: raw_line.to_string(),
+                old_start: os,
+                old_lines: ol,
+                new_start: ns,
+                new_lines: nl,
+                lines: Vec::new(),
+            });
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        // Inside a hunk: `+`/`-`/` ` markers, `\ No newline` is skipped.
+        let (kind, content) = if let Some(c) = raw_line.strip_prefix('+') {
+            (ReviewLineKind::Added, c)
+        } else if let Some(c) = raw_line.strip_prefix('-') {
+            (ReviewLineKind::Removed, c)
+        } else if let Some(c) = raw_line.strip_prefix(' ') {
+            (ReviewLineKind::Context, c)
+        } else if raw_line.is_empty() {
+            (ReviewLineKind::Context, "")
+        } else {
+            continue;
+        };
+        let line = ReviewLine {
+            kind,
+            content: content.to_string(),
+            old_lineno: match kind {
+                ReviewLineKind::Context | ReviewLineKind::Removed => Some(old_lineno),
+                ReviewLineKind::Added => None,
+            },
+            new_lineno: match kind {
+                ReviewLineKind::Context | ReviewLineKind::Added => Some(new_lineno),
+                ReviewLineKind::Removed => None,
+            },
+        };
+        match kind {
+            ReviewLineKind::Context => {
+                old_lineno += 1;
+                new_lineno += 1;
+            }
+            ReviewLineKind::Added => new_lineno += 1,
+            ReviewLineKind::Removed => old_lineno += 1,
+        }
+        if let Some(hunk) = file.hunks.last_mut() {
+            hunk.lines.push(line);
+        }
+    }
+    flush!();
+    ReviewDiff { files }
+}
+
+fn bytes_look_binary(bytes: &[u8]) -> bool {
+    let sniff = &bytes[..bytes.len().min(8192)];
+    sniff.contains(&0)
+}
+
+/// Synthesize the all-added view for an untracked file (S5): `git diff`
+/// never shows untracked content, so the reviewer reads it from disk.
+/// Bounded to [`MAX_UNTRACKED_BYTES`]; NUL-sniffed binary files get an
+/// empty, binary-marked file instead of a line view.
+pub fn build_untracked_file(path: &str, bytes: &[u8]) -> ReviewFile {
+    if bytes_look_binary(bytes) {
+        return ReviewFile {
+            path: path.to_string(),
+            old_path: None,
+            is_new: true,
+            is_binary: true,
+            additions: 0,
+            deletions: 0,
+            hunks: Vec::new(),
+        };
+    }
+    let cap = bytes.len().min(MAX_UNTRACKED_BYTES);
+    let text = String::from_utf8_lossy(&bytes[..cap]).into_owned();
+    let lines: Vec<ReviewLine> = text
+        .lines()
+        .enumerate()
+        .map(|(i, content)| ReviewLine {
+            kind: ReviewLineKind::Added,
+            content: content.to_string(),
+            old_lineno: None,
+            new_lineno: Some(u32::try_from(i + 1).unwrap_or(u32::MAX)),
+        })
+        .collect();
+    let count = lines.len();
+    let path = path.to_string();
+    ReviewFile {
+        additions: count,
+        hunks: vec![ReviewHunk {
+            header: String::new(),
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: u32::try_from(count).unwrap_or(u32::MAX),
+            lines,
+        }],
+        path,
+        old_path: None,
+        is_new: true,
+        is_binary: false,
+        deletions: 0,
+    }
+}
+
 /// UI-owned state for the Projects screen. Lives in `GestuShell` behind
 /// `Arc<Mutex<..>>` (the sidebar rename-slot precedent); the prompt entity
 /// follows the composer/harness-prompt ownership pattern.
@@ -67,6 +379,15 @@ pub struct ProjectsUiState {
     pub browser_open: bool,
     /// S4: address bar (Enter navigates; shell subscribes PressEnter).
     pub browser_address: Entity<InputState>,
+    /// S5: review view replaces the task-list area for this task.
+    pub review_task_id: Option<String>,
+    /// S5: review backend error (layman text verbatim).
+    pub review_error: Option<String>,
+    /// S5: line the inline annotation composer hangs under.
+    pub annotation_target: Option<AnnotationTarget>,
+    /// S5: annotation composer input (created lazily by the shell's
+    /// review callback on first line click; `window` is needed there).
+    pub annotation_input: Option<Entity<InputState>>,
 }
 
 impl ProjectsUiState {
@@ -79,8 +400,38 @@ impl ProjectsUiState {
             form_error: None,
             browser_open: false,
             browser_address,
+            review_task_id: None,
+            review_error: None,
+            annotation_target: None,
+            annotation_input: None,
         }
     }
+}
+
+/// S5: every review interaction, funneled through one shell callback
+/// (the shell owns the `ProjectsUiState` slot; see `shell.rs`).
+#[derive(Debug, Clone)]
+pub enum ReviewUiAction {
+    Open(String),
+    Close,
+    Line {
+        path: String,
+        line: i64,
+        side: String,
+    },
+    AddNote {
+        task_id: String,
+    },
+    Resolve(String),
+    Keep {
+        task_id: String,
+    },
+    Ask {
+        task_id: String,
+    },
+    Undo {
+        task_id: String,
+    },
 }
 
 /// State-mutating actions live in the shell (it owns `ProjectsUiState`);
@@ -97,6 +448,9 @@ pub struct ProjectsCallbacks {
     /// S4: toggle the Browser view (window needed to seed the address
     /// bar with the project's stored URL on open).
     pub on_toggle_browser: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
+    /// S5: review open/close/annotate/keep/ask/undo (shell owns the
+    /// state slot + async gate spawns; see `ReviewUiAction`).
+    pub on_review_action: Arc<dyn Fn(ReviewUiAction, &mut Window, &mut App) + 'static>,
 }
 
 /// Short chip label for a preset (chip row, left to right in
@@ -492,9 +846,17 @@ pub fn render_projects(
             );
         }
         for task in &tasks {
-            task_list = task_list.child(task_card(ctrl, palette, task));
+            task_list = task_list.child(task_card(ctrl, palette, task, callbacks));
         }
-        if state.browser_open {
+        let review_task = state
+            .review_task_id
+            .as_deref()
+            .and_then(|rid| tasks.iter().find(|t| t.id == rid));
+        if let Some(task) = review_task {
+            // S5: the Review view replaces the task list AND the new-job
+            // form (same in-place slot the Browser view uses).
+            right = right.child(review_view(ctrl, palette, state, callbacks, task));
+        } else if state.browser_open {
             // S4: the Browser view replaces the task list AND the new-job
             // form (a Design Mode pick closes it again to reveal the
             // prompt it just filled — see shell's BrowserPick handler).
@@ -809,6 +1171,611 @@ fn browser_view(
         .into_any_element()
 }
 
+/// S5: status chip colors (shared by the task card and the review header).
+fn status_chip_colors(palette: &GestuPalette, status: WorkTaskStatus) -> (u32, u32) {
+    let sem = GestuSemantics::for_palette(palette);
+    match status_tone(status) {
+        StatusTone::Muted => (palette.surface_container_high, palette.on_surface_variant),
+        StatusTone::Info => (sem.status_info_container, sem.on_status_info_container),
+        StatusTone::Warn => (sem.status_warn_container, sem.on_status_warn_container),
+        StatusTone::Ok => (sem.status_ok_container, sem.on_status_ok_container),
+        StatusTone::Error => (palette.error_container, palette.on_error_container),
+    }
+}
+
+fn annotation_anchor_key(path: &str, line: i64, side: &str) -> String {
+    format!("{path}\n{line}\n{side}")
+}
+
+fn line_side(kind: ReviewLineKind) -> Option<&'static str> {
+    match kind {
+        ReviewLineKind::Added => Some("right"),
+        ReviewLineKind::Removed => Some("left"),
+        ReviewLineKind::Context => None,
+    }
+}
+
+fn annotation_card(
+    palette: &GestuPalette,
+    ann: &ReviewAnnotation,
+    editable: bool,
+    callbacks: &ProjectsCallbacks,
+) -> AnyElement {
+    let mut card = div()
+        .id(SharedString::from(format!("project-review-note-{}", ann.id)))
+        .w_full()
+        .mx(px(GestuSpacing::XL))
+        .my(px(2.0))
+        .px(px(GestuSpacing::MD))
+        .py(px(GestuSpacing::SM))
+        .rounded(px(GestuRadius::CONTROL))
+        .bg(argb_to_hsla(palette.surface_container))
+        .border_1()
+        .border_color(hairline(palette))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(GestuSpacing::SM))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.0))
+                .text_color(argb_to_hsla(palette.on_background))
+                .child(ann.body.clone()),
+        );
+    if editable {
+        let on_review = callbacks.on_review_action.clone();
+        let aid = ann.id.clone();
+        card = card.child(
+            div()
+                .id(SharedString::from(format!(
+                    "project-review-resolve-{}",
+                    ann.id
+                )))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(GestuRadius::SMALL))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                .on_click(move |_, window, app| {
+                    on_review(ReviewUiAction::Resolve(aid.clone()), window, app)
+                })
+                .child(icon(
+                    IconName::X,
+                    px(12.0),
+                    argb_to_hsla(palette.on_surface_variant),
+                )),
+        );
+    }
+    card.into_any_element()
+}
+
+/// S5: the Review view. Replaces the task-list area in the right column:
+/// back + title + status chip header, a single scroll column of file
+/// sections (file row with +/- counts, then hunks), inline annotation
+/// composer/cards under +/- lines, and (AwaitingReview only) the
+/// Keep / Ask / Undo action bar.
+fn review_view(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    state: &ProjectsUiState,
+    callbacks: &ProjectsCallbacks,
+    task: &WorkTask,
+) -> AnyElement {
+    let sem = GestuSemantics::for_palette(palette);
+    let line = hairline(palette);
+    let editable = task.status == WorkTaskStatus::AwaitingReview;
+    let on_close = callbacks.on_review_action.clone();
+    let (chip_bg, chip_fg) = status_chip_colors(palette, task.status);
+
+    let mut root = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(GestuSpacing::XL))
+                .py(px(GestuSpacing::SM))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(GestuSpacing::MD))
+                .child(
+                    div()
+                        .id("project-review-back")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(argb_to_hsla(palette.secondary_container))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_secondary_container))
+                        .hover(|s| s.opacity(0.90))
+                        .on_click(move |_, window, app| {
+                            on_close(ReviewUiAction::Close, window, app)
+                        })
+                        .child(REVIEW_BACK_LABEL),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .child(task.title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(argb_to_hsla(chip_bg))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(chip_fg))
+                        .child(AppController::dispatch_status_label(&task.status)),
+                ),
+        );
+
+    if let Some(err) = &state.review_error {
+        root = root.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(GestuSpacing::XL))
+                .pb(px(GestuSpacing::SM))
+                .text_size(px(11.5))
+                .text_color(argb_to_hsla(palette.error))
+                .child(err.clone()),
+        );
+    }
+
+    let annotations = ctrl.list_review_annotations(&task.id);
+    let unresolved: Vec<&ReviewAnnotation> =
+        annotations.iter().filter(|a| !a.resolved).collect();
+
+    let mut body = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scrollbar()
+        .px(px(GestuSpacing::XL))
+        .pb(px(GestuSpacing::MD))
+        .flex()
+        .flex_col()
+        .gap(px(GestuSpacing::LG));
+
+    match ctrl.task_review_diff(&task.id) {
+        Err(e) => {
+            body = body.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child(e),
+            );
+        }
+        Ok(diff) => {
+            // Anchors present in this diff, for orphan detection below.
+            let mut anchors: HashSet<String> = HashSet::new();
+            for file in &diff.files {
+                for hunk in &file.hunks {
+                    for l in &hunk.lines {
+                        if let Some(side) = line_side(l.kind) {
+                            let n = l.new_lineno.or(l.old_lineno);
+                            if let Some(n) = n {
+                                anchors.insert(annotation_anchor_key(
+                                    &file.path,
+                                    i64::from(n),
+                                    side,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for file in &diff.files {
+                let mut section = div().w_full().flex().flex_col().gap(px(2.0));
+                // File row: name + counts / New chip / Binary file.
+                let mut file_row = div()
+                    .id(SharedString::from(format!(
+                        "project-review-file-{}",
+                        file.path
+                    )))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(GestuSpacing::SM))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(argb_to_hsla(palette.on_background))
+                            .child(file.path.clone()),
+                    );
+                if file.is_binary {
+                    file_row = file_row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .child(REVIEW_BINARY_LABEL),
+                    );
+                } else {
+                    if file.is_new {
+                        file_row = file_row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .bg(argb_to_hsla(sem.status_ok_container))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(argb_to_hsla(sem.on_status_ok_container))
+                                .child(REVIEW_NEW_LABEL),
+                        );
+                    }
+                    file_row = file_row
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(11.5))
+                                .text_color(argb_to_hsla(sem.status_ok))
+                                .child(format!("+{}", file.additions)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(11.5))
+                                .text_color(argb_to_hsla(palette.error))
+                                .child(format!("-{}", file.deletions)),
+                        );
+                }
+                section = section.child(file_row);
+
+                let mut file_body = div().w_full().flex().flex_col();
+                for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+                    if !hunk.header.is_empty() {
+                        file_body = file_body.child(
+                            div()
+                                .w_full()
+                                .px(px(GestuSpacing::SM))
+                                .py(px(3.0))
+                                .bg(argb_to_hsla(palette.surface_container))
+                                .font_family("JetBrains Mono")
+                                .text_size(px(11.0))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child(hunk.header.clone()),
+                        );
+                    }
+                    for l in &hunk.lines {
+                        let side = line_side(l.kind);
+                        let lineno = l.new_lineno.or(l.old_lineno);
+                        let (bg, fg) = match l.kind {
+                            ReviewLineKind::Added => (
+                                argb_alpha(sem.status_ok_container, 0.55),
+                                argb_to_hsla(palette.on_background),
+                            ),
+                            ReviewLineKind::Removed => (
+                                argb_alpha(palette.error_container, 0.55),
+                                argb_to_hsla(palette.on_background),
+                            ),
+                            ReviewLineKind::Context => {
+                                (argb_to_hsla(palette.background), argb_to_hsla(palette.on_background))
+                            }
+                        };
+                        let sign = match l.kind {
+                            ReviewLineKind::Added => "+",
+                            ReviewLineKind::Removed => "-",
+                            ReviewLineKind::Context => " ",
+                        };
+                        let gutter = |n: Option<u32>| -> String {
+                            n.map(|v| v.to_string()).unwrap_or_default()
+                        };
+                        let mut row = div()
+                            .id(SharedString::from(format!(
+                                "project-review-line-{}-{}-{}-{}",
+                                file.path,
+                                hunk_idx,
+                                l.old_lineno.unwrap_or(0),
+                                l.new_lineno.unwrap_or(0)
+                            )))
+                            .w_full()
+                            .min_w_0()
+                            .px(px(GestuSpacing::SM))
+                            .py(px(1.0))
+                            .bg(bg)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(GestuSpacing::SM))
+                            .font_family("JetBrains Mono")
+                            .text_size(px(11.5))
+                            .text_color(fg)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(44.0))
+                                    .text_right()
+                                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                                    .child(gutter(l.old_lineno)),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(44.0))
+                                    .text_right()
+                                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                                    .child(gutter(l.new_lineno)),
+                            )
+                            .child(div().flex_shrink_0().child(sign))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(if l.content.is_empty() {
+                                        " ".to_string()
+                                    } else {
+                                        l.content.clone()
+                                    }),
+                            );
+                        let target_here = match (side, lineno) {
+                            (Some(s), Some(n)) => Some(AnnotationTarget {
+                                path: file.path.clone(),
+                                line: i64::from(n),
+                                side: s.to_string(),
+                            }),
+                            _ => None,
+                        };
+                        if editable {
+                            if let (Some(t), Some(s)) = (&target_here, side) {
+                                let on_review = callbacks.on_review_action.clone();
+                                let t = t.clone();
+                                row = row.cursor_pointer().on_click(move |_, window, app| {
+                                    on_review(
+                                        ReviewUiAction::Line {
+                                            path: t.path.clone(),
+                                            line: t.line,
+                                            side: s.to_string(),
+                                        },
+                                        window,
+                                        app,
+                                    )
+                                });
+                            }
+                        }
+                        file_body = file_body.child(row);
+
+                        // Inline composer under the targeted line.
+                        if editable
+                            && state.annotation_target.as_ref() == target_here.as_ref()
+                            && target_here.is_some()
+                        {
+                            if let Some(input_ent) = &state.annotation_input {
+                                let on_review = callbacks.on_review_action.clone();
+                                let tid = task.id.clone();
+                                file_body = file_body.child(
+                                    div()
+                                        .id("project-review-composer")
+                                        .w_full()
+                                        .mx(px(GestuSpacing::XL))
+                                        .my(px(GestuSpacing::SM))
+                                        .px(px(GestuSpacing::MD))
+                                        .py(px(GestuSpacing::SM))
+                                        .rounded(px(GestuRadius::CONTROL))
+                                        .bg(argb_to_hsla(palette.surface_container))
+                                        .border_1()
+                                        .border_color(line)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(GestuSpacing::SM))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Input::new(input_ent).appearance(false).bordered(false)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("project-review-add-note")
+                                                .cursor_pointer()
+                                                .flex_shrink_0()
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(GestuRadius::PILL))
+                                                .bg(argb_to_hsla(palette.primary))
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(argb_to_hsla(palette.on_primary))
+                                                .hover(|s| s.opacity(0.90))
+                                                .on_click(move |_, window, app| {
+                                                    on_review(
+                                                        ReviewUiAction::AddNote {
+                                                            task_id: tid.clone(),
+                                                        },
+                                                        window,
+                                                        app,
+                                                    )
+                                                })
+                                                .child(REVIEW_ADD_NOTE_LABEL),
+                                        ),
+                                );
+                            }
+                        }
+
+                        // Saved notes anchored to this line.
+                        if let Some(t) = &target_here {
+                            for ann in &unresolved {
+                                if ann.path.as_deref() == Some(t.path.as_str())
+                                    && ann.line == Some(t.line)
+                                    && ann.side.as_deref() == Some(t.side.as_str())
+                                {
+                                    file_body =
+                                        file_body.child(annotation_card(palette, ann, editable, callbacks));
+                                }
+                            }
+                        }
+                    }
+                }
+                // Orphan notes for this file (anchor no longer in the
+                // diff): still rendered so nothing silently vanishes.
+                for ann in &unresolved {
+                    let orphan = match (&ann.path, ann.line, &ann.side) {
+                        (Some(p), Some(ln), Some(s)) => {
+                            p == &file.path
+                                && !anchors.contains(&annotation_anchor_key(p, ln, s))
+                        }
+                        _ => false,
+                    };
+                    if orphan {
+                        file_body =
+                            file_body.child(annotation_card(palette, ann, editable, callbacks));
+                    }
+                }
+                section = section.child(file_body);
+                body = body.child(section);
+            }
+        }
+    }
+    root = root.child(body);
+
+    // Bottom actions — AwaitingReview only (read-only otherwise).
+    if editable {
+        let has_notes = !unresolved.is_empty();
+        let on_keep = callbacks.on_review_action.clone();
+        let tid_keep = task.id.clone();
+        let on_ask = callbacks.on_review_action.clone();
+        let tid_ask = task.id.clone();
+        let on_undo = callbacks.on_review_action.clone();
+        let tid_undo = task.id.clone();
+
+        let mut ask_btn = div()
+            .id("project-review-ask")
+            .flex_shrink_0()
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(GestuRadius::PILL))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD);
+        ask_btn = if has_notes {
+            ask_btn
+                .cursor_pointer()
+                .bg(argb_to_hsla(palette.surface_container))
+                .border_1()
+                .border_color(line)
+                .text_color(argb_to_hsla(palette.on_background))
+                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                .on_click(move |_, window, app| {
+                    on_ask(
+                        ReviewUiAction::Ask {
+                            task_id: tid_ask.clone(),
+                        },
+                        window,
+                        app,
+                    )
+                })
+        } else {
+            ask_btn
+                .bg(argb_to_hsla(sem.disabled_container))
+                .text_color(argb_to_hsla(sem.disabled_content))
+        };
+        let ask_btn = ask_btn.child(REVIEW_ASK_LABEL);
+
+        root = root.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(GestuSpacing::XL))
+                .py(px(GestuSpacing::MD))
+                .border_t_1()
+                .border_color(line)
+                .bg(argb_to_hsla(palette.surface_container_low))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(GestuSpacing::SM))
+                .child(
+                    div()
+                        .id("project-review-keep")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(14.0))
+                        .py(px(7.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(argb_to_hsla(palette.primary))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_primary))
+                        .hover(|s| s.opacity(0.90))
+                        .on_click(move |_, window, app| {
+                            on_keep(
+                                ReviewUiAction::Keep {
+                                    task_id: tid_keep.clone(),
+                                },
+                                window,
+                                app,
+                            )
+                        })
+                        .child(REVIEW_KEEP_LABEL),
+                )
+                .child(ask_btn)
+                .child(
+                    div()
+                        .id("project-review-undo")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.error))
+                        .hover(|s| s.bg(argb_alpha(palette.error, 0.08)))
+                        .on_click(move |_, window, app| {
+                            on_undo(
+                                ReviewUiAction::Undo {
+                                    task_id: tid_undo.clone(),
+                                },
+                                window,
+                                app,
+                            )
+                        })
+                        .child(REVIEW_UNDO_LABEL),
+                ),
+        );
+    }
+
+    root.into_any_element()
+}
+
 fn empty_projects(
     palette: &GestuPalette,
     state: &ProjectsUiState,
@@ -879,7 +1846,22 @@ fn empty_projects(
         .into_any_element()
 }
 
-fn task_card(ctrl: &Arc<AppController>, palette: &GestuPalette, task: &WorkTask) -> AnyElement {
+/// S5: tasks that open the Review view (in-place) instead of Chat.
+pub fn opens_review(status: WorkTaskStatus) -> bool {
+    matches!(
+        status,
+        WorkTaskStatus::AwaitingReview
+            | WorkTaskStatus::ChangesRequested
+            | WorkTaskStatus::Done
+    )
+}
+
+fn task_card(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    task: &WorkTask,
+    callbacks: &ProjectsCallbacks,
+) -> AnyElement {
     let sem = GestuSemantics::for_palette(palette);
     let (chip_bg, chip_fg) = match status_tone(task.status) {
         StatusTone::Muted => (palette.surface_container_high, palette.on_surface_variant),
@@ -905,7 +1887,18 @@ fn task_card(ctrl: &Arc<AppController>, palette: &GestuPalette, task: &WorkTask)
         .items_center()
         .gap(px(GestuSpacing::MD));
 
-    if let Some(cid) = conversation_id {
+    if opens_review(task.status) {
+        // S5: AwaitingReview / ChangesRequested / Done open the Review
+        // view in-place; every other status keeps the Chat behavior.
+        let on_review = callbacks.on_review_action.clone();
+        let tid = task.id.clone();
+        card = card
+            .cursor_pointer()
+            .hover(|s| s.bg(argb_to_hsla(palette.surface_container)))
+            .on_click(move |_, window, app| {
+                on_review(ReviewUiAction::Open(tid.clone()), window, app)
+            });
+    } else if let Some(cid) = conversation_id {
         let ctrl_open = ctrl.clone();
         card = card
             .cursor_pointer()
@@ -1207,6 +2200,128 @@ mod tests {
         let long = title_from_prompt(&"x".repeat(200));
         assert_eq!(long.chars().count(), 81);
         assert!(long.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn review_strings_are_exact_and_opens_review_gate() {
+        assert_eq!(REVIEW_BACK_LABEL, "\u{2039} Jobs");
+        assert_eq!(REVIEW_KEEP_LABEL, "Keep changes");
+        assert_eq!(REVIEW_ASK_LABEL, "Ask for changes");
+        assert_eq!(REVIEW_UNDO_LABEL, "Undo\u{2026}");
+        assert_eq!(REVIEW_NEW_LABEL, "New");
+        assert_eq!(REVIEW_BINARY_LABEL, "Binary file");
+        assert_eq!(REVIEW_ADD_NOTE_LABEL, "Add note");
+        assert_eq!(REVIEW_NOTE_PLACEHOLDER, "What should change here?");
+        assert!(opens_review(WorkTaskStatus::AwaitingReview));
+        assert!(opens_review(WorkTaskStatus::ChangesRequested));
+        assert!(opens_review(WorkTaskStatus::Done));
+        assert!(!opens_review(WorkTaskStatus::Queued));
+        assert!(!opens_review(WorkTaskStatus::Running));
+        assert!(!opens_review(WorkTaskStatus::Failed));
+        assert!(!opens_review(WorkTaskStatus::Cancelled));
+    }
+
+    #[test]
+    fn parse_unified_diff_multi_file_structure_and_counts() {
+        let text = r"diff --git a/src/main.rs b/src/main.rs
+index 111..222 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,3 @@ fn header
+ line1
+-line2
++line2 changed
+ line3
+\ No newline at end of file
+diff --git a/added.txt b/added.txt
+new file mode 100644
+index 000..333
+--- /dev/null
++++ b/added.txt
+@@ -0,0 +1,2 @@
++hello
++world
+diff --git a/bin.dat b/bin.dat
+index 444..555 100644
+Binary files a/bin.dat and b/bin.dat differ
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+index 666..000
+--- a/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+";
+        let diff = parse_unified_diff(text);
+        assert_eq!(diff.files.len(), 4, "{diff:?}");
+
+        let main = &diff.files[0];
+        assert_eq!(main.path, "src/main.rs");
+        assert_eq!(main.old_path.as_deref(), Some("src/main.rs"));
+        assert!(!main.is_new && !main.is_binary);
+        assert_eq!((main.additions, main.deletions), (1, 1));
+        assert_eq!(main.hunks.len(), 1);
+        let hunk = &main.hunks[0];
+        assert_eq!((hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines), (1, 3, 1, 3));
+        assert!(hunk.header.starts_with("@@ -1,3 +1,3 @@"));
+        let kinds: Vec<(ReviewLineKind, Option<u32>, Option<u32>)> = hunk
+            .lines
+            .iter()
+            .map(|l| (l.kind, l.old_lineno, l.new_lineno))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (ReviewLineKind::Context, Some(1), Some(1)),
+                (ReviewLineKind::Removed, Some(2), None),
+                (ReviewLineKind::Added, None, Some(2)),
+                (ReviewLineKind::Context, Some(3), Some(3)),
+            ]
+        );
+        assert_eq!(hunk.lines[2].content, "line2 changed");
+
+        let added = &diff.files[1];
+        assert_eq!(added.path, "added.txt");
+        assert!(added.is_new);
+        assert_eq!(added.old_path, None);
+        assert_eq!((added.additions, added.deletions), (2, 0));
+        assert_eq!(added.hunks[0].lines[1].new_lineno, Some(2));
+
+        let bin = &diff.files[2];
+        assert_eq!(bin.path, "bin.dat");
+        assert!(bin.is_binary);
+        assert!(bin.hunks.is_empty());
+
+        let gone = &diff.files[3];
+        assert_eq!(gone.path, "gone.txt", "deleted file keeps old path");
+        assert_eq!((gone.additions, gone.deletions), (0, 1));
+
+        // Empty diff and truncation-only input parse to no files.
+        assert!(parse_unified_diff("").files.is_empty());
+        assert!(parse_unified_diff("[... truncated: diff exceeded 512 KiB ...]\n")
+            .files
+            .is_empty());
+    }
+
+    #[test]
+    fn build_untracked_file_is_added_view_bounded_and_binary_aware() {
+        let f = build_untracked_file("new.txt", b"one\ntwo\nthree");
+        assert!(f.is_new && !f.is_binary);
+        assert_eq!((f.additions, f.deletions), (3, 0));
+        assert_eq!(f.hunks.len(), 1);
+        assert_eq!(f.hunks[0].lines[2].content, "three");
+        assert_eq!(f.hunks[0].lines[2].new_lineno, Some(3));
+        assert!(f.hunks[0].lines.iter().all(|l| l.kind == ReviewLineKind::Added));
+
+        // Bounded: a >512 KiB single line is capped at the byte limit.
+        let big = vec![b'x'; MAX_UNTRACKED_BYTES + 4096];
+        let f = build_untracked_file("big.txt", &big);
+        assert_eq!(f.hunks[0].lines[0].content.len(), MAX_UNTRACKED_BYTES);
+
+        // NUL byte in the sniff window -> binary, no line view.
+        let f = build_untracked_file("raw.bin", b"a\0b\n");
+        assert!(f.is_binary);
+        assert!(f.hunks.is_empty());
     }
 
     #[test]

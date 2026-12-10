@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -27,8 +27,8 @@ use gestu_storage::email::EmailAccountStore;
 use gestu_storage::models::{
     Attachment, ChatMessage, ChatRole, Conversation, ConversationFolder, CreatedFile,
     LocalEngineLaunchConfig, McpServerConfig, MemoryCategory, MessagePart, ResponseStat,
-    Project, SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode, WorkTask,
-    WorkTaskStatus, Worktree, WorktreeStatus,
+    Project, ReviewAnnotation, SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode,
+    WorkTask, WorkTaskStatus, Worktree, WorktreeStatus,
 };
 use gestu_storage::settings::AppSettings;
 use gestu_storage::{
@@ -37,7 +37,7 @@ use gestu_storage::{
 };
 use gestu_tools::all_builtin_tools;
 use gestu_tools::dispatch::{DispatchScope, ScopedExecutor};
-use gestu_tools::gates::ConsentGates;
+use gestu_tools::gates::{ConsentGates, DestructiveActionType};
 use gestu_tools::git;
 use gestu_tools::mcp::manager::{McpServerManager, McpServerStatus};
 use gestu_tools::mcp::presets::{PopularMcpServer, import_claude_desktop_config, popular_mcp_servers};
@@ -879,6 +879,245 @@ pub fn awaiting_review_count_in(store: &ConversationStore) -> usize {
         }
     }
     total
+}
+
+// ---------------------------------------------------------------------------
+// S5: review glue (diff / annotations / keep / ask-for-changes / undo)
+// Surgical additions next to the PM glue above; the `*_in` free fns are
+// the test seams (no controller/spawn needed), mirroring
+// `create_project_from_folder_in`.
+// ---------------------------------------------------------------------------
+
+pub const REVIEW_JOB_NOT_FOUND: &str = "This job couldn't be found.";
+pub const REVIEW_SAFE_COPY_GONE: &str = "The safe copy for this job is gone.";
+pub const REVIEW_SAFE_COPY_WRONG: &str =
+    "That job's safe copy looks wrong \u{2014} nothing was changed.";
+
+/// S5 containment: the resolved worktree must be a proper descendant of
+/// the canonical project root (dispatch worktrees live under
+/// `<root>/.gestu-worktrees/<task>`). Both sides are canonicalized so
+/// junction/symlink ancestors and `\\?\` verbatim prefixes resolve
+/// consistently. Pure path logic + fs metadata only — unit-testable.
+pub fn contained_worktree_path(
+    project_root: &Path,
+    worktree: &Path,
+) -> Result<PathBuf, String> {
+    let root = std::fs::canonicalize(project_root).map_err(|_| REVIEW_SAFE_COPY_WRONG.to_string())?;
+    let wt =
+        std::fs::canonicalize(worktree).map_err(|_| REVIEW_SAFE_COPY_WRONG.to_string())?;
+    if wt == root || !wt.starts_with(&root) {
+        return Err(REVIEW_SAFE_COPY_WRONG.to_string());
+    }
+    Ok(wt)
+}
+
+/// Load (task, project, contained worktree path) for a review action.
+/// Missing task/project -> `REVIEW_JOB_NOT_FOUND`; missing worktree
+/// row/dir -> `REVIEW_SAFE_COPY_GONE`; escaping path -> WRONG.
+fn resolve_review_worktree_in(
+    store: &ConversationStore,
+    task_id: &str,
+) -> Result<(WorkTask, Project, PathBuf), String> {
+    let task = store
+        .get_work_task(task_id)
+        .map_err(|_| REVIEW_JOB_NOT_FOUND.to_string())?
+        .ok_or_else(|| REVIEW_JOB_NOT_FOUND.to_string())?;
+    let project = store
+        .get_project(&task.project_id)
+        .map_err(|_| REVIEW_JOB_NOT_FOUND.to_string())?
+        .ok_or_else(|| REVIEW_JOB_NOT_FOUND.to_string())?;
+    let wt_id = task
+        .worktree_id
+        .clone()
+        .ok_or_else(|| REVIEW_SAFE_COPY_GONE.to_string())?;
+    let row = store
+        .list_worktrees(&project.id)
+        .map_err(|_| REVIEW_SAFE_COPY_GONE.to_string())?
+        .into_iter()
+        .find(|w| w.id == wt_id)
+        .ok_or_else(|| REVIEW_SAFE_COPY_GONE.to_string())?;
+    let raw_path = PathBuf::from(&row.path);
+    if !raw_path.is_dir() {
+        return Err(REVIEW_SAFE_COPY_GONE.to_string());
+    }
+    let contained = contained_worktree_path(Path::new(&project.root_path), &raw_path)?;
+    Ok((task, project, contained))
+}
+
+/// S5: agent-facing digest of unresolved annotations, exact format:
+/// `"Please make these changes:\n\n- <path>:<line> \u{2014} <body>"`
+/// per note (path/line segments omitted when the anchor lacks them).
+pub fn annotation_digest(annotations: &[ReviewAnnotation]) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(annotations.len());
+    for ann in annotations {
+        let body = ann.body.trim();
+        let line = match (&ann.path, ann.line) {
+            (Some(p), Some(l)) => format!("- {p}:{l} \u{2014} {body}"),
+            (Some(p), None) => format!("- {p} \u{2014} {body}"),
+            _ => format!("- {body}"),
+        };
+        lines.push(line);
+    }
+    format!("Please make these changes:\n\n{}", lines.join("\n"))
+}
+
+/// Store-backed core of `add_review_annotation` (test seam).
+pub fn add_review_annotation_in(
+    store: &ConversationStore,
+    task_id: &str,
+    path: Option<&str>,
+    line: Option<i64>,
+    side: Option<&str>,
+    body: &str,
+) -> Result<ReviewAnnotation, String> {
+    if body.trim().is_empty() {
+        return Err("Write a note first.".to_string());
+    }
+    let task = store
+        .get_work_task(task_id)
+        .map_err(|_| REVIEW_JOB_NOT_FOUND.to_string())?
+        .ok_or_else(|| REVIEW_JOB_NOT_FOUND.to_string())?;
+    let clean_opt = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let ann = ReviewAnnotation {
+        id: Uuid::new_v4().to_string(),
+        work_task_id: task.id.clone(),
+        path: clean_opt(path),
+        line,
+        side: clean_opt(side),
+        body: body.trim().to_string(),
+        resolved: false,
+        created_at: Utc::now().timestamp_millis(),
+    };
+    store
+        .insert_annotation(&ann)
+        .map_err(|e| format!("Couldn't save this note. Please try again. ({e})"))
+}
+
+/// Store-backed core of `list_review_annotations`: unresolved first,
+/// then created-at (then id) — the order the review UI renders.
+pub fn list_review_annotations_in(
+    store: &ConversationStore,
+    task_id: &str,
+) -> Result<Vec<ReviewAnnotation>, String> {
+    let mut all = store
+        .list_annotations(task_id, true)
+        .map_err(|e| format!("Couldn't load your notes. Please try again. ({e})"))?;
+    all.sort_by(|a, b| {
+        a.resolved
+            .cmp(&b.resolved)
+            .then(a.created_at.cmp(&b.created_at))
+            .then(a.id.cmp(&b.id))
+    });
+    Ok(all)
+}
+
+/// What `request_changes_in` persisted (spawn/resolve/status are the
+/// controller's job, after a successful spawn).
+#[derive(Debug)]
+pub struct RequestChangesOutcome {
+    pub followup: WorkTask,
+    pub annotation_ids: Vec<String>,
+}
+
+/// Store-backed core of `request_changes` (test seam): validates >=1
+/// unresolved annotation, persists the follow-up task in the SAME
+/// worktree + SAME conversation as the reviewed task. Does not spawn,
+/// resolve annotations, or flip the previous task's status.
+pub fn request_changes_in(
+    store: &ConversationStore,
+    task_id: &str,
+) -> Result<RequestChangesOutcome, String> {
+    let prev = store
+        .get_work_task(task_id)
+        .map_err(|_| REVIEW_JOB_NOT_FOUND.to_string())?
+        .ok_or_else(|| REVIEW_JOB_NOT_FOUND.to_string())?;
+    let open = store
+        .list_annotations(task_id, false)
+        .map_err(|e| format!("Couldn't load your notes. Please try again. ({e})"))?;
+    if open.is_empty() {
+        return Err("Add at least one note first.".to_string());
+    }
+    let prompt = annotation_digest(&open);
+    let now = Utc::now().timestamp_millis();
+    let followup = WorkTask {
+        id: Uuid::new_v4().to_string(),
+        project_id: prev.project_id.clone(),
+        worktree_id: prev.worktree_id.clone(),
+        title: "Changes requested".to_string(),
+        prompt,
+        status: WorkTaskStatus::Queued,
+        conversation_id: prev.conversation_id.clone(),
+        safety_preset: prev.safety_preset.clone(),
+        model_instance_id: prev.model_instance_id.clone(),
+        model_id: prev.model_id.clone(),
+        thinking_depth: prev.thinking_depth.clone(),
+        base_sha: prev.base_sha.clone(),
+        pr_url: None,
+        pr_number: None,
+        created_at: now,
+        updated_at: now,
+    };
+    store
+        .create_work_task(&followup)
+        .map_err(|e| format!("Couldn't save this dispatch. Please try again. ({e})"))?;
+    let annotation_ids = open.iter().map(|a| a.id.clone()).collect();
+    Ok(RequestChangesOutcome {
+        followup,
+        annotation_ids,
+    })
+}
+
+/// Recursively collect files under an untracked directory entry
+/// (porcelain reports wholly-untracked dirs once), bounded in depth
+/// and count. Paths are worktree-relative.
+fn expand_untracked_dir(
+    worktree: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    if depth > 8 || out.len() >= 512 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            expand_untracked_dir(worktree, &path, depth + 1, out);
+        } else if let Ok(rel) = path.strip_prefix(worktree) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+            if out.len() >= 512 {
+                return;
+            }
+        }
+    }
+}
+
+/// Read an untracked file with canonical containment vs the worktree
+/// (junction ancestors resolved by `canonicalize` on both sides),
+/// capped at the review byte limit. Any escape/failure -> `None`.
+fn read_contained_bounded(worktree: &Path, full: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let root = std::fs::canonicalize(worktree).ok()?;
+    let canon = std::fs::canonicalize(full).ok()?;
+    if canon == root || !canon.starts_with(&root) {
+        return None;
+    }
+    let file = std::fs::File::open(&canon).ok()?;
+    let mut bytes = Vec::new();
+    file.take((crate::ui::projects::MAX_UNTRACKED_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
 }
 
 impl AppController {
@@ -3419,15 +3658,22 @@ impl AppController {
         self.conversations_db
             .create_work_task(&task)
             .map_err(|e| format!("Couldn't save this dispatch. Please try again. ({e})"))?;
+        self.spawn_dispatch_run(&task_id);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(task_id)
+    }
+
+    /// S5: shared fire-and-forget spawn of `run_dispatch` on the
+    /// controller runtime (factored out of `start_dispatch`;
+    /// follow-up dispatches reuse it verbatim).
+    pub fn spawn_dispatch_run(self: &Arc<Self>, task_id: &str) {
         let this = Arc::clone(self);
-        let spawn_id = task_id.clone();
+        let spawn_id = task_id.to_string();
         self.runtime.spawn(async move {
             if let Err(e) = this.run_dispatch(&spawn_id).await {
                 tracing::error!(task_id = %spawn_id, error = %e, "dispatch failed");
             }
         });
-        let _ = self.ui_tx.send(UiNotification::Refresh);
-        Ok(task_id)
     }
 
     /// Queued consent-gate requests across all five gates (the
@@ -3441,6 +3687,211 @@ impl AppController {
     /// [`awaiting_review_count_in`] for the cross-project strategy.
     pub fn awaiting_review_count(&self) -> usize {
         awaiting_review_count_in(&self.conversations_db)
+    }
+
+    // -- S5: review backend ---------------------------------------------------
+
+    /// Parsed diff for the review view: tracked changes vs the task's
+    /// `base_sha` (or HEAD), plus synthesized views of untracked files
+    /// (bounded reads, canonical containment vs the worktree). All file
+    /// content is read from the WORKTREE, never the main checkout.
+    pub fn task_review_diff(
+        &self,
+        task_id: &str,
+    ) -> Result<crate::ui::projects::ReviewDiff, String> {
+        let (task, _project, worktree_path) =
+            resolve_review_worktree_in(&self.conversations_db, task_id)?;
+        let base = task.base_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let raw = git::diff_text(&worktree_path, base)
+            .map_err(|_| "Gestu couldn't load the changes for this job.".to_string())?;
+        let mut diff = crate::ui::projects::parse_unified_diff(&raw);
+        let known: HashSet<String> = diff.files.iter().map(|f| f.path.clone()).collect();
+
+        // Untracked files never appear in `git diff`; expand directory
+        // entries (porcelain collapses wholly-untracked dirs) and
+        // synthesize an all-added view per file.
+        let mut rel_files: Vec<String> = Vec::new();
+        for rel in git::untracked_files(&worktree_path).unwrap_or_default() {
+            let rel = rel.trim_end_matches('/');
+            if rel.is_empty() {
+                continue;
+            }
+            let full = worktree_path.join(rel);
+            if full.is_dir() {
+                expand_untracked_dir(&worktree_path, &full, 0, &mut rel_files);
+            } else {
+                rel_files.push(rel.to_string());
+            }
+        }
+        for rel in rel_files {
+            let posix = rel.replace('\\', "/");
+            if known.contains(&posix) {
+                continue;
+            }
+            let full = worktree_path.join(&rel);
+            let bytes = read_contained_bounded(&worktree_path, &full);
+            match bytes {
+                Some(bytes) => {
+                    diff.files
+                        .push(crate::ui::projects::build_untracked_file(&posix, &bytes));
+                }
+                None => {
+                    diff.files.push(crate::ui::projects::ReviewFile {
+                        path: posix,
+                        old_path: None,
+                        is_new: true,
+                        is_binary: false,
+                        additions: 0,
+                        deletions: 0,
+                        hunks: Vec::new(),
+                    });
+                }
+            }
+        }
+        Ok(diff)
+    }
+
+    /// Persist a review note (see `add_review_annotation_in`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_review_annotation(
+        &self,
+        task_id: &str,
+        path: Option<&str>,
+        line: Option<i64>,
+        side: Option<&str>,
+        body: &str,
+    ) -> Result<ReviewAnnotation, String> {
+        let ann = add_review_annotation_in(
+            &self.conversations_db,
+            task_id,
+            path,
+            line,
+            side,
+            body,
+        )?;
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(ann)
+    }
+
+    /// Review notes for a task, unresolved first (empty on any error).
+    pub fn list_review_annotations(&self, task_id: &str) -> Vec<ReviewAnnotation> {
+        list_review_annotations_in(&self.conversations_db, task_id).unwrap_or_default()
+    }
+
+    /// Resolve (soft-delete) a note — the review card × action.
+    pub fn remove_review_annotation(&self, annotation_id: &str) -> Result<(), String> {
+        let matched = self
+            .conversations_db
+            .resolve_annotation(annotation_id)
+            .map_err(|e| format!("Couldn't save this note. Please try again. ({e})"))?;
+        if !matched {
+            return Err("This note couldn't be found.".to_string());
+        }
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(())
+    }
+
+    /// "Ask for changes": persist a follow-up task (same worktree +
+    /// same conversation + prev preset/base, prompt = annotation
+    /// digest via `request_changes_in`), spawn it with
+    /// `spawn_dispatch_run`, then — only once the spawn succeeded —
+    /// resolve the consumed annotations and flip the previous task to
+    /// `ChangesRequested` (immediately on spawn, documented).
+    /// `run_dispatch` reuses the linked worktree/conversation, so the
+    /// follow-up turn continues in place.
+    pub fn request_changes(self: &Arc<Self>, task_id: &str) -> Result<String, String> {
+        let outcome = request_changes_in(&self.conversations_db, task_id)?;
+        let new_id = outcome.followup.id.clone();
+        self.spawn_dispatch_run(&new_id);
+        for ann_id in &outcome.annotation_ids {
+            let _ = self.conversations_db.resolve_annotation(ann_id);
+        }
+        let _ = self
+            .conversations_db
+            .update_work_task_status(task_id, WorkTaskStatus::ChangesRequested);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(new_id)
+    }
+
+    /// "Keep changes": consent-gate FIRST (mirrors the `fs_write`
+    /// confirmation pattern in `scoped_fs::confirm_fs_write`), then
+    /// `git add -A` + commit `"Gestu: <task title>"` in the WORKTREE.
+    /// Async because the gate is; the UI spawns it on the runtime.
+    /// Success lands the task in `Done`. (Storage has no worktree-head
+    /// field, so no head is recorded — the commit stays reachable via
+    /// the worktree branch.)
+    pub async fn keep_changes(&self, task_id: &str) -> Result<(), String> {
+        let (task, project, worktree_path) =
+            resolve_review_worktree_in(&self.conversations_db, task_id)?;
+        let folder = project_name_for_folder(Path::new(&project.root_path));
+        let summary = format!(
+            "Keep changes in {folder}? Gestu will save them to your project."
+        );
+        let confirmed = self
+            .gates
+            .action
+            .confirm_action(
+                DestructiveActionType::HostFileWrite,
+                summary,
+                folder.clone(),
+                vec![("Job".into(), task.title.clone())],
+                worktree_path.display().to_string(),
+                task.conversation_id.clone(),
+            )
+            .await;
+        if !confirmed {
+            return Err("Nothing was changed.".to_string());
+        }
+        git::add_all(&worktree_path)
+            .map_err(|_| "Gestu couldn't keep those changes. Please try again.".to_string())?;
+        match git::commit(&worktree_path, &format!("Gestu: {}", task.title)) {
+            Ok(()) => {}
+            Err(e) if e == "nothing to commit" => {
+                return Err("There are no changes to keep.".to_string());
+            }
+            Err(_) => {
+                return Err(
+                    "Gestu couldn't keep those changes. Please try again.".to_string()
+                );
+            }
+        }
+        let _ = self
+            .conversations_db
+            .update_work_task_status(task_id, WorkTaskStatus::Done);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(())
+    }
+
+    /// "Undo…": consent-gate first, then discard every uncommitted
+    /// worktree change (`git restore` + `git clean -fd`) and land the
+    /// task in `Cancelled` (the job is effectively abandoned).
+    pub async fn undo_worktree_changes(&self, task_id: &str) -> Result<(), String> {
+        let (task, project, worktree_path) =
+            resolve_review_worktree_in(&self.conversations_db, task_id)?;
+        let folder = project_name_for_folder(Path::new(&project.root_path));
+        let confirmed = self
+            .gates
+            .action
+            .confirm_action(
+                DestructiveActionType::HostFileDelete,
+                "Discard all changes in the safe copy?",
+                folder.clone(),
+                vec![("Job".into(), task.title.clone())],
+                worktree_path.display().to_string(),
+                task.conversation_id.clone(),
+            )
+            .await;
+        if !confirmed {
+            return Err("Nothing was changed.".to_string());
+        }
+        git::restore_worktree(&worktree_path).map_err(|_| {
+            "Gestu couldn't undo those changes. Please try again.".to_string()
+        })?;
+        let _ = self
+            .conversations_db
+            .update_work_task_status(task_id, WorkTaskStatus::Cancelled);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(())
     }
 
     /// Total things waiting on the user: pending approvals + reviews.
@@ -4545,6 +4996,147 @@ mod tests {
         assert_eq!(awaiting_review_count_in(&store), 1);
 
         drop(store);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn annotation_digest_format_is_exact() {
+        let mk = |id: &str, path: Option<&str>, line: Option<i64>, body: &str| ReviewAnnotation {
+            id: id.into(),
+            work_task_id: "t1".into(),
+            path: path.map(str::to_string),
+            line,
+            side: Some("right".into()),
+            body: body.into(),
+            resolved: false,
+            created_at: 0,
+        };
+        let anns = vec![
+            mk("a1", Some("src/a.rs"), Some(12), "  Fix this  "),
+            mk("a2", Some("src/b.rs"), Some(3), "And that"),
+            mk("a3", None, None, "General"),
+        ];
+        assert_eq!(
+            annotation_digest(&anns),
+            "Please make these changes:\n\n- src/a.rs:12 \u{2014} Fix this\n- src/b.rs:3 \u{2014} And that\n- General"
+        );
+        assert_eq!(annotation_digest(&[]), "Please make these changes:\n\n");
+    }
+
+    #[test]
+    fn review_annotation_and_request_changes_validation_in_store() {
+        let (tmp, store) = s3b_temp_store();
+        let now = Utc::now().timestamp_millis();
+        store
+            .create_project(&Project {
+                id: "p1".into(),
+                name: "P1".into(),
+                root_path: r"C:\repos\p1".into(),
+                remote_url: None,
+                default_branch: None,
+                created_at: now,
+                updated_at: now,
+                archived: false,
+            })
+            .expect("seed project");
+        let mut prev = build_dispatch_work_task("p1", "Original job", "do it", Some(SafetyPreset::Safe));
+        prev.status = WorkTaskStatus::AwaitingReview;
+        prev.worktree_id = Some("w1".into());
+        prev.conversation_id = Some("c1".into());
+        prev.base_sha = Some("abc123".into());
+        store.create_work_task(&prev).expect("seed prev task");
+
+        // Empty body and missing task are rejected before any insert.
+        assert_eq!(
+            add_review_annotation_in(&store, &prev.id, Some("a.rs"), Some(1), Some("right"), "  ")
+                .unwrap_err(),
+            "Write a note first."
+        );
+        assert_eq!(
+            add_review_annotation_in(&store, "missing", Some("a.rs"), Some(1), Some("right"), "x")
+                .unwrap_err(),
+            REVIEW_JOB_NOT_FOUND
+        );
+
+        // No annotations: request_changes refuses and persists nothing.
+        assert_eq!(
+            request_changes_in(&store, &prev.id).unwrap_err(),
+            "Add at least one note first."
+        );
+        assert_eq!(store.list_work_tasks("p1", None).unwrap().len(), 1);
+
+        let ann = add_review_annotation_in(
+            &store,
+            &prev.id,
+            Some("src/a.rs"),
+            Some(12),
+            Some("right"),
+            "Fix this",
+        )
+        .expect("insert annotation");
+        let outcome = request_changes_in(&store, &prev.id).expect("request changes");
+        let follow = &outcome.followup;
+        assert_eq!(follow.title, "Changes requested");
+        assert_eq!(follow.project_id, "p1");
+        assert_eq!(follow.worktree_id.as_deref(), Some("w1"));
+        assert_eq!(follow.conversation_id.as_deref(), Some("c1"));
+        assert_eq!(follow.safety_preset.as_deref(), Some("safe"));
+        assert_eq!(follow.base_sha.as_deref(), Some("abc123"));
+        assert_eq!(follow.status, WorkTaskStatus::Queued);
+        assert_eq!(
+            follow.prompt,
+            "Please make these changes:\n\n- src/a.rs:12 \u{2014} Fix this"
+        );
+        assert_eq!(outcome.annotation_ids, vec![ann.id.clone()]);
+
+        // The _in seam must NOT consume annotations or flip prev status
+        // (the controller does both, after a successful spawn).
+        let still = store.list_annotations(&prev.id, false).unwrap();
+        assert_eq!(still.len(), 1);
+        assert!(!still[0].resolved);
+        assert_eq!(
+            store.get_work_task(&prev.id).unwrap().unwrap().status,
+            WorkTaskStatus::AwaitingReview
+        );
+        assert_eq!(store.list_work_tasks("p1", None).unwrap().len(), 2);
+
+        // Unresolved-first ordering for the UI list.
+        let listed = list_review_annotations_in(&store, &prev.id).expect("list");
+        assert_eq!(listed[0].id, ann.id);
+        store.resolve_annotation(&ann.id).unwrap();
+        let listed = list_review_annotations_in(&store, &prev.id).expect("list");
+        assert!(listed[0].resolved, "resolved sorts after unresolved");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn contained_worktree_path_rejects_outside_root() {
+        let tmp = std::env::temp_dir().join(format!("gestu-contain-test-{}", Uuid::new_v4()));
+        let root = tmp.join("repo");
+        let inside = root.join(".gestu-worktrees").join("job1");
+        let outside = tmp.join("elsewhere");
+        std::fs::create_dir_all(&inside).expect("create inside worktree");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+
+        let ok = contained_worktree_path(&root, &inside).expect("inside path contained");
+        assert_eq!(ok, std::fs::canonicalize(&inside).expect("canonicalize inside"));
+
+        assert_eq!(
+            contained_worktree_path(&root, &outside).unwrap_err(),
+            REVIEW_SAFE_COPY_WRONG
+        );
+        // The project root itself (main checkout) is not a safe copy.
+        assert_eq!(
+            contained_worktree_path(&root, &root).unwrap_err(),
+            REVIEW_SAFE_COPY_WRONG
+        );
+        assert_eq!(
+            contained_worktree_path(&root, &tmp.join("missing")).unwrap_err(),
+            REVIEW_SAFE_COPY_WRONG
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
