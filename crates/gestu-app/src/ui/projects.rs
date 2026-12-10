@@ -7,11 +7,12 @@
 //! the empty-projects text below and each preset's own `layman_summary()`;
 //! error lines are the backend's layman errors verbatim.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use chrono::{DateTime, Local};
 use gestu_storage::models::{Project, SafetyPreset, WorkTask, WorkTaskStatus};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
     AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -34,6 +35,23 @@ pub const EMPTY_TASKS_TEXT: &str = "No jobs yet \u{2014} describe one below.";
 /// Prompt textarea placeholder.
 pub const PROMPT_PLACEHOLDER: &str = "What would you like done?";
 
+/// Browser toolbar toggle label (S4).
+pub const BROWSER_TOGGLE_LABEL: &str = "Browser";
+
+/// Address bar placeholder.
+pub const BROWSER_ADDRESS_PLACEHOLDER: &str = "Type a web address";
+
+/// Design Mode toggle labels (off / armed), one line each.
+pub const DESIGN_MODE_OFF_LABEL: &str = "Select element";
+pub const DESIGN_MODE_ON_LABEL: &str = "Selecting\u{2026}";
+
+/// First-open browser hint (one-time per profile). Dismissal persists
+/// via `AppSettings::dismiss_tip` under this id — deliberately NOT a
+/// `tips.rs` entry: that file's priority list is this screen's tip bar,
+/// and the browser hint belongs to the browser view itself.
+pub const BROWSER_HINT_ID: &str = "tip.browser_first";
+pub const BROWSER_HINT_TEXT: &str = "This is a mini web browser inside Gestu. Pages stay here. Press Esc in the page to come back to Gestu.";
+
 /// UI-owned state for the Projects screen. Lives in `GestuShell` behind
 /// `Arc<Mutex<..>>` (the sidebar rename-slot precedent); the prompt entity
 /// follows the composer/harness-prompt ownership pattern.
@@ -45,16 +63,22 @@ pub struct ProjectsUiState {
     pub error: Option<String>,
     /// New-job form error (backend layman text verbatim).
     pub form_error: Option<String>,
+    /// S4: Browser view replaces the task-list area when open.
+    pub browser_open: bool,
+    /// S4: address bar (Enter navigates; shell subscribes PressEnter).
+    pub browser_address: Entity<InputState>,
 }
 
 impl ProjectsUiState {
-    pub fn new(prompt: Entity<TextareaState>) -> Self {
+    pub fn new(prompt: Entity<TextareaState>, browser_address: Entity<InputState>) -> Self {
         Self {
             selected_project_id: None,
             prompt,
             preset: SafetyPreset::default(),
             error: None,
             form_error: None,
+            browser_open: false,
+            browser_address,
         }
     }
 }
@@ -70,6 +94,9 @@ pub struct ProjectsCallbacks {
     /// Opens the help overlay (tip bar "Learn more"; window needed to
     /// focus the help search input).
     pub on_open_help: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
+    /// S4: toggle the Browser view (window needed to seed the address
+    /// bar with the project's stored URL on open).
+    pub on_toggle_browser: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
 }
 
 /// Short chip label for a preset (chip row, left to right in
@@ -414,6 +441,8 @@ pub fn render_projects(
             .unwrap_or_default();
         sort_tasks(&mut tasks);
 
+        right = right.child(browser_toolbar(palette, state, callbacks));
+
         right = right.child(
             div()
                 .w_full()
@@ -438,7 +467,9 @@ pub fn render_projects(
                         .truncate()
                         .text_size(px(11.5))
                         .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child(project.root_path.clone()),
+                        // Display strip: rows stored before the
+                        // storage-side normalize still carry `\\?\`.
+                        .child(crate::state::strip_verbatim_prefix(&project.root_path)),
                 ),
         );
 
@@ -463,11 +494,318 @@ pub fn render_projects(
         for task in &tasks {
             task_list = task_list.child(task_card(ctrl, palette, task));
         }
-        right = right.child(task_list);
-        right = right.child(new_job_form(palette, state, callbacks));
+        if state.browser_open {
+            // S4: the Browser view replaces the task list AND the new-job
+            // form (a Design Mode pick closes it again to reveal the
+            // prompt it just filled — see shell's BrowserPick handler).
+            if browser_hint_visible(ctrl) {
+                right = right.child(browser_hint(ctrl, palette));
+            }
+            right = right.child(browser_view(ctrl, palette, state));
+        } else {
+            right = right.child(task_list);
+            right = right.child(new_job_form(palette, state, callbacks));
+        }
     }
 
     root.child(div().flex_1().min_h_0().w_full().flex().flex_row().child(left).child(right))
+        .into_any_element()
+}
+
+/// S4: is the one-time browser hint still un-dismissed for this profile?
+fn browser_hint_visible(ctrl: &AppController) -> bool {
+    !ctrl
+        .settings
+        .dismissed_tips()
+        .iter()
+        .any(|t| t == BROWSER_HINT_ID)
+}
+
+/// S4: compact toolbar row above the right column; toggles the Browser
+/// view (which replaces the task-list area). State lives in the shell.
+fn browser_toolbar(
+    palette: &GestuPalette,
+    state: &ProjectsUiState,
+    callbacks: &ProjectsCallbacks,
+) -> AnyElement {
+    let on_toggle = callbacks.on_toggle_browser.clone();
+    let mut btn = div()
+        .id("project-browser-toggle")
+        .cursor_pointer()
+        .flex_shrink_0()
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(GestuRadius::PILL))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .hover(|s| s.opacity(0.90))
+        .on_click(move |_, window, app| on_toggle(window, app))
+        .child(icon(
+            IconName::Globe,
+            px(13.0),
+            argb_to_hsla(if state.browser_open {
+                palette.on_primary
+            } else {
+                palette.on_secondary_container
+            }),
+        ))
+        .child(BROWSER_TOGGLE_LABEL);
+    btn = if state.browser_open {
+        btn.bg(argb_to_hsla(palette.primary))
+            .text_color(argb_to_hsla(palette.on_primary))
+    } else {
+        btn.bg(argb_to_hsla(palette.secondary_container))
+            .text_color(argb_to_hsla(palette.on_secondary_container))
+    };
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(GestuSpacing::XL))
+        .pt(px(GestuSpacing::MD))
+        .child(btn)
+        .into_any_element()
+}
+
+/// S4: one-time dismissible hint under the toolbar (first browser open
+/// per profile; persists via settings `tip.browser_first`).
+fn browser_hint(ctrl: &Arc<AppController>, palette: &GestuPalette) -> AnyElement {
+    let ctrl_dismiss = ctrl.clone();
+    div()
+        .id("project-browser-hint")
+        .w_full()
+        .flex_shrink_0()
+        .mx(px(GestuSpacing::XL))
+        .mt(px(GestuSpacing::SM))
+        .px(px(GestuSpacing::MD))
+        .py(px(GestuSpacing::SM))
+        .rounded(px(GestuRadius::CONTROL))
+        .bg(argb_to_hsla(palette.surface_container))
+        .border_1()
+        .border_color(hairline(palette))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(GestuSpacing::SM))
+        .child(icon(
+            IconName::Info,
+            px(14.0),
+            argb_to_hsla(palette.primary),
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.5))
+                .line_height(px(17.0))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child(BROWSER_HINT_TEXT),
+        )
+        .child(
+            div()
+                .id("project-browser-hint-dismiss")
+                .cursor_pointer()
+                .flex_shrink_0()
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(GestuRadius::SMALL))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                .on_click(move |_, _, app| {
+                    ctrl_dismiss.settings.dismiss_tip(BROWSER_HINT_ID);
+                    app.refresh_windows();
+                })
+                .child(icon(
+                    IconName::X,
+                    px(12.0),
+                    argb_to_hsla(palette.on_surface_variant),
+                )),
+        )
+        .into_any_element()
+}
+
+fn browser_icon_btn(
+    id: &'static str,
+    icon_name: IconName,
+    palette: &GestuPalette,
+    on_click: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
+) -> AnyElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .flex_shrink_0()
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded(px(GestuRadius::SMALL))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(argb_to_hsla(palette.on_surface_variant))
+        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+        .on_click(move |_, window, app| on_click(window, app))
+        .child(icon(icon_name, px(15.0), argb_to_hsla(palette.on_surface_variant)))
+        .into_any_element()
+}
+
+/// S4: GPUI browser chrome (back/forward/reload, address bar, Design
+/// Mode toggle, open-external) over the native pane placeholder. The
+/// placeholder's canvas reports its rect to `browser_pane` each frame;
+/// the owned WebView2 window is placed over it by the host thread.
+/// (Lucide `Crosshair` is not in Gestu's curated icon set — `Compass`
+/// stands in for the picker toggle in v1.)
+fn browser_view(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    state: &ProjectsUiState,
+) -> AnyElement {
+    let design_on = ctrl.browser_design_mode.load(Ordering::SeqCst);
+    let line = hairline(palette);
+    let ctrl_design = ctrl.clone();
+
+    let mut design_btn = div()
+        .id("project-browser-design-toggle")
+        .cursor_pointer()
+        .flex_shrink_0()
+        .px(px(9.0))
+        .h(px(28.0))
+        .rounded(px(GestuRadius::SMALL))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .hover(|s| s.opacity(0.90))
+        .on_click(move |_, _, app| {
+            let on = !ctrl_design.browser_design_mode.load(Ordering::SeqCst);
+            ctrl_design.browser_design_mode.store(on, Ordering::SeqCst);
+            crate::browser_pane::set_design_mode(on);
+            app.refresh_windows();
+        })
+        .child(icon(
+            IconName::Compass,
+            px(14.0),
+            argb_to_hsla(if design_on {
+                palette.on_primary
+            } else {
+                palette.on_surface_variant
+            }),
+        ))
+        .child(if design_on {
+            DESIGN_MODE_ON_LABEL
+        } else {
+            DESIGN_MODE_OFF_LABEL
+        });
+    design_btn = if design_on {
+        design_btn
+            .bg(argb_to_hsla(palette.primary))
+            .text_color(argb_to_hsla(palette.on_primary))
+    } else {
+        design_btn
+            .border_1()
+            .border_color(line)
+            .text_color(argb_to_hsla(palette.on_surface_variant))
+    };
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(GestuSpacing::XL))
+                .py(px(GestuSpacing::SM))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(GestuSpacing::SM))
+                .child(browser_icon_btn(
+                    "project-browser-back",
+                    IconName::ChevronLeft,
+                    palette,
+                    Arc::new(|_, app| {
+                        crate::browser_pane::back();
+                        app.refresh_windows();
+                    }),
+                ))
+                .child(browser_icon_btn(
+                    "project-browser-forward",
+                    IconName::ChevronRight,
+                    palette,
+                    Arc::new(|_, app| {
+                        crate::browser_pane::forward();
+                        app.refresh_windows();
+                    }),
+                ))
+                .child(browser_icon_btn(
+                    "project-browser-reload",
+                    IconName::RefreshCw,
+                    palette,
+                    Arc::new(|_, app| {
+                        crate::browser_pane::reload();
+                        app.refresh_windows();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .bg(argb_to_hsla(palette.surface_container))
+                        .border_1()
+                        .border_color(line)
+                        .flex()
+                        .items_center()
+                        .child(
+                            Input::new(&state.browser_address)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
+                )
+                .child(design_btn)
+                .child(browser_icon_btn(
+                    "project-browser-external",
+                    IconName::ExternalLink,
+                    palette,
+                    Arc::new(|_, app| {
+                        let url = crate::browser_pane::current_url();
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            app.open_url(&url);
+                        }
+                    }),
+                )),
+        )
+        .child(
+            // Placeholder the native pane is placed over (canvas reports
+            // the rect each frame — pattern from inline_widget::inline_area).
+            div()
+                .flex_1()
+                .min_h_0()
+                .mx(px(GestuSpacing::XL))
+                .mb(px(GestuSpacing::MD))
+                .rounded(px(GestuRadius::CARD))
+                .border_1()
+                .border_color(line)
+                .bg(argb_to_hsla(palette.surface_container_low))
+                .child(
+                    gpui_kit::canvas(
+                        |bounds, window, _cx| crate::browser_pane::report(bounds, window),
+                        |_, _, _, _| {},
+                    )
+                    .size_full(),
+                ),
+        )
         .into_any_element()
 }
 
@@ -784,6 +1122,19 @@ mod tests {
         );
         assert_eq!(EMPTY_TASKS_TEXT, "No jobs yet \u{2014} describe one below.");
         assert_eq!(PROMPT_PLACEHOLDER, "What would you like done?");
+    }
+
+    #[test]
+    fn browser_strings_are_exact() {
+        assert_eq!(BROWSER_TOGGLE_LABEL, "Browser");
+        assert_eq!(BROWSER_ADDRESS_PLACEHOLDER, "Type a web address");
+        assert_eq!(DESIGN_MODE_OFF_LABEL, "Select element");
+        assert_eq!(DESIGN_MODE_ON_LABEL, "Selecting\u{2026}");
+        assert_eq!(BROWSER_HINT_ID, "tip.browser_first");
+        assert_eq!(
+            BROWSER_HINT_TEXT,
+            "This is a mini web browser inside Gestu. Pages stay here. Press Esc in the page to come back to Gestu."
+        );
     }
 
     #[test]

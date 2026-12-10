@@ -152,6 +152,14 @@ pub enum UiNotification {
     PrefillDraft(String),
     /// Opens a web page in the default browser (e.g. Pro checkout).
     OpenUrl(String),
+    /// S4: Design Mode picked an element in the built-in browser pane.
+    /// Payload is the pick JSON (`{selector, outerHTML, text, rect}`);
+    /// parsing/formatting lives in `browser_pane` (pure, tested there).
+    BrowserPick(String),
+    /// S4: the built-in browser pane committed a navigation to this URL
+    /// (host-side, page-load-finished). Shell syncs the per-project URL
+    /// map and the address bar from it.
+    BrowserUrlChanged(String),
     /// Debug server: open a native folder dialog through `dialogs::run`, as a button would.
     DebugOpenDialog,
 }
@@ -722,6 +730,12 @@ pub struct AppController {
     pinned_notes: Arc<std::sync::Mutex<String>>,
     pub composer_menu: RwLock<Option<crate::ui::composer::ComposerMenu>>,
     pub start_minimized: bool,
+    /// S4: last browser URL per project id (in-memory only, v1);
+    /// poison-recovering so a panicked holder never wedges the pane.
+    /// `browser_url_for`/`set_browser_url` are the accessors.
+    pub browser_url_by_project: RwLock<HashMap<String, String>>,
+    /// S4: Design Mode armed in the built-in browser pane.
+    pub browser_design_mode: AtomicBool,
 }
 
 /// S3b: plain-words label for a dispatch/task status (Projects UI).
@@ -741,6 +755,20 @@ pub fn dispatch_status_label(status: &WorkTaskStatus) -> &'static str {
 /// S3b: project name derived from a folder path — its final component,
 /// falling back to `"Project"` (e.g. a drive root like `C:\` has no
 /// file name).
+/// Strip the Win32 verbatim prefix (`\\?\`, incl. the `\\?\UNC\` form)
+/// that `std::fs::canonicalize` stamps on paths. Stored/displayed
+/// project roots read as plain `C:\...` / `\\server\share`; functionally
+/// equivalent for every consumer here. Non-verbatim paths pass through.
+pub fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 pub fn project_name_for_folder(path: &Path) -> String {
     path.file_name()
         .map(|s| s.to_string_lossy().trim().to_string())
@@ -819,7 +847,9 @@ pub fn create_project_from_folder_in(
     let project = Project {
         id: Uuid::new_v4().to_string(),
         name: project_name_for_folder(&canonical),
-        root_path: canonical.to_string_lossy().into_owned(),
+        // Canonicalize yields the `\\?\` verbatim prefix; store the
+        // plain form (display strip in projects.rs covers older rows).
+        root_path: strip_verbatim_prefix(&canonical.to_string_lossy()),
         remote_url: None,
         default_branch: git::current_branch(&canonical).ok().flatten(),
         created_at: now,
@@ -1116,6 +1146,8 @@ impl AppController {
             pinned_notes,
             composer_menu: RwLock::new(None),
             start_minimized,
+            browser_url_by_project: RwLock::new(HashMap::new()),
+            browser_design_mode: AtomicBool::new(false),
         };
 
         let arc_tmp = Arc::new(controller);
@@ -3302,6 +3334,28 @@ impl AppController {
         self.conversations_db.list_projects(false).unwrap_or_default()
     }
 
+    /// S4: stored browser URL for `project_id`, if any. Poison recovers
+    /// to empty rather than panicking the UI thread.
+    pub fn browser_url_for(&self, project_id: &str) -> Option<String> {
+        self.browser_url_by_project
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(project_id)
+            .cloned()
+    }
+
+    /// S4: remember `url` as `project_id`'s browser URL (in-memory, v1).
+    /// Blank project ids/URLs are ignored.
+    pub fn set_browser_url(&self, project_id: &str, url: &str) {
+        if project_id.trim().is_empty() || url.trim().is_empty() {
+            return;
+        }
+        self.browser_url_by_project
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(project_id.to_string(), url.to_string());
+    }
+
     /// Tasks of one project in storage order (`createdAt` ascending).
     /// Active-first ordering is the UI's job, not done here. Unknown
     /// project ids / store errors yield an empty vec.
@@ -4377,6 +4431,22 @@ mod tests {
     }
 
     #[test]
+    fn strip_verbatim_prefix_handles_drive_unc_and_plain_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\Users\me\repo"),
+            r"C:\Users\me\repo"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(strip_verbatim_prefix(r"C:\plain\path"), r"C:\plain\path");
+        assert_eq!(strip_verbatim_prefix(r"\\server\share"), r"\\server\share");
+        assert_eq!(strip_verbatim_prefix("relative/path"), "relative/path");
+        assert_eq!(strip_verbatim_prefix(""), "");
+    }
+
+    #[test]
     fn create_project_from_folder_in_temp_dir_and_non_dir_rejection() {
         let (tmp, store) = s3b_temp_store();
         let repo = tmp.join("MyRepo");
@@ -4387,11 +4457,13 @@ mod tests {
         assert_eq!(project.name, "MyRepo");
         assert_eq!(
             project.root_path,
-            std::fs::canonicalize(&repo)
-                .expect("canonicalize")
-                .to_string_lossy()
-                .into_owned()
+            strip_verbatim_prefix(
+                &std::fs::canonicalize(&repo)
+                    .expect("canonicalize")
+                    .to_string_lossy()
+            )
         );
+        assert!(!project.root_path.starts_with(r"\\?\"), "got {:?}", project.root_path);
         assert_eq!(project.remote_url, None);
         // Not a git repo: branch detection degrades to None, never errors.
         assert_eq!(project.default_branch, None);

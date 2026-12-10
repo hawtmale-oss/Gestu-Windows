@@ -120,7 +120,13 @@ impl GestuShell {
                 .auto_grow(1, 5)
                 .placeholder(PROMPT_PLACEHOLDER)
         });
-        let projects_state = Arc::new(Mutex::new(ProjectsUiState::new(projects_prompt.clone())));
+        let browser_address = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::ui::projects::BROWSER_ADDRESS_PLACEHOLDER)
+        });
+        let projects_state = Arc::new(Mutex::new(ProjectsUiState::new(
+            projects_prompt.clone(),
+            browser_address.clone(),
+        )));
 
         let settings_inputs = SettingsInputs::new(&ctrl, window, cx);
 
@@ -229,6 +235,40 @@ impl GestuShell {
             },
         );
 
+        // S4: address bar Enter navigates the pane (normalized host-side;
+        // the committed URL flows back via BrowserUrlChanged).
+        let ba_ent = browser_address.clone();
+        let ba_state = projects_state.clone();
+        let ba_ctrl = ctrl.clone();
+        let ba_sub = cx.subscribe_in(
+            &browser_address,
+            window,
+            move |_this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    let text = ba_ent.read(cx).value().to_string();
+                    if crate::browser_pane::navigate(&text) {
+                        let url = crate::browser_pane::current_url();
+                        let pid = {
+                            let g = ba_state.lock().expect("projects");
+                            effective_selected_id(
+                                &ba_ctrl.projects_snapshot(),
+                                g.selected_project_id.as_deref(),
+                            )
+                        };
+                        if let Some(pid) = pid {
+                            ba_ctrl.set_browser_url(&pid, &url);
+                        }
+                        ba_ent.update(cx, |st, c| st.set_value(url, window, c));
+                    }
+                    cx.notify();
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
         let s_search_sub = cx.subscribe_in(
             &settings_inputs.search,
             window,
@@ -326,6 +366,89 @@ impl GestuShell {
                                         cx_view.open_url(url);
                                     }
                                 }
+                                UiNotification::BrowserPick(payload) => {
+                                    // S4 Design Mode: page disarmed itself;
+                                    // mirror host-side, close the Browser
+                                    // view to reveal the prompt it fills,
+                                    // and append/replace with pick context
+                                    // (empty prompt -> replace, else append).
+                                    this.ctrl
+                                        .browser_design_mode
+                                        .store(false, Ordering::SeqCst);
+                                    crate::browser_pane::set_design_mode(false);
+                                    // Explicit hide (S4 fix): the view
+                                    // closes below, but do not rely on an
+                                    // empty frame to hide the native pane.
+                                    tracing::info!(
+                                        payload_len = payload.len(),
+                                        "BrowserPick received, hiding pane"
+                                    );
+                                    crate::browser_pane::hide();
+                                    if let Some(pick) =
+                                        crate::browser_pane::parse_pick(payload)
+                                    {
+                                        let prompt_ent = {
+                                            let mut g =
+                                                this.projects_state.lock().expect("projects");
+                                            g.browser_open = false;
+                                            g.prompt.clone()
+                                        };
+                                        *this.ctrl.active_route.write().expect("r") =
+                                            AppRoute::Projects;
+                                        let _ = cx_view.update_window(
+                                            win_handle,
+                                            |_, win, app| {
+                                                let cur =
+                                                    prompt_ent.read(app).value().to_string();
+                                                let next = crate::browser_pane::format_pick_prompt(
+                                                    &cur, &pick,
+                                                );
+                                                prompt_ent.update(app, |st, c| {
+                                                    st.set_value(next, win, c)
+                                                });
+                                            },
+                                        );
+                                    }
+                                }
+                                UiNotification::BrowserUrlChanged(url) => {
+                                    // S4: sync per-project URL + address bar.
+                                    // Guard against a stale page-load from a
+                                    // previous project's navigation landing
+                                    // after the user switched projects.
+                                    if url == &crate::browser_pane::current_url() {
+                                        let (pid, addr_ent) = {
+                                            let g = this
+                                                .projects_state
+                                                .lock()
+                                                .expect("projects");
+                                            (
+                                                effective_selected_id(
+                                                    &this.ctrl.projects_snapshot(),
+                                                    g.selected_project_id.as_deref(),
+                                                ),
+                                                g.browser_address.clone(),
+                                            )
+                                        };
+                                        if let Some(pid) = pid {
+                                            this.ctrl.set_browser_url(&pid, url);
+                                        }
+                                        let url_owned = url.clone();
+                                        let _ = cx_view.update_window(
+                                            win_handle,
+                                            |_, win, app| {
+                                                let focused = addr_ent
+                                                    .read(app)
+                                                    .focus_handle(app)
+                                                    .is_focused(win);
+                                                if !focused {
+                                                    addr_ent.update(app, |st, c| {
+                                                        st.set_value(url_owned, win, c)
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    }
+                                }
                                 UiNotification::DebugOpenDialog => {
                                     crate::dialogs::run(
                                         cx_view,
@@ -383,6 +506,7 @@ impl GestuShell {
                 help_search_sub,
                 s_search_sub,
                 pj_sub,
+                ba_sub,
             ],
         }
     }
@@ -570,19 +694,73 @@ impl Render for GestuShell {
         // Projects callbacks: state-mutating actions against the shell-owned
         // ProjectsUiState slot (sidebar rename-slot precedent).
         let pj_slot_select = self.projects_state.clone();
+        let ctrl_pj_select = ctrl.clone();
         let pj_slot_new = self.projects_state.clone();
         let ctrl_pj_new = ctrl.clone();
         let pj_slot_preset = self.projects_state.clone();
         let pj_slot_start = self.projects_state.clone();
         let ctrl_pj_start = ctrl.clone();
+        let pj_slot_toggle = self.projects_state.clone();
+        let ctrl_pj_toggle = ctrl.clone();
 
         let projects_callbacks = ProjectsCallbacks {
             on_select_project: Arc::new(move |pid, app| {
-                let mut g = pj_slot_select.lock().expect("projects");
-                g.selected_project_id = Some(pid);
-                g.error = None;
-                g.form_error = None;
-                drop(g);
+                let browser_open = {
+                    let mut g = pj_slot_select.lock().expect("projects");
+                    g.selected_project_id = Some(pid.clone());
+                    g.error = None;
+                    g.form_error = None;
+                    g.browser_open
+                };
+                if browser_open {
+                    // S4 singleton pane: swap to the newly selected
+                    // project's page (stored URL or the start page);
+                    // BrowserUrlChanged syncs the address bar back.
+                    ctrl_pj_select.browser_design_mode.store(false, Ordering::SeqCst);
+                    crate::browser_pane::set_design_mode(false);
+                    let url = ctrl_pj_select
+                        .browser_url_for(&pid)
+                        .unwrap_or_else(|| crate::browser_pane::DEFAULT_START_URL.to_string());
+                    crate::browser_pane::navigate(&url);
+                }
+                app.refresh_windows();
+            }),
+            on_toggle_browser: Arc::new(move |window, app| {
+                let opening = {
+                    let mut g = pj_slot_toggle.lock().expect("projects");
+                    g.browser_open = !g.browser_open;
+                    g.browser_open
+                };
+                tracing::info!(browser_open = opening, "projects on_toggle_browser");
+                if opening {
+                    let pid = {
+                        let g = pj_slot_toggle.lock().expect("projects");
+                        effective_selected_id(
+                            &ctrl_pj_toggle.projects_snapshot(),
+                            g.selected_project_id.as_deref(),
+                        )
+                    };
+                    let (url, addr_ent) = {
+                        let g = pj_slot_toggle.lock().expect("projects");
+                        (pid.as_deref().and_then(|p| ctrl_pj_toggle.browser_url_for(p)), g.browser_address.clone())
+                    };
+                    let url = url.unwrap_or_else(|| {
+                        crate::browser_pane::DEFAULT_START_URL.to_string()
+                    });
+                    if let Some(pid) = pid.as_deref() {
+                        ctrl_pj_toggle.set_browser_url(pid, &url);
+                    }
+                    addr_ent.update(app, |st, c| st.set_value(url.clone(), window, c));
+                    crate::browser_pane::navigate(&url);
+                } else {
+                    // Explicit hide (S4 fix) — do not rely on the next
+                    // frame simply not reporting a placement. Also
+                    // disarm Design Mode so it cannot stay armed
+                    // invisibly.
+                    ctrl_pj_toggle.browser_design_mode.store(false, Ordering::SeqCst);
+                    crate::browser_pane::set_design_mode(false);
+                    crate::browser_pane::hide();
+                }
                 app.refresh_windows();
             }),
             on_new_project: Arc::new(move |app| {
@@ -659,6 +837,12 @@ impl Render for GestuShell {
         let ctrl_kb = ctrl.clone();
         let search_kb = sidebar_search.clone();
         let projects_prompt_kb = self.projects_state.lock().expect("projects").prompt.clone();
+        let browser_address_kb = self
+            .projects_state
+            .lock()
+            .expect("projects")
+            .browser_address
+            .clone();
         let lb_kb = self.lightbox_image.clone();
         let ctx_kb = self.context_menu.clone();
         let edit_kb = self.editing_message.clone();
@@ -1043,6 +1227,10 @@ impl Render for GestuShell {
             || approve_center_el.is_some()
             || ctrl.composer_menu().is_some();
 
+        // S4 defensive hide (render tail): snapshot only; the lock is
+        // released immediately, never held across the frame build.
+        let browser_open_now = self.projects_state.lock().expect("projects").browser_open;
+
         div()
             .relative()
             .size_full()
@@ -1080,6 +1268,10 @@ impl Render for GestuShell {
                             .focus_handle(app)
                             .is_focused(window)
                         || projects_prompt_kb
+                            .read(app)
+                            .focus_handle(app)
+                            .is_focused(window)
+                        || browser_address_kb
                             .read(app)
                             .focus_handle(app)
                             .is_focused(window)
@@ -1354,9 +1546,21 @@ impl Render for GestuShell {
             .when_some(help_el, |el, modal| el.child(modal))
             .when_some(onboarding_el, |el, modal| el.child(modal))
             // Last in the frame: tells the inline-widget host which widgets were drawn and where.
+            // S4: the browser pane flushes alongside it, under the same
+            // covered rule (widgets_covered already includes the help
+            // overlay, menus, modals and the approve center). When the
+            // Browser view is closed, also issue the explicit hide every
+            // frame (idempotent UI-side) so a missed empty-frame flush
+            // can never leave the native pane stranded.
             .child(
                 gpui_kit::canvas(
-                    move |_, _, _| crate::inline_widget::end_frame(widgets_covered),
+                    move |_, _, _| {
+                        crate::inline_widget::end_frame(widgets_covered);
+                        if !browser_open_now {
+                            crate::browser_pane::hide();
+                        }
+                        crate::browser_pane::end_frame(widgets_covered);
+                    },
                     |_, _, _, _| {},
                 )
                 .absolute()

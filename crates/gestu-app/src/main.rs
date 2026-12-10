@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod browser_pane;
 mod dialogs;
 mod icons;
 mod inline_widget;
@@ -217,6 +218,8 @@ fn main() {
     crate::live_widget::set_controller(Arc::clone(&ctrl));
     crate::inline_widget::set_ui_sender(ctrl.ui_tx.clone());
     crate::inline_widget::set_data_dir(ctrl.data_dir.clone());
+    crate::browser_pane::set_ui_sender(ctrl.ui_tx.clone());
+    crate::browser_pane::set_data_dir(ctrl.data_dir.clone());
     let ctrl_run = Arc::clone(&ctrl);
 
     gpui_kit::application()
