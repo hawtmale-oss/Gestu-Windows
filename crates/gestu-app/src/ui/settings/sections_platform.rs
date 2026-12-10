@@ -16,7 +16,7 @@ use gestu_win::updater::{UpdateCheckError, UpdateCheckResult, check_for_update};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    App, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
+    App, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 
@@ -42,6 +42,10 @@ pub enum UpdateUiState {
     Checking,
     Checked(UpdateCheckResult),
     Error(String),
+    /// S15: percent 0..100, or 255 when total size is unknown.
+    Downloading(u8),
+    Downloaded(String),
+    DownloadFailed(String),
 }
 
 // ============================================================================
@@ -1355,6 +1359,28 @@ pub fn render_developer(
                                         BadgeTone::Ok,
                                         palette,
                                     ),
+                                    UpdateUiState::Downloading(pct) => status_badge(
+                                        if *pct >= 255 {
+                                            "Downloading…".to_string()
+                                        } else {
+                                            format!("Downloading… {pct}%")
+                                        },
+                                        Some(IconName::LoaderCircle),
+                                        BadgeTone::Info,
+                                        palette,
+                                    ),
+                                    UpdateUiState::Downloaded(_) => status_badge(
+                                        "Download ready",
+                                        Some(IconName::CircleCheck),
+                                        BadgeTone::Ok,
+                                        palette,
+                                    ),
+                                    UpdateUiState::DownloadFailed(_) => status_badge(
+                                        "Download failed",
+                                        Some(IconName::CircleAlert),
+                                        BadgeTone::Warn,
+                                        palette,
+                                    ),
                                     UpdateUiState::Error(_) => status_badge(
                                         "Check failed",
                                         Some(IconName::CircleAlert),
@@ -1365,7 +1391,8 @@ pub fn render_developer(
                         )
                         .when_some(
                             match &update_state {
-                                UpdateUiState::Error(err) => Some(err.clone()),
+                                UpdateUiState::Error(err)
+                                | UpdateUiState::DownloadFailed(err) => Some(err.clone()),
                                 _ => None,
                             },
                             |el, err| {
@@ -1422,17 +1449,104 @@ pub fn render_developer(
                                             ))
                                         })
                                         .when_some(msi_url, |row, msi| {
-                                            row.child(action_pill_icon(
-                                                "dev-download-msi-url",
-                                                Some(IconName::Download),
-                                                "Download Installer (.msi)",
-                                                true,
-                                                false,
-                                                palette,
-                                                move |_, _| {
-                                                    open_external_url(&msi);
-                                                },
-                                            ))
+                                            row.child(match &update_state {
+                                                UpdateUiState::Downloaded(path) => {
+                                                    let p = path.clone();
+                                                    action_pill_icon(
+                                                        "dev-install-msi-btn",
+                                                        Some(IconName::Download),
+                                                        "Install update",
+                                                        true,
+                                                        false,
+                                                        palette,
+                                                        move |_, _| {
+                                                            open_external_url(&p);
+                                                        },
+                                                    )
+                                                    .into_any_element()
+                                                }
+                                                UpdateUiState::Downloading(pct) => {
+                                                    let label = if *pct >= 255 {
+                                                        "Downloading…".to_string()
+                                                    } else {
+                                                        format!("Downloading… {pct}%")
+                                                    };
+                                                    action_pill_icon(
+                                                        "dev-download-msi-btn",
+                                                        Some(IconName::LoaderCircle),
+                                                        &label,
+                                                        true,
+                                                        false,
+                                                        palette,
+                                                        move |_, _| {},
+                                                    )
+                                                    .into_any_element()
+                                                }
+                                                _ => {
+                                                    let c_dl = ctrl.clone();
+                                                    let slot_dl = inputs.update_state.clone();
+                                                    let latest = info.latest.clone();
+                                                    let sha = info.msi_sha256.clone();
+                                                    action_pill_icon(
+                                                        "dev-download-msi-btn",
+                                                        Some(IconName::Download),
+                                                        "Download update",
+                                                        true,
+                                                        false,
+                                                        palette,
+                                                        move |_, cx| {
+                                                            let sha = sha.clone();
+                                                            let url = msi.clone();
+                                                            let dest = std::env::temp_dir()
+                                                                .join(format!("Gestu-{latest}.msi"));
+                                                            *slot_dl.write().expect("update") =
+                                                                UpdateUiState::Downloading(0);
+                                                            cx.refresh_windows();
+                                                            let c_bg = c_dl.clone();
+                                                            let slot_bg = slot_dl.clone();
+                                                            let ui_tx = c_dl.ui_tx.clone();
+                                                            c_dl.runtime.spawn(async move {
+                                                                let last_pct =
+                                                                    std::sync::atomic::AtomicU32::new(999);
+                                                                let slot_cb = slot_bg.clone();
+                                                                let res = gestu_win::updater::download_msi(
+                                                                    &url,
+                                                                    &dest,
+                                                                    sha.as_deref(),
+                                                                    &move |done, total| {
+                                                                        let pct: u8 = match total {
+                                                                            Some(t) if t > 0 => {
+                                                                                ((done.saturating_mul(100)) / t).min(100) as u8
+                                                                            }
+                                                                            _ => 255,
+                                                                        };
+                                                                        let prev = last_pct.swap(
+                                                                            pct as u32,
+                                                                            std::sync::atomic::Ordering::SeqCst,
+                                                                        );
+                                                                        if prev != pct as u32 {
+                                                                            *slot_cb.write().expect("update") =
+                                                                                UpdateUiState::Downloading(pct);
+                                                                            let _ = ui_tx.send(UiNotification::Refresh);
+                                                                        }
+                                                                    },
+                                                                ).await;
+                                                                let next = match res {
+                                                                    Ok(()) => UpdateUiState::Downloaded(
+                                                                        dest.display().to_string(),
+                                                                    ),
+                                                                    Err(e) => {
+                                                                        UpdateUiState::DownloadFailed(e.to_string())
+                                                                    }
+                                                                };
+                                                                *slot_bg.write().expect("update") = next;
+                                                                let _ = c_bg.ui_tx.send(UiNotification::Refresh);
+                                                            });
+                                                        },
+                                                    )
+                                                    .into_any_element()
+                                                }
+                                            })
                                         }),
                                 )
                             },
