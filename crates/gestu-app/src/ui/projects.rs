@@ -30,7 +30,7 @@ use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing, GestuTypeScal
 
 /// Empty-state teaching sentence (the only one on this screen besides the
 /// preset summaries). Locked by test — do not paraphrase.
-pub const EMPTY_PROJECTS_TEXT: &str = "Projects are folders Gestu works in. Pick a folder to start \u{2014} Gestu makes a safe copy for each job, so your original stays untouched.";
+pub const EMPTY_PROJECTS_TEXT: &str = "Projects are folders Gestu works in. Pick a folder to start \u{2014} Gestu makes a safe copy for each job, so your original only changes when you choose Keep.";
 
 /// Empty-tasks line, shown above the new-job form.
 pub const EMPTY_TASKS_TEXT: &str = "No jobs yet \u{2014} describe one below.";
@@ -3255,7 +3255,7 @@ mod tests {
     fn empty_state_strings_are_exact() {
         assert_eq!(
             EMPTY_PROJECTS_TEXT,
-            "Projects are folders Gestu works in. Pick a folder to start \u{2014} Gestu makes a safe copy for each job, so your original stays untouched."
+            "Projects are folders Gestu works in. Pick a folder to start \u{2014} Gestu makes a safe copy for each job, so your original only changes when you choose Keep."
         );
         assert_eq!(EMPTY_TASKS_TEXT, "No jobs yet \u{2014} describe one below.");
         assert_eq!(FINISHED_TOGGLE_LABEL, "Finished");
