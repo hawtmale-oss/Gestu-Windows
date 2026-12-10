@@ -213,8 +213,10 @@ Expect the warning on day one and plan the announcement copy accordingly
 ## 4. SHA256 (what the in-app updater verifies)
 
 The updater reads the GitHub API's per-asset `digest` field
-(`sha256:<hex>`) and, when present, verifies the downloaded MSI against it
-before launching it. You never type the digest anywhere:
+(`sha256:<hex>`) and verifies the downloaded MSI against it
+before launching it. A release whose asset has no digest cannot be
+installed from the app: the download is refused before any network
+work with a plain-language error. You never type the digest anywhere:
 
 - **GitHub auto-populates `digest`** when an asset is uploaded to a Release
   (web UI, `gh release upload`, or API) — it is computed from the uploaded
