@@ -1971,7 +1971,7 @@ fn render_horizon_home(
             },
             palette,
             move |_| {
-                *c_activity.active_route.write().expect("r") = AppRoute::Activity;
+                *c_activity.active_route.write().expect("r") = AppRoute::Ledger;
             },
         ));
 

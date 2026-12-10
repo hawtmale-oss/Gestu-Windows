@@ -1167,7 +1167,7 @@ pub fn render_developer(
         .flex_col()
         .gap(px(16.0))
         .child(page_header(meta.label, meta.page_subtitle, palette))
-        // Usage & Cost Telemetry Summary Card -> routes to AppRoute::Stats
+        // Usage & Cost Telemetry Summary Card -> routes to AppRoute::Ledger
         .child(settings_card_with(
             palette,
             inputs.is_highlighted(card_ids::DEV_TELEMETRY),
@@ -1195,7 +1195,7 @@ pub fn render_developer(
                             false,
                             palette,
                             move |_, cx| {
-                                *c_stats.active_route.write().unwrap() = AppRoute::Stats;
+                                *c_stats.active_route.write().unwrap() = AppRoute::Ledger;
                                 cx.refresh_windows();
                             },
                         )),

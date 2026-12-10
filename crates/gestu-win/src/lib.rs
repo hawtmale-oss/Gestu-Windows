@@ -668,8 +668,8 @@ fn main() { println!(\"no code\"); }
         assert_eq!(nav.status().as_u16(), 200);
         assert_eq!(bridge.active_route(), "settings");
 
-        // All 7 canonical routes accepted (including new today, studio, stats)
-        for route in ["chat", "today", "studio", "harness", "activity", "stats", "settings"] {
+        // All canonical routes accepted (including today, studio, ledger)
+        for route in ["chat", "today", "studio", "harness", "ledger", "settings"] {
             let r = client
                 .post(format!("{base}/navigate"))
                 .bearer_auth(&srv.token)

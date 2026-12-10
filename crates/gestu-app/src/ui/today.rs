@@ -1610,7 +1610,7 @@ fn render_upcoming_section(
                         .text_color(argb_to_hsla(palette.secondary))
                         .on_click(move |_, _, app| {
                             ctrl_activity.today_drawer_open.store(false, Ordering::SeqCst);
-                            *ctrl_activity.active_route.write().expect("r") = AppRoute::Activity;
+                            *ctrl_activity.active_route.write().expect("r") = AppRoute::Ledger;
                             app.refresh_windows();
                         })
                         .child("Open Activity →"),

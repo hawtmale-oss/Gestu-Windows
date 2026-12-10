@@ -75,8 +75,7 @@ pub enum AppRoute {
     Today,
     Studio,
     Harness,
-    Activity,
-    Stats,
+    Ledger,
     Projects,
     Settings,
 }
@@ -88,8 +87,7 @@ impl AppRoute {
             Self::Today => "today",
             Self::Studio => "studio",
             Self::Harness => "harness",
-            Self::Activity => "activity",
-            Self::Stats => "stats",
+            Self::Ledger => "ledger",
             Self::Projects => "projects",
             Self::Settings => "settings",
         }
@@ -101,8 +99,7 @@ impl AppRoute {
             "today" => Some(Self::Today),
             "studio" => Some(Self::Studio),
             "harness" => Some(Self::Harness),
-            "activity" => Some(Self::Activity),
-            "stats" => Some(Self::Stats),
+            "ledger" => Some(Self::Ledger),
             "projects" => Some(Self::Projects),
             "settings" => Some(Self::Settings),
             _ => None,
@@ -4749,8 +4746,8 @@ mod tests {
             ("today", AppRoute::Today),
             ("studio", AppRoute::Studio),
             ("harness", AppRoute::Harness),
-            ("activity", AppRoute::Activity),
-            ("stats", AppRoute::Stats),
+            ("ledger", AppRoute::Ledger),
+            ("projects", AppRoute::Projects),
             ("settings", AppRoute::Settings),
         ] {
             let parsed = AppRoute::from_str(raw).expect(raw);

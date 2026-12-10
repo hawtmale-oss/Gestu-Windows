@@ -16,7 +16,6 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::icons::{IconName, icon};
 use crate::state::{AppController, AppRoute, QuotaLockoutInfo, SettingsSection, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline, sync_gpui_theme};
-use crate::ui::activity::render_activity;
 use crate::ui::approvals::render_approve_center;
 use crate::ui::chat::{ChatCallbacks, StartEditFn, render_chat};
 use crate::ui::harness::render_harness;
@@ -33,7 +32,7 @@ use crate::ui::sidebar::{
     SidebarCallbacks, StartRenameFn, export_conversation_with_dialog, render_collapsed_sidebar,
     render_sidebar,
 };
-use crate::ui::stats::render_stats;
+use crate::ui::ledger::render_ledger;
 use crate::ui::studio::render_studio;
 use crate::ui::today::{render_today, render_today_drawer};
 use crate::ui::tokens::{GestuRadius, GestuSpacing, bar_hairline};
@@ -715,6 +714,7 @@ impl Render for GestuShell {
         let pj_slot_start = self.projects_state.clone();
         let ctrl_pj_start = ctrl.clone();
         let pj_slot_toggle = self.projects_state.clone();
+        let pj_slot_finished = self.projects_state.clone();
         let pj_slot_pop = self.projects_state.clone();
         let ctrl_pj_toggle = ctrl.clone();
 
@@ -814,6 +814,14 @@ impl Render for GestuShell {
                     crate::browser_pane::pop_out();
                 } else {
                     crate::browser_pane::dock();
+                }
+                app.refresh_windows();
+            }),
+            // S6a: finished-filter toggle (Done/Cancelled visibility).
+            on_toggle_finished: Arc::new(move |app| {
+                {
+                    let mut g = pj_slot_finished.lock().expect("projects");
+                    g.show_finished = !g.show_finished;
                 }
                 app.refresh_windows();
             }),
@@ -1101,7 +1109,7 @@ impl Render for GestuShell {
                 )
                 .into_any_element()
             }
-            AppRoute::Activity => render_activity(
+            AppRoute::Ledger => render_ledger(
                 &ctrl,
                 &palette,
                 &expanded_runs,
@@ -1111,9 +1119,9 @@ impl Render for GestuShell {
                         guard.insert(run_id);
                     }
                 },
+                cx,
             )
             .into_any_element(),
-            AppRoute::Stats => render_stats(&ctrl, &palette, cx).into_any_element(),
             AppRoute::Projects => {
                 let pj_guard = self.projects_state.lock().expect("projects");
                 render_projects(&ctrl, &palette, &pj_guard, &projects_callbacks, cx)
@@ -1123,7 +1131,7 @@ impl Render for GestuShell {
                 let ctrl_back = ctrl.clone();
                 let ctrl_jump_today = ctrl.clone();
                 let ctrl_jump_studio = ctrl.clone();
-                let ctrl_jump_stats = ctrl.clone();
+                let ctrl_jump_ledger = ctrl.clone();
                 div()
                     .flex_1()
                     .min_w_0()
@@ -1201,13 +1209,13 @@ impl Render for GestuShell {
                                         },
                                     ))
                                     .child(settings_topbar_link(
-                                        "settings-jump-stats",
-                                        "Stats",
-                                        IconName::ChartColumn,
+                                        "settings-jump-ledger",
+                                        "Ledger",
+                                        IconName::Activity,
                                         &palette,
                                         move |app| {
-                                            *ctrl_jump_stats.active_route.write().expect("r") =
-                                                AppRoute::Stats;
+                                            *ctrl_jump_ledger.active_route.write().expect("r") =
+                                                AppRoute::Ledger;
                                             app.refresh_windows();
                                         },
                                     )),
@@ -1511,7 +1519,7 @@ impl Render for GestuShell {
                 if ctrl_mod && !alt_mod && !shift_mod {
                     // Route chords must not fire while typing in the
                     // Projects new-job prompt.
-                    if matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7")
+                    if matches!(key, "1" | "2" | "3" | "4" | "5" | "7")
                         && projects_prompt_kb
                             .read(app)
                             .focus_handle(app)
@@ -1544,14 +1552,10 @@ impl Render for GestuShell {
                             app.stop_propagation();
                             return;
                         }
+                        // S6a: Ctrl+5 -> Ledger (merged Activity+Usage).
+                        // Ctrl+6 deliberately unbound (Settings is Ctrl+,).
                         "5" => {
-                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Activity;
-                            app.refresh_windows();
-                            app.stop_propagation();
-                            return;
-                        }
-                        "6" => {
-                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Stats;
+                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Ledger;
                             app.refresh_windows();
                             app.stop_propagation();
                             return;

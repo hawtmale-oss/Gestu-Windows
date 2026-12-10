@@ -35,6 +35,12 @@ pub const EMPTY_PROJECTS_TEXT: &str = "Projects are folders Gestu works in. Pick
 /// Empty-tasks line, shown above the new-job form.
 pub const EMPTY_TASKS_TEXT: &str = "No jobs yet \u{2014} describe one below.";
 
+/// S6a: finished-filter toggle chip label (tasks header).
+pub const FINISHED_TOGGLE_LABEL: &str = "Finished";
+
+/// S6a: shown when every task is finished and the filter hides them.
+pub const NO_CURRENT_JOBS_TEXT: &str = "No current jobs.";
+
 /// Prompt textarea placeholder.
 pub const PROMPT_PLACEHOLDER: &str = "What would you like done?";
 
@@ -416,6 +422,8 @@ pub struct ProjectsUiState {
     /// S5: annotation composer input (created lazily by the shell's
     /// review callback on first line click; `window` is needed there).
     pub annotation_input: Option<Entity<InputState>>,
+    /// S6a: show finished (Done/Cancelled) tasks in the list.
+    pub show_finished: bool,
 }
 
 impl ProjectsUiState {
@@ -433,6 +441,7 @@ impl ProjectsUiState {
             review_error: None,
             annotation_target: None,
             annotation_input: None,
+            show_finished: false,
         }
     }
 }
@@ -483,6 +492,8 @@ pub struct ProjectsCallbacks {
     /// S5: review open/close/annotate/keep/ask/undo (shell owns the
     /// state slot + async gate spawns; see `ReviewUiAction`).
     pub on_review_action: Arc<dyn Fn(ReviewUiAction, &mut Window, &mut App) + 'static>,
+    /// S6a: flip `ProjectsUiState::show_finished` (shell owns the slot).
+    pub on_toggle_finished: Arc<dyn Fn(&mut App) + 'static>,
 }
 
 /// Short chip label for a preset (chip row, left to right in
@@ -543,6 +554,30 @@ pub fn status_tone(status: WorkTaskStatus) -> StatusTone {
         WorkTaskStatus::Done => StatusTone::Ok,
         WorkTaskStatus::Failed => StatusTone::Error,
     }
+}
+
+/// S6a: plain-char status glyph (Orca semantics) + its tone, prefixed
+/// to the status label in the task chip. No new words — glyphs only.
+pub(crate) fn status_glyph(status: WorkTaskStatus) -> (&'static str, StatusTone) {
+    match status {
+        WorkTaskStatus::Queued => ("\u{25cf}", StatusTone::Muted),
+        WorkTaskStatus::Running => ("\u{25cf}", StatusTone::Info),
+        WorkTaskStatus::AwaitingReview => ("?", StatusTone::Warn),
+        WorkTaskStatus::ChangesRequested => ("?", StatusTone::Warn),
+        WorkTaskStatus::Done => ("\u{2713}", StatusTone::Ok),
+        WorkTaskStatus::Failed => ("!", StatusTone::Error),
+        WorkTaskStatus::Cancelled => ("\u{00d7}", StatusTone::Muted),
+    }
+}
+
+/// S6a: a finished task (hidden by the list filter unless toggled on).
+pub fn is_finished(status: WorkTaskStatus) -> bool {
+    matches!(status, WorkTaskStatus::Done | WorkTaskStatus::Cancelled)
+}
+
+/// S6a: finished-filter predicate for the task list.
+pub fn task_visible(status: WorkTaskStatus, show_finished: bool) -> bool {
+    show_finished || !is_finished(status)
 }
 
 /// Display ordering rank: things waiting on the user first, then active,
@@ -859,6 +894,12 @@ pub fn render_projects(
                 ),
         );
 
+        let finished_count = tasks.iter().filter(|t| is_finished(t.status)).count();
+        let visible_tasks: Vec<&WorkTask> = tasks
+            .iter()
+            .filter(|t| task_visible(t.status, state.show_finished))
+            .collect();
+
         let mut task_list = div()
             .flex_1()
             .min_h_0()
@@ -869,6 +910,72 @@ pub fn render_projects(
             .flex()
             .flex_col()
             .gap(px(GestuSpacing::SM));
+        if !tasks.is_empty() {
+            // S6a: finished-filter toggle at the tasks header (count
+            // badge only when there are finished tasks to show).
+            let on_toggle_finished = callbacks.on_toggle_finished.clone();
+            let show_finished = state.show_finished;
+            let mut toggle_chip = div()
+                .id("project-finished-toggle")
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(GestuRadius::PILL))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .on_click(move |_, _, app| on_toggle_finished(app))
+                .child(FINISHED_TOGGLE_LABEL);
+            toggle_chip = if show_finished {
+                toggle_chip
+                    .bg(argb_to_hsla(palette.primary))
+                    .text_color(argb_to_hsla(palette.on_primary))
+            } else {
+                toggle_chip
+                    .bg(argb_to_hsla(palette.surface_container))
+                    .border_1()
+                    .border_color(line)
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+            };
+            if finished_count > 0 {
+                toggle_chip = toggle_chip.child(
+                    div()
+                        .flex_shrink_0()
+                        .min_w(px(19.0))
+                        .h(px(19.0))
+                        .px(px(5.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(if show_finished {
+                            argb_alpha(palette.on_primary, 0.25)
+                        } else {
+                            argb_to_hsla(palette.secondary_container)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if show_finished {
+                            argb_to_hsla(palette.on_primary)
+                        } else {
+                            argb_to_hsla(palette.on_secondary_container)
+                        })
+                        .child(finished_count.to_string()),
+                );
+            }
+            task_list = task_list.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(toggle_chip),
+            );
+        }
         if tasks.is_empty() {
             task_list = task_list.child(
                 div()
@@ -876,8 +983,15 @@ pub fn render_projects(
                     .text_color(argb_to_hsla(palette.on_surface_variant))
                     .child(EMPTY_TASKS_TEXT),
             );
+        } else if visible_tasks.is_empty() {
+            task_list = task_list.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child(NO_CURRENT_JOBS_TEXT),
+            );
         }
-        for task in &tasks {
+        for task in &visible_tasks {
             task_list = task_list.child(task_card(ctrl, palette, task, callbacks));
         }
         let review_task = state
@@ -1944,6 +2058,15 @@ fn task_card(
         StatusTone::Ok => (sem.status_ok_container, sem.on_status_ok_container),
         StatusTone::Error => (palette.error_container, palette.on_error_container),
     };
+    // S6a: glyph prefixes the status label, colored by its own tone.
+    let (glyph, glyph_tone) = status_glyph(task.status);
+    let glyph_fg = match glyph_tone {
+        StatusTone::Muted => palette.on_surface_variant,
+        StatusTone::Info => sem.status_info,
+        StatusTone::Warn => sem.status_warn,
+        StatusTone::Ok => sem.status_ok,
+        StatusTone::Error => palette.error,
+    };
     let date = short_date(task.created_at);
     let conversation_id = task.conversation_id.clone();
 
@@ -2013,9 +2136,21 @@ fn task_card(
             .py(px(3.0))
             .rounded(px(GestuRadius::PILL))
             .bg(argb_to_hsla(chip_bg))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
             .text_size(px(11.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(argb_to_hsla(chip_fg))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb_to_hsla(glyph_fg))
+                    .child(glyph),
+            )
             .child(AppController::dispatch_status_label(&task.status)),
     )
     .into_any_element()
@@ -2188,6 +2323,8 @@ mod tests {
             "Projects are folders Gestu works in. Pick a folder to start \u{2014} Gestu makes a safe copy for each job, so your original stays untouched."
         );
         assert_eq!(EMPTY_TASKS_TEXT, "No jobs yet \u{2014} describe one below.");
+        assert_eq!(FINISHED_TOGGLE_LABEL, "Finished");
+        assert_eq!(NO_CURRENT_JOBS_TEXT, "No current jobs.");
         assert_eq!(PROMPT_PLACEHOLDER, "What would you like done?");
     }
 
@@ -2257,6 +2394,55 @@ mod tests {
         assert_eq!(status_tone(WorkTaskStatus::Done), StatusTone::Ok);
         assert_eq!(status_tone(WorkTaskStatus::Failed), StatusTone::Error);
         assert_eq!(status_tone(WorkTaskStatus::Cancelled), StatusTone::Muted);
+    }
+
+    #[test]
+    fn status_glyphs_cover_every_status() {
+        assert_eq!(
+            status_glyph(WorkTaskStatus::Queued),
+            ("\u{25cf}", StatusTone::Muted)
+        );
+        assert_eq!(
+            status_glyph(WorkTaskStatus::Running),
+            ("\u{25cf}", StatusTone::Info)
+        );
+        assert_eq!(
+            status_glyph(WorkTaskStatus::AwaitingReview),
+            ("?", StatusTone::Warn)
+        );
+        assert_eq!(
+            status_glyph(WorkTaskStatus::ChangesRequested),
+            ("?", StatusTone::Warn)
+        );
+        assert_eq!(status_glyph(WorkTaskStatus::Done), ("\u{2713}", StatusTone::Ok));
+        assert_eq!(
+            status_glyph(WorkTaskStatus::Failed),
+            ("!", StatusTone::Error)
+        );
+        assert_eq!(
+            status_glyph(WorkTaskStatus::Cancelled),
+            ("\u{00d7}", StatusTone::Muted)
+        );
+    }
+
+    #[test]
+    fn finished_filter_hides_only_done_and_cancelled() {
+        for status in [
+            WorkTaskStatus::Queued,
+            WorkTaskStatus::Running,
+            WorkTaskStatus::AwaitingReview,
+            WorkTaskStatus::ChangesRequested,
+            WorkTaskStatus::Failed,
+        ] {
+            assert!(!is_finished(status), "{status:?} is not finished");
+            assert!(task_visible(status, false), "{status:?} visible by default");
+            assert!(task_visible(status, true), "{status:?} visible when shown");
+        }
+        for status in [WorkTaskStatus::Done, WorkTaskStatus::Cancelled] {
+            assert!(is_finished(status), "{status:?} is finished");
+            assert!(!task_visible(status, false), "{status:?} hidden by default");
+            assert!(task_visible(status, true), "{status:?} visible when shown");
+        }
     }
 
     #[test]

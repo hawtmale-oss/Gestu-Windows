@@ -6,6 +6,7 @@ pub mod dynamic_ui;
 pub mod harness;
 pub mod help;
 pub mod horizon;
+pub mod ledger;
 pub mod markdown;
 pub mod onboarding;
 pub mod projects;
