@@ -2019,6 +2019,15 @@ impl Render for GestuShell {
                     }
                 }
 
+                // S50 voice hotkey: F9 toggles the hands-free voice
+                // conversation from any route (listen -> reply aloud ->
+                // listen again). Bare F9 only — modified F9 falls through.
+                if key == "f9" && !ctrl_mod && !alt_mod && !shift_mod {
+                    ctrl_kb.toggle_voice_mode();
+                    app.stop_propagation();
+                    return;
+                }
+
                 // S6b palette keys: while the palette is open it consumes
                 // only ↑/↓ (move), Enter (activate), Esc (close, in the Esc
                 // chain below, order lightbox -> palette -> help) and

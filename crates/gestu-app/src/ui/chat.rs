@@ -2121,7 +2121,7 @@ fn render_voice_card(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .child("Hands-free voice"),
+                                .child("Hands-free voice \u{00B7} F9 to stop"),
                         ),
                 )
                 .child(

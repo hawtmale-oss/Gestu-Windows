@@ -109,11 +109,16 @@ pub fn glossary() -> &'static [Entry] {
             body: "A folder Gestu may work in, plus every job started in it.",
             keywords: "project folder jobs",
         },
+        Entry {
+            term: "Voice conversation",
+            body: "Press F9 (or the voice button) and just talk: Gestu listens, answers out loud, then listens again. Press F9 again to stop.",
+            keywords: "voice talk speak hands-free f9 microphone listen aloud",
+        },
     ]
 }
 
 /// "Common jobs" recipes: honest to today's flows only (Projects
-/// dispatch + Needs review reading; Today scheduling).
+/// dispatch + Needs review reading; Projects scheduling).
 pub fn recipes() -> &'static [Entry] {
     &[
         Entry {
@@ -360,9 +365,10 @@ mod tests {
                 "Permission",
                 "Side chat",
                 "Project",
+                "Voice conversation",
             ]
         );
-        assert_eq!(glossary().len(), 10);
+        assert_eq!(glossary().len(), 11);
     }
 
     #[test]
@@ -445,8 +451,8 @@ mod tests {
 
     #[test]
     fn filter_empty_query_returns_everything() {
-        assert_eq!(filter_entries("").len(), 10);
-        assert_eq!(filter_entries("   ").len(), 10);
+        assert_eq!(filter_entries("").len(), 11);
+        assert_eq!(filter_entries("   ").len(), 11);
         assert_eq!(filter_recipes("").len(), 3);
     }
 
