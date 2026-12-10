@@ -5227,12 +5227,25 @@ impl AppController {
         Ok(())
     }
 
+    /// S44: block on this controller's runtime from any thread. On a
+    /// runtime thread, `block_in_place` first (multi-thread runtime)
+    /// instead of panicking with "Cannot start a runtime from within
+    /// a runtime" — the bridge/shutdown callers are not always on
+    /// plain OS threads.
+    pub(crate) fn block_on_runtime<F: std::future::Future>(&self, fut: F) -> F::Output {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| self.runtime.block_on(fut))
+        } else {
+            self.runtime.block_on(fut)
+        }
+    }
+
     pub fn shutdown(&self) {
         self.flush_pending_geometry();
         self.tts.stop();
         self.stt.stop();
         let llama = self.local_llama.clone();
-        self.runtime.block_on(async move {
+        self.block_on_runtime(async move {
             let _ = tokio::time::timeout(Duration::from_secs(3), llama.shutdown()).await;
         });
         let _ = self.shutdown_tx.send(true);
@@ -5335,8 +5348,7 @@ impl DebugBridge for ControllerDebugBridge {
             let reg = c.registry.clone();
             let tool_name = name.to_string();
             let out = c
-                .runtime
-                .block_on(async move { reg.invoke_by_name(&tool_name, args).await });
+                .block_on_runtime(async move { reg.invoke_by_name(&tool_name, args).await });
             json!({
                 "ok": out.succeeded,
                 "tool": out.tool_name,
@@ -5440,7 +5452,7 @@ impl DebugBridge for ControllerDebugBridge {
         let ctrl = self
             .with_ctrl(|c| c.clone())
             .ok_or_else(|| "Controller unavailable".to_string())?;
-        ctrl.runtime.block_on(ctrl.start_relay_pairing())
+        ctrl.block_on_runtime(ctrl.start_relay_pairing())
     }
 }
 

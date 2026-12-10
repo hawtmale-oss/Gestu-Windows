@@ -1138,9 +1138,16 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let link = root.join("link");
         if !f4_make_junction(&link, &outside) {
-            eprintln!("ENV-LIMIT: could not create junction/dir-link in temp root (privilege); symlink attack not exercised");
-            let _ = std::fs::remove_dir_all(&tmp);
-            return;
+            // S44: on Windows a junction MUST be creatable here — a silent
+            // skip would void the flagship symlink-escape falsifier.
+            #[cfg(windows)]
+            panic!("could not create junction in temp root — symlink attack NOT exercised (check mklink/Developer Mode)");
+            #[cfg(not(windows))]
+            {
+                eprintln!("ENV-LIMIT: could not create junction/dir-link in temp root (privilege); symlink attack not exercised");
+                let _ = std::fs::remove_dir_all(&tmp);
+                return;
+            }
         }
         let scoped = scoped_policy(
             f4_dispatch_registry(&tmp, &root),
