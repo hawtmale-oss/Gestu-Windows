@@ -1100,6 +1100,17 @@ pub struct ScheduledTask {
     pub recent_executions: Vec<TaskExecutionLogEntry>,
     #[serde(default)]
     pub is_hidden: bool,
+    /// S7a: when set, the task is project-bound — its due run dispatches a
+    /// scoped [`WorkTask`] in this project instead of the legacy unattended
+    /// turn. `None` (incl. pre-S7a stored JSON) keeps the legacy path.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// S7a: safety preset id (`"safe"` / `"standard"` / `"full_access"`,
+    /// see [`SafetyPreset::id`]) for the dispatched job; `None` = the
+    /// scheduled-dispatch default (`Standard`, resolved in gestu-app —
+    /// never the interactive settings preset silently).
+    #[serde(default)]
+    pub safety_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1406,5 +1417,42 @@ mod tests {
         assert!(full.allows_shell());
         assert!(full.allows_network());
         assert!(full.allows_unattended());
+    }
+
+    #[test]
+    fn scheduled_task_old_json_without_s7a_fields_parses_to_none() {
+        // Pre-S7a stored shape: no projectId / safetyPreset keys at all.
+        let old_json = r#"{"id":"t1","description":"Nightly","prompt":"tidy","scheduledAtEpochMs":1000,"createdAtEpochMs":500}"#;
+        let task: ScheduledTask = serde_json::from_str(old_json).expect("old JSON parses");
+        assert_eq!(task.project_id, None);
+        assert_eq!(task.safety_preset, None);
+        assert_eq!(task.id, "t1");
+        assert_eq!(task.prompt, "tidy");
+    }
+
+    #[test]
+    fn scheduled_task_round_trip_preserves_s7a_fields() {
+        let task = ScheduledTask {
+            id: "t2".into(),
+            description: "Nightly".into(),
+            prompt: "tidy".into(),
+            scheduled_at_epoch_ms: 1000,
+            created_at_epoch_ms: 500,
+            cron: None,
+            trigger: TaskTrigger::Time,
+            status: TaskStatus::Pending,
+            last_result: None,
+            consecutive_failures: 0,
+            running_since_epoch_ms: 0,
+            recent_executions: Vec::new(),
+            is_hidden: false,
+            project_id: Some("p1".into()),
+            safety_preset: Some("safe".into()),
+        };
+        let json = serde_json::to_string(&task).expect("serialize");
+        assert!(json.contains(r#""projectId":"p1""#), "got {json}");
+        assert!(json.contains(r#""safetyPreset":"safe""#), "got {json}");
+        let back: ScheduledTask = serde_json::from_str(&json).expect("round-trip parses");
+        assert_eq!(back, task);
     }
 }

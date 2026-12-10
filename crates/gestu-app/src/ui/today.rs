@@ -1946,6 +1946,8 @@ mod tests {
             running_since_epoch_ms: 0,
             recent_executions: Vec::new(),
             is_hidden: false,
+            project_id: None,
+            safety_preset: None,
         }
     }
 

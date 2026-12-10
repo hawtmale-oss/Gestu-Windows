@@ -50,7 +50,9 @@ use gestu_win::host::{WindowGeometry, WindowsHost};
 use gestu_win::hotkey::GlobalHotkey;
 use gestu_win::job_object::WindowsJobObject;
 use gestu_win::registry::{is_start_with_windows, set_start_with_windows};
-use gestu_win::scheduler::{SchedulerDeps, spawn_scheduler_with_db};
+use gestu_win::scheduler::{
+    ScheduledDispatchFn, SchedulerDeps, WEBHOOK_PORT_FILENAME, spawn_scheduler_with_db,
+};
 use gestu_win::single_instance::{SingleInstanceGuard, SingleInstanceOutcome, acquire_or_activate};
 use gestu_win::stt::{SttEvent, WindowsStt};
 use gestu_win::tray::{SystemTrayController, TrayAction, show_windows_toast};
@@ -822,6 +824,45 @@ pub fn build_dispatch_work_task(
     }
 }
 
+/// S7a: validation + build for a scheduled/webhook dispatch task
+/// (test seam, house `*_in` pattern — `AppController` construction
+/// touches DPAPI/tray, so tests drive this against a temp store).
+///
+/// The project must exist and not be archived; both failures collapse
+/// to `"That project is no longer available."` (a scheduled/webhook
+/// caller cannot pick another project interactively). The preset is
+/// `preset_id` parsed via [`SafetyPreset::from_name`] (unknown → its
+/// Standard fallback), defaulting to Standard when `None` — never the
+/// interactive settings preset: there is no user present to have
+/// chosen it for an unattended run, so inheriting it silently would
+/// widen (or narrow) the run's authority without a recorded choice.
+/// Blank titles fall back to `"Scheduled job"`.
+pub fn build_scheduled_work_task_in(
+    store: &ConversationStore,
+    project_id: &str,
+    title: &str,
+    prompt: &str,
+    preset_id: Option<&str>,
+) -> Result<WorkTask, String> {
+    let project = store
+        .get_project(project_id)
+        .map_err(|e| format!("Couldn't load your projects. Please try again. ({e})"))?;
+    match project {
+        Some(p) if !p.archived => {}
+        _ => return Err("That project is no longer available.".to_string()),
+    }
+    let prompt = validate_dispatch_prompt(prompt)?;
+    // Never inherit the interactive settings preset silently (see above).
+    let preset = preset_id
+        .map(SafetyPreset::from_name)
+        .unwrap_or(SafetyPreset::Standard);
+    let mut task = build_dispatch_work_task(project_id, title, prompt, Some(preset));
+    if title.trim().is_empty() {
+        task.title = "Scheduled job".to_string();
+    }
+    Ok(task)
+}
+
 /// S3b: store-backed core of [`AppController::create_project_from_folder`]
 /// (test seam: `AppController::initialize` touches DPAPI/tray/single-
 /// instance, so tests drive this against a temp [`ConversationStore`]).
@@ -1411,6 +1452,16 @@ impl AppController {
         }));
 
         // Spawn scheduler + MCP initial sync + TTS voice discovery + gate/tray/hotkey forwarders inside Tokio runtime
+        let weak_sched_ctrl = Arc::downgrade(&arc_ctrl);
+        let sched_dispatch: ScheduledDispatchFn = Arc::new(move |project_id, prompt, preset_id, title| {
+            let weak = weak_sched_ctrl.clone();
+            Box::pin(async move {
+                let ctrl = weak
+                    .upgrade()
+                    .ok_or_else(|| "Gestu is shutting down.".to_string())?;
+                ctrl.run_scheduled_dispatch(&project_id, &title, &prompt, preset_id.as_deref())
+            })
+        });
         let sched_deps = Arc::new(SchedulerDeps {
             settings: arc_ctrl.settings.clone(),
             task_store: arc_ctrl.task_store.clone(),
@@ -1421,6 +1472,8 @@ impl AppController {
             engine: arc_ctrl.engine.clone(),
             registry: arc_ctrl.registry.clone(),
             pro: arc_ctrl.pro_manager.clone(),
+            dispatch_callback: Some(sched_dispatch),
+            webhook_port_file: Some(data_dir.join(WEBHOOK_PORT_FILENAME)),
         });
         let sched_db = arc_ctrl.conversations_db.clone();
         arc_ctrl.runtime.spawn(async move {
@@ -3662,15 +3715,57 @@ impl AppController {
 
     /// S5: shared fire-and-forget spawn of `run_dispatch` on the
     /// controller runtime (factored out of `start_dispatch`;
-    /// follow-up dispatches reuse it verbatim).
+    /// follow-up dispatches reuse it verbatim). Interactive entry:
+    /// `unattended: false` (see `spawn_dispatch_run_inner`).
     pub fn spawn_dispatch_run(self: &Arc<Self>, task_id: &str) {
+        self.spawn_dispatch_run_inner(task_id, false);
+    }
+
+    /// S7a: `spawn_dispatch_run` with an explicit unattended flag,
+    /// threaded into `run_dispatch_inner`'s `DispatchScope`. Scheduled
+    /// and webhook dispatches pass `true`; interactive callers keep
+    /// the `false` default above unchanged.
+    pub fn spawn_dispatch_run_inner(self: &Arc<Self>, task_id: &str, unattended: bool) {
         let this = Arc::clone(self);
         let spawn_id = task_id.to_string();
         self.runtime.spawn(async move {
-            if let Err(e) = this.run_dispatch(&spawn_id).await {
+            if let Err(e) = this.run_dispatch_inner(&spawn_id, unattended).await {
                 tracing::error!(task_id = %spawn_id, error = %e, "dispatch failed");
             }
         });
+    }
+
+    /// S7a: create + spawn a scoped dispatch for a scheduled task or a
+    /// webhook trigger, returning the new dispatch id immediately.
+    /// Synchronous like `start_dispatch` (the turn itself runs
+    /// fire-and-forget via `spawn_dispatch_run_inner(.., true)`).
+    ///
+    /// Argument order mirrors the scheduler callback's values by name:
+    /// `project_id`, `title`, `prompt`, `preset_id`. Validation lives
+    /// in [`build_scheduled_work_task_in`] (missing/archived project →
+    /// `"That project is no longer available."`, preset defaults to
+    /// Standard, blank title → `"Scheduled job"`).
+    pub fn run_scheduled_dispatch(
+        self: &Arc<Self>,
+        project_id: &str,
+        title: &str,
+        prompt: &str,
+        preset_id: Option<&str>,
+    ) -> Result<String, String> {
+        let task = build_scheduled_work_task_in(
+            &self.conversations_db,
+            project_id,
+            title,
+            prompt,
+            preset_id,
+        )?;
+        let task_id = task.id.clone();
+        self.conversations_db.create_work_task(&task).map_err(|e| {
+            format!("Couldn't save this scheduled job. Please try again. ({e})")
+        })?;
+        self.spawn_dispatch_run_inner(&task_id, true);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(task_id)
     }
 
     /// Queued consent-gate requests across all five gates (the
@@ -3897,8 +3992,17 @@ impl AppController {
         self.pending_approvals_count() + self.awaiting_review_count()
     }
 
-    /// S2b: run ONE dispatch turn for a `WorkTask` ("dispatch") and return
-    /// when it settles. Interactive/attended entry (`unattended: false`):
+    /// Interactive/attended entry point: delegates to
+    /// `run_dispatch_inner(.., false)`.
+    pub async fn run_dispatch(&self, task_id: &str) -> Result<(), String> {
+        self.run_dispatch_inner(task_id, false).await
+    }
+
+    /// S2b/S7a: run ONE dispatch turn for a `WorkTask` ("dispatch") and return
+    /// when it settles. `unattended` is threaded into the
+    /// [`DispatchScope`] below (scheduled/webhook runs pass `true`;
+    /// the preset matrix in gestu-tools then fails unattended
+    /// Safe/Standard shell/network closed):
     ///
     /// 1. Load the task; preset = task override or settings default.
     /// 2. Resolve the worktree — the task's linked worktree, or a freshly
@@ -3918,7 +4022,11 @@ impl AppController {
     ///    `Failed` on error/timeout. Appended messages persist via the
     ///    origin-scoped `upsert_message` indices (S1b pattern). A toast
     ///    announces the outcome. No UI is built here (S3 owns that).
-    pub async fn run_dispatch(&self, task_id: &str) -> Result<(), String> {
+    pub async fn run_dispatch_inner(
+        &self,
+        task_id: &str,
+        unattended: bool,
+    ) -> Result<(), String> {
         let task = self
             .conversations_db
             .get_work_task(task_id)
@@ -4069,7 +4177,7 @@ impl AppController {
             preset,
             root: worktree_path.clone(),
             max_wallclock_s: Self::DISPATCH_MAX_WALLCLOCK_S,
-            unattended: false,
+            unattended,
         };
         let scoped = ScopedExecutor::new(registry, scope);
 

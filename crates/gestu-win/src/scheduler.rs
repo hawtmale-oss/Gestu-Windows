@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +25,11 @@ use gestu_storage::{
     TaskStore,
 };
 use gestu_tools::registry::{ToolRegistry, resolve_tool_alias};
+use rand::Rng;
+use serde::Deserialize;
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -36,6 +41,26 @@ const MAX_HEARTBEAT_MESSAGES: usize = 100;
 
 /// Optional callback invoked whenever an overdue unnotified commitment fires in the scheduler.
 pub type CommitmentNotifyFn = Arc<dyn Fn(&Commitment) + Send + Sync>;
+
+/// S7a: creates + spawns a scoped dispatch for a project-bound scheduled
+/// task (or a webhook trigger) and resolves with the new dispatch
+/// (WorkTask) id. Arguments, in order: `project_id`, `prompt`,
+/// `preset_id` (`SafetyPreset::id` string, `None` = scheduled default),
+/// `title`. Wired in gestu-app `AppController::initialize` to
+/// `run_scheduled_dispatch`; gestu-win stays UI/controller-agnostic.
+pub type ScheduledDispatchFn = Arc<
+    dyn Fn(String, String, Option<String>, String) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// S7a: port-file name (in the app data dir) for the loopback webhook
+/// listener — mirrors `debug_server::DEBUG_PORT_FILENAME` (`debug.port`).
+pub const WEBHOOK_PORT_FILENAME: &str = "webhook.port";
+
+/// S7a: hard cap on a webhook request (headers + body). Anything larger
+/// is rejected with 400 without being buffered whole.
+const MAX_WEBHOOK_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Checks for due, unnotified commitments in `store`, invokes `on_due` for each, and marks them
 /// notified so they never double-fire. Returns the list of commitments that fired.
@@ -77,6 +102,13 @@ pub struct SchedulerDeps {
     pub engine: Arc<ChatTurnEngine>,
     pub registry: Arc<ToolRegistry>,
     pub pro: Arc<ProManager>,
+    /// S7a: scoped-dispatch creation callback for project-bound tasks
+    /// (`ScheduledTask::project_id` set) and webhook triggers. `None`
+    /// fails bound tasks closed (ledger failure, NO legacy fallback).
+    pub dispatch_callback: Option<ScheduledDispatchFn>,
+    /// S7a: where to write `PORT=<n>\nTOKEN=<hex>\n` for the loopback
+    /// webhook listener (`None` = run it unlisted / don't write a file).
+    pub webhook_port_file: Option<PathBuf>,
 }
 
 /// Safe unattended `ToolExecutor` policy wrapper for scheduled tasks and heartbeats.
@@ -205,6 +237,12 @@ pub fn spawn_scheduler_with_callbacks(
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
+        // S7a: loopback webhook trigger runs alongside the scheduler
+        // loop (same shutdown watch). Only started when a dispatch
+        // callback exists — without one there is nothing to trigger.
+        if let Some(cb) = deps.dispatch_callback.clone() {
+            spawn_webhook_listener(cb, deps.webhook_port_file.clone(), shutdown.clone());
+        }
         let mut rev_rx = deps.task_store.subscribe_revisions();
         loop {
             if *shutdown.borrow() {
@@ -361,6 +399,68 @@ pub fn persist_heartbeat_turn(
 
 async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
     let start_ms = Utc::now().timestamp_millis();
+
+    // S7a: project-bound tasks dispatch a scoped WorkTask instead of the
+    // legacy unattended turn. Fail-closed: a missing callback or a
+    // callback error records a ledger FAILURE and returns — there is
+    // deliberately NO legacy fallback, because silently running the
+    // prompt through the unscoped unattended executor would escape the
+    // project root + safety preset the binding promised when the user
+    // scheduled it (and the failure stays visible in the ledger).
+    if let Some(project_id) = task.project_id.as_deref() {
+        let (status, summary, error_kind) = match &deps.dispatch_callback {
+            None => (
+                RunStatus::Failed,
+                "Project-bound scheduled task has no dispatch callback configured; \
+                 failing closed instead of running the legacy unattended turn."
+                    .to_string(),
+                Some("dispatch_unavailable".to_string()),
+            ),
+            Some(cb) => {
+                // Callback arg order: project_id, prompt, preset_id, title.
+                match cb(
+                    project_id.to_string(),
+                    task.prompt.clone(),
+                    task.safety_preset.clone(),
+                    task.description.clone(),
+                )
+                .await
+                {
+                    Ok(dispatch_id) => (
+                        RunStatus::Ok,
+                        format!("Scheduled dispatch {dispatch_id} started"),
+                        None,
+                    ),
+                    Err(e) => (
+                        RunStatus::Failed,
+                        format!("Scheduled dispatch failed to start: {e}"),
+                        Some("dispatch_error".to_string()),
+                    ),
+                }
+            }
+        };
+        let success = status == RunStatus::Ok;
+        let end_ms = Utc::now().timestamp_millis();
+        deps.task_store
+            .complete_task_run(&task.id, end_ms, success, &summary);
+        deps.run_ledger.append(RunRecord {
+            id: Uuid::new_v4().to_string(),
+            task_id: Some(task.id.clone()),
+            task_description: task.description.clone(),
+            kind: RunKind::Scheduled,
+            started_at_epoch_ms: start_ms,
+            ended_at_epoch_ms: end_ms,
+            status,
+            summary,
+            tool_call_count: 0,
+            input_tokens: None,
+            output_tokens: None,
+            error_kind,
+            notification_delivered: false,
+        });
+        return;
+    }
+
     let candidates = build_unattended_candidates(deps);
     if candidates.is_empty() {
         let reason = if deps.settings.total_privacy_mode() {
@@ -559,6 +659,276 @@ async fn execute_heartbeat(deps: &SchedulerDeps, conversations_db: Option<&Conve
     }
 }
 
+// ---------------------------------------------------------------------------
+// S7a: loopback webhook trigger
+// ---------------------------------------------------------------------------
+
+/// Handle for a running webhook listener (ephemeral port + bearer token).
+pub struct WebhookHandle {
+    pub port: u16,
+    pub token: String,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl WebhookHandle {
+    pub fn abort(&self) {
+        self.join.abort();
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WebhookTriggerRequest {
+    project_id: String,
+    prompt: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    preset: Option<String>,
+}
+
+/// Binds `127.0.0.1:0`, writes the port file when asked, and serves
+/// `POST /trigger/<token>` until `shutdown` flips true.
+///
+/// Loopback-only on purpose: LAN exposure would let any device on the
+/// network (with the token) drive dispatches, so binding beyond
+/// 127.0.0.1 is a deliberate future decision, not a default. The token
+/// is 32 random bytes hex-encoded (same `rand`+`hex` deps and
+/// `PORT=`/`TOKEN=` file shape as the debug server) and is compared
+/// in constant time. A bind failure warns and yields `None` — the
+/// scheduler itself keeps running without the webhook.
+pub async fn spawn_webhook_listener(
+    callback: ScheduledDispatchFn,
+    port_file: Option<PathBuf>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Option<WebhookHandle> {
+    let listener = match TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(e) => {
+            warn!(error = %e, "webhook listener bind failed; continuing without webhook");
+            return None;
+        }
+    };
+    let port = listener.local_addr().ok()?.port();
+    let mut token_bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut token_bytes);
+    let token = hex::encode(token_bytes);
+
+    if let Some(path) = &port_file {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(path, format!("PORT={port}\nTOKEN={token}\n")) {
+            warn!(error = %e, path = %path.display(), "failed writing webhook port file");
+        }
+    }
+
+    let cb = Some(callback);
+    let handle_token = token.clone();
+    let join = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    match changed {
+                        Err(_) => break, // sender dropped: shut down
+                        Ok(()) if *shutdown.borrow() => break,
+                        Ok(()) => continue,
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let token = token.clone();
+                            let cb = cb.clone();
+                            tokio::spawn(handle_webhook_connection(stream, token, cb));
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "webhook accept failed");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Some(WebhookHandle { port, token: handle_token, join })
+}
+
+enum WebhookRead {
+    Request { method: String, path: String, body: Vec<u8> },
+    TooLarge,
+    Closed,
+}
+
+async fn read_webhook_request(stream: &mut TcpStream) -> WebhookRead {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > MAX_WEBHOOK_REQUEST_BYTES {
+                    return WebhookRead::TooLarge;
+                }
+                if let Some(parsed) = parse_webhook_request(&buf) {
+                    return parsed;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    // EOF: accept whatever arrived if it parses as a complete request.
+    parse_webhook_request(&buf).unwrap_or(WebhookRead::Closed)
+}
+
+/// Parses once headers + the full `Content-Length` body are buffered.
+/// Returns `None` while more bytes are still needed.
+fn parse_webhook_request(buf: &[u8]) -> Option<WebhookRead> {
+    let header_end = find_subslice(buf, b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.lines();
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let path = target.split('?').next().unwrap_or(&target).to_string();
+
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse::<usize>().unwrap_or(0);
+        }
+    }
+    if content_length > MAX_WEBHOOK_REQUEST_BYTES {
+        return Some(WebhookRead::TooLarge);
+    }
+    let body_start = header_end + 4;
+    if buf.len() < body_start + content_length {
+        return None; // body incomplete; keep reading
+    }
+    Some(WebhookRead::Request {
+        method,
+        path,
+        body: buf[body_start..body_start + content_length].to_vec(),
+    })
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn handle_webhook_connection(
+    mut stream: TcpStream,
+    token: String,
+    callback: Option<ScheduledDispatchFn>,
+) {
+    let read = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_webhook_request(&mut stream),
+    )
+    .await;
+    let (status, body) = match read {
+        Err(_) => return, // 5s read timeout: drop the connection silently
+        Ok(WebhookRead::Closed) => return,
+        Ok(WebhookRead::TooLarge) => (
+            400,
+            json!({ "error": "request too large" }).to_string(),
+        ),
+        Ok(WebhookRead::Request { method, path, body }) => {
+            route_webhook_trigger(&method, &path, &body, &token, callback).await
+        }
+    };
+    write_webhook_response(&mut stream, status, &body).await;
+    // Graceful close: if the client sent more than we read (oversize
+    // triggers), dropping the socket with unread bytes pending makes
+    // the OS send RST, which can clobber the response just written.
+    // Half-close our write side, then briefly drain whatever remains.
+    use tokio::io::AsyncWriteExt as _;
+    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+}
+
+async fn route_webhook_trigger(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    token: &str,
+    callback: Option<ScheduledDispatchFn>,
+) -> (u16, String) {
+    // Route is exactly POST /trigger/<token>; anything else (wrong
+    // token, other path, other method) is a flat 404 so the listener
+    // does not leak which part was wrong.
+    let presented = path.strip_prefix("/trigger/");
+    let token_ok = presented.is_some_and(|p| {
+        crate::single_instance::constant_time_eq(p.as_bytes(), token.as_bytes())
+    });
+    if method != "POST" || !token_ok {
+        return (404, json!({ "error": "not found" }).to_string());
+    }
+
+    let req: WebhookTriggerRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                400,
+                json!({ "error": format!("invalid trigger request: {e}") }).to_string(),
+            );
+        }
+    };
+    if req.project_id.trim().is_empty() || req.prompt.trim().is_empty() {
+        return (
+            400,
+            json!({ "error": "project_id and prompt are required" }).to_string(),
+        );
+    }
+    let Some(cb) = callback else {
+        return (503, json!({ "error": "dispatch unavailable" }).to_string());
+    };
+    // Callback arg order: project_id, prompt, preset_id, title.
+    match cb(
+        req.project_id,
+        req.prompt,
+        req.preset,
+        req.title.unwrap_or_default(),
+    )
+    .await
+    {
+        Ok(task_id) => (202, json!({ "task_id": task_id }).to_string()),
+        // Dispatch rejected the trigger (e.g. project gone) — a
+        // client-visible validation failure, reported verbatim.
+        Err(e) => (400, json!({ "error": e }).to_string()),
+    }
+}
+
+async fn write_webhook_response(stream: &mut TcpStream, status: u16, body: &str) {
+    let status_text = match status {
+        202 => "Accepted",
+        400 => "Bad Request",
+        404 => "Not Found",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes()).await;
+    let _ = stream.write_all(body.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
 pub fn build_unattended_candidates(deps: &SchedulerDeps) -> Vec<ProviderCandidate> {
     build_unattended_candidates_from_settings(&deps.settings, &deps.pro)
 }
@@ -662,4 +1032,303 @@ fn build_unattended_system_prompt(deps: &SchedulerDeps, active: &ProviderCandida
         vector_art: false,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use gestu_crypto::InMemorySettings;
+    use gestu_llm::pro::ProKeyProvisioner;
+    use gestu_storage::models::{RunStatus as Status, TaskStatus, TaskTrigger};
+    use gestu_storage::settings::AppSettings;
+    use gestu_storage::{HeartbeatStore, TrustLedgerStore};
+    use gestu_tools::registry::ToolContext;
+
+    type CallLog = Arc<Mutex<Vec<(String, String, Option<String>, String)>>>;
+
+    fn test_deps(
+        callback: Option<ScheduledDispatchFn>,
+    ) -> (Arc<SchedulerDeps>, Arc<TaskStore>, Arc<RunLedgerStore>) {
+        let dir = std::env::temp_dir().join(format!("gestu-sched-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let task_store = Arc::new(TaskStore::new(settings.clone()));
+        let commitment_store = Arc::new(CommitmentStore::new(settings.clone()));
+        let memory_store = Arc::new(MemoryStore::new(settings.clone()));
+        let run_ledger = Arc::new(RunLedgerStore::new(settings.clone()));
+        let ctx = Arc::new(ToolContext {
+            settings: settings.clone(),
+            data_dir: dir,
+            workspace_dir: std::env::temp_dir(),
+            conversation_id: None,
+            unattended: true,
+            pinned_notes: Arc::new(Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: memory_store.clone(),
+            task_store: task_store.clone(),
+            commitment_store: commitment_store.clone(),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings.clone())),
+            gates: None,
+            attach_child_pid: None,
+        });
+        let deps = Arc::new(SchedulerDeps {
+            settings: settings.clone(),
+            task_store: task_store.clone(),
+            commitment_store,
+            run_ledger: run_ledger.clone(),
+            heartbeat_store: Arc::new(HeartbeatStore::new(settings.clone())),
+            memory_store,
+            engine: Arc::new(ChatTurnEngine::new(reqwest::Client::new(), None)),
+            registry: Arc::new(ToolRegistry::new(ctx, gestu_tools::all_builtin_tools())),
+            pro: Arc::new(ProManager::new(
+                settings,
+                ProKeyProvisioner::new(reqwest::Client::new()),
+            )),
+            dispatch_callback: callback,
+            webhook_port_file: None,
+        });
+        (deps, task_store, run_ledger)
+    }
+
+    fn sample_task(
+        task_store: &TaskStore,
+        project_id: Option<&str>,
+        safety_preset: Option<&str>,
+    ) -> ScheduledTask {
+        let _ = task_store.add_task_if_absent(
+            "Nightly tidy",
+            "tidy the repo",
+            1000,
+            None,
+            TaskTrigger::Time,
+            |_| false,
+        );
+        // add_task_if_absent always creates unbound tasks; bind by
+        // mutating the in-hand copy (execute_scheduled_task reads the
+        // passed task, not a re-read).
+        let mut task = task_store.list_tasks().remove(0);
+        task.project_id = project_id.map(str::to_string);
+        task.safety_preset = safety_preset.map(str::to_string);
+        task
+    }
+
+    fn recording_callback(calls: CallLog, result: Result<String, String>) -> ScheduledDispatchFn {
+        Arc::new(move |project_id, prompt, preset_id, title| {
+            let calls = calls.clone();
+            let result = result.clone();
+            Box::pin(async move {
+                calls
+                    .lock()
+                    .expect("calls lock")
+                    .push((project_id, prompt, preset_id, title));
+                result
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn bound_task_dispatches_via_callback_and_ledgers_success() {
+        let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+        let (deps, task_store, ledger) =
+            test_deps(Some(recording_callback(calls.clone(), Ok("dispatch-42".into()))));
+        let task = sample_task(&task_store, Some("proj-1"), Some("safe"));
+
+        execute_scheduled_task(&deps, &task).await;
+
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [(
+                "proj-1".to_string(),
+                "tidy the repo".to_string(),
+                Some("safe".to_string()),
+                "Nightly tidy".to_string(),
+            )]
+        );
+        let records = ledger.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, Status::Ok);
+        assert!(
+            records[0].summary.contains("dispatch-42"),
+            "ledger summary must mention dispatch id: {}",
+            records[0].summary
+        );
+        assert_eq!(records[0].error_kind, None);
+        let stored = &task_store.list_tasks()[0];
+        assert!(stored.recent_executions[0].success);
+        assert_eq!(stored.status, TaskStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn bound_task_callback_error_ledgers_failure_without_legacy_run() {
+        let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+        let (deps, task_store, ledger) = test_deps(Some(recording_callback(
+            calls.clone(),
+            Err("That project is no longer available.".into()),
+        )));
+        let task = sample_task(&task_store, Some("gone"), None);
+
+        execute_scheduled_task(&deps, &task).await;
+
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let records = ledger.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, Status::Failed);
+        assert_eq!(records[0].error_kind.as_deref(), Some("dispatch_error"));
+        assert!(records[0]
+            .summary
+            .contains("That project is no longer available."));
+        // Legacy executor never ran: with no configured service it would
+        // have failed the task with "No configured service" and written
+        // NO ledger record at all.
+        assert!(!records[0].summary.contains("No configured service"));
+        let stored = &task_store.list_tasks()[0];
+        assert!(!stored.recent_executions[0].success);
+        assert_eq!(stored.status, TaskStatus::Pending, "one-time failure backs off");
+    }
+
+    #[tokio::test]
+    async fn bound_task_without_callback_fails_closed() {
+        let (deps, task_store, ledger) = test_deps(None);
+        let task = sample_task(&task_store, Some("proj-1"), None);
+
+        execute_scheduled_task(&deps, &task).await;
+
+        let records = ledger.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, Status::Failed);
+        assert_eq!(
+            records[0].error_kind.as_deref(),
+            Some("dispatch_unavailable")
+        );
+        assert!(records[0].summary.contains("failing closed"));
+    }
+
+    #[tokio::test]
+    async fn unbound_task_never_calls_dispatch_callback() {
+        let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+        let (deps, task_store, ledger) =
+            test_deps(Some(recording_callback(calls.clone(), Ok("x".into()))));
+        let task = sample_task(&task_store, None, None);
+
+        execute_scheduled_task(&deps, &task).await;
+
+        assert!(calls.lock().unwrap().is_empty(), "legacy path must not dispatch");
+        // No configured service in this fixture: legacy path fails the
+        // task early ("No configured service") and writes no ledger row.
+        assert!(ledger.records().is_empty());
+        let stored = &task_store.list_tasks()[0];
+        assert_eq!(stored.last_result.as_deref(), Some("No configured service"));
+    }
+
+    async fn raw_http_request(port: u16, request: &[u8]) -> (u16, String) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+        let _ = stream.write_all(request).await;
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp).await;
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let status: u16 = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("status line");
+        let body = text
+            .split("\r\n\r\n")
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        (status, body)
+    }
+
+    fn trigger_request(path: &str, body: &str) -> Vec<u8> {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn webhook_trigger_ok_wrong_token_bad_json_and_oversize() {
+        let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+        let dir = std::env::temp_dir().join(format!("gestu-webhook-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let port_file = dir.join(WEBHOOK_PORT_FILENAME);
+        let (_tx, rx) = watch::channel(false);
+        let handle = spawn_webhook_listener(
+            recording_callback(calls.clone(), Ok("dispatch-99".into())),
+            Some(port_file.clone()),
+            rx,
+        )
+        .await
+        .expect("webhook binds");
+
+        // Port file mirrors debug.port: PORT=<n>\nTOKEN=<hex>\n
+        let written = std::fs::read_to_string(&port_file).expect("port file");
+        assert_eq!(
+            written,
+            format!("PORT={}\nTOKEN={}\n", handle.port, handle.token)
+        );
+        assert_eq!(handle.token.len(), 64, "32 random bytes hex-encoded");
+
+        let ok_body = r#"{"project_id":"p1","prompt":"hi there","title":"T","preset":"safe"}"#;
+        let (status, body) =
+            raw_http_request(handle.port, &trigger_request(&format!("/trigger/{}", handle.token), ok_body)).await;
+        assert_eq!(status, 202);
+        assert_eq!(body, r#"{"task_id":"dispatch-99"}"#);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [(
+                "p1".to_string(),
+                "hi there".to_string(),
+                Some("safe".to_string()),
+                "T".to_string(),
+            )]
+        );
+
+        // Wrong token -> 404, callback untouched.
+        let (status, _) =
+            raw_http_request(handle.port, &trigger_request("/trigger/wrong-token", ok_body)).await;
+        assert_eq!(status, 404);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        // Other path -> 404.
+        let (status, _) =
+            raw_http_request(handle.port, &trigger_request("/nope", ok_body)).await;
+        assert_eq!(status, 404);
+
+        // Bad JSON -> 400.
+        let (status, body) = raw_http_request(
+            handle.port,
+            &trigger_request(&format!("/trigger/{}", handle.token), "{not json"),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(body.contains("error"), "got {body}");
+
+        // Missing required fields -> 400.
+        let (status, _) = raw_http_request(
+            handle.port,
+            &trigger_request(&format!("/trigger/{}", handle.token), r#"{"project_id":"p1"}"#),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        // Oversize (>64 KiB) -> 400.
+        let big_prompt = "x".repeat(70 * 1024);
+        let big_body = format!(r#"{{"project_id":"p1","prompt":"{big_prompt}"}}"#);
+        let (status, body) = raw_http_request(
+            handle.port,
+            &trigger_request(&format!("/trigger/{}", handle.token), &big_body),
+        )
+        .await;
+        assert_eq!(status, 400, "oversize must be 400, got {status} {body}");
+        assert!(body.contains("too large"), "got {body}");
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
