@@ -17,10 +17,16 @@ use crate::icons::{IconName, icon};
 use crate::state::{AppController, AppRoute, QuotaLockoutInfo, SettingsSection, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline, sync_gpui_theme};
 use crate::ui::activity::render_activity;
+use crate::ui::approvals::render_approve_center;
 use crate::ui::chat::{ChatCallbacks, StartEditFn, render_chat};
 use crate::ui::harness::render_harness;
+use crate::ui::help::{HELP_SEARCH_PLACEHOLDER, HelpCallbacks, HelpState, render_help_overlay};
 use crate::ui::onboarding::{
     OnboardingCallbacks, OnboardingDraft, OnboardingStep, render_onboarding,
+};
+use crate::ui::projects::{
+    PROMPT_PLACEHOLDER, ProjectsCallbacks, ProjectsUiState, effective_selected_id,
+    render_projects, title_from_prompt,
 };
 use crate::ui::settings::{SettingsInputs, render_settings};
 use crate::ui::sidebar::{
@@ -61,11 +67,14 @@ struct ActiveContextMenu {
 pub struct GestuShell {
     ctrl: Arc<AppController>,
     sidebar_search: Entity<InputState>,
+    help_search: Entity<InputState>,
+    help_state: Arc<Mutex<HelpState>>,
     new_folder_input: Entity<InputState>,
     folders_expanded: Arc<Mutex<bool>>,
     composer: Entity<TextareaState>,
     harness_prompt: Entity<TextareaState>,
     harness_terminal: Entity<InputState>,
+    projects_state: Arc<Mutex<ProjectsUiState>>,
     settings_inputs: SettingsInputs,
     onboarding_step: Arc<Mutex<OnboardingStep>>,
     onboarding_draft: Arc<Mutex<OnboardingDraft>>,
@@ -88,6 +97,8 @@ impl GestuShell {
     pub fn new(ctrl: Arc<AppController>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sidebar_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search chats... (Ctrl+K)"));
+        let help_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(HELP_SEARCH_PLACEHOLDER));
         let new_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New folder..."));
         let composer = cx.new(|cx| {
@@ -104,6 +115,12 @@ impl GestuShell {
             InputState::new(window, cx)
                 .placeholder("PowerShell command (Enter to run in workspace)...")
         });
+        let projects_prompt = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 5)
+                .placeholder(PROMPT_PLACEHOLDER)
+        });
+        let projects_state = Arc::new(Mutex::new(ProjectsUiState::new(projects_prompt.clone())));
 
         let settings_inputs = SettingsInputs::new(&ctrl, window, cx);
 
@@ -192,6 +209,25 @@ impl GestuShell {
                     cx.notify();
                 }
             });
+
+        let help_search_sub =
+            cx.subscribe_in(&help_search, window, |_this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+
+        let pj_state_change = projects_state.clone();
+        let pj_sub = cx.subscribe_in(
+            &projects_prompt,
+            window,
+            move |_this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    pj_state_change.lock().expect("projects").form_error = None;
+                    cx.notify();
+                }
+            },
+        );
 
         let s_search_sub = cx.subscribe_in(
             &settings_inputs.search,
@@ -316,11 +352,14 @@ impl GestuShell {
         Self {
             ctrl,
             sidebar_search,
+            help_search,
+            help_state: Arc::new(Mutex::new(HelpState::new())),
             new_folder_input,
             folders_expanded: Arc::new(Mutex::new(false)),
             composer,
             harness_prompt,
             harness_terminal,
+            projects_state,
             settings_inputs,
             onboarding_step: Arc::new(Mutex::new(OnboardingStep::Welcome)),
             onboarding_draft: Arc::new(Mutex::new(initial_onboarding_draft)),
@@ -336,7 +375,15 @@ impl GestuShell {
             transcript_scroll: gpui_kit::ScrollHandle::new(),
             scroll_memo: Default::default(),
             follow_lock: std::rc::Rc::new(std::cell::Cell::new(true)),
-            _subscriptions: vec![enter_sub, hp_sub, ht_sub, search_sub, s_search_sub],
+            _subscriptions: vec![
+                enter_sub,
+                hp_sub,
+                ht_sub,
+                search_sub,
+                help_search_sub,
+                s_search_sub,
+                pj_sub,
+            ],
         }
     }
 }
@@ -396,6 +443,8 @@ impl Render for GestuShell {
         let editing_snapshot = self.editing_message.lock().expect("edit").clone();
         let renaming_snapshot = self.renaming_conversation.lock().expect("ren").clone();
         let lightbox_snapshot = self.lightbox_image.lock().expect("lb").clone();
+        let help_open_snapshot = self.help_state.lock().expect("help").open;
+        let help_query = self.help_search.read(cx).value().to_string();
         let ctx_menu_snapshot = self.context_menu.lock().expect("ctx").clone();
         let quota_lockout = self.ctrl.quota_lockout.read().expect("ql").clone();
 
@@ -447,6 +496,16 @@ impl Render for GestuShell {
                 });
                 app.refresh_windows();
             }),
+            on_open_help: {
+                let help_slot = self.help_state.clone();
+                let help_search_ent = self.help_search.clone();
+                Arc::new(move |window, app| {
+                    help_slot.lock().expect("help").open = true;
+                    let fh = help_search_ent.read(app).focus_handle(app);
+                    fh.focus(window, app);
+                    app.refresh_windows();
+                })
+            },
         };
 
         // Chat callbacks
@@ -508,13 +567,109 @@ impl Render for GestuShell {
             follow_lock: self.follow_lock.clone(),
         };
 
+        // Projects callbacks: state-mutating actions against the shell-owned
+        // ProjectsUiState slot (sidebar rename-slot precedent).
+        let pj_slot_select = self.projects_state.clone();
+        let pj_slot_new = self.projects_state.clone();
+        let ctrl_pj_new = ctrl.clone();
+        let pj_slot_preset = self.projects_state.clone();
+        let pj_slot_start = self.projects_state.clone();
+        let ctrl_pj_start = ctrl.clone();
+
+        let projects_callbacks = ProjectsCallbacks {
+            on_select_project: Arc::new(move |pid, app| {
+                let mut g = pj_slot_select.lock().expect("projects");
+                g.selected_project_id = Some(pid);
+                g.error = None;
+                g.form_error = None;
+                drop(g);
+                app.refresh_windows();
+            }),
+            on_new_project: Arc::new(move |app| {
+                let ctrl_new = ctrl_pj_new.clone();
+                let slot_new = pj_slot_new.clone();
+                crate::dialogs::run(
+                    app,
+                    || rfd::FileDialog::new().pick_folder(),
+                    move |path, _app| {
+                        let mut g = slot_new.lock().expect("projects");
+                        match ctrl_new.create_project_from_folder(path) {
+                            Ok(project) => {
+                                g.selected_project_id = Some(project.id);
+                                g.error = None;
+                            }
+                            Err(e) => {
+                                g.error = Some(e);
+                            }
+                        }
+                    },
+                );
+            }),
+            on_preset_change: Arc::new(move |preset, app| {
+                let mut g = pj_slot_preset.lock().expect("projects");
+                g.preset = preset;
+                g.form_error = None;
+                drop(g);
+                app.refresh_windows();
+            }),
+            on_start_job: Arc::new(move |window, app| {
+                let (pid, prompt_ent, preset) = {
+                    let g = pj_slot_start.lock().expect("projects");
+                    (
+                        effective_selected_id(
+                            &ctrl_pj_start.projects_snapshot(),
+                            g.selected_project_id.as_deref(),
+                        ),
+                        g.prompt.clone(),
+                        g.preset,
+                    )
+                };
+                let Some(pid) = pid else { return };
+                let text = prompt_ent.read(app).value().to_string();
+                let title = title_from_prompt(&text);
+                let result =
+                    ctrl_pj_start.start_dispatch(&pid, &title, &text, Some(preset));
+                let mut g = pj_slot_start.lock().expect("projects");
+                match result {
+                    Ok(_) => {
+                        g.form_error = None;
+                        drop(g);
+                        prompt_ent.update(app, |st, c| st.set_value("", window, c));
+                    }
+                    Err(e) => {
+                        g.form_error = Some(e);
+                        drop(g);
+                    }
+                }
+                app.refresh_windows();
+            }),
+            on_open_help: {
+                let help_slot = self.help_state.clone();
+                let help_search_ent = self.help_search.clone();
+                Arc::new(move |window, app| {
+                    help_slot.lock().expect("help").open = true;
+                    let fh = help_search_ent.read(app).focus_handle(app);
+                    fh.focus(window, app);
+                    app.refresh_windows();
+                })
+            },
+        };
+
         // Keyboard shortcut handler state clones
         let ctrl_kb = ctrl.clone();
         let search_kb = sidebar_search.clone();
+        let projects_prompt_kb = self.projects_state.lock().expect("projects").prompt.clone();
         let lb_kb = self.lightbox_image.clone();
         let ctx_kb = self.context_menu.clone();
         let edit_kb = self.editing_message.clone();
         let ren_kb = self.renaming_conversation.clone();
+        let help_kb = self.help_state.clone();
+        let help_search_kb = self.help_search.clone();
+        let composer_kb = composer.clone();
+        let harness_prompt_kb = self.harness_prompt.clone();
+        let harness_terminal_kb = self.harness_terminal.clone();
+        let new_folder_kb = new_folder_input.clone();
+        let settings_search_kb = self.settings_inputs.search.clone();
 
         let sidebar_collapsed = self.ctrl.sidebar_collapsed.load(Ordering::SeqCst);
         let today_drawer_open = self.ctrl.today_drawer_open.load(Ordering::SeqCst);
@@ -584,6 +739,11 @@ impl Render for GestuShell {
             )
             .into_any_element(),
             AppRoute::Stats => render_stats(&ctrl, &palette, cx).into_any_element(),
+            AppRoute::Projects => {
+                let pj_guard = self.projects_state.lock().expect("projects");
+                render_projects(&ctrl, &palette, &pj_guard, &projects_callbacks, cx)
+                    .into_any_element()
+            }
             AppRoute::Settings => {
                 let ctrl_back = ctrl.clone();
                 let ctrl_jump_today = ctrl.clone();
@@ -845,13 +1005,42 @@ impl Render for GestuShell {
                 )
         });
 
+        // Global Approve Center: all queued consent requests on every route
+        // except Chat (Chat renders its approval banners inline — mounting
+        // this there too would double-render). The gate subscribe watchers
+        // in state.rs already send UiNotification::Refresh on queue changes,
+        // so this re-renders without extra wakeup wiring.
+        let approve_center_el = if active_route != AppRoute::Chat {
+            render_approve_center(&ctrl, &palette)
+        } else {
+            None
+        };
+
+        // Help overlay (S3d): `?` key / sidebar `?` / tip "Learn more".
+        let help_slot_close = self.help_state.clone();
+        let help_callbacks = HelpCallbacks {
+            on_close: Arc::new(move |app| {
+                help_slot_close.lock().expect("help").open = false;
+                app.refresh_windows();
+            }),
+        };
+        let help_el = render_help_overlay(
+            help_open_snapshot,
+            &palette,
+            &self.help_search,
+            &help_query,
+            &help_callbacks,
+        );
+
         // Inline widgets are separate windows over the transcript: hide them while anything is
         // drawn over the chat (a menu, drawer or modal) so they never cover it.
         let widgets_covered = ctx_menu_el.is_some()
             || quota_modal_el.is_some()
             || lightbox_el.is_some()
+            || help_el.is_some()
             || onboarding_el.is_some()
             || today_drawer_el.is_some()
+            || approve_center_el.is_some()
             || ctrl.composer_menu().is_some();
 
         div()
@@ -868,6 +1057,46 @@ impl Render for GestuShell {
                 let ctrl_mod = ev.keystroke.modifiers.control;
                 let shift_mod = ev.keystroke.modifiers.shift;
                 let alt_mod = ev.keystroke.modifiers.alt;
+
+                // `?` opens help, but never while typing: if any shell-owned
+                // text input is focused (composer, searches, prompts,
+                // terminal, folder rename-style inputs), let "?" type
+                // normally by falling through without stop_propagation.
+                // Same `is_focused` precedent as the Projects prompt guard
+                // on the Ctrl+digit chords below.
+                if key == "?" && !ctrl_mod && !alt_mod {
+                    let any_input_focused = composer_kb
+                        .read(app)
+                        .focus_handle(app)
+                        .is_focused(window)
+                        || search_kb.read(app).focus_handle(app).is_focused(window)
+                        || help_search_kb.read(app).focus_handle(app).is_focused(window)
+                        || harness_prompt_kb
+                            .read(app)
+                            .focus_handle(app)
+                            .is_focused(window)
+                        || harness_terminal_kb
+                            .read(app)
+                            .focus_handle(app)
+                            .is_focused(window)
+                        || projects_prompt_kb
+                            .read(app)
+                            .focus_handle(app)
+                            .is_focused(window)
+                        || new_folder_kb.read(app).focus_handle(app).is_focused(window)
+                        || settings_search_kb
+                            .read(app)
+                            .focus_handle(app)
+                            .is_focused(window);
+                    if !any_input_focused {
+                        help_kb.lock().expect("help").open = true;
+                        let fh = help_search_kb.read(app).focus_handle(app);
+                        fh.focus(window, app);
+                        app.refresh_windows();
+                        app.stop_propagation();
+                        return;
+                    }
+                }
 
                 if ctrl_mod && shift_mod && !alt_mod {
                     match key.to_ascii_lowercase().as_str() {
@@ -897,6 +1126,16 @@ impl Render for GestuShell {
                 }
 
                 if ctrl_mod && !alt_mod && !shift_mod {
+                    // Route chords must not fire while typing in the
+                    // Projects new-job prompt.
+                    if matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7")
+                        && projects_prompt_kb
+                            .read(app)
+                            .focus_handle(app)
+                            .is_focused(window)
+                    {
+                        return;
+                    }
                     match key {
                         "1" => {
                             *ctrl_kb.active_route.write().expect("r") = AppRoute::Chat;
@@ -930,6 +1169,12 @@ impl Render for GestuShell {
                         }
                         "6" => {
                             *ctrl_kb.active_route.write().expect("r") = AppRoute::Stats;
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        "7" => {
+                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Projects;
                             app.refresh_windows();
                             app.stop_propagation();
                             return;
@@ -1028,6 +1273,17 @@ impl Render for GestuShell {
                 }
 
                 if key == "escape" {
+                    // Esc must never dismiss a queued consent request: it
+                    // resolves only via Approve/Deny or gate timeout
+                    // (deny-by-timeout). Swallow Esc while the Approve
+                    // Center is showing (non-Chat routes; Chat's banners
+                    // are likewise gate-owned, not Esc-dismissible state).
+                    if ctrl_kb.gates.pending_count() > 0
+                        && *ctrl_kb.active_route.read().expect("r") != AppRoute::Chat
+                    {
+                        app.stop_propagation();
+                        return;
+                    }
                     if ctrl_kb.quota_lockout.read().expect("ql").is_some() {
                         ctrl_kb.dismiss_quota_lockout();
                         app.refresh_windows();
@@ -1036,8 +1292,21 @@ impl Render for GestuShell {
                         ctrl_kb.set_composer_menu(None);
                         app.refresh_windows();
                         app.stop_propagation();
-                    } else if lb_kb.lock().expect("lb").take().is_some()
-                        || ctx_kb.lock().expect("ctx").take().is_some()
+                    } else if lb_kb.lock().expect("lb").take().is_some() {
+                        app.refresh_windows();
+                        app.stop_propagation();
+                    } else if {
+                        // Esc order: lightbox, then help, then menus/edits.
+                        let mut h = help_kb.lock().expect("help");
+                        let was_open = h.open;
+                        if was_open {
+                            h.open = false;
+                        }
+                        was_open
+                    } {
+                        app.refresh_windows();
+                        app.stop_propagation();
+                    } else if ctx_kb.lock().expect("ctx").take().is_some()
                         || edit_kb.lock().expect("edit").take().is_some()
                         || ren_kb.lock().expect("ren").take().is_some()
                     {
@@ -1051,7 +1320,19 @@ impl Render for GestuShell {
                 }
             })
             .when_some(sidebar_el, |el, sb| el.child(sb))
-            .child(main_el)
+            // Approve Center sits above the active route (all routes but Chat,
+            // where chat banners already render the queues) so a pending
+            // consent request is visible and answerable from anywhere.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .when_some(approve_center_el, |el, center| el.child(center))
+                    .child(main_el),
+            )
             .when_some(today_drawer_el, |el, drawer| el.child(drawer))
             // Click-away layer for the composer pickers; the picker itself floats above it.
             .when(ctrl.composer_menu().is_some(), |el| {
@@ -1070,6 +1351,7 @@ impl Render for GestuShell {
             .when_some(ctx_menu_el, |el, menu| el.child(menu))
             .when_some(quota_modal_el, |el, modal| el.child(modal))
             .when_some(lightbox_el, |el, modal| el.child(modal))
+            .when_some(help_el, |el, modal| el.child(modal))
             .when_some(onboarding_el, |el, modal| el.child(modal))
             // Last in the frame: tells the inline-widget host which widgets were drawn and where.
             .child(

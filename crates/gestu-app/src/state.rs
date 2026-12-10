@@ -27,8 +27,8 @@ use gestu_storage::email::EmailAccountStore;
 use gestu_storage::models::{
     Attachment, ChatMessage, ChatRole, Conversation, ConversationFolder, CreatedFile,
     LocalEngineLaunchConfig, McpServerConfig, MemoryCategory, MessagePart, ResponseStat,
-    SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode, WorkTaskStatus, Worktree,
-    WorktreeStatus,
+    Project, SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode, WorkTask,
+    WorkTaskStatus, Worktree, WorktreeStatus,
 };
 use gestu_storage::settings::AppSettings;
 use gestu_storage::{
@@ -77,6 +77,7 @@ pub enum AppRoute {
     Harness,
     Activity,
     Stats,
+    Projects,
     Settings,
 }
 
@@ -89,6 +90,7 @@ impl AppRoute {
             Self::Harness => "harness",
             Self::Activity => "activity",
             Self::Stats => "stats",
+            Self::Projects => "projects",
             Self::Settings => "settings",
         }
     }
@@ -101,6 +103,7 @@ impl AppRoute {
             "harness" => Some(Self::Harness),
             "activity" => Some(Self::Activity),
             "stats" => Some(Self::Stats),
+            "projects" => Some(Self::Projects),
             "settings" => Some(Self::Settings),
             _ => None,
         }
@@ -719,6 +722,133 @@ pub struct AppController {
     pinned_notes: Arc<std::sync::Mutex<String>>,
     pub composer_menu: RwLock<Option<crate::ui::composer::ComposerMenu>>,
     pub start_minimized: bool,
+}
+
+/// S3b: plain-words label for a dispatch/task status (Projects UI).
+/// Also exposed as `AppController::dispatch_status_label`.
+pub fn dispatch_status_label(status: &WorkTaskStatus) -> &'static str {
+    match status {
+        WorkTaskStatus::Queued => "Waiting to start",
+        WorkTaskStatus::Running => "Working",
+        WorkTaskStatus::AwaitingReview => "Needs review",
+        WorkTaskStatus::ChangesRequested => "Changes requested",
+        WorkTaskStatus::Done => "Done",
+        WorkTaskStatus::Failed => "Stopped with a problem",
+        WorkTaskStatus::Cancelled => "Cancelled",
+    }
+}
+
+/// S3b: project name derived from a folder path — its final component,
+/// falling back to `"Project"` (e.g. a drive root like `C:\` has no
+/// file name).
+pub fn project_name_for_folder(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Project".to_string())
+}
+
+/// S3b: validate a dispatch prompt. Returns the trimmed prompt, or the
+/// layman error the UI should show. Pure (no controller needed) so the
+/// error path is unit-testable without spawning anything.
+pub fn validate_dispatch_prompt(prompt: &str) -> Result<&str, String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        Err("Tell Gestu what you'd like done.".to_string())
+    } else {
+        Ok(trimmed)
+    }
+}
+
+/// S3b: build the `Queued` [`WorkTask`] `start_dispatch` persists.
+/// Pure helper (test seam): title falls back to `"Dispatch"` when
+/// blank, prompt is trimmed, `preset` becomes the persisted routing
+/// preset id (`None` = inherit the settings default, resolved later
+/// by `run_dispatch`).
+pub fn build_dispatch_work_task(
+    project_id: &str,
+    title: &str,
+    prompt: &str,
+    preset: Option<SafetyPreset>,
+) -> WorkTask {
+    let now = Utc::now().timestamp_millis();
+    let title = title.trim();
+    WorkTask {
+        id: Uuid::new_v4().to_string(),
+        project_id: project_id.to_string(),
+        worktree_id: None,
+        title: if title.is_empty() {
+            "Dispatch".to_string()
+        } else {
+            title.to_string()
+        },
+        prompt: prompt.trim().to_string(),
+        status: WorkTaskStatus::Queued,
+        conversation_id: None,
+        safety_preset: preset.map(|p| p.id().to_string()),
+        model_instance_id: None,
+        model_id: None,
+        thinking_depth: None,
+        base_sha: None,
+        pr_url: None,
+        pr_number: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// S3b: store-backed core of [`AppController::create_project_from_folder`]
+/// (test seam: `AppController::initialize` touches DPAPI/tray/single-
+/// instance, so tests drive this against a temp [`ConversationStore`]).
+///
+/// Rejects anything that is not an existing directory with
+/// `"Please pick a folder."`. `remote_url` is deliberately `None`:
+/// `gestu_tools::git` has no remote helper yet (follow-up; `git.rs` is
+/// owned elsewhere). Does NOT add the folder to shared folders —
+/// dispatch roots are worktree-scoped already (S0).
+pub fn create_project_from_folder_in(
+    store: &ConversationStore,
+    path: &Path,
+) -> Result<Project, String> {
+    if !path.is_dir() {
+        return Err("Please pick a folder.".to_string());
+    }
+    let canonical =
+        std::fs::canonicalize(path).map_err(|_| "Please pick a folder.".to_string())?;
+    let now = Utc::now().timestamp_millis();
+    let project = Project {
+        id: Uuid::new_v4().to_string(),
+        name: project_name_for_folder(&canonical),
+        root_path: canonical.to_string_lossy().into_owned(),
+        remote_url: None,
+        default_branch: git::current_branch(&canonical).ok().flatten(),
+        created_at: now,
+        updated_at: now,
+        archived: false,
+    };
+    store
+        .create_project(&project)
+        .map_err(|e| format!("Couldn't save this project. Please try again. ({e})"))
+}
+
+/// S3b: count tasks in `AwaitingReview` across every project
+/// (test seam for `AppController::awaiting_review_count`).
+/// Storage has no cross-project status query, so this lists all
+/// projects (archived included, so nothing waiting on the user is
+/// silently hidden) and sums the per-project status-filtered lists —
+/// fine at this scale; a dedicated storage query is a follow-up.
+/// Store errors degrade to the count gathered so far (never panics).
+pub fn awaiting_review_count_in(store: &ConversationStore) -> usize {
+    let projects = store.list_projects(true).unwrap_or_default();
+    let mut total = 0usize;
+    for project in &projects {
+        if let Ok(tasks) =
+            store.list_work_tasks(&project.id, Some(WorkTaskStatus::AwaitingReview))
+        {
+            total += tasks.len();
+        }
+    }
+    total
 }
 
 impl AppController {
@@ -3154,6 +3284,117 @@ impl AppController {
         format!("gestu/{}", Self::dispatch_path_segment(task_id))
     }
 
+    // -- S3b: Projects UI (PM) glue ------------------------------------------
+    // Thin, panic-free delegations to the PM storage layer
+    // (`ConversationStore`, S1/S2). Snapshots degrade to empty on store
+    // errors; the Projects screen (next wave) consumes these.
+
+    /// Plain-words status label for the UI. See the free
+    /// [`dispatch_status_label`] for the exact map.
+    pub fn dispatch_status_label(status: &WorkTaskStatus) -> &'static str {
+        dispatch_status_label(status)
+    }
+
+    /// Non-archived projects in storage order: `createdAt` ascending
+    /// (then id), exactly as `list_projects(false)` returns — NOT
+    /// `updated_at` descending; the UI sorts if it wants recency.
+    pub fn projects_snapshot(&self) -> Vec<Project> {
+        self.conversations_db.list_projects(false).unwrap_or_default()
+    }
+
+    /// Tasks of one project in storage order (`createdAt` ascending).
+    /// Active-first ordering is the UI's job, not done here. Unknown
+    /// project ids / store errors yield an empty vec.
+    pub fn project_tasks_snapshot(&self, project_id: &str) -> Vec<WorkTask> {
+        self.conversations_db
+            .list_work_tasks(project_id, None)
+            .unwrap_or_default()
+    }
+
+    /// One task by id, or `None` for unknown ids / store errors.
+    pub fn work_task_by_id(&self, id: &str) -> Option<WorkTask> {
+        self.conversations_db.get_work_task(id).ok().flatten()
+    }
+
+    /// Create a project from a user-picked folder. See
+    /// [`create_project_from_folder_in`] for derivation rules
+    /// (name from folder, canonical root, current git branch when
+    /// detectable, no remote URL yet, non-directory rejection) and
+    /// why shared folders are NOT mutated.
+    pub fn create_project_from_folder(&self, path: PathBuf) -> Result<Project, String> {
+        let project = create_project_from_folder_in(&self.conversations_db, &path)?;
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(project)
+    }
+
+    /// Validate + persist a `Queued` dispatch task for `project_id`
+    /// and spawn [`AppController::run_dispatch`] fire-and-forget on
+    /// the controller runtime, returning the task id immediately
+    /// (the UI must not block on the turn). Failures inside the turn
+    /// already land the task in `Failed` (see `run_dispatch`); the
+    /// spawned task only logs any returned error.
+    ///
+    /// Receiver is `&Arc<Self>` (the controller is always held as
+    /// `Arc<Self>` after `initialize`) so the spawn can own a clone.
+    /// Empty/blank prompts are rejected before anything is persisted
+    /// or spawned; unknown projects are rejected, never panicked on.
+    pub fn start_dispatch(
+        self: &Arc<Self>,
+        project_id: &str,
+        title: &str,
+        prompt: &str,
+        preset: Option<SafetyPreset>,
+    ) -> Result<String, String> {
+        let prompt = validate_dispatch_prompt(prompt)?;
+        match self.conversations_db.get_project(project_id) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(
+                    "That project couldn't be found. Pick a project and try again."
+                        .to_string(),
+                )
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Couldn't load your projects. Please try again. ({e})"
+                ))
+            }
+        }
+        let task = build_dispatch_work_task(project_id, title, prompt, preset);
+        let task_id = task.id.clone();
+        self.conversations_db
+            .create_work_task(&task)
+            .map_err(|e| format!("Couldn't save this dispatch. Please try again. ({e})"))?;
+        let this = Arc::clone(self);
+        let spawn_id = task_id.clone();
+        self.runtime.spawn(async move {
+            if let Err(e) = this.run_dispatch(&spawn_id).await {
+                tracing::error!(task_id = %spawn_id, error = %e, "dispatch failed");
+            }
+        });
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(task_id)
+    }
+
+    /// Queued consent-gate requests across all five gates (the
+    /// approvals half of the needs-you strip).
+    pub fn pending_approvals_count(&self) -> usize {
+        self.gates.pending_count()
+    }
+
+    /// Dispatches waiting in `AwaitingReview` across all projects
+    /// (the reviews half of the needs-you strip). See
+    /// [`awaiting_review_count_in`] for the cross-project strategy.
+    pub fn awaiting_review_count(&self) -> usize {
+        awaiting_review_count_in(&self.conversations_db)
+    }
+
+    /// Total things waiting on the user: pending approvals + reviews.
+    /// The UI may also show the two sub-counts separately.
+    pub fn needs_you_count(&self) -> usize {
+        self.pending_approvals_count() + self.awaiting_review_count()
+    }
+
     /// S2b: run ONE dispatch turn for a `WorkTask` ("dispatch") and return
     /// when it settles. Interactive/attended entry (`unattended: false`):
     ///
@@ -3175,7 +3416,6 @@ impl AppController {
     ///    `Failed` on error/timeout. Appended messages persist via the
     ///    origin-scoped `upsert_message` indices (S1b pattern). A toast
     ///    announces the outcome. No UI is built here (S3 owns that).
-    #[allow(dead_code)] // S3 wires the UI caller
     pub async fn run_dispatch(&self, task_id: &str) -> Result<(), String> {
         let task = self
             .conversations_db
@@ -4087,5 +4327,152 @@ mod tests {
         );
         assert_eq!(AppController::dispatch_path_segment("///"), "task");
         assert_eq!(AppController::dispatch_path_segment(""), "task");
+    }
+
+    // -- S3b: Projects UI (PM) glue ------------------------------------------
+    // Seam note: `AppController::initialize` touches DPAPI, the tray,
+    // hotkeys and single-instance, so these tests exercise the pure /
+    // store-backed free helpers the controller methods delegate to,
+    // against a temp `ConversationStore` (same open pattern as the
+    // pinned-notes test above) — never the real user DB.
+
+    fn s3b_temp_store() -> (PathBuf, ConversationStore) {
+        let tmp = std::env::temp_dir().join(format!("gestu-s3b-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let db = ConversationStore::open(&tmp.join("conversations.db"), hex_key)
+            .expect("open temp sqlcipher db");
+        (tmp, db)
+    }
+
+    #[test]
+    fn dispatch_status_label_map_is_exact() {
+        for (status, expected) in [
+            (WorkTaskStatus::Queued, "Waiting to start"),
+            (WorkTaskStatus::Running, "Working"),
+            (WorkTaskStatus::AwaitingReview, "Needs review"),
+            (WorkTaskStatus::ChangesRequested, "Changes requested"),
+            (WorkTaskStatus::Done, "Done"),
+            (WorkTaskStatus::Failed, "Stopped with a problem"),
+            (WorkTaskStatus::Cancelled, "Cancelled"),
+        ] {
+            assert_eq!(dispatch_status_label(&status), expected);
+            assert_eq!(AppController::dispatch_status_label(&status), expected);
+        }
+    }
+
+    #[test]
+    fn project_name_for_folder_derivation_and_fallback() {
+        assert_eq!(
+            project_name_for_folder(Path::new(r"C:\repos\MyRepo")),
+            "MyRepo"
+        );
+        assert_eq!(
+            project_name_for_folder(Path::new(r"C:\repos\MyRepo\")),
+            "MyRepo"
+        );
+        // A drive root has no file name -> fallback.
+        assert_eq!(project_name_for_folder(Path::new(r"C:\")), "Project");
+        assert_eq!(project_name_for_folder(Path::new("")), "Project");
+    }
+
+    #[test]
+    fn create_project_from_folder_in_temp_dir_and_non_dir_rejection() {
+        let (tmp, store) = s3b_temp_store();
+        let repo = tmp.join("MyRepo");
+        std::fs::create_dir_all(&repo).expect("create repo folder");
+
+        let project =
+            create_project_from_folder_in(&store, &repo).expect("create project from folder");
+        assert_eq!(project.name, "MyRepo");
+        assert_eq!(
+            project.root_path,
+            std::fs::canonicalize(&repo)
+                .expect("canonicalize")
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert_eq!(project.remote_url, None);
+        // Not a git repo: branch detection degrades to None, never errors.
+        assert_eq!(project.default_branch, None);
+        assert!(!project.archived);
+        assert!(!project.id.trim().is_empty());
+        let persisted = store
+            .get_project(&project.id)
+            .expect("load project")
+            .expect("project persisted");
+        assert_eq!(persisted.name, "MyRepo");
+        assert_eq!(persisted.root_path, project.root_path);
+
+        // A file (not a folder) and a missing path are both rejected.
+        let file = tmp.join("not-a-folder.txt");
+        std::fs::write(&file, "x").expect("write file");
+        assert_eq!(
+            create_project_from_folder_in(&store, &file).unwrap_err(),
+            "Please pick a folder."
+        );
+        assert_eq!(
+            create_project_from_folder_in(&store, &tmp.join("missing")).unwrap_err(),
+            "Please pick a folder."
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn start_dispatch_validation_errors_and_task_build() {
+        // Error path only: nothing is persisted or spawned here.
+        assert_eq!(
+            validate_dispatch_prompt("").unwrap_err(),
+            "Tell Gestu what you'd like done."
+        );
+        assert_eq!(
+            validate_dispatch_prompt("   \n\t ").unwrap_err(),
+            "Tell Gestu what you'd like done."
+        );
+        assert_eq!(validate_dispatch_prompt("  fix the bug  "), Ok("fix the bug"));
+
+        let task = build_dispatch_work_task("p1", "  Fix login  ", "  do it  ", Some(SafetyPreset::Safe));
+        assert_eq!(task.project_id, "p1");
+        assert_eq!(task.title, "Fix login");
+        assert_eq!(task.prompt, "do it");
+        assert_eq!(task.status, WorkTaskStatus::Queued);
+        assert_eq!(task.safety_preset.as_deref(), Some("safe"));
+        assert!(!task.id.trim().is_empty());
+
+        let inherited = build_dispatch_work_task("p1", " ", "do it", None);
+        assert_eq!(inherited.title, "Dispatch");
+        assert_eq!(inherited.safety_preset, None);
+    }
+
+    #[test]
+    fn awaiting_review_count_empty_db_is_zero_then_counts_seeded_tasks() {
+        let (tmp, store) = s3b_temp_store();
+        assert_eq!(awaiting_review_count_in(&store), 0);
+
+        let now = Utc::now().timestamp_millis();
+        store
+            .create_project(&Project {
+                id: "p1".into(),
+                name: "P1".into(),
+                root_path: r"C:\repos\p1".into(),
+                remote_url: None,
+                default_branch: None,
+                created_at: now,
+                updated_at: now,
+                archived: false,
+            })
+            .expect("seed project");
+        let queued = build_dispatch_work_task("p1", "Later", "prompt", None);
+        store.create_work_task(&queued).expect("seed queued task");
+        let mut review = build_dispatch_work_task("p1", "Review me", "prompt", None);
+        review.status = WorkTaskStatus::AwaitingReview;
+        store.create_work_task(&review).expect("seed review task");
+
+        assert_eq!(awaiting_review_count_in(&store), 1);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

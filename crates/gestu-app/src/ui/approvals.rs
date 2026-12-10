@@ -1,0 +1,450 @@
+//! Global Approve Center: every queued consent request across all five
+//! gates (action / root / memory / plan / soul), oldest-first within each
+//! gate (gate order matches `ConsentGates::pending_queue()`).
+//!
+//! Chat keeps its existing single-banner rendering; the shell mounts this
+//! center on every other route so approvals raised by Harness / Projects /
+//! background work are visible (and answerable by id, not just the head
+//! entry) outside Chat. Esc never dismisses an entry here: a queued request
+//! resolves only via Approve/Deny or its gate timeout (deny-by-timeout).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gestu_tools::gates::{
+    ConsentGates, MemoryConsentOutcome, PendingQueueEntry, PlanApprovalDecision,
+};
+use gpui_kit::{
+    AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
+};
+
+use crate::icons::{IconName, icon};
+use crate::state::AppController;
+use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla};
+use crate::ui::tokens::GestuRadius;
+
+/// Max characters kept from a one-line summary before truncation ("…").
+pub const SUMMARY_MAX_CHARS: usize = 120;
+
+/// Plain-words label for a `PendingQueueEntry::kind` (exact kind strings are
+/// set by each gate in gestu-tools `gates.rs` pending_queue()).
+pub fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "action" => "Permission needed",
+        "root" => "Elevated permission",
+        "memory" => "Remember this?",
+        "plan" => "Plan approval",
+        "soul" => "Update persona?",
+        _ => "Permission needed",
+    }
+}
+
+/// Icon for a kind, matching `kind_label`'s plain-words framing.
+pub fn kind_icon(kind: &str) -> IconName {
+    match kind {
+        "action" => IconName::ShieldAlert,
+        "root" => IconName::Key,
+        "memory" => IconName::Brain,
+        "plan" => IconName::ListChecks,
+        "soul" => IconName::Sparkles,
+        _ => IconName::Info,
+    }
+}
+
+/// Collapse whitespace/newlines to single spaces and truncate to
+/// `max_chars` characters (char-boundary safe), appending "…" when cut.
+pub fn truncate_summary(summary: &str, max_chars: usize) -> String {
+    let one_line: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max_chars {
+        return one_line;
+    }
+    let mut out: String = one_line.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// One display row in the Approve Center.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub id: u64,
+    pub kind: &'static str,
+    pub label: &'static str,
+    pub summary: String,
+}
+
+/// Flatten per-gate queues into display rows. Order is preserved exactly:
+/// queues in the order given (callers pass action, root, memory, plan,
+/// soul — the `ConsentGates::pending_queue()` order), oldest-first within
+/// each queue. Entries carry no global timestamp, so no cross-gate
+/// re-sorting is possible (or attempted).
+pub fn flatten_pending(queues: &[Vec<PendingQueueEntry>]) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for queue in queues {
+        for entry in queue {
+            rows.push(Row {
+                id: entry.id,
+                kind: entry.kind,
+                label: kind_label(entry.kind),
+                summary: truncate_summary(&entry.summary, SUMMARY_MAX_CHARS),
+            });
+        }
+    }
+    rows
+}
+
+/// Rows for all five gates, in canonical gate order.
+pub fn rows_for_gates(gates: &ConsentGates) -> Vec<Row> {
+    flatten_pending(&[
+        gates.action.pending_queue(),
+        gates.root.pending_queue(),
+        gates.memory.pending_queue(),
+        gates.plan.pending_queue(),
+        gates.soul.pending_queue(),
+    ])
+}
+
+/// Memory approve outcome: Keep for a remember request, Forget for a
+/// forget request. Deny is always Dismiss (never the destructive Forget).
+pub fn memory_outcome(approved: bool, is_forget: bool) -> MemoryConsentOutcome {
+    if !approved {
+        MemoryConsentOutcome::Dismiss
+    } else if is_forget {
+        MemoryConsentOutcome::Forget
+    } else {
+        MemoryConsentOutcome::Keep
+    }
+}
+
+/// Plan approve decision: ApproveOnce (not workspace-wide) or Cancel.
+pub fn plan_decision(approved: bool) -> PlanApprovalDecision {
+    if approved {
+        PlanApprovalDecision::ApproveOnce
+    } else {
+        PlanApprovalDecision::Cancel
+    }
+}
+
+/// Resolve one queued entry by id on its owning gate. Works for non-head
+/// entries: every gate's `resolve`/`respond` takes any queued id.
+/// `is_forget` only matters for the memory gate.
+pub fn resolve_entry(
+    gates: &ConsentGates,
+    row: &Row,
+    approved: bool,
+    is_forget: bool,
+) -> bool {
+    match row.kind {
+        "action" => gates.action.resolve(row.id, approved),
+        "root" => gates.root.resolve(row.id, approved),
+        "memory" => gates.memory.resolve(row.id, memory_outcome(approved, is_forget)),
+        "plan" => gates.plan.resolve(row.id, plan_decision(approved)),
+        "soul" => gates.soul.resolve(row.id, approved),
+        _ => false,
+    }
+}
+
+/// Render the Approve Center, or `None` when nothing is queued.
+/// Title appears once ("Needs your answer" + count badge), then one
+/// compact card per queued request. Chat route suppresses this (it shows
+/// its banners); that decision lives in the shell.
+pub fn render_approve_center(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+) -> Option<AnyElement> {
+    let rows = rows_for_gates(&ctrl.gates);
+    if rows.is_empty() {
+        return None;
+    }
+    let count = rows.len();
+    // Memory entries: pending_queue summaries don't carry is_forget, so
+    // look it up from the gate's full requests (by id) to pick Keep/Forget.
+    let forget_by_id: HashMap<u64, bool> = ctrl
+        .gates
+        .memory
+        .pending_requests()
+        .iter()
+        .map(|r| (r.id, r.is_forget))
+        .collect();
+
+    let mut stack = div()
+        .w_full()
+        .max_w(px(780.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .child("Needs your answer"),
+                )
+                .child(
+                    div()
+                        .min_w(px(19.0))
+                        .h(px(19.0))
+                        .px(px(5.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(argb_to_hsla(palette.primary))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(argb_to_hsla(palette.on_primary))
+                        .child(count.to_string()),
+                ),
+        );
+
+    for row in rows {
+        let is_forget = forget_by_id.get(&row.id).copied().unwrap_or(false);
+        stack = stack.child(approve_card(ctrl, palette, &row, is_forget));
+    }
+
+    Some(
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .px(px(24.0))
+            .pt(px(12.0))
+            .child(
+                div()
+                    .id("approve-center-scroll")
+                    .w_full()
+                    .max_w(px(780.0))
+                    .max_h(px(360.0))
+                    .overflow_y_scroll()
+                    .child(stack),
+            )
+            .into_any_element(),
+    )
+}
+
+/// One queued request: kind icon + plain-words label, one-line summary,
+/// Approve / Deny. Visual language mirrors chat.rs `approval_banner`
+/// (same container, border, radii, and button shapes); button ids are
+/// unique per entry id so non-head entries stay addressable.
+fn approve_card(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    row: &Row,
+    is_forget: bool,
+) -> AnyElement {
+    let gates_allow = ctrl.gates.clone();
+    let gates_deny = ctrl.gates.clone();
+    let row_allow = row.clone();
+    let row_deny = row.clone();
+    let id_prefix = format!("approve-center-{}-{}", row.kind, row.id);
+
+    div()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(GestuRadius::CARD))
+        .border_1()
+        .border_color(argb_alpha(palette.primary, 0.45))
+        .bg(argb_to_hsla(palette.primary_container))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(
+                            kind_icon(row.kind),
+                            px(14.0),
+                            argb_to_hsla(palette.on_primary_container),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_primary_container))
+                                .child(row.label),
+                        ),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_size(px(12.5))
+                        .text_color(argb_to_hsla(palette.on_primary_container))
+                        .child(row.summary.clone()),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-allow")))
+                        .cursor_pointer()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .bg(argb_to_hsla(palette.primary))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_primary))
+                        .on_click(move |_, _, app| {
+                            resolve_entry(&gates_allow, &row_allow, true, is_forget);
+                            app.refresh_windows();
+                        })
+                        .child("Approve"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-deny")))
+                        .cursor_pointer()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .bg(argb_to_hsla(palette.error_container))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(argb_to_hsla(palette.on_error_container))
+                        .on_click(move |_, _, app| {
+                            resolve_entry(&gates_deny, &row_deny, false, is_forget);
+                            app.refresh_windows();
+                        })
+                        .child("Deny"),
+                ),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: u64, kind: &'static str, summary: &str) -> PendingQueueEntry {
+        PendingQueueEntry {
+            id,
+            kind,
+            summary: summary.to_string(),
+        }
+    }
+
+    #[test]
+    fn kind_labels_are_plain_words_for_exact_gate_kinds() {
+        // Exact kind strings written by each gate in gates.rs pending_queue().
+        assert_eq!(kind_label("action"), "Permission needed");
+        assert_eq!(kind_label("root"), "Elevated permission");
+        assert_eq!(kind_label("memory"), "Remember this?");
+        assert_eq!(kind_label("plan"), "Plan approval");
+        assert_eq!(kind_label("soul"), "Update persona?");
+        assert_eq!(kind_label("bogus"), "Permission needed");
+    }
+
+    #[test]
+    fn kind_icons_are_distinct_per_kind() {
+        let icons = [
+            kind_icon("action"),
+            kind_icon("root"),
+            kind_icon("memory"),
+            kind_icon("plan"),
+            kind_icon("soul"),
+        ];
+        for (i, a) in icons.iter().enumerate() {
+            for b in icons.iter().skip(i + 1) {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(kind_icon("bogus"), IconName::Info);
+    }
+
+    #[test]
+    fn flatten_preserves_gate_order_and_oldest_first_within_gate() {
+        let queues = vec![
+            vec![
+                entry(1, "action", "first action"),
+                entry(2, "action", "second action"),
+            ],
+            vec![entry(1, "root", "elevated cmd")],
+            vec![],
+            vec![entry(7, "plan", "big plan (3 steps)")],
+            vec![entry(3, "soul", "be terse")],
+        ];
+        let rows = flatten_pending(&queues);
+        let got: Vec<(u64, &str, &str)> = rows
+            .iter()
+            .map(|r| (r.id, r.kind, r.label))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, "action", "Permission needed"),
+                (2, "action", "Permission needed"),
+                (1, "root", "Elevated permission"),
+                (7, "plan", "Plan approval"),
+                (3, "soul", "Update persona?"),
+            ]
+        );
+        assert_eq!(rows[3].summary, "big plan (3 steps)");
+    }
+
+    #[test]
+    fn flatten_of_empty_queues_is_empty() {
+        assert!(flatten_pending(&[]).is_empty());
+        assert!(flatten_pending(&[vec![], vec![]]).is_empty());
+    }
+
+    #[test]
+    fn truncate_collapses_to_one_line_and_ellipsizes() {
+        assert_eq!(truncate_summary("short", 120), "short");
+        assert_eq!(truncate_summary("a\n  b\tc", 120), "a b c");
+
+        let long = "word ".repeat(50);
+        let out = truncate_summary(&long, 20);
+        assert_eq!(out.chars().count(), 21); // 20 kept + ellipsis
+        assert!(out.ends_with('…'));
+        assert!(!out.contains('\n'));
+
+        // Char-boundary safe on multi-byte text.
+        let uni = truncate_summary(&"é".repeat(30), 10);
+        assert_eq!(uni.chars().count(), 11);
+        assert!(uni.ends_with('…'));
+    }
+
+    #[test]
+    fn flatten_truncates_long_summaries() {
+        let rows = flatten_pending(&[vec![entry(9, "root", &"x".repeat(500))]]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].summary.chars().count(), SUMMARY_MAX_CHARS + 1);
+        assert!(rows[0].summary.ends_with('…'));
+    }
+
+    #[test]
+    fn memory_and_plan_outcomes_map_correctly() {
+        assert_eq!(memory_outcome(true, false), MemoryConsentOutcome::Keep);
+        assert_eq!(memory_outcome(true, true), MemoryConsentOutcome::Forget);
+        assert_eq!(memory_outcome(false, false), MemoryConsentOutcome::Dismiss);
+        // Denying a forget request must never Forget.
+        assert_eq!(memory_outcome(false, true), MemoryConsentOutcome::Dismiss);
+
+        assert_eq!(plan_decision(true), PlanApprovalDecision::ApproveOnce);
+        assert_eq!(plan_decision(false), PlanApprovalDecision::Cancel);
+    }
+}

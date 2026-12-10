@@ -26,6 +26,9 @@ pub struct SidebarCallbacks {
     pub on_cancel_rename: Arc<dyn Fn(&mut gpui_kit::App) + 'static>,
     pub on_toggle_folders: Arc<dyn Fn(&mut gpui_kit::App) + 'static>,
     pub on_open_context_menu: OpenSidebarContextMenuFn,
+    /// Opens the help overlay (footer `?` button; window needed to focus
+    /// the help search input, like `on_start_rename`).
+    pub on_open_help: Arc<dyn Fn(&mut Window, &mut gpui_kit::App) + 'static>,
 }
 
 const WORKSPACE_ROUTES: &[(AppRoute, &'static str, IconName)] = &[
@@ -35,6 +38,7 @@ const WORKSPACE_ROUTES: &[(AppRoute, &'static str, IconName)] = &[
     (AppRoute::Harness, "Harness", IconName::Terminal),
     (AppRoute::Activity, "Activity", IconName::Activity),
     (AppRoute::Stats, "Stats", IconName::ChartColumn),
+    (AppRoute::Projects, "Projects", IconName::Folder),
 ];
 
 /// Compact 52 px collapsed rail shown when `sidebar_collapsed == true` on non-Settings routes.
@@ -231,7 +235,7 @@ pub fn render_sidebar(
     let line = hairline(palette);
     let now_local = Local::now();
 
-    // Build 2-column × 3-row Workspace Navigation grid (6 routes, zero truncation at 260px)
+    // Build 2-column Workspace Navigation grid (7 routes, zero truncation at 260px)
     let mut workspace_grid = div().flex().flex_col().gap(px(4.0));
     for pair in WORKSPACE_ROUTES.chunks(2) {
         let mut row_el = div().w_full().flex().flex_row().gap(px(4.0));
@@ -1039,19 +1043,51 @@ pub fn render_sidebar(
                     ),
             )
         })
-        // Pinned Settings Footer
+        // Pinned Settings Footer (+ help `?` button beside Settings)
         .child(
             div()
                 .p(px(10.0))
                 .border_t_1()
                 .border_color(line)
-                .child(settings_footer_button(
-                    active_route == AppRoute::Settings,
-                    palette,
-                    move || {
-                        *ctrl_nav_set.active_route.write().expect("r") = AppRoute::Settings;
-                    },
-                )),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(settings_footer_button(
+                            active_route == AppRoute::Settings,
+                            palette,
+                            move || {
+                                *ctrl_nav_set.active_route.write().expect("r") =
+                                    AppRoute::Settings;
+                            },
+                        )),
+                )
+                .child({
+                    let on_help = callbacks.on_open_help.clone();
+                    div()
+                        .id("sidebar-help-btn")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .w(px(36.0))
+                        .h(px(34.0))
+                        .rounded(px(GestuRadius::CONTROL))
+                        .bg(argb_to_hsla(palette.surface_container))
+                        .border_1()
+                        .border_color(line)
+                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .on_click(move |_, window, cx| on_help(window, cx))
+                        .child("?")
+                }),
         )
 }
 

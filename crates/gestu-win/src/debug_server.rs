@@ -15,7 +15,7 @@ pub const DEBUG_PORT_FILENAME: &str = "debug.port";
 
 /// Valid top-level desktop navigation routes accepted by `POST /navigate`.
 pub const VALID_DEBUG_ROUTES: &[&str] = &[
-    "chat", "today", "studio", "harness", "activity", "stats", "settings",
+    "chat", "today", "studio", "harness", "projects", "activity", "stats", "settings",
 ];
 
 /// Normalizes a debug `/navigate` route name against [`VALID_DEBUG_ROUTES`].
