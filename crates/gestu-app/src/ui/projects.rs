@@ -152,6 +152,9 @@ pub const REVIEW_NEW_LABEL: &str = "New";
 pub const REVIEW_BINARY_LABEL: &str = "Binary file";
 pub const REVIEW_ADD_NOTE_LABEL: &str = "Add note";
 pub const STOP_JOB_LABEL: &str = "Stop job";
+
+/// Per-card Discard label for awaiting-review jobs (same Undo flow as review).
+pub const DISCARD_JOB_LABEL: &str = "Discard";
 pub const REVIEW_NOTE_PLACEHOLDER: &str = "What should change here?";
 
 /// Byte cap for the synthesized untracked-file view (mirrors the
@@ -1024,8 +1027,8 @@ pub fn sort_tasks(tasks: &mut [WorkTask]) {
     });
 }
 
-/// Short local date (`YYYY-MM-DD`) for a task's `created_at`, following
-/// the `DateTime::from_timestamp_millis` pattern used across the UI.
+/// Short local date+time (`YYYY-MM-DD HH:MM`) for a task's `created_at`,
+/// following the `DateTime::from_timestamp_millis` pattern used across the UI.
 /// Empty string for non-positive stamps (caller omits the label).
 pub fn short_date(epoch_ms: i64) -> String {
     if epoch_ms <= 0 {
@@ -1034,7 +1037,7 @@ pub fn short_date(epoch_ms: i64) -> String {
     DateTime::from_timestamp_millis(epoch_ms)
         .map(|dt| {
             let local: DateTime<Local> = dt.into();
-            local.format("%Y-%m-%d").to_string()
+            local.format("%Y-%m-%d %H:%M").to_string()
         })
         .unwrap_or_default()
 }
@@ -1410,11 +1413,11 @@ pub fn render_projects(
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded(px(GestuRadius::PILL))
-                            .border_1()
-                            .border_color(line)
+                            .bg(argb_to_hsla(palette.primary_container))
                             .text_size(px(GestuTypeScale::SMALL))
-                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                            .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(argb_to_hsla(palette.on_primary_container))
+                            .hover(|s| s.opacity(0.90))
                             .on_click(move |_, _, app| on_clear(pid_clear.clone(), app))
                             .child(CLEAR_FINISHED_LABEL),
                     );
@@ -2795,6 +2798,8 @@ fn task_card(
     // doesn't also fire.
     let on_stop_job = callbacks.on_review_action.clone();
     let tid_stop_job = task.id.clone();
+    let on_discard_job = callbacks.on_review_action.clone();
+    let tid_discard_job = task.id.clone();
 
     card.child(
         div()
@@ -2868,6 +2873,35 @@ fn task_card(
                     )
                 })
                 .child(STOP_JOB_LABEL),
+        )
+    })
+    .when(task.status == WorkTaskStatus::AwaitingReview, move |el| {
+        el.child(
+            div()
+                .id(SharedString::from(format!(
+                    "project-task-discard-{}",
+                    tid_discard_job.clone()
+                )))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(GestuRadius::PILL))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb_to_hsla(palette.error))
+                .hover(|s| s.bg(argb_alpha(palette.error, 0.08)))
+                .on_click(move |_, window, app| {
+                    app.stop_propagation();
+                    on_discard_job(
+                        ReviewUiAction::Undo {
+                            task_id: tid_discard_job.clone(),
+                        },
+                        window,
+                        app,
+                    )
+                })
+                .child(DISCARD_JOB_LABEL),
         )
     })
     .into_any_element()
@@ -3586,6 +3620,7 @@ mod tests {
         assert_eq!(REVIEW_BINARY_LABEL, "Binary file");
         assert_eq!(REVIEW_ADD_NOTE_LABEL, "Add note");
         assert_eq!(STOP_JOB_LABEL, "Stop job");
+        assert_eq!(DISCARD_JOB_LABEL, "Discard");
         assert_eq!(REVIEW_NOTE_PLACEHOLDER, "What should change here?");
         assert!(opens_review(WorkTaskStatus::AwaitingReview));
         assert!(opens_review(WorkTaskStatus::ChangesRequested));
@@ -3916,9 +3951,11 @@ index 666..000
         // 2026-01-15T12:00:00Z in epoch ms; local date may shift by a day,
         // so assert the shape rather than TZ-dependent digits.
         let d = short_date(1_768_478_400_000);
-        assert_eq!(d.len(), 10, "got {d:?}");
+        assert_eq!(d.len(), 16, "got {d:?}");
         assert_eq!(d.as_bytes()[4], b'-');
         assert_eq!(d.as_bytes()[7], b'-');
+        assert_eq!(d.as_bytes()[10], b' ');
+        assert_eq!(d.as_bytes()[13], b':');
         assert!(d.starts_with("202"));
         assert_eq!(short_date(0), "");
         assert_eq!(short_date(-5), "");
