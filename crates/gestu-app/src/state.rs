@@ -56,7 +56,7 @@ use gestu_win::scheduler::{
 use gestu_win::single_instance::{SingleInstanceGuard, SingleInstanceOutcome, acquire_or_activate};
 use gestu_win::stt::{SttEvent, WindowsStt};
 use gestu_win::tray::{
-    SystemTrayController, TrayAction, show_windows_toast, show_windows_toast_if_unfocused,
+    SystemTrayController, TrayAction, show_windows_toast_if_unfocused,
 };
 use gestu_win::tts::WindowsTts;
 use image::codecs::jpeg::JpegEncoder;

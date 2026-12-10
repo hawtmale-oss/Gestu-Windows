@@ -241,7 +241,13 @@ pub fn spawn_scheduler_with_callbacks(
         // loop (same shutdown watch). Only started when a dispatch
         // callback exists — without one there is nothing to trigger.
         if let Some(cb) = deps.dispatch_callback.clone() {
-            spawn_webhook_listener(cb, deps.webhook_port_file.clone(), shutdown.clone());
+            // NOTE: spawn_webhook_listener is async (binds + serves);
+            // it must be spawned, not just called (futures are lazy).
+            tokio::spawn(spawn_webhook_listener(
+                cb,
+                deps.webhook_port_file.clone(),
+                shutdown.clone(),
+            ));
         }
         let mut rev_rx = deps.task_store.subscribe_revisions();
         loop {

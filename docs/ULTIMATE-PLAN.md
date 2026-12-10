@@ -77,6 +77,11 @@ bundled Chromium, global skip-permissions, raw jargon in default UI.
 
 ## TDD + verification
 
+Rebuild/relaunch: always via `scripts/rebuild.ps1` (stop → build →
+launch). A running `gestu.exe` locks its image on Windows, so building
+before stopping fails with "Access is denied" and relaunches silently
+run the stale binary. The script is the only sanctioned sequence.
+
 TDD Route: off → skipped (project mode off; no strict RED mandate).
 Every slice: `cargo test --workspace` green + slice falsifier tests +
 `cargo check`. UI slices also screenshot-verified. No completion claim

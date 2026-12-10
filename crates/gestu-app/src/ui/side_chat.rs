@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use crate::icons::{IconName, icon};
 use crate::state::AppController;
-use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
+use crate::theme::{GestuPalette, argb_to_hsla, hairline};
 use crate::ui::tokens::{GestuRadius, GestuSpacing, GestuTypeScale};
 
 pub const SIDE_CHAT_PLACEHOLDER: &str = "Quick question…";
