@@ -1610,6 +1610,8 @@ impl AppController {
         arc_ctrl.runtime.spawn(async move {
             spawn_scheduler_with_db(sched_deps, Some(sched_db), shutdown_rx);
         });
+        // Orphaned dispatch recovery (Running → Failed, Queued → resume).
+        arc_ctrl.recover_orphaned_tasks();
         // S16: resume relay inbox polling when already paired.
         crate::relay_client::start_relay_poller_if_paired(&arc_ctrl);
 
@@ -4039,6 +4041,33 @@ impl AppController {
     /// `unattended: false` (see `spawn_dispatch_run_inner`).
     pub fn spawn_dispatch_run(self: &Arc<Self>, task_id: &str) {
         self.spawn_dispatch_run_inner(task_id, false);
+    }
+
+    /// Startup recovery: jobs left `Running` by a previous process cannot
+    /// resume mid-turn (their turns died with that process) — mark them
+    /// `Failed` so the retry affordances apply. `Queued` jobs never started,
+    /// so they simply resume via the normal dispatch spawn.
+    pub fn recover_orphaned_tasks(self: &Arc<Self>) {
+        let store = &self.conversations_db;
+        let projects = store.list_projects(false).unwrap_or_default();
+        for project in &projects {
+            let tasks = store.list_work_tasks(&project.id, None).unwrap_or_default();
+            for task in &tasks {
+                match task.status {
+                    WorkTaskStatus::Running => {
+                        let _ = store.update_work_task_status(&task.id, WorkTaskStatus::Failed);
+                        tracing::warn!(
+                            task_id = %task.id,
+                            "startup recovery: marked orphaned running job Failed"
+                        );
+                    }
+                    WorkTaskStatus::Queued => {
+                        self.spawn_dispatch_run(&task.id);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// S7a: `spawn_dispatch_run` with an explicit unattended flag,
