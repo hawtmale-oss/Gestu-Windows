@@ -8,6 +8,10 @@ license.workspace = true
 name = "gestu"
 path = "src/main.rs"
 
+[[bin]]
+name = "gestu-cli"
+path = "src/bin/gestu-cli.rs"
+
 [dependencies]
 base64.workspace = true
 chrono.workspace = true

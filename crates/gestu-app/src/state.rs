@@ -4584,11 +4584,152 @@ impl DebugBridge for ControllerDebugBridge {
         self.with_ctrl(|c| crate::model_picker::debug_ui_action(c, action, &args))
             .unwrap_or_else(|| json!({ "ok": false, "error": "Controller unavailable" }))
     }
+
+    // --- S8 agent-CLI surface -------------------------------------------
+    fn projects(&self) -> Value {
+        self.with_ctrl(|c| {
+            Value::Array(
+                c.projects_snapshot()
+                    .iter()
+                    .map(|p| json!({ "id": p.id, "name": p.name, "root_path": strip_verbatim_prefix(&p.root_path) }))
+                    .collect(),
+            )
+        })
+        .unwrap_or_else(|| json!([]))
+    }
+
+    fn tasks(&self, project_id: &str) -> Value {
+        self.with_ctrl(|c| {
+            Value::Array(
+                c.project_tasks_snapshot(project_id)
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "id": t.id,
+                            "title": t.title,
+                            "status": serde_json::to_value(&t.status)
+                                .ok()
+                                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                                .unwrap_or_default(),
+                            "safety_preset": t.safety_preset,
+                            "conversation_id": t.conversation_id,
+                        })
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or_else(|| json!([]))
+    }
+
+    fn needs_you(&self) -> Value {
+        self.with_ctrl(|c| {
+            json!({
+                "ok": true,
+                "approvals": c.pending_approvals_count(),
+                "awaiting_review": c.awaiting_review_count(),
+                "pending": c
+                    .gates
+                    .pending_queue()
+                    .iter()
+                    .map(|e| json!({ "gate": e.kind, "id": e.id, "summary": e.summary }))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .unwrap_or_else(|| json!({ "ok": false, "error": "Controller unavailable" }))
+    }
+
+    fn start_dispatch(
+        &self,
+        project_id: &str,
+        title: &str,
+        prompt: &str,
+        preset: Option<String>,
+    ) -> Result<String, String> {
+        let preset = match preset.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_preset_arg(raw)?),
+        };
+        let title = if title.trim().is_empty() {
+            // Mirror ui/projects.rs title derivation (first line, 80 chars).
+            let first = prompt.lines().next().unwrap_or("").trim();
+            let capped: String = first.chars().take(80).collect();
+            if capped.is_empty() { "Dispatch".to_string() } else { capped }
+        } else {
+            title.to_string()
+        };
+        match self.with_ctrl(|c| c.start_dispatch(project_id, &title, prompt, preset)) {
+            Some(Ok(id)) => Ok(id),
+            Some(Err(e)) => Err(e),
+            None => Err("Controller unavailable".into()),
+        }
+    }
+
+    fn approve(&self, gate: &str, id: u64, approved: bool) -> Result<bool, String> {
+        let ctrl = self
+            .with_ctrl(|c| c.clone())
+            .ok_or_else(|| "Controller unavailable".to_string())?;
+        // Decision mapping mirrors ui/approvals.rs (the canonical UI path):
+        // memory deny is always Dismiss (never destructive Forget); plan
+        // approve is one-shot ApproveOnce.
+        let is_forget = ctrl
+            .gates
+            .memory
+            .pending_requests()
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.is_forget)
+            .unwrap_or(false);
+        let resolved = match gate {
+            "action" => ctrl.gates.action.resolve(id, approved),
+            "root" => ctrl.gates.root.resolve(id, approved),
+            "memory" => ctrl
+                .gates
+                .memory
+                .resolve(id, crate::ui::approvals::memory_outcome(approved, is_forget)),
+            "plan" => ctrl
+                .gates
+                .plan
+                .resolve(id, crate::ui::approvals::plan_decision(approved)),
+            "soul" => ctrl.gates.soul.resolve(id, approved),
+            other => {
+                return Err(format!(
+                    "Unknown gate '{other}'. Use action, root, memory, plan or soul."
+                ))
+            }
+        };
+        Ok(resolved)
+    }
+}
+
+/// Strict preset parse for the agent CLI bridge (unlike
+/// `SafetyPreset::from_name`, unknown values are an error, never a
+/// silent Standard fallback — a typo must not widen or narrow access).
+fn parse_preset_arg(raw: &str) -> Result<SafetyPreset, String> {
+    match raw.trim() {
+        "safe" => Ok(SafetyPreset::Safe),
+        "standard" => Ok(SafetyPreset::Standard),
+        "full_access" => Ok(SafetyPreset::FullAccess),
+        other => Err(format!(
+            "Unknown preset '{other}'. Use safe, standard or full_access."
+        )),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_preset_arg_is_strict() {
+        assert_eq!(parse_preset_arg("safe").unwrap(), SafetyPreset::Safe);
+        assert_eq!(parse_preset_arg("standard").unwrap(), SafetyPreset::Standard);
+        assert_eq!(parse_preset_arg("full_access").unwrap(), SafetyPreset::FullAccess);
+        assert_eq!(parse_preset_arg(" safe ").unwrap(), SafetyPreset::Safe);
+        let err = parse_preset_arg("yolo").unwrap_err();
+        assert_eq!(err, "Unknown preset 'yolo'. Use safe, standard or full_access.");
+        assert!(parse_preset_arg("").is_err());
+        assert!(parse_preset_arg("FULL_ACCESS").is_err());
+    }
 
     fn geom(x: f32, y: f32, w: f32, h: f32) -> WindowGeometry {
         WindowGeometry {

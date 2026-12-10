@@ -40,6 +40,28 @@ pub trait DebugBridge: Send + Sync {
     fn ui_action(&self, action: &str, _args: Value) -> Value {
         json!({ "ok": false, "error": format!("Unsupported UI action: {action}") })
     }
+    // --- S8 agent-CLI surface (defaults keep older bridges compiling) ---
+    fn projects(&self) -> Value {
+        json!({ "ok": false, "error": "projects not implemented on this bridge" })
+    }
+    fn tasks(&self, _project_id: &str) -> Value {
+        json!({ "ok": false, "error": "tasks not implemented on this bridge" })
+    }
+    fn needs_you(&self) -> Value {
+        json!({ "ok": false, "error": "needs-you not implemented on this bridge" })
+    }
+    fn start_dispatch(
+        &self,
+        _project_id: &str,
+        _title: &str,
+        _prompt: &str,
+        _preset: Option<String>,
+    ) -> Result<String, String> {
+        Err("dispatch not implemented on this bridge".into())
+    }
+    fn approve(&self, _gate: &str, _id: u64, _approved: bool) -> Result<bool, String> {
+        Err("approve not implemented on this bridge".into())
+    }
 }
 
 pub struct DesktopDebugServer {
@@ -137,6 +159,7 @@ fn handle_connection(
     let method = parts[0];
     let raw_target = parts[1];
     let path = raw_target.split('?').next().unwrap_or(raw_target);
+    let query = raw_target.split_once('?').map(|(_, q)| q).unwrap_or("");
 
     let mut content_length = 0usize;
     let mut auth_header: Option<String> = None;
@@ -272,6 +295,46 @@ fn handle_connection(
             let args = body_json.get("args").cloned().unwrap_or_else(|| json!({}));
             (200, bridge.ui_action(action, args).to_string())
         }
+        ("GET", "/projects") => (
+            200,
+            json!({ "ok": true, "projects": bridge.projects() }).to_string(),
+        ),
+        ("GET", "/tasks") => {
+            let project_id = query_param(query, "project_id").unwrap_or_default();
+            (
+                200,
+                json!({ "ok": true, "tasks": bridge.tasks(&project_id) }).to_string(),
+            )
+        }
+        ("GET", "/needs-you") => (200, bridge.needs_you().to_string()),
+        ("POST", "/dispatch") => {
+            let project_id_str = body_json.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+            let prompt = body_json.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            let title = body_json.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let preset = body_json
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            match bridge.start_dispatch(project_id_str, title, prompt, preset) {
+                Ok(task_id) => (202, json!({ "ok": true, "task_id": task_id }).to_string()),
+                Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
+            }
+        }
+        ("POST", "/approve") => {
+            let gate = body_json.get("gate").and_then(|v| v.as_str()).unwrap_or("");
+            let id = body_json.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let approved = body_json
+                .get("approve")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match bridge.approve(gate, id, approved) {
+                Ok(resolved) => (
+                    200,
+                    json!({ "ok": true, "resolved": resolved }).to_string(),
+                ),
+                Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
+            }
+        }
         ("POST", "/quit") | ("POST", "/app/quit") => {
             bridge.request_quit();
             (200, json!({ "ok": true, "quitting": true }).to_string())
@@ -296,9 +359,21 @@ fn is_authorized(header: Option<&str>, expected_token: &str) -> bool {
     constant_time_eq(token.trim().as_bytes(), expected_token.as_bytes())
 }
 
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == key {
+            Some(v.to_string())
+        } else {
+            None
+        }
+    })
+}
+
 fn write_http(stream: &mut std::net::TcpStream, status: u16, json_body: &str) {
     let status_text = match status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
