@@ -4869,12 +4869,18 @@ impl AppController {
 
         // --- Resolve conversation (existing, or create + persist prompt) ---
         let now = Utc::now().timestamp_millis();
-        let (conv_id, mut history) = match task.conversation_id.as_deref() {
-            Some(cid) if store.get_conversation(cid).ok().flatten().is_some() => {
-                let conv = store.get_conversation(cid).ok().flatten().expect("checked above");
+        let existing_conv = task.conversation_id.as_deref().and_then(|cid| {
+            store
+                .get_conversation(cid)
+                .ok()
+                .flatten()
+                .map(|conv| (cid.to_string(), conv))
+        });
+        let (conv_id, mut history) = match existing_conv {
+            Some((cid, conv)) => {
                 let history: Vec<ChatMessage> =
                     conv.messages.iter().map(|m| m.to_chat_message()).collect();
-                (cid.to_string(), history)
+                (cid, history)
             }
             _ => {
                 let mut conv = Conversation::new(Uuid::new_v4().to_string(), task.title.clone(), now);

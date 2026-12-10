@@ -79,8 +79,8 @@ fn http_host(url: &str) -> Option<&str> {
 }
 
 /// Navigation allowlist for page-initiated loads (link clicks, redirects,
-/// `window.open` targets): http/https with a host, plus `about:` URLs
-/// (inert; the webview only ever needs `about:blank`). Everything else —
+/// `window.open` targets): http/https with a host, plus `about:blank`
+/// only (the webview never needs any other about: page). Everything else —
 /// `file:`, `javascript:`, `data:`, `vbscript:`, `blob:`, whitespace or
 /// control characters anywhere — is denied. This is the local
 /// equivalent of `gestu_tools::common::validate_open_url` semantics
@@ -103,7 +103,7 @@ pub fn is_allowed_navigation(url: &str) -> bool {
         "http" | "https" => http_host(url).is_some(),
         "about" => url
             .split_once(':')
-            .is_some_and(|(_, rest)| !rest.is_empty()),
+            .is_some_and(|(_, rest)| rest.eq_ignore_ascii_case("blank")),
         _ => false,
     }
 }
@@ -1377,6 +1377,8 @@ mod tests {
         assert!(is_allowed_navigation("http://localhost:3000"));
         assert!(is_allowed_navigation("HTTP://127.0.0.1:8080/a"));
         assert!(is_allowed_navigation("about:blank"));
+    assert!(!is_allowed_navigation("about:settings"));
+    assert!(!is_allowed_navigation("about:config"));
         assert!(!is_allowed_navigation("file:///C:/boot.ini"));
         assert!(!is_allowed_navigation("javascript:alert(1)"));
         assert!(!is_allowed_navigation("data:text/html;base64,SGVsbG8="));

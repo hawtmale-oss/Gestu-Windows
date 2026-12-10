@@ -285,7 +285,9 @@ pub fn spawn_scheduler_with_callbacks(
                 } else {
                     local_hour >= hb_cfg.active_hours_start || local_hour < hb_cfg.active_hours_end
                 };
-                let interval_ms = (hb_cfg.interval_minutes.max(15) as i64) * 60_000;
+                // Clamp before multiplying: a corrupt/huge interval_minutes must
+        // not overflow i64 (wrap → negative → heartbeat fires every loop).
+        let interval_ms = (hb_cfg.interval_minutes.min(100_000).max(15) as i64) * 60_000;
                 if in_active_hours && now_ms - hb_cfg.last_heartbeat_attempt_epoch_ms >= interval_ms
                 {
                     execute_heartbeat(&deps, conversations_db.as_deref()).await;
