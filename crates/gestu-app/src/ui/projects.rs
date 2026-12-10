@@ -1056,6 +1056,7 @@ pub fn render_projects(
 
     if needs_you > 0 {
         let sem = GestuSemantics::for_palette(palette);
+        let on_close_chip = callbacks.on_review_action.clone();
         root = root.child(
             div()
                 .w_full()
@@ -1064,6 +1065,7 @@ pub fn render_projects(
                 .child(
                     div()
                         .id("projects-needs-you")
+                        .cursor_pointer()
                         .px(px(10.0))
                         .py(px(4.0))
                         .rounded(px(GestuRadius::PILL))
@@ -1071,6 +1073,9 @@ pub fn render_projects(
                         .text_size(px(GestuTypeScale::SMALL))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb_to_hsla(sem.on_status_warn_container))
+                        .on_click(move |_, window, app| {
+                            on_close_chip(ReviewUiAction::Close, window, app)
+                        })
                         .child(needs_you_chip_text(needs_you)),
                 ),
         );
