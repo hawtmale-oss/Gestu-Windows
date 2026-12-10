@@ -60,6 +60,88 @@ struct PendingAttachmentView {
     image: Option<Arc<gpui_kit::Image>>,
 }
 
+/// S9f: `@`-mention helpers for the composer (Zed pattern). The last
+/// whitespace-delimited token, when it starts with `@` and has a
+/// query after it, offers workspace files; picking one rewrites
+/// that token to `@<path> ` in place.
+static MENTION_CACHE: std::sync::Mutex<Option<(std::path::PathBuf, Vec<String>)>> =
+    std::sync::Mutex::new(None);
+
+pub fn mention_query(draft: &str) -> Option<(usize, String)> {
+    let start = draft
+        .rfind(|c: char| c.is_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let query = draft[start..].strip_prefix('@')?;
+    if query.is_empty() || query.contains('\n') {
+        return None;
+    }
+    Some((start, query.to_string()))
+}
+
+pub fn apply_mention(draft: &str, token_start: usize, path: &str) -> String {
+    let mut out = draft[..token_start].to_string();
+    out.push('@');
+    out.push_str(path);
+    out.push(' ');
+    out
+}
+
+pub fn filter_mentions(files: &[String], query: &str, cap: usize) -> Vec<String> {
+    let q = query.to_ascii_lowercase();
+    files
+        .iter()
+        .filter(|f| f.to_ascii_lowercase().contains(&q))
+        .take(cap)
+        .cloned()
+        .collect()
+}
+
+fn mention_files(root: &std::path::Path) -> Vec<String> {
+    let mut guard = MENTION_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((cached_root, files)) = &*guard {
+        if cached_root == root {
+            return files.clone();
+        }
+    }
+    let files = crate::ui::palette::walk_project_files(root, 2000);
+    *guard = Some((root.to_path_buf(), files.clone()));
+    files
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    #[test]
+    fn mention_query_detects_trailing_at_token() {
+        assert_eq!(mention_query("fix @log"), Some((4, "log".into())));
+        assert_eq!(mention_query("@src/ma"), Some((0, "src/ma".into())));
+        assert_eq!(mention_query("hello @"), None);
+        assert_eq!(mention_query("hello "), None);
+        assert_eq!(mention_query("email a@b.com"), None);
+        assert_eq!(mention_query("no mention"), None);
+        assert_eq!(mention_query("line1\n@fil"), Some((6, "fil".into())));
+    }
+
+    #[test]
+    fn apply_mention_rewrites_only_the_token() {
+        assert_eq!(
+            apply_mention("fix @log", 4, "src/logger.rs"),
+            "fix @src/logger.rs "
+        );
+        assert_eq!(apply_mention("@x", 0, "a/b.rs"), "@a/b.rs ");
+    }
+
+    #[test]
+    fn filter_mentions_case_insensitive_and_capped() {
+        let files = vec!["src/Main.rs".to_string(), "docs/readme.md".into(), "src/util.rs".into()];
+        assert_eq!(filter_mentions(&files, "MAIN", 6), vec!["src/Main.rs"]);
+        assert_eq!(filter_mentions(&files, "src/", 2).len(), 2);
+        assert!(filter_mentions(&files, "zzz", 6).is_empty());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_chat(
     ctrl: &Arc<AppController>,
@@ -120,6 +202,18 @@ pub fn render_chat(
             .collect()
     } else {
         Vec::new()
+    };
+
+    // `@`-file mentions (S9f): suggestions for the trailing @token.
+    let mention_matches: Vec<(usize, String)> = match mention_query(&composer_draft) {
+        Some((start, query)) if composer_focused => {
+            let root = ctrl.harness.workspace_root();
+            filter_mentions(&mention_files(&root), &query, 6)
+                .into_iter()
+                .map(|p| (start, p))
+                .collect()
+        }
+        _ => Vec::new(),
     };
 
     let pending_views: Vec<PendingAttachmentView> = ctrl
@@ -553,6 +647,55 @@ pub fn render_chat(
                                         .text_size(px(11.5))
                                         .text_color(argb_to_hsla(palette.on_surface_variant))
                                         .child(sdesc),
+                                ),
+                        );
+                    }
+                    el.child(popup)
+                })
+                // `@`-file mention popup (S9f), styled like `/skill` above
+                .when(!mention_matches.is_empty(), |el| {
+                    let mut popup = div()
+                        .w_full()
+                        .max_w(px(780.0))
+                        .mx_auto()
+                        .p(px(6.0))
+                        .rounded(px(GestuRadius::CARD))
+                        .bg(argb_to_hsla(palette.surface_container_high))
+                        .border_1()
+                        .border_color(argb_to_hsla(palette.outline_variant))
+                        .shadow_md()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+                    for (_start, path) in mention_matches {
+                        let comp_pick = composer.clone();
+                        let path_pick = path.clone();
+                        popup = popup.child(
+                            div()
+                                .id(SharedString::from(format!("mention-ac-{path}")))
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(GestuRadius::CONTROL))
+                                .hover(|s| s.bg(argb_alpha(palette.on_background, 0.08)))
+                                .on_click(move |_, window, cx| {
+                                    let cur = comp_pick.read(cx).value().to_string();
+                                    if let Some((s, _)) = mention_query(&cur) {
+                                        let next = apply_mention(&cur, s, &path_pick);
+                                        comp_pick.update(cx, |st, cx_in| {
+                                            st.set_value(&next, window, cx_in);
+                                        });
+                                    }
+                                    cx.refresh_windows();
+                                })
+                                .child(
+                                    div()
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(12.0))
+                                        .text_color(argb_to_hsla(palette.primary))
+                                        .truncate()
+                                        .child(format!("@{path}")),
                                 ),
                         );
                     }
