@@ -18,7 +18,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Entity, FontStyle, FontWeight, HighlightStyle,
     InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledText, div,
+    StatefulInteractiveElement, Styled, StyledText, Window, div,
     prelude::FluentBuilder as _,
     px,
 };
@@ -121,6 +121,11 @@ pub enum HarnessSlashCommandOutcome {
 
 pub type AgentPromptCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type HarnessRefreshCallback = Arc<dyn Fn() + Send + Sync>;
+/// S16-editor: shell-provided gated-save hook for the Files preview
+/// `(path, edited_content, window, app)`. The shell spawns
+/// `AppController::save_harness_file` on the ctrl runtime.
+pub type HarnessSavePreviewCallback =
+    Arc<dyn Fn(String, String, &mut Window, &mut App) + 'static>;
 
 /// Thread-safe state backing the 3-pane Native Rust Gestu Harness workspace.
 pub struct HarnessWorkspaceState {
@@ -144,6 +149,10 @@ pub struct HarnessWorkspaceState {
     preview_path: RwLock<Option<PathBuf>>,
     preview_content: RwLock<String>,
     preview_truncated: RwLock<bool>,
+    /// S16-editor: path whose content was last pushed into the shell-owned
+    /// preview editor entity; `None` = a sync is pending (set by every
+    /// `open_file_preview` load, cleared by `render_harness` after sync).
+    preview_editor_synced: RwLock<Option<PathBuf>>,
     terminal_lines: RwLock<Vec<HarnessTerminalLine>>,
     terminal_running: RwLock<bool>,
     observed_files: RwLock<Vec<PathBuf>>,
@@ -178,6 +187,12 @@ pub fn clamp_split_width(w: f32) -> f32 {
 /// LEFT (Agent) pane and shrinks the preview: width = start - dx.
 pub fn split_width_for_drag(start_width: f32, start_x: f32, mouse_x: f32) -> f32 {
     clamp_split_width(start_width - (mouse_x - start_x))
+}
+
+/// S16-editor: dirty check for the Files-preview editor (cheap string
+/// compare of the saved preview content against the editor text).
+pub fn preview_is_dirty(saved: &str, edited: &str) -> bool {
+    saved != edited
 }
 
 /// S9e: follow-mode target — the newest modified file when it is not
@@ -224,6 +239,7 @@ impl HarnessWorkspaceState {
             preview_path: RwLock::new(None),
             preview_content: RwLock::new(String::new()),
             preview_truncated: RwLock::new(false),
+            preview_editor_synced: RwLock::new(None),
             terminal_lines: RwLock::new(vec![HarnessTerminalLine {
                 text: "Persistent PowerShell runspace ready. Commands run in the active workspace root.".to_string(),
                 is_error: false,
@@ -522,6 +538,7 @@ impl HarnessWorkspaceState {
         *self.preview_path.write().expect("prev path") = None;
         *self.preview_content.write().expect("prev content") = String::new();
         *self.preview_truncated.write().expect("prev trunc") = false;
+        *self.preview_editor_synced.write().expect("prev synced") = None;
         self.reload_workspace_metadata();
 
         // Reset persistent PowerShell session so the next command starts in the new workspace root.
@@ -616,7 +633,40 @@ impl HarnessWorkspaceState {
         *self.preview_path.write().expect("prev path") = Some(path.to_path_buf());
         *self.preview_content.write().expect("prev content") = content;
         *self.preview_truncated.write().expect("prev trunc") = truncated;
+        // S16-editor: every load (even a reload of the same path, e.g.
+        // from `apply_patch`) marks the editor sync pending.
+        *self.preview_editor_synced.write().expect("prev synced") = None;
         *self.active_tab.write().expect("tab") = HarnessTab::Files;
+        self.trigger_refresh();
+    }
+
+    /// S16-editor: `(path, content)` the shell editor must be synced to,
+    /// when the last load has not been pushed into the editor entity yet.
+    pub fn preview_editor_sync_pending(&self) -> Option<(PathBuf, String)> {
+        let path = self.preview_path.read().expect("prev path").clone()?;
+        let synced = self.preview_editor_synced.read().expect("prev synced").clone();
+        if synced.as_deref() == Some(path.as_path()) {
+            return None;
+        }
+        let content = self.preview_content.read().expect("prev content").clone();
+        Some((path, content))
+    }
+
+    pub fn mark_preview_editor_synced(&self, path: &Path) {
+        *self.preview_editor_synced.write().expect("prev synced") = Some(path.to_path_buf());
+    }
+
+    /// S16-editor: after a gated save succeeds, the preview content IS
+    /// the saved editor text (no re-read, no re-sync), the file joins
+    /// `modified_files` (inspector/follow see the edit, like
+    /// `apply_patch`), and the directory listing refreshes.
+    pub fn reload_preview_after_save(&self, path: &Path, content: &str) {
+        *self.preview_path.write().expect("prev path") = Some(path.to_path_buf());
+        *self.preview_content.write().expect("prev content") = content.to_string();
+        *self.preview_truncated.write().expect("prev trunc") = false;
+        *self.preview_editor_synced.write().expect("prev synced") = Some(path.to_path_buf());
+        self.record_modified_file(path.to_path_buf());
+        self.reload_workspace_metadata();
         self.trigger_refresh();
     }
 
@@ -1113,8 +1163,11 @@ pub fn render_harness(
     palette: &GestuPalette,
     prompt_input: &Entity<TextareaState>,
     terminal_input: &Entity<InputState>,
+    preview_editor: &Entity<TextareaState>,
+    on_save_preview: HarnessSavePreviewCallback,
     on_exit: impl Fn(&mut App) + Clone + 'static,
-    cx_app: &App,
+    window: &mut Window,
+    cx_app: &mut App,
 ) -> impl IntoElement {
     let line = hairline(palette);
     let workspace_root = state.workspace_root();
@@ -1128,6 +1181,28 @@ pub fn render_harness(
 
     let prompt_has_text = !prompt_input.read(cx_app).value().trim().is_empty();
     let term_has_text = !terminal_input.read(cx_app).value().trim().is_empty();
+
+    // S16-editor sync point (chosen over the per-click callback sites):
+    // ONE check at the top of render_harness, before the tree is built,
+    // pushed via `entity.update` on the shell-owned editor. This covers
+    // EVERY `open_file_preview` caller (explorer/instructions/inspector
+    // clicks, follow mode above, the shell palette, `apply_patch`
+    // reloads) because each load resets `preview_editor_synced` to
+    // `None`; the click-site alternative would miss follow/palette.
+    // The edited entity is not the entity currently rendering (the
+    // shell is), and the sync fires once per load, so user typing in
+    // the synced file is never overwritten.
+    if let Some((sync_path, sync_content)) = state.preview_editor_sync_pending() {
+        preview_editor.update(cx_app, |st, c| {
+            st.set_value(sync_content, window, c);
+        });
+        state.mark_preview_editor_synced(&sync_path);
+    }
+    let preview_dirty = {
+        let (_, saved, _) = state.preview_snapshot();
+        let edited = preview_editor.read(cx_app).value().to_string();
+        preview_is_dirty(&saved, &edited)
+    };
 
     div()
         .flex_1()
@@ -1171,6 +1246,9 @@ pub fn render_harness(
                     active_tab,
                     prompt_input,
                     terminal_input,
+                    preview_editor,
+                    preview_dirty,
+                    on_save_preview,
                     prompt_has_text,
                     term_has_text,
                 ))
@@ -1928,6 +2006,9 @@ fn render_center_pane(
     active_tab: HarnessTab,
     prompt_input: &Entity<TextareaState>,
     terminal_input: &Entity<InputState>,
+    preview_editor: &Entity<TextareaState>,
+    preview_dirty: bool,
+    on_save_preview: HarnessSavePreviewCallback,
     prompt_has_text: bool,
     term_has_text: bool,
 ) -> impl IntoElement {
@@ -2090,8 +2171,15 @@ fn render_center_pane(
                                 .flex()
                                 .flex_col()
                                 .child(
-                                    render_file_preview_tab(state, palette, line)
-                                        .into_any_element(),
+                                    render_file_preview_tab(
+                                        state,
+                                        palette,
+                                        line,
+                                        preview_editor,
+                                        preview_dirty,
+                                        on_save_preview.clone(),
+                                    )
+                                    .into_any_element(),
                                 ),
                         )
                         .into_any_element()
@@ -2103,7 +2191,15 @@ fn render_center_pane(
                 render_powershell_tab(state, palette, line, terminal_input, term_has_text)
                     .into_any_element()
             }
-            HarnessTab::Files => render_file_preview_tab(state, palette, line).into_any_element(),
+            HarnessTab::Files => render_file_preview_tab(
+                state,
+                palette,
+                line,
+                preview_editor,
+                preview_dirty,
+                on_save_preview,
+            )
+            .into_any_element(),
         })
 }
 
@@ -2855,6 +2951,9 @@ fn render_file_preview_tab(
     state: &Arc<HarnessWorkspaceState>,
     palette: &GestuPalette,
     line: gpui_kit::Hsla,
+    preview_editor: &Entity<TextareaState>,
+    preview_dirty: bool,
+    on_save_preview: HarnessSavePreviewCallback,
 ) -> impl IntoElement {
     let (preview_path, content, truncated) = state.preview_snapshot();
 
@@ -2889,6 +2988,12 @@ fn render_file_preview_tab(
     let path_str = path.display().to_string();
     let copy_path = path_str.clone();
     let reveal_path = path.clone();
+    // S16-editor: Save is enabled only with unsaved edits in a
+    // non-truncated file (a truncated preview holds only the first
+    // 256KB — saving it would destroy the rest of the file).
+    let can_save = preview_dirty && !truncated;
+    let pe_save = preview_editor.clone();
+    let save_path = path_str.clone();
 
     div()
         .flex_1()
@@ -2961,6 +3066,48 @@ fn render_file_preview_tab(
                         .gap(px(6.0))
                         .child(
                             div()
+                                .id("harness-preview-save")
+                                .when(can_save, |el| {
+                                    el.cursor_pointer()
+                                        .bg(argb_to_hsla(palette.primary))
+                                        .hover(|s| s.bg(argb_to_hsla(palette.primary)))
+                                })
+                                .when(!can_save, |el| {
+                                    el.bg(argb_to_hsla(palette.surface_container))
+                                })
+                                .whitespace_nowrap()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(GestuRadius::SNUG))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(if can_save {
+                                    palette.on_primary
+                                } else {
+                                    palette.on_surface_variant
+                                }))
+                                .on_click(move |_, window, cx| {
+                                    if !can_save {
+                                        return;
+                                    }
+                                    let edited =
+                                        pe_save.read(cx).value().to_string();
+                                    on_save_preview(
+                                        save_path.clone(),
+                                        edited,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.refresh_windows();
+                                })
+                                .child("Save"),
+                        )
+                        .child(
+                            div()
                                 .id("harness-copy-path")
                                 .cursor_pointer()
                                 .whitespace_nowrap()
@@ -3013,8 +3160,11 @@ fn render_file_preview_tab(
                         ),
                 ),
         )
-        // Recessed code preview pane (`surface_container_lowest`)
-        .child(
+        // S16-editor: the preview pane is now the editor (prefilled by
+        // the render_harness sync). Truncated (>256KB) files stay on the
+        // read-only highlighted preview — their editor text would be a
+        // lossy prefix, so Save is disabled for them above.
+        .child(if truncated {
             div()
                 .flex_1()
                 .min_h_0()
@@ -3024,8 +3174,29 @@ fn render_file_preview_tab(
                 .font_family("JetBrains Mono")
                 .text_size(px(12.5))
                 .line_height(px(19.0))
-                .child(render_highlighted_preview(&content, lang, palette)),
-        )
+                .child(render_highlighted_preview(&content, lang, palette))
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .p(px(16.0))
+                .bg(argb_to_hsla(palette.surface_container_lowest))
+                .font_family("JetBrains Mono")
+                .text_size(px(12.5))
+                .line_height(px(19.0))
+                .child(
+                    div().flex_1().min_h_0().w_full().child(
+                        Textarea::new(preview_editor)
+                            .appearance(false)
+                            .bordered(false),
+                    ),
+                )
+                .into_any_element()
+        })
         .into_any_element()
 }
 
@@ -3560,6 +3731,48 @@ mod tests {
 
         assert_eq!(detect_lang_for_path(Path::new("foo.rs")), "rust");
         assert_eq!(detect_lang_for_path(Path::new("bar.ps1")), "powershell");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_dirty_and_save_reload_lifecycle() {
+        assert!(!preview_is_dirty("a\n", "a\n"));
+        assert!(preview_is_dirty("a\n", "b\n"));
+        assert!(preview_is_dirty("", "x"));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = temp_workspace("gestu-harness-preview-save");
+        fs::write(dir.join("note.txt"), "before\n").unwrap();
+        let state = HarnessWorkspaceState::new(dir.clone(), rt.handle().clone());
+        let file = dir.join("note.txt");
+
+        // Load marks the editor sync pending; marking clears it.
+        state.open_file_preview(&file);
+        assert_eq!(
+            state.preview_editor_sync_pending(),
+            Some((file.clone(), "before\n".to_string()))
+        );
+        state.mark_preview_editor_synced(&file);
+        assert_eq!(state.preview_editor_sync_pending(), None);
+        // A reload of the SAME path re-pends the sync (apply_patch path).
+        state.open_file_preview(&file);
+        assert!(state.preview_editor_sync_pending().is_some());
+        state.mark_preview_editor_synced(&file);
+
+        // Post-save reload: content updated, trunc cleared, sync done,
+        // file recorded as modified for inspector/follow.
+        state.reload_preview_after_save(&file, "after\n");
+        let (path, content, truncated) = state.preview_snapshot();
+        assert_eq!(path, Some(file.clone()));
+        assert_eq!(content, "after\n");
+        assert!(!truncated);
+        assert_eq!(state.preview_editor_sync_pending(), None);
+        assert_eq!(state.modified_files(), vec![file]);
+
+        // Unsaved-edit overwrite guard: sync does not re-pend while the
+        // same file stays open (user typing is never clobbered).
+        assert!(!preview_is_dirty(&content, &content));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1006,6 +1006,25 @@ pub fn contained_worktree_path(
     Ok(wt)
 }
 
+/// S16-editor containment for a Harness Files-preview save: canonicalize
+/// the workspace root and the target's PARENT (junction-safe, like
+/// `contained_worktree_path`), then re-join the file name. The target
+/// file itself need not exist yet, but its parent must resolve inside
+/// the workspace root.
+pub fn contained_save_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    const OUTSIDE: &str = "That file is outside the workspace \u{2014} nothing was changed.";
+    let canon_root =
+        std::fs::canonicalize(root).map_err(|_| OUTSIDE.to_string())?;
+    let parent = path.parent().ok_or_else(|| OUTSIDE.to_string())?;
+    let file_name = path.file_name().ok_or_else(|| OUTSIDE.to_string())?;
+    let canon_parent =
+        std::fs::canonicalize(parent).map_err(|_| OUTSIDE.to_string())?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(OUTSIDE.to_string());
+    }
+    Ok(canon_parent.join(file_name))
+}
+
 /// Load (task, project, contained worktree path) for a review action.
 /// Missing task/project -> `REVIEW_JOB_NOT_FOUND`; missing worktree
 /// row/dir -> `REVIEW_SAFE_COPY_GONE`; escaping path -> WRONG.
@@ -4369,6 +4388,50 @@ impl AppController {
         Ok(())
     }
 
+    /// S16-editor: save an edited Harness Files-preview file. Order:
+    /// Read-Only sandbox block, 256KB cap, canonical containment vs the
+    /// harness workspace root — all BEFORE the consent gate (no prompt
+    /// for a save that cannot proceed); gate FIRST, then write
+    /// (mirrors `keep_changes`). Denial -> `"Nothing was changed."`.
+    pub async fn save_harness_file(&self, path: &Path, content: &str) -> Result<(), String> {
+        if matches!(
+            self.harness.sandbox_mode(),
+            crate::ui::harness::HarnessSandboxMode::ReadOnly
+        ) {
+            return Err(
+                "Read-Only sandbox: switch to Workspace or Full Access to edit files."
+                    .to_string(),
+            );
+        }
+        if content.len() > 256 * 1024 {
+            return Err("File is too large to save here.".to_string());
+        }
+        let root = self.harness.workspace_root();
+        let target = contained_save_path(&root, path)?;
+        let file_name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let confirmed = self
+            .gates
+            .action
+            .confirm_action(
+                DestructiveActionType::HostFileWrite,
+                "Save changes to this file?",
+                project_name_for_folder(&root),
+                vec![("File".into(), file_name)],
+                target.display().to_string(),
+                self.settings.current_conversation_id(),
+            )
+            .await;
+        if !confirmed {
+            return Err("Nothing was changed.".to_string());
+        }
+        std::fs::write(&target, content).map_err(|_| "Nothing was changed.".to_string())?;
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(())
+    }
+
     /// Total things waiting on the user: pending approvals + reviews.
     /// The UI may also show the two sub-counts separately.
     pub fn needs_you_count(&self) -> usize {
@@ -5852,6 +5915,42 @@ mod tests {
         assert_eq!(
             contained_worktree_path(&root, &tmp.join("missing")).unwrap_err(),
             REVIEW_SAFE_COPY_WRONG
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn contained_save_path_rejects_outside_root() {
+        let tmp = std::env::temp_dir().join(format!("gestu-save-contain-{}", Uuid::new_v4()));
+        let root = tmp.join("repo");
+        let inside = root.join("src");
+        let outside = tmp.join("elsewhere");
+        std::fs::create_dir_all(&inside).expect("create inside dir");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+        std::fs::write(inside.join("a.txt"), "old").expect("seed inside file");
+
+        let ok = contained_save_path(&root, &inside.join("a.txt")).expect("inside contained");
+        assert_eq!(
+            ok,
+            std::fs::canonicalize(&inside)
+                .expect("canonicalize inside")
+                .join("a.txt")
+        );
+        // A not-yet-existing file directly under the root is contained
+        // (parent exists) — the save creates it.
+        let created = contained_save_path(&root, &root.join("new.txt")).expect("root file contained");
+        assert!(created.ends_with("new.txt"));
+
+        let outside_msg = "That file is outside the workspace \u{2014} nothing was changed.";
+        assert_eq!(
+            contained_save_path(&root, &outside.join("evil.txt")).unwrap_err(),
+            outside_msg
+        );
+        // Missing parent cannot be canonicalized -> rejected, not created.
+        assert_eq!(
+            contained_save_path(&root, &root.join("missing").join("a.txt")).unwrap_err(),
+            outside_msg
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

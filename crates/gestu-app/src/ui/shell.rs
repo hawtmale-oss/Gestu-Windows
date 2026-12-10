@@ -82,6 +82,7 @@ pub struct GestuShell {
     composer: Entity<TextareaState>,
     side_chat_input: Entity<TextareaState>,
     harness_prompt: Entity<TextareaState>,
+    preview_editor: Entity<TextareaState>,
     harness_terminal: Entity<InputState>,
     projects_state: Arc<Mutex<ProjectsUiState>>,
     settings_inputs: SettingsInputs,
@@ -128,6 +129,10 @@ impl GestuShell {
                 .auto_grow(1, 5)
                 .placeholder("Ask Harness agent or type /goal, /plan, /todos, /jobs...")
         });
+        // S16-editor: Files-preview editor. Default multiline sizing (no
+        // auto_grow, no placeholder) — value synced from the preview
+        // content in `render_harness`.
+        let preview_editor = cx.new(|cx| TextareaState::new(window, cx));
         let harness_terminal = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("PowerShell command (Enter to run in workspace)...")
@@ -212,6 +217,19 @@ impl GestuShell {
                     cx.notify();
                 }
                 _ => {}
+            },
+        );
+
+        // S16-editor: re-render on editor typing so the preview Save
+        // button's dirty state tracks the text (same Change -> notify
+        // pattern as `harness_prompt` above).
+        let pe_sub = cx.subscribe_in(
+            &preview_editor,
+            window,
+            |_this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
             },
         );
 
@@ -536,6 +554,7 @@ impl GestuShell {
             composer,
             side_chat_input,
             harness_prompt,
+            preview_editor,
             harness_terminal,
             projects_state,
             settings_inputs,
@@ -556,6 +575,7 @@ impl GestuShell {
             _subscriptions: vec![
                 enter_sub,
                 hp_sub,
+                pe_sub,
                 ht_sub,
                 search_sub,
                 help_search_sub,
@@ -1449,15 +1469,43 @@ impl Render for GestuShell {
             AppRoute::Studio => render_studio(&ctrl, &palette, cx).into_any_element(),
             AppRoute::Harness => {
                 let ctrl_exit = ctrl.clone();
+                // S16-editor: gated preview save. Spawns
+                // `save_harness_file` (sandbox/size/containment/gate in
+                // state.rs) on the ctrl runtime; success reloads the
+                // harness preview, failure surfaces as a terminal line
+                // (the preview has no review_error-style slot; the
+                // terminal is the existing harness error surface and
+                // `push_terminal_line` triggers a refresh).
+                let ctrl_save = ctrl.clone();
+                let harness_save = ctrl.harness.clone();
+                let on_save_preview: Arc<
+                    dyn Fn(String, String, &mut Window, &mut App) + 'static,
+                > = Arc::new(move |path, content, _window, _app| {
+                    let ctrl_s = ctrl_save.clone();
+                    let harness_s = harness_save.clone();
+                    let path_buf = std::path::PathBuf::from(&path);
+                    let rt_handle = ctrl_s.runtime.handle().clone();
+                    rt_handle.spawn(async move {
+                        match ctrl_s.save_harness_file(&path_buf, &content).await {
+                            Ok(()) => {
+                                harness_s.reload_preview_after_save(&path_buf, &content)
+                            }
+                            Err(e) => harness_s.push_terminal_line(e, true),
+                        }
+                    });
+                });
                 render_harness(
                     &ctrl.harness,
                     &palette,
                     &self.harness_prompt,
                     &self.harness_terminal,
+                    &self.preview_editor,
+                    on_save_preview,
                     move |app| {
                         *ctrl_exit.active_route.write().expect("r") = AppRoute::Chat;
                         app.refresh_windows();
                     },
+                    window,
                     cx,
                 )
                 .into_any_element()
