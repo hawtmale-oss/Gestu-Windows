@@ -2039,20 +2039,6 @@ impl AppController {
         self.runtime_for(&conv_id)
     }
 
-    /// Snapshot helpers over the active conversation's runtime (the
-    /// method-form equivalents of the legacy stream fields).
-    pub fn stream_text_snapshot(&self) -> String {
-        crate::turn_runtime::read_recover(&self.active_runtime().stream_text).clone()
-    }
-
-    pub fn stream_reasoning_snapshot(&self) -> String {
-        crate::turn_runtime::read_recover(&self.active_runtime().stream_reasoning).clone()
-    }
-
-    pub fn stream_status_snapshot(&self) -> String {
-        crate::turn_runtime::read_recover(&self.active_runtime().stream_status).clone()
-    }
-
     pub fn stream_elapsed_secs(&self) -> Option<f32> {
         self.active_runtime().stream_elapsed_secs()
     }
@@ -2286,12 +2272,6 @@ impl AppController {
     /// behaviour: the UI stop button only ever targets what it shows.)
     pub fn stop_streaming(&self) {
         self.active_runtime().cancel();
-    }
-
-    /// Cancel a specific conversation's turn without touching any
-    /// other conversation streaming concurrently (S1b).
-    pub fn stop_streaming_for(&self, conversation_id: &str) {
-        self.runtime_for(conversation_id).cancel();
     }
 
     pub fn submit_ui_callback(
@@ -3697,11 +3677,6 @@ impl AppController {
             .unwrap_or_default()
     }
 
-    /// One task by id, or `None` for unknown ids / store errors.
-    pub fn work_task_by_id(&self, id: &str) -> Option<WorkTask> {
-        self.conversations_db.get_work_task(id).ok().flatten()
-    }
-
     /// Create a project from a user-picked folder. See
     /// [`create_project_from_folder_in`] for derivation rules
     /// (name from folder, canonical root, current git branch when
@@ -4232,12 +4207,6 @@ impl AppController {
     /// The UI may also show the two sub-counts separately.
     pub fn needs_you_count(&self) -> usize {
         self.pending_approvals_count() + self.awaiting_review_count()
-    }
-
-    /// Interactive/attended entry point: delegates to
-    /// `run_dispatch_inner(.., false)`.
-    pub async fn run_dispatch(&self, task_id: &str) -> Result<(), String> {
-        self.run_dispatch_inner(task_id, false).await
     }
 
     /// S2b/S7a: run ONE dispatch turn for a `WorkTask` ("dispatch") and return

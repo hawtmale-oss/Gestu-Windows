@@ -78,7 +78,6 @@ pub fn runtime_for(
 /// exactly (`AtomicBool` guard, `RwLock<String>` stream buffers,
 /// `watch::Sender<bool>` cancel slot, engine `SteeringQueue`).
 pub struct TurnRuntime {
-    pub conversation_id: String,
     pub is_streaming: AtomicBool,
     pub stream_text: RwLock<String>,
     pub stream_reasoning: RwLock<String>,
@@ -90,9 +89,8 @@ pub struct TurnRuntime {
 }
 
 impl TurnRuntime {
-    pub fn new(conversation_id: &str) -> Self {
+    pub fn new(_conversation_id: &str) -> Self {
         Self {
-            conversation_id: conversation_id.to_owned(),
             is_streaming: AtomicBool::new(false),
             stream_text: RwLock::new(String::new()),
             stream_reasoning: RwLock::new(String::new()),
@@ -139,11 +137,6 @@ impl TurnRuntime {
     /// (mirrors `*turn_cancel_tx.lock() = Some(cancel_tx)`).
     pub fn set_cancel(&self, tx: watch::Sender<bool>) {
         *lock_recover(&self.cancel_tx) = Some(tx);
-    }
-
-    /// Take (and drop) this runtime's cancel sender without firing it.
-    pub fn take_cancel(&self) -> Option<watch::Sender<bool>> {
-        lock_recover(&self.cancel_tx).take()
     }
 
     /// Fire this runtime's cancel signal only. Returns `true` if a
