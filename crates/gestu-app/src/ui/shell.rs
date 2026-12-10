@@ -383,6 +383,19 @@ impl GestuShell {
                                         payload_len = payload.len(),
                                         "BrowserPick received, hiding pane"
                                     );
+                                    // S4b: a pick closes the Browser
+                                    // view — dock first if popped (then
+                                    // hide), and reset the UI flag.
+                                    let was_popped = {
+                                        let mut g =
+                                            this.projects_state.lock().expect("projects");
+                                        let was = g.browser_popped;
+                                        g.browser_popped = false;
+                                        was
+                                    };
+                                    if was_popped {
+                                        crate::browser_pane::dock();
+                                    }
                                     crate::browser_pane::hide();
                                     if let Some(pick) =
                                         crate::browser_pane::parse_pick(payload)
@@ -391,6 +404,7 @@ impl GestuShell {
                                             let mut g =
                                                 this.projects_state.lock().expect("projects");
                                             g.browser_open = false;
+                                            g.browser_popped = false;
                                             g.prompt.clone()
                                         };
                                         *this.ctrl.active_route.write().expect("r") =
@@ -701,17 +715,25 @@ impl Render for GestuShell {
         let pj_slot_start = self.projects_state.clone();
         let ctrl_pj_start = ctrl.clone();
         let pj_slot_toggle = self.projects_state.clone();
+        let pj_slot_pop = self.projects_state.clone();
         let ctrl_pj_toggle = ctrl.clone();
 
         let projects_callbacks = ProjectsCallbacks {
             on_select_project: Arc::new(move |pid, app| {
-                let browser_open = {
+                let (browser_open, was_popped) = {
                     let mut g = pj_slot_select.lock().expect("projects");
                     g.selected_project_id = Some(pid.clone());
                     g.error = None;
                     g.form_error = None;
-                    g.browser_open
+                    // S4b: project switch docks a popped pane first
+                    // (the navigate below then swaps the page docked).
+                    let was_popped = g.browser_popped;
+                    g.browser_popped = false;
+                    (g.browser_open, was_popped)
                 };
+                if was_popped {
+                    crate::browser_pane::dock();
+                }
                 if browser_open {
                     // S4 singleton pane: swap to the newly selected
                     // project's page (stored URL or the start page);
@@ -729,6 +751,11 @@ impl Render for GestuShell {
                 let opening = {
                     let mut g = pj_slot_toggle.lock().expect("projects");
                     g.browser_open = !g.browser_open;
+                    if g.browser_open {
+                        // S4b: reopening always starts docked (the
+                        // close path below already docked + reset).
+                        g.browser_popped = false;
+                    }
                     g.browser_open
                 };
                 tracing::info!(browser_open = opening, "projects on_toggle_browser");
@@ -756,10 +783,37 @@ impl Render for GestuShell {
                     // Explicit hide (S4 fix) — do not rely on the next
                     // frame simply not reporting a placement. Also
                     // disarm Design Mode so it cannot stay armed
-                    // invisibly.
+                    // invisibly. S4b: closing while popped docks
+                    // first, then hides.
+                    let was_popped = {
+                        let mut g = pj_slot_toggle.lock().expect("projects");
+                        let was = g.browser_popped;
+                        g.browser_popped = false;
+                        was
+                    };
+                    if was_popped {
+                        crate::browser_pane::dock();
+                    }
                     ctrl_pj_toggle.browser_design_mode.store(false, Ordering::SeqCst);
                     crate::browser_pane::set_design_mode(false);
                     crate::browser_pane::hide();
+                }
+                app.refresh_windows();
+            }),
+            // S4b: pop-out/dock toggle — flip the UI flag, then tell
+            // the host (pop_out/dock are send-and-log; the host owns
+            // the pending/idempotent state machine).
+            on_pop_out_toggle: Arc::new(move |_window, app| {
+                let popped = {
+                    let mut g = pj_slot_pop.lock().expect("projects");
+                    g.browser_popped = !g.browser_popped;
+                    g.browser_popped
+                };
+                tracing::info!(browser_popped = popped, "projects on_pop_out_toggle");
+                if popped {
+                    crate::browser_pane::pop_out();
+                } else {
+                    crate::browser_pane::dock();
                 }
                 app.refresh_windows();
             }),
@@ -1688,7 +1742,10 @@ impl Render for GestuShell {
             // overlay, menus, modals and the approve center). When the
             // Browser view is closed, also issue the explicit hide every
             // frame (idempotent UI-side) so a missed empty-frame flush
-            // can never leave the native pane stranded.
+            // can never leave the native pane stranded. S4b: while
+            // popped AND open this hide is not issued (the popped
+            // window stays); every close path (toggle/pick) docks
+            // before hiding, and project switch docks without hiding.
             .child(
                 gpui_kit::canvas(
                     move |_, _, _| {

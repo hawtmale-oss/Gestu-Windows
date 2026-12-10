@@ -48,6 +48,30 @@ pub const BROWSER_ADDRESS_PLACEHOLDER: &str = "Type a web address";
 pub const DESIGN_MODE_OFF_LABEL: &str = "Select element";
 pub const DESIGN_MODE_ON_LABEL: &str = "Selecting\u{2026}";
 
+/// S4b: pop-out toggle labels (docked / popped), one line each.
+pub const BROWSER_POP_OUT_LABEL: &str = "Pop out";
+pub const BROWSER_DOCK_LABEL: &str = "Dock";
+
+/// S4b: pop-out toggle label for the current state.
+pub fn browser_pop_toggle_label(popped: bool) -> &'static str {
+    if popped {
+        BROWSER_DOCK_LABEL
+    } else {
+        BROWSER_POP_OUT_LABEL
+    }
+}
+
+/// S4b: pop-out toggle icon. `Maximize2`/`Minimize2` are in the
+/// curated set; `ExternalLink` was rejected for this button because
+/// the neighboring open-external button already uses it.
+pub fn browser_pop_toggle_icon(popped: bool) -> IconName {
+    if popped {
+        IconName::Minimize2
+    } else {
+        IconName::Maximize2
+    }
+}
+
 /// First-open browser hint (one-time per profile). Dismissal persists
 /// via `AppSettings::dismiss_tip` under this id — deliberately NOT a
 /// `tips.rs` entry: that file's priority list is this screen's tip bar,
@@ -377,6 +401,10 @@ pub struct ProjectsUiState {
     pub form_error: Option<String>,
     /// S4: Browser view replaces the task-list area when open.
     pub browser_open: bool,
+    /// S4b: browser pane popped out into its own window. Reset to
+    /// false whenever the Browser view closes (toggle/pick) and on
+    /// project switch (both paths dock the host pane first).
+    pub browser_popped: bool,
     /// S4: address bar (Enter navigates; shell subscribes PressEnter).
     pub browser_address: Entity<InputState>,
     /// S5: review view replaces the task-list area for this task.
@@ -399,6 +427,7 @@ impl ProjectsUiState {
             error: None,
             form_error: None,
             browser_open: false,
+            browser_popped: false,
             browser_address,
             review_task_id: None,
             review_error: None,
@@ -448,6 +477,9 @@ pub struct ProjectsCallbacks {
     /// S4: toggle the Browser view (window needed to seed the address
     /// bar with the project's stored URL on open).
     pub on_toggle_browser: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
+    /// S4b: toggle pop-out/dock for the browser pane (shell flips
+    /// `browser_popped` and calls `browser_pane::pop_out()/dock()`).
+    pub on_pop_out_toggle: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
     /// S5: review open/close/annotate/keep/ask/undo (shell owns the
     /// state slot + async gate spawns; see `ReviewUiAction`).
     pub on_review_action: Arc<dyn Fn(ReviewUiAction, &mut Window, &mut App) + 'static>,
@@ -863,7 +895,7 @@ pub fn render_projects(
             if browser_hint_visible(ctrl) {
                 right = right.child(browser_hint(ctrl, palette));
             }
-            right = right.child(browser_view(ctrl, palette, state));
+            right = right.child(browser_view(ctrl, palette, state, callbacks));
         } else {
             right = right.child(task_list);
             right = right.child(new_job_form(palette, state, callbacks));
@@ -1024,6 +1056,7 @@ fn browser_view(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
     state: &ProjectsUiState,
+    callbacks: &ProjectsCallbacks,
 ) -> AnyElement {
     let design_on = ctrl.browser_design_mode.load(Ordering::SeqCst);
     let line = hairline(palette);
@@ -1069,6 +1102,46 @@ fn browser_view(
             .text_color(argb_to_hsla(palette.on_primary))
     } else {
         design_btn
+            .border_1()
+            .border_color(line)
+            .text_color(argb_to_hsla(palette.on_surface_variant))
+    };
+
+    // S4b: pop out / dock toggle, styled like the Design Mode button
+    // beside it (icon + text; primary fill while popped).
+    let popped = state.browser_popped;
+    let on_pop_toggle = callbacks.on_pop_out_toggle.clone();
+    let mut pop_btn = div()
+        .id("project-browser-pop-toggle")
+        .cursor_pointer()
+        .flex_shrink_0()
+        .px(px(9.0))
+        .h(px(28.0))
+        .rounded(px(GestuRadius::SMALL))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .hover(|s| s.opacity(0.90))
+        .on_click(move |_, window, app| on_pop_toggle(window, app))
+        .child(icon(
+            browser_pop_toggle_icon(popped),
+            px(14.0),
+            argb_to_hsla(if popped {
+                palette.on_primary
+            } else {
+                palette.on_surface_variant
+            }),
+        ))
+        .child(browser_pop_toggle_label(popped));
+    pop_btn = if popped {
+        pop_btn
+            .bg(argb_to_hsla(palette.primary))
+            .text_color(argb_to_hsla(palette.on_primary))
+    } else {
+        pop_btn
             .border_1()
             .border_color(line)
             .text_color(argb_to_hsla(palette.on_surface_variant))
@@ -1136,6 +1209,7 @@ fn browser_view(
                         ),
                 )
                 .child(design_btn)
+                .child(pop_btn)
                 .child(browser_icon_btn(
                     "project-browser-external",
                     IconName::ExternalLink,
@@ -2123,11 +2197,21 @@ mod tests {
         assert_eq!(BROWSER_ADDRESS_PLACEHOLDER, "Type a web address");
         assert_eq!(DESIGN_MODE_OFF_LABEL, "Select element");
         assert_eq!(DESIGN_MODE_ON_LABEL, "Selecting\u{2026}");
+        assert_eq!(BROWSER_POP_OUT_LABEL, "Pop out");
+        assert_eq!(BROWSER_DOCK_LABEL, "Dock");
         assert_eq!(BROWSER_HINT_ID, "tip.browser_first");
         assert_eq!(
             BROWSER_HINT_TEXT,
             "This is a mini web browser inside Gestu. Pages stay here. Press Esc in the page to come back to Gestu."
         );
+    }
+
+    #[test]
+    fn pop_toggle_label_and_icon_follow_popped_state() {
+        assert_eq!(browser_pop_toggle_label(false), "Pop out");
+        assert_eq!(browser_pop_toggle_label(true), "Dock");
+        assert_eq!(browser_pop_toggle_icon(false), IconName::Maximize2);
+        assert_eq!(browser_pop_toggle_icon(true), IconName::Minimize2);
     }
 
     #[test]

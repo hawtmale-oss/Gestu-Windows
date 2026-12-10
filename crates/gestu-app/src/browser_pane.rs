@@ -359,6 +359,44 @@ pub fn format_pick_prompt(existing: &str, pick: &BrowserPick) -> String {
     }
 }
 
+// --- Pop-out geometry (S4b, pure) --------------------------------------------
+
+/// Which way the pop-out state moves (the host-side state machine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopCmd {
+    PopOut,
+    Dock,
+}
+
+/// Pure pop/dock transition: PopOut always lands popped, Dock always
+/// lands docked (idempotence is the caller's `next == current` check).
+pub fn next_popped(_current: bool, cmd: PopCmd) -> bool {
+    matches!(cmd, PopCmd::PopOut)
+}
+
+/// Pop-out window geometry from the pane's last known SCREEN origin
+/// (owner client origin + pane rect, physical px) and pane size:
+/// offset (+48, +48), size clamped to at least 640x480, then shifted
+/// back on-screen against the primary work-area approximation
+/// (1920x1080) when the right/bottom edge would overflow. A negative
+/// origin (secondary monitor to the left) passes the offset untouched
+/// — only right/bottom overflow clamps, so multi-monitor layouts
+/// never snap back to the primary screen. Pure; saturating adds keep
+/// absurd inputs from overflowing.
+pub fn pop_geometry(screen_pane: (i32, i32), size: (i32, i32)) -> ((i32, i32), (u32, u32)) {
+    let w = size.0.max(640);
+    let h = size.1.max(480);
+    let mut x = screen_pane.0.saturating_add(48);
+    let mut y = screen_pane.1.saturating_add(48);
+    if x.saturating_add(w) > 1920 {
+        x = (1920 - w - 16).max(0);
+    }
+    if y.saturating_add(h) > 1080 {
+        y = (1080 - h - 16).max(0);
+    }
+    ((x, y), (w as u32, h as u32))
+}
+
 // --- Host plumbing (GPUI thread side) ----------------------------------------
 
 /// Where the pane should be, physical px relative to the owner's client area.
@@ -381,6 +419,11 @@ enum HostCmd {
     SetDesignMode(bool),
     FocusParent,
     PageLoaded(String),
+    /// S4b: undock into a decorated, user-owned window.
+    PopOut,
+    /// S4b: re-dock into the GPUI pane (decorations off; the next
+    /// `Frame(Some)` re-places geometry + region via `place()`).
+    Dock,
 }
 
 static FRAME: Mutex<Option<Placement>> = Mutex::new(None);
@@ -630,6 +673,25 @@ pub fn can_go_forward() -> bool {
         .can_go_forward()
 }
 
+/// S4b: pop the pane out into its own decorated window. Sent even
+/// before the native pane exists — the host remembers `pending_pop`
+/// and applies it right after creating the first window. Does NOT
+/// touch SUPPRESSED (pop/dock never re-arm reporting; only
+/// [`navigate`] does).
+pub fn pop_out() {
+    tracing::info!("browser_pane::pop_out requested");
+    send_host(HostCmd::PopOut);
+}
+
+/// S4b: dock a popped-out pane back into the GPUI placeholder. The
+/// next `Frame(Some)` places it (the host clears `applied` on Dock
+/// so geometry + region + show state are re-applied). Does NOT touch
+/// SUPPRESSED.
+pub fn dock() {
+    tracing::info!("browser_pane::dock requested");
+    send_host(HostCmd::Dock);
+}
+
 /// Arm/disarm Design Mode in the page (the picker script itself is
 /// always installed but inert until armed here).
 pub fn set_design_mode(on: bool) {
@@ -665,6 +727,10 @@ struct Live {
     clip: [i32; 4],
     applied: Option<AppliedGeometry>,
     visible: bool,
+    /// S4b: popped out — the user owns the window geometry; `place()`
+    /// must not run (Frame(Some) still refreshes the shadow
+    /// rect/clip/owner above so a later Dock lands correctly).
+    popped: bool,
 }
 
 fn owner_visible(owner: isize) -> bool {
@@ -683,6 +749,24 @@ fn client_origin(owner: isize) -> Option<(i32, i32)> {
     let mut p = POINT { x: 0, y: 0 };
     let ok = unsafe { ClientToScreen(HWND(owner as _), &mut p) };
     ok.as_bool().then_some((p.x, p.y))
+}
+
+/// Remove any window region (S4b pop-out: the decorated window must
+/// paint its full frame, not the docked clip rect).
+fn clear_region(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::SetWindowRgn;
+    unsafe {
+        let _ = SetWindowRgn(HWND(hwnd as _), None, true);
+    }
+}
+
+fn show_noactivate(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as _), SW_SHOWNOACTIVATE);
+    }
 }
 
 fn set_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
@@ -732,6 +816,92 @@ impl Live {
         }
     }
 
+    /// S4b: screen origin of the pane's shadow rect — owner client
+    /// origin plus the last reported pane rect. Falls back to the
+    /// origin captured by the last `place()` when the owner is
+    /// currently not visible (iconic/hidden), then to the raw rect.
+    fn screen_pane_origin(&self) -> (i32, i32) {
+        let origin = client_origin(self.owner)
+            .or_else(|| self.applied.map(|a| a.2))
+            .unwrap_or((0, 0));
+        (
+            origin.0.saturating_add(self.rect[0]),
+            origin.1.saturating_add(self.rect[1]),
+        )
+    }
+
+    /// S4b: undock. Decorations + resizable on, taskbar tab added
+    /// (tao 0.38 `WindowExtWindows::set_skip_taskbar` DOES exist at
+    /// runtime — ITaskbarList AddTab/DeleteTab — see the S4b report),
+    /// window region removed so the full decorated window paints,
+    /// geometry from [`pop_geometry`] over the shadow rect, webview
+    /// stretched to the full inner size, title set. Returns the
+    /// applied (position, size) for logging. Caller guarantees the
+    /// popped transition (`next_popped` differs).
+    fn pop_out(&mut self) -> ((i32, i32), (u32, u32)) {
+        use tao::platform::windows::WindowExtWindows;
+        self.window.set_decorations(true);
+        self.window.set_resizable(true);
+        let _ = self.window.set_skip_taskbar(false);
+        clear_region(self.window.hwnd());
+        let (pos, size) = pop_geometry(
+            self.screen_pane_origin(),
+            (self.rect[2], self.rect[3]),
+        );
+        self.window
+            .set_outer_position(tao::dpi::PhysicalPosition::new(pos.0, pos.1));
+        self.window
+            .set_inner_size(tao::dpi::PhysicalSize::new(size.0, size.1));
+        self.window.set_title("Gestu Browser");
+        // Inner size after decorations may differ from the request;
+        // stretch the webview over whatever the client area is now.
+        let inner = self.window.inner_size();
+        let _ = self.webview.set_bounds(wry::Rect {
+            position: tao::dpi::PhysicalPosition::new(0, 0).into(),
+            size: inner.into(),
+        });
+        self.popped = true;
+        self.applied = None;
+        if !self.visible && owner_visible(self.owner) {
+            show_noactivate(self.window.hwnd());
+            self.visible = true;
+        }
+        (pos, size)
+    }
+
+    /// S4b: re-dock. Decorations + resizable off, taskbar tab removed,
+    /// `applied` cleared so the next `place()` re-applies pane
+    /// geometry + clip region + show state from the shadow rect.
+    /// Does not move/show anything itself.
+    fn dock(&mut self) {
+        use tao::platform::windows::WindowExtWindows;
+        self.popped = false;
+        self.window.set_decorations(false);
+        self.window.set_resizable(false);
+        let _ = self.window.set_skip_taskbar(true);
+        self.applied = None;
+    }
+
+    /// S4b follow-tick for a popped window: native visibility mirrors
+    /// the owner's visible/iconic state, WITHOUT touching `popped`
+    /// (visibility here is owner-following, not the docked
+    /// show/hide machine) and WITHOUT calling `place()`. When the
+    /// owner is visible and our flag already says visible, a
+    /// user-driven minimize of the popped window is left alone —
+    /// we only ever re-show after WE hid it for the owner.
+    fn sync_popped_visibility(&mut self) {
+        use tao::platform::windows::WindowExtWindows;
+        if owner_visible(self.owner) {
+            if !self.visible {
+                show_noactivate(self.window.hwnd());
+                self.visible = true;
+            }
+        } else if self.visible {
+            self.window.set_visible(false);
+            self.visible = false;
+        }
+    }
+
     fn set_pick_mode(&self, on: bool) {
         let _ = self.webview.evaluate_script(&format!(
             "window.__gestuSetPickMode&&window.__gestuSetPickMode({})",
@@ -766,12 +936,17 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
     let mut live: Option<Live> = None;
     let mut desired_url = current_url();
     let mut pick_armed = false;
+    // S4b: PopOut arrived before the first window existed; applied
+    // immediately after creation (geometry from that placement).
+    let mut pending_pop = false;
     let hist = history();
     let cur = current_url_slot();
 
     event_loop.run_return(move |event, target, control_flow| {
-        let is_visible = live.as_ref().is_some_and(|l| l.visible);
-        *control_flow = if is_visible {
+        // S4b: the follow tick also runs while popped-but-hidden
+        // (owner iconic) so visibility re-syncs when the owner returns.
+        let follow = live.as_ref().is_some_and(|l| l.visible || l.popped);
+        *control_flow = if follow {
             ControlFlow::WaitUntil(Instant::now() + FOLLOW_INTERVAL)
         } else {
             ControlFlow::Wait
@@ -798,17 +973,41 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                         {
                             l.set_pick_mode(true);
                         }
+                        if pending_pop {
+                            pending_pop = false;
+                            if let Some(l) = live.as_mut() {
+                                let (pos, size) = l.pop_out();
+                                tracing::info!(
+                                    pos = ?pos,
+                                    size = ?size,
+                                    "browser popped out (pending, applied at creation)"
+                                );
+                            }
+                        }
                     }
                     if let Some(l) = live.as_mut() {
                         l.owner = p.owner;
                         l.rect = p.rect;
                         l.clip = p.clip;
-                        l.place();
+                        // S4b: while popped the user owns the geometry —
+                        // shadow rect/clip/owner above still refresh (so
+                        // Dock lands right) but place()/region never run.
+                        if !l.popped {
+                            l.place();
+                        }
                     }
                 }
                 HostCmd::Frame(None) => {
                     let before = live.as_ref().map(|l| l.visible);
-                    if let Some(l) = live.as_mut() {
+                    // S4b: an empty frame (covered transient, route
+                    // switch without a report) must not hide a popped
+                    // window — visibility there is owner/OS-managed.
+                    // Closing the Browser view sends Dock + explicit
+                    // Hide, which always land (see below).
+                    let popped = live.as_ref().is_some_and(|l| l.popped);
+                    if popped {
+                        tracing::info!("browser_pane host Frame(None) ignored while popped");
+                    } else if let Some(l) = live.as_mut() {
                         l.hide();
                     }
                     let after = live.as_ref().map(|l| l.visible);
@@ -821,7 +1020,14 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                 }
                 HostCmd::Hide => {
                     let before = live.as_ref().map(|l| l.visible);
+                    pending_pop = false;
                     if let Some(l) = live.as_mut() {
+                        // S4b belt-and-suspenders: an explicit Hide
+                        // always lands docked + hidden, even if a
+                        // close path forgot the Dock first.
+                        if l.popped {
+                            l.dock();
+                        }
                         l.hide();
                     }
                     let after = live.as_ref().map(|l| l.visible);
@@ -890,10 +1096,64 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                         let _ = tx.send(UiNotification::BrowserUrlChanged(url));
                     }
                 }
+                HostCmd::PopOut => match live.as_mut() {
+                    Some(l) => {
+                        if next_popped(l.popped, PopCmd::PopOut) == l.popped {
+                            tracing::info!("browser pop-out ignored: already popped");
+                        } else {
+                            let (pos, size) = l.pop_out();
+                            tracing::info!(pos = ?pos, size = ?size, "browser popped out");
+                        }
+                    }
+                    None => {
+                        pending_pop = true;
+                        tracing::info!("browser pop-out pending (no live pane yet)");
+                    }
+                },
+                HostCmd::Dock => {
+                    pending_pop = false;
+                    match live.as_mut() {
+                        Some(l) => {
+                            if next_popped(l.popped, PopCmd::Dock) == l.popped {
+                                tracing::info!("browser dock ignored: already docked");
+                            } else {
+                                l.dock();
+                                tracing::info!("browser docked");
+                            }
+                        }
+                        None => {
+                            tracing::info!("browser dock ignored: no live pane");
+                        }
+                    }
+                }
             },
+            // S4b: user resized the popped window — stretch the
+            // webview over the new client area (docked windows are
+            // non-resizable, so this only fires while popped).
+            Event::WindowEvent {
+                event: tao::event::WindowEvent::Resized(size),
+                window_id,
+                ..
+            } => {
+                if let Some(l) = live
+                    .as_mut()
+                    .filter(|l| l.popped && l.window.id() == window_id)
+                {
+                    let _ = l.webview.set_bounds(wry::Rect {
+                        position: tao::dpi::PhysicalPosition::new(0, 0).into(),
+                        size: size.into(),
+                    });
+                }
+            }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
-                if let Some(l) = live.as_mut().filter(|l| l.visible) {
-                    l.place();
+                if let Some(l) = live.as_mut() {
+                    if l.popped {
+                        // S4b: follow the owner's iconic/visible state
+                        // only — never place() a popped window.
+                        l.sync_popped_visibility();
+                    } else if l.visible {
+                        l.place();
+                    }
                 }
             }
             _ => {}
@@ -982,6 +1242,7 @@ fn create_pane(
         clip: p.clip,
         applied: None,
         visible: false,
+        popped: false,
     })
 }
 
@@ -1218,5 +1479,69 @@ mod tests {
             format_pick_prompt("", &bare),
             "Selected element: img.hero\n<img class=\"hero\">"
         );
+    }
+
+    #[test]
+    fn pop_geometry_offsets_clamps_and_min_size() {
+        // Normal: plain (+48, +48) offset, size untouched.
+        assert_eq!(
+            pop_geometry((100, 100), (800, 600)),
+            ((148, 148), (800, 600))
+        );
+        // Right-edge clamp: 1548 + 800 > 1920 -> x = 1920-800-16.
+        assert_eq!(
+            pop_geometry((1500, 100), (800, 600)),
+            ((1104, 148), (800, 600))
+        );
+        // Bottom-edge clamp: 848 + 600 > 1080 -> y = 1080-600-16.
+        assert_eq!(
+            pop_geometry((100, 800), (800, 600)),
+            ((148, 464), (800, 600))
+        );
+        // Both edges at once.
+        assert_eq!(
+            pop_geometry((1500, 800), (800, 600)),
+            ((1104, 464), (800, 600))
+        );
+        // Exact fit is not clamped (strict >).
+        assert_eq!(
+            pop_geometry((1072, 432), (800, 600)),
+            ((1120, 480), (800, 600))
+        );
+        // Min-size clamp 640x480 (also from negative sizes).
+        assert_eq!(
+            pop_geometry((100, 100), (100, 50)),
+            ((148, 148), (640, 480))
+        );
+        assert_eq!(
+            pop_geometry((0, 0), (-5, -5)),
+            ((48, 48), (640, 480))
+        );
+    }
+
+    #[test]
+    fn pop_geometry_negative_origin_secondary_monitor_sane() {
+        // Pane on a monitor left of primary: offset only, no snap-back.
+        assert_eq!(
+            pop_geometry((-1280, 0), (800, 600)),
+            ((-1232, 48), (800, 600))
+        );
+        assert_eq!(
+            pop_geometry((-1920, -200), (1024, 768)),
+            ((-1872, -152), (1024, 768))
+        );
+        // Absurd width from a negative origin still clamps sanely to 0.
+        assert_eq!(
+            pop_geometry((-1280, 0), (3200, 600)),
+            ((0, 48), (3200, 600))
+        );
+    }
+
+    #[test]
+    fn next_popped_state_machine() {
+        assert!(next_popped(false, PopCmd::PopOut));
+        assert!(next_popped(true, PopCmd::PopOut));
+        assert!(!next_popped(true, PopCmd::Dock));
+        assert!(!next_popped(false, PopCmd::Dock));
     }
 }
