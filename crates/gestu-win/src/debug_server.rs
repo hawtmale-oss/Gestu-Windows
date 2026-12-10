@@ -62,6 +62,10 @@ pub trait DebugBridge: Send + Sync {
     fn approve(&self, _gate: &str, _id: u64, _approved: bool) -> Result<bool, String> {
         Err("approve not implemented on this bridge".into())
     }
+    /// S22: begin relay pairing; returns the 6-digit code to display.
+    fn relay_pair_start(&self) -> Result<String, String> {
+        Err("relay pairing not implemented on this bridge".into())
+    }
 }
 
 pub struct DesktopDebugServer {
@@ -335,6 +339,10 @@ fn handle_connection(
                 Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
             }
         }
+        ("POST", "/relay/pair/start") => match bridge.relay_pair_start() {
+            Ok(code) => (200, json!({ "ok": true, "code": code }).to_string()),
+            Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
+        },
         ("POST", "/quit") | ("POST", "/app/quit") => {
             bridge.request_quit();
             (200, json!({ "ok": true, "quitting": true }).to_string())

@@ -299,6 +299,12 @@ pub fn start_relay_poller(ctrl: &Arc<AppController>) {
                 .send()
                 .await;
             let Ok(resp) = inbox else { continue };
+            if resp.status().as_u16() == 401 {
+                // Revoked server-side: forget the pairing locally and stop.
+                tracing::warn!("relay: device revoked server-side; clearing local pairing");
+                ctrl_poll.settings.clear_relay_pairing();
+                break;
+            }
             if !resp.status().is_success() {
                 continue;
             }

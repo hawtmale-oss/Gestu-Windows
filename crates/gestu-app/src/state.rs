@@ -5134,6 +5134,13 @@ impl DebugBridge for ControllerDebugBridge {
             .ok_or_else(|| "Controller unavailable".to_string())?;
         approve_on_ctrl(&ctrl, gate, id, approved)
     }
+
+    fn relay_pair_start(&self) -> Result<String, String> {
+        let ctrl = self
+            .with_ctrl(|c| c.clone())
+            .ok_or_else(|| "Controller unavailable".to_string())?;
+        ctrl.runtime.block_on(ctrl.start_relay_pairing())
+    }
 }
 
 /// S16: shared needs-you payload (debug bridge + relay poller).
