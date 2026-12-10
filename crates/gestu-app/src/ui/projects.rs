@@ -138,7 +138,7 @@ pub const BROWSER_HINT_ID: &str = "tip.browser_first";
 pub const BROWSER_HINT_TEXT: &str = "This is a mini web browser inside Gestu. Pages stay here. Press Esc in the page to come back to Gestu.";
 
 /// S5 review-view strings (UX law: every visible string is listed here).
-pub const REVIEW_BACK_LABEL: &str = "\u{2039} Jobs";
+pub const REVIEW_BACK_LABEL: &str = "\u{2190} Back to jobs";
 pub const REVIEW_KEEP_LABEL: &str = "Keep changes";
 pub const REVIEW_PUSH_LABEL: &str = "Push";
 pub const REVIEW_PR_LABEL: &str = "Create PR";
@@ -3544,7 +3544,7 @@ mod tests {
 
     #[test]
     fn review_strings_are_exact_and_opens_review_gate() {
-        assert_eq!(REVIEW_BACK_LABEL, "\u{2039} Jobs");
+        assert_eq!(REVIEW_BACK_LABEL, "\u{2190} Back to jobs");
         assert_eq!(REVIEW_KEEP_LABEL, "Keep changes");
         assert_eq!(REVIEW_ASK_LABEL, "Ask for changes");
         assert_eq!(REVIEW_UNDO_LABEL, "Undo\u{2026}");

@@ -939,6 +939,11 @@ impl Render for GestuShell {
                     g.selected_project_id = Some(pid.clone());
                     g.error = None;
                     g.form_error = None;
+                    // Landing on a project always shows its job list —
+                    // re-clicking the current project exits any open review.
+                    g.review_task_id = None;
+                    g.review_error = None;
+                    g.annotation_target = None;
                     // S4b: project switch docks a popped pane first
                     // (the navigate below then swaps the page docked).
                     let was_popped = g.browser_popped;
@@ -1570,6 +1575,7 @@ impl Render for GestuShell {
             .browser_address
             .clone();
         let lb_kb = self.lightbox_image.clone();
+        let pj_slot_esc = self.projects_state.clone();
         let ctx_kb = self.context_menu.clone();
         let edit_kb = self.editing_message.clone();
         let ren_kb = self.renaming_conversation.clone();
@@ -2382,6 +2388,20 @@ impl Render for GestuShell {
                         || lock_recover(&edit_kb).take().is_some()
                         || lock_recover(&ren_kb).take().is_some()
                     {
+                        app.refresh_windows();
+                        app.stop_propagation();
+                    } else if {
+                        // Esc leaves an open job review back to the Projects list —
+                        // the header pill is the mouse path, this is the keyboard one.
+                        let mut g = lock_recover(&pj_slot_esc);
+                        let was_open = g.review_task_id.is_some();
+                        if was_open {
+                            g.review_task_id = None;
+                            g.review_error = None;
+                            g.annotation_target = None;
+                        }
+                        was_open
+                    } {
                         app.refresh_windows();
                         app.stop_propagation();
                     } else if ctrl_kb.is_streaming.load(Ordering::SeqCst) {
