@@ -55,6 +55,11 @@ pub struct SettingsInputs {
     pub pro_key: Entity<InputState>,
     pub soul_editor: Entity<TextareaState>,
     pub heartbeat_prompt: Entity<TextareaState>,
+    /// Shared inline editor for one active memory / daily-log entry at a time.
+    pub memory_edit_input: Entity<TextareaState>,
+    /// Key of the entry being edited: a memory `key`, or `daily:{id}` for a
+    /// daily-log entry. `None` = no editor open.
+    pub editing_memory: Arc<RwLock<Option<String>>>,
     pub email_address: Entity<InputState>,
     pub email_password: Entity<InputState>,
     pub mcp_name: Entity<InputState>,
@@ -66,6 +71,12 @@ pub struct SettingsInputs {
     pub provider_add_open: Arc<RwLock<bool>>,
     /// Integrations/MCP: open state of the "Add popular server" dropdown panel.
     pub mcp_preset_open: Arc<RwLock<bool>>,
+    /// Services: explicitly expanded provider instance ids.
+    /// `None` = default (only the active instance expanded).
+    pub provider_expanded: Arc<RwLock<Option<std::collections::HashSet<String>>>>,
+    /// Services: Local Models / Local Engines cards start expanded.
+    pub local_models_open: Arc<RwLock<bool>>,
+    pub local_engines_open: Arc<RwLock<bool>>,
     pub backup_sections: Arc<RwLock<BTreeSet<ImportSection>>>,
     pub backup_passphrase: Entity<InputState>,
     pub custom_canvas_hex: Entity<InputState>,
@@ -120,6 +131,12 @@ impl SettingsInputs {
         });
         heartbeat_prompt.update(cx, |s, c| s.set_value(hb_prompt_initial, window, c));
 
+        let memory_edit_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder("Edit memory...")
+        });
+
         let all_backup: BTreeSet<ImportSection> = ImportSection::ALL.iter().copied().collect();
 
         Self {
@@ -170,6 +187,8 @@ impl SettingsInputs {
             }),
             soul_editor,
             heartbeat_prompt,
+            memory_edit_input,
+            editing_memory: Arc::new(RwLock::new(None)),
             email_address: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("you@gmail.com (auto-detects IMAP/SMTP)")
             }),
@@ -188,6 +207,9 @@ impl SettingsInputs {
             mcp_transport_stdio: Arc::new(RwLock::new(false)),
             provider_add_open: Arc::new(RwLock::new(false)),
             mcp_preset_open: Arc::new(RwLock::new(false)),
+            provider_expanded: Arc::new(RwLock::new(None)),
+            local_models_open: Arc::new(RwLock::new(true)),
+            local_engines_open: Arc::new(RwLock::new(true)),
             backup_sections: Arc::new(RwLock::new(all_backup)),
             backup_passphrase: cx.new(|cx| {
                 InputState::new(window, cx)

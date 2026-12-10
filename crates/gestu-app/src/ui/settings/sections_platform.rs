@@ -920,7 +920,10 @@ fn render_mcp_card(
             .child({
                 let preset_slot_toggle = inputs.mcp_preset_open.clone();
                 div()
-                    .relative()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
                     .child(action_pill_icon(
                         "add-popular-mcp-btn",
                         Some(if preset_open {
@@ -942,10 +945,7 @@ fn render_mcp_card(
                     .when(preset_open, |el| {
                         el.child(
                             div()
-                                .absolute()
-                                .top(px(38.0))
-                                .left_0()
-                                .w(px(340.0))
+                                .w_full()
                                 .max_h(px(280.0))
                                 .overflow_y_scrollbar()
                                 .p(px(6.0))

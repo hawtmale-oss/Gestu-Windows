@@ -118,10 +118,10 @@ pub fn render_services(
         .flex_col()
         .gap(px(16.0))
         .child(page_header(meta.label, meta.page_subtitle, palette))
+        .child(render_free_and_pro_card(ctrl, palette, inputs))
         .child(render_providers_card(ctrl, palette, inputs))
         .child(render_local_models_card(ctrl, palette, inputs))
         .child(render_local_engines_card(ctrl, palette, inputs))
-        .child(render_free_and_pro_card(ctrl, palette, inputs))
 }
 
 fn render_providers_card(
@@ -137,7 +137,13 @@ fn render_providers_card(
     // Expand state follows the existing selected-instance state: the current
     // instance's card is expanded (its option fields live inside its card),
     // every other card is collapsed to its header row.
+    // Expand state: explicit per-instance set once the user toggles a
+    // chevron; before that the active instance is expanded (its fields
+    // live in the shared editor entities, so at most one card shows
+    // fields — expanding another selects + loads it, collapsing the
+    // active card is allowed and keeps unsaved edits in the entities).
     let add_open = *read_recover(&inputs.provider_add_open);
+    let expanded_opt = read_recover(&inputs.provider_expanded).clone();
 
     settings_card_with(
         palette,
@@ -161,7 +167,10 @@ fn render_providers_card(
                 let iid = inst.instance_id.clone();
                 let sid = inst.service_id.clone();
                 let is_active = iid == cur_id;
-                let expanded = is_active;
+                let expanded = match &expanded_opt {
+                    Some(set) => set.contains(&iid),
+                    None => is_active,
+                };
                 let enabled = ctrl.settings.service_instance_enabled(&iid);
                 let model_eff = ctrl.settings.instance_effective_model_id(&iid);
                 let label = format!(
@@ -181,12 +190,15 @@ fn render_providers_card(
 
                 let c_sel = ctrl.clone();
                 let iid_sel = iid.clone();
+                let exp_slot_sel = inputs.provider_expanded.clone();
                 let k_load = inputs.provider_api_key.clone();
                 let m_load = inputs.provider_model.clone();
                 let b_load = inputs.provider_base_url.clone();
 
                 let c_exp = ctrl.clone();
                 let iid_exp = iid.clone();
+                let cur_exp = cur_id.clone();
+                let exp_slot = inputs.provider_expanded.clone();
                 let k_exp = inputs.provider_api_key.clone();
                 let m_exp = inputs.provider_model.clone();
                 let b_exp = inputs.provider_base_url.clone();
@@ -263,6 +275,8 @@ fn render_providers_card(
                                         k_load.update(cx, |s, c| s.set_value(key, window, c));
                                         m_load.update(cx, |s, c| s.set_value(model, window, c));
                                         b_load.update(cx, |s, c| s.set_value(base, window, c));
+                                        *write_recover(&exp_slot_sel) =
+                                            Some(std::collections::HashSet::from([iid_sel.clone()]));
                                         cx.refresh_windows();
                                     })
                                     .child(label),
@@ -323,7 +337,21 @@ fn render_providers_card(
                                         false,
                                         palette,
                                         move |window, cx| {
-                                            if !expanded {
+                                            let mut set = {
+                                                let slot = read_recover(&exp_slot);
+                                                slot.clone().unwrap_or_else(|| {
+                                                    let mut s = std::collections::HashSet::new();
+                                                    if !cur_exp.is_empty() {
+                                                        s.insert(cur_exp.clone());
+                                                    }
+                                                    s
+                                                })
+                                            };
+                                            if expanded {
+                                                set.remove(&iid_exp);
+                                            } else {
+                                                set.clear();
+                                                set.insert(iid_exp.clone());
                                                 c_exp.settings.set_current_service_id(&iid_exp);
                                                 let key = c_exp.settings.instance_api_key(&iid_exp);
                                                 let model = c_exp.settings.instance_model_id(&iid_exp);
@@ -332,6 +360,7 @@ fn render_providers_card(
                                                 m_exp.update(cx, |s, c| s.set_value(model, window, c));
                                                 b_exp.update(cx, |s, c| s.set_value(base, window, c));
                                             }
+                                            *write_recover(&exp_slot) = Some(set);
                                             cx.refresh_windows();
                                         },
                                     )),
@@ -447,7 +476,10 @@ fn render_providers_card(
             .child({
                 let add_slot_toggle = inputs.provider_add_open.clone();
                 div()
-                    .relative()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
                     .child(action_pill_icon(
                         "add-provider-btn",
                         Some(if add_open {
@@ -469,10 +501,7 @@ fn render_providers_card(
                     .when(add_open, |el| {
                         el.child(
                             div()
-                                .absolute()
-                                .top(px(38.0))
-                                .left_0()
-                                .w(px(340.0))
+                                .w_full()
                                 .max_h(px(280.0))
                                 .overflow_y_scrollbar()
                                 .p(px(6.0))
@@ -555,12 +584,48 @@ fn render_local_models_card(
         palette,
         inputs.is_highlighted(card_ids::SERVICES_LOCAL_MODELS),
         |card| {
-            card.child(card_header(
-                IconName::HardDrive,
-                &format!("Local Models ({})", models.len()),
-                Some("Finds local model folders in place"),
-                palette,
-            ))
+            let models_open = *read_recover(&inputs.local_models_open);
+            let models_toggle = inputs.local_models_open.clone();
+            let card = card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(card_header(
+                                IconName::HardDrive,
+                                &format!("Local Models ({})", models.len()),
+                                Some("Finds local model folders in place"),
+                                palette,
+                            )),
+                    )
+                    .child(action_pill_icon(
+                        "local-models-toggle",
+                        Some(if models_open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        }),
+                        "",
+                        false,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            let mut s = write_recover(&models_toggle);
+                            *s = !*s;
+                            drop(s);
+                            cx.refresh_windows();
+                        },
+                    )),
+            );
+            if !models_open {
+                return card;
+            }
+            card
             // Format counts & actions bar
             .child(
                 div()
@@ -977,7 +1042,9 @@ fn render_local_engines_card(
         palette,
         inputs.is_highlighted(card_ids::SERVICES_LOCAL_ENGINES),
         |card| {
-            card.child(
+            let engines_open = *read_recover(&inputs.local_engines_open);
+            let engines_toggle = inputs.local_engines_open.clone();
+            let card = card.child(
                 div()
                     .w_full()
                     .flex()
@@ -1003,8 +1070,30 @@ fn render_local_engines_card(
                             *write_recover(&probe_rescan) = Some(fresh);
                             cx.refresh_windows();
                         },
+                    ))
+                    .child(action_pill_icon(
+                        "local-engines-toggle",
+                        Some(if engines_open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        }),
+                        "",
+                        false,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            let mut s = write_recover(&engines_toggle);
+                            *s = !*s;
+                            drop(s);
+                            cx.refresh_windows();
+                        },
                     )),
-            )
+            );
+            if !engines_open {
+                return card;
+            }
+            card
             // Live engine status strip
             .child(
                 div()
