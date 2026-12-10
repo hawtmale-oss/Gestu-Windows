@@ -9,6 +9,7 @@
 //! alpha edge-fade identically on both dark and light canvases without relying on SVG `<mask>`.
 
 use std::fmt::Write as _;
+use crate::turn_runtime::{lock_recover};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -386,7 +387,7 @@ pub fn scene_png(palette: &GestuPalette, rise: f32, bars: [f32; 3]) -> Vec<u8> {
 pub fn emblem_png(palette: &GestuPalette) -> Arc<gpui_kit::Image> {
     static EMBLEM_CACHE: Mutex<Option<(u64, Arc<gpui_kit::Image>)>> = Mutex::new(None);
     let key = palette_key(palette);
-    let mut guard = EMBLEM_CACHE.lock().expect("emblem cache");
+    let mut guard = lock_recover(&EMBLEM_CACHE);
     if let Some((k, img)) = guard.as_ref()
         && *k == key
     {
@@ -655,7 +656,7 @@ fn palette_key(p: &GestuPalette) -> u64 {
 /// texture finishes async decode & upload.
 fn settled_frame_for(palette: &GestuPalette) -> (Arc<gpui_kit::Image>, bool) {
     let key = palette_key(palette);
-    let mut guard = SETTLED_CACHE.lock().expect("horizon settled cache");
+    let mut guard = lock_recover(&SETTLED_CACHE);
     if let Some(c) = guard.as_ref()
         && c.key == key
     {
@@ -679,14 +680,14 @@ fn settled_frame_for(palette: &GestuPalette) -> (Arc<gpui_kit::Image>, bool) {
 
 fn frames_for(palette: &GestuPalette) -> Vec<Arc<gpui_kit::Image>> {
     let key = palette_key(palette);
-    let mut guard = CACHE.lock().expect("horizon cache");
+    let mut guard = lock_recover(&CACHE);
     if let Some(c) = guard.as_ref()
         && c.key == key
     {
         return c.frames.clone();
     }
     let existing_settled = {
-        let settled_guard = SETTLED_CACHE.lock().expect("horizon settled cache");
+        let settled_guard = lock_recover(&SETTLED_CACHE);
         settled_guard
             .as_ref()
             .filter(|c| c.key == key)
@@ -713,7 +714,7 @@ fn frames_for(palette: &GestuPalette) -> Vec<Arc<gpui_kit::Image>> {
         })
         .collect();
     if let Some(last_img) = frames.last() {
-        let mut settled_guard = SETTLED_CACHE.lock().expect("horizon settled cache");
+        let mut settled_guard = lock_recover(&SETTLED_CACHE);
         if settled_guard.as_ref().is_none_or(|c| c.key != key) {
             *settled_guard = Some(SettledCache {
                 key,
@@ -731,14 +732,13 @@ fn frames_for(palette: &GestuPalette) -> Vec<Arc<gpui_kit::Image>> {
 
 /// Marks Home as off screen, so the sun rises again next time it appears.
 pub fn home_hidden() {
-    *SHOWN_AT.lock().expect("shown") = None;
+    *lock_recover(&SHOWN_AT) = None;
 }
 
 /// Whether the user asked Windows for fewer animations.
 fn reduced_motion() -> bool {
-    *REDUCED_MOTION
-        .lock()
-        .expect("rm")
+    *lock_recover(&REDUCED_MOTION
+        )
         .get_or_insert_with(|| !gestu_win::client_area_animations_enabled())
 }
 
@@ -764,7 +764,7 @@ pub fn scene_frame(palette: &GestuPalette) -> SceneFrame {
         };
     }
     let ms = {
-        let mut shown = SHOWN_AT.lock().expect("shown");
+        let mut shown = lock_recover(&SHOWN_AT);
         let started = *shown.get_or_insert_with(Instant::now);
         started.elapsed().as_secs_f32() * 1000.0 + INITIAL_VISIBLE_MS
     };

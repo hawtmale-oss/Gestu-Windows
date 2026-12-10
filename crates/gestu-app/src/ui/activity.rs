@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use crate::turn_runtime::{lock_recover};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Local, Utc};
@@ -51,23 +52,22 @@ static ACTIVITY_FILTER: Mutex<ActivityFilter> = Mutex::new(ActivityFilter::All);
 static REVERTED_RECEIPTS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 fn current_filter() -> ActivityFilter {
-    *ACTIVITY_FILTER.lock().expect("activity filter")
+    *lock_recover(&ACTIVITY_FILTER)
 }
 
 fn set_filter(filter: ActivityFilter) {
-    *ACTIVITY_FILTER.lock().expect("activity filter") = filter;
+    *lock_recover(&ACTIVITY_FILTER) = filter;
 }
 
 fn is_receipt_reverted(id: &str) -> bool {
-    REVERTED_RECEIPTS
-        .lock()
-        .expect("reverted receipts")
+    lock_recover(&REVERTED_RECEIPTS
+        )
         .as_ref()
         .is_some_and(|s| s.contains(id))
 }
 
 fn mark_receipt_reverted(id: String) {
-    let mut guard = REVERTED_RECEIPTS.lock().expect("reverted receipts");
+    let mut guard = lock_recover(&REVERTED_RECEIPTS);
     guard.get_or_insert_with(HashSet::new).insert(id);
 }
 

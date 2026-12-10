@@ -2,6 +2,7 @@
 //! Skills, and Developer & Diagnostics (Telemetry -> Stats route, GitHub Release Updater, Logs).
 
 use std::collections::{BTreeMap, HashSet};
+use crate::turn_runtime::{read_recover, write_recover};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -560,8 +561,8 @@ fn render_mcp_card(
 ) -> Div {
     let servers = ctrl.settings.mcp_servers();
     let presets = ctrl.popular_mcp_list();
-    let statuses = ctrl.mcp_statuses.read().expect("mcp status").clone();
-    let is_stdio = *inputs.mcp_transport_stdio.read().expect("mcp tr");
+    let statuses = read_recover(&ctrl.mcp_statuses).clone();
+    let is_stdio = *read_recover(&inputs.mcp_transport_stdio);
     let stderr_map = ctrl.runtime.block_on(async {
         tokio::time::timeout(
             Duration::from_millis(15),
@@ -607,7 +608,7 @@ fn render_mcp_card(
                         !is_stdio,
                         palette,
                         move |_, cx| {
-                            *tr_http.write().expect("mcp tr") = false;
+                            *write_recover(&tr_http) = false;
                             cx.refresh_windows();
                         },
                     ))
@@ -617,7 +618,7 @@ fn render_mcp_card(
                         is_stdio,
                         palette,
                         move |_, cx| {
-                            *tr_stdio.write().expect("mcp tr") = true;
+                            *write_recover(&tr_stdio) = true;
                             cx.refresh_windows();
                         },
                     )),
@@ -659,7 +660,7 @@ fn render_mcp_card(
                         palette,
                         move |window, cx| {
                             let name = n_in.read(cx).value().trim().to_string();
-                            let stdio = *tr_add.read().expect("mcp tr");
+                            let stdio = *read_recover(&tr_add);
                             if name.is_empty() {
                                 return;
                             }
@@ -1156,8 +1157,8 @@ pub fn render_developer(
     let (reply_count, total_in, total_out, est_cost) = ctrl.usage_stats_summary();
     let total_tokens = total_in.saturating_add(total_out);
     let logs = ctrl.diagnostics.snapshot();
-    let update_state = inputs.update_state.read().expect("update").clone();
-    let pairing_info = inputs.pairing_info.read().expect("pair").clone();
+    let update_state = read_recover(&inputs.update_state).clone();
+    let pairing_info = read_recover(&inputs.pairing_info).clone();
     let paired_devices = ctrl.settings.paired_devices();
     let line = hairline(palette);
 
@@ -1288,13 +1289,13 @@ pub fn render_developer(
                             palette,
                             move |_, cx| {
                                 if c_check_upd.settings.total_privacy_mode() {
-                                    *upd_slot.write().expect("update") = UpdateUiState::Error(
+                                    *write_recover(&upd_slot) = UpdateUiState::Error(
                                         UpdateCheckError::PrivacyModeBlocked.to_string(),
                                     );
                                     cx.refresh_windows();
                                     return;
                                 }
-                                *upd_slot.write().expect("update") = UpdateUiState::Checking;
+                                *write_recover(&upd_slot) = UpdateUiState::Checking;
                                 cx.refresh_windows();
                                 let c_bg = c_check_upd.clone();
                                 let slot_bg = upd_slot.clone();
@@ -1309,7 +1310,7 @@ pub fn render_developer(
                                         }
                                         Err(e) => UpdateUiState::Error(e.to_string()),
                                     };
-                                    *slot_bg.write().expect("update") = next_state;
+                                    *write_recover(&slot_bg) = next_state;
                                     let _ = c_bg.ui_tx.send(UiNotification::Refresh);
                                 });
                             },
@@ -1522,7 +1523,7 @@ pub fn render_developer(
                                                             let url = msi.clone();
                                                             let dest = std::env::temp_dir()
                                                                 .join(format!("Gestu-{latest}.msi"));
-                                                            *slot_dl.write().expect("update") =
+                                                            *write_recover(&slot_dl) =
                                                                 UpdateUiState::Downloading(0);
                                                             cx.refresh_windows();
                                                             let c_bg = c_dl.clone();
@@ -1548,7 +1549,7 @@ pub fn render_developer(
                                                                             std::sync::atomic::Ordering::SeqCst,
                                                                         );
                                                                         if prev != pct as u32 {
-                                                                            *slot_cb.write().expect("update") =
+                                                                            *write_recover(&slot_cb) =
                                                                                 UpdateUiState::Downloading(pct);
                                                                             let _ = ui_tx.send(UiNotification::Refresh);
                                                                         }
@@ -1562,7 +1563,7 @@ pub fn render_developer(
                                                                         UpdateUiState::DownloadFailed(e.to_string())
                                                                     }
                                                                 };
-                                                                *slot_bg.write().expect("update") = next;
+                                                                *write_recover(&slot_bg) = next;
                                                                 let _ = c_bg.ui_tx.send(UiNotification::Refresh);
                                                             });
                                                         },
@@ -1614,7 +1615,7 @@ pub fn render_developer(
                                         ),
                                         Err(e) => e,
                                     };
-                                    *slot_bg.write().expect("pair") = Some(text);
+                                    *write_recover(&slot_bg) = Some(text);
                                     let _ = c_bg.ui_tx.send(UiNotification::Refresh);
                                 });
                                 cx.refresh_windows();
@@ -1638,7 +1639,7 @@ pub fn render_developer(
                                 ),
                                 Err(e) => e,
                             };
-                            *pair_slot.write().expect("pair") = Some(text);
+                            *write_recover(&pair_slot) = Some(text);
                             cx.refresh_windows();
                         },
                     )),

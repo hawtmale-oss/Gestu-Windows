@@ -66,10 +66,8 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::theme::{GestuPalette, palette_for};
-use crate::turn_runtime::{
-    ActiveAtomicUsize, ActiveRuntimeRef, ActiveStreamingFlag, ActiveStringSlot, TurnRuntime,
-    TurnRuntimeRegistry,
-};
+use crate::turn_runtime::{ActiveAtomicUsize, ActiveRuntimeRef, ActiveStreamingFlag, ActiveStringSlot, TurnRuntime,
+    TurnRuntimeRegistry, lock_recover, write_recover, read_recover};
 use crate::ui::dynamic_ui::DynamicUiStore;
 use crate::ui::harness::{HarnessEntryRole, HarnessSandboxMode, HarnessWorkspaceState};
 use crate::ui::onboarding::OnboardingDraft;
@@ -296,7 +294,7 @@ pub fn persist_pinned_notes(
     if conv_id.trim().is_empty() {
         return;
     }
-    let notes = notes_slot.lock().expect("notes").clone();
+    let notes = lock_recover(&notes_slot).clone();
     let _ = db.set_pinned_notes(conv_id, &notes);
 }
 
@@ -315,7 +313,7 @@ pub fn sync_pinned_notes_on_switch(
         persist_pinned_notes(db, prev, notes_slot);
     }
     let loaded = db.get_pinned_notes(next_conv_id).unwrap_or_default();
-    *notes_slot.lock().expect("notes") = loaded;
+    *lock_recover(&notes_slot) = loaded;
 }
 
 /// Extracts fenced code blocks matching `target_lang` (case-insensitive) from markdown text.
@@ -361,7 +359,7 @@ fn append_feedback_slot(slot: &RwLock<Option<String>>, entry: &str) {
     if trimmed.is_empty() {
         return;
     }
-    let mut guard = slot.write().expect("feedback slot");
+    let mut guard = write_recover(&slot);
     match guard.as_mut() {
         Some(existing) => {
             if !existing.contains(trimmed) {
@@ -712,7 +710,7 @@ pub struct AppController {
     /// Legacy-field compatibility shims (S1b): these keep the exact
     /// field names/types the UI (`ui/chat.rs`, `ui/shell.rs`,
     /// `voice.rs`, `model_picker.rs`) reads — `load(...)` and
-    /// `.read().expect(..).clone()` — but delegate to the ACTIVE
+    /// read-then-clone access — but delegate to the ACTIVE
     /// conversation's `TurnRuntime`. New code must use
     /// `runtime_for(..)`/`active_runtime()` instead of these fields.
     pub is_streaming: ActiveStreamingFlag,
@@ -1446,7 +1444,7 @@ impl AppController {
             let id = fresh.id.clone();
             (id, Vec::new(), vec![fresh])
         };
-        *pinned_notes.lock().expect("notes") = conversations_db
+        *lock_recover(&pinned_notes) = conversations_db
             .get_pinned_notes(&current_id)
             .unwrap_or_default();
 
@@ -1554,7 +1552,7 @@ impl AppController {
             });
             mutable.debug_server = DesktopDebugServer::start(&data_dir, bridge).ok();
             let arc = Arc::new(mutable);
-            *weak_slot.write().expect("weak lock") = Some(Arc::downgrade(&arc));
+            *write_recover(&weak_slot) = Some(Arc::downgrade(&arc));
             arc
         } else {
             arc_tmp
@@ -1618,7 +1616,7 @@ impl AppController {
             if let Ok(voices) = tts_warm.list_voices().await
                 && !voices.is_empty()
             {
-                *tts_cache.write().expect("tts voices") = voices;
+                *write_recover(&tts_cache) = voices;
                 let _ = ui_tx_tts.send(UiNotification::Refresh);
             }
         });
@@ -1628,7 +1626,7 @@ impl AppController {
         arc_ctrl.runtime.spawn(async move {
             mcp_ctrl.mcp_manager.sync_all(&mcp_ctrl.registry).await;
             let st = mcp_ctrl.mcp_manager.status_snapshot().await;
-            *mcp_ctrl.mcp_statuses.write().expect("mcp status") = st;
+            *write_recover(&mcp_ctrl.mcp_statuses) = st;
             let _ = mcp_ctrl.ui_tx.send(UiNotification::Refresh);
         });
 
@@ -1698,13 +1696,13 @@ impl AppController {
 
     /// Latest available-update result from a silent/manual check, if any.
     pub fn update_available(&self) -> Option<UpdateCheckResult> {
-        self.update_available.read().expect("update available").clone()
+        read_recover(&self.update_available).clone()
     }
 
     /// Mirror a check result into controller state (badge source). UI calls
     /// this after manual checks; the silent spawn below writes directly.
     pub fn refresh_update_available(&self, result: Option<UpdateCheckResult>) {
-        *self.update_available.write().expect("update available") = result;
+        *write_recover(&self.update_available) = result;
     }
 
     /// Spawn a silent update check on the runtime (shared by the startup
@@ -1723,7 +1721,7 @@ impl AppController {
         self.runtime.spawn(async move {
             match gestu_win::updater::check_for_update(env!("CARGO_PKG_VERSION")).await {
                 Ok(info) if info.update_available => {
-                    *slot.write().expect("update available") = Some(info);
+                    *write_recover(&slot) = Some(info);
                     let _ = ui_tx.send(UiNotification::Refresh);
                 }
                 Ok(_) => {}
@@ -1748,7 +1746,7 @@ impl AppController {
 
     pub fn load_geometry(&self) -> WindowGeometry {
         let geom = WindowsHost::load_window_geometry(&self.data_dir);
-        self.geometry_debouncer.lock().expect("geom").seed_saved(geom);
+        lock_recover(&self.geometry_debouncer).seed_saved(geom);
         geom
     }
 
@@ -1758,7 +1756,7 @@ impl AppController {
 
     pub fn schedule_geometry_save(self: &Arc<Self>, geom: WindowGeometry) {
         let rev = {
-            let mut guard = self.geometry_debouncer.lock().expect("geom");
+            let mut guard = lock_recover(&self.geometry_debouncer);
             guard.record(geom)
         };
         let Some(rev) = rev else {
@@ -1768,25 +1766,25 @@ impl AppController {
         let handle = self.runtime.spawn(async move {
             tokio::time::sleep(GEOMETRY_SAVE_DEBOUNCE).await;
             let to_save = {
-                let mut guard = this.geometry_debouncer.lock().expect("geom");
+                let mut guard = lock_recover(&this.geometry_debouncer);
                 guard.take_if_revision(rev)
             };
             if let Some(g) = to_save {
                 this.save_geometry(g);
             }
         });
-        let mut timer_guard = self.geometry_timer.lock().expect("geom timer");
+        let mut timer_guard = lock_recover(&self.geometry_timer);
         if let Some(prev) = timer_guard.replace(handle) {
             prev.abort();
         }
     }
 
     pub fn flush_pending_geometry(&self) {
-        if let Some(prev) = self.geometry_timer.lock().expect("geom timer").take() {
+        if let Some(prev) = lock_recover(&self.geometry_timer).take() {
             prev.abort();
         }
         let to_save = {
-            let mut guard = self.geometry_debouncer.lock().expect("geom");
+            let mut guard = lock_recover(&self.geometry_debouncer);
             guard.flush()
         };
         if let Some(g) = to_save {
@@ -1834,7 +1832,7 @@ impl AppController {
     }
 
     pub fn new_conversation(&self) {
-        let prev_id = self.current_conversation_id.read().expect("conv id").clone();
+        let prev_id = read_recover(&self.current_conversation_id).clone();
         let now = Utc::now().timestamp_millis();
         let fresh = Conversation {
             id: Uuid::new_v4().to_string(),
@@ -1859,33 +1857,33 @@ impl AppController {
             Some(&prev_id),
             &fresh.id,
         );
-        *self.last_ui_issues.write().expect("ui_issues") = None;
-        *self.last_widget_report.write().expect("widget_report") = None;
+        *write_recover(&self.last_ui_issues) = None;
+        *write_recover(&self.last_widget_report) = None;
         self.settings.set_current_conversation_id(&fresh.id);
-        *self.current_conversation_id.write().expect("conv id") = fresh.id;
-        *self.chat_messages.write().expect("msgs") = Arc::new(Vec::new());
-        let fresh_id = self.current_conversation_id.read().expect("conv id").clone();
+        *write_recover(&self.current_conversation_id) = fresh.id;
+        *write_recover(&self.chat_messages) = Arc::new(Vec::new());
+        let fresh_id = read_recover(&self.current_conversation_id).clone();
         self.refresh_saved_conversation(&fresh_id);
-        *self.active_route.write().expect("route") = AppRoute::Chat;
+        *write_recover(&self.active_route) = AppRoute::Chat;
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
     pub fn select_conversation(&self, id: &str) {
         if let Ok(Some(conv)) = self.conversations_db.get_conversation(id) {
-            let prev_id = self.current_conversation_id.read().expect("conv id").clone();
+            let prev_id = read_recover(&self.current_conversation_id).clone();
             sync_pinned_notes_on_switch(
                 &self.conversations_db,
                 &self.pinned_notes,
                 Some(&prev_id),
                 id,
             );
-            *self.last_ui_issues.write().expect("ui_issues") = None;
-            *self.last_widget_report.write().expect("widget_report") = None;
+            *write_recover(&self.last_ui_issues) = None;
+            *write_recover(&self.last_widget_report) = None;
             self.settings.set_current_conversation_id(id);
-            *self.current_conversation_id.write().expect("conv id") = id.to_string();
-            *self.chat_messages.write().expect("msgs") =
+            *write_recover(&self.current_conversation_id) = id.to_string();
+            *write_recover(&self.chat_messages) =
                 Arc::new(conv.messages.iter().map(|m| m.to_chat_message()).collect());
-            *self.active_route.write().expect("route") = AppRoute::Chat;
+            *write_recover(&self.active_route) = AppRoute::Chat;
             let _ = self.ui_tx.send(UiNotification::Refresh);
         }
     }
@@ -1901,13 +1899,13 @@ impl AppController {
 
     #[allow(dead_code)]
     pub fn current_pinned_notes(&self) -> String {
-        self.pinned_notes.lock().expect("notes").clone()
+        lock_recover(&self.pinned_notes).clone()
     }
 
     #[allow(dead_code)]
     pub fn set_current_pinned_notes(&self, notes: &str) {
-        let conv_id = self.current_conversation_id.read().expect("conv id").clone();
-        *self.pinned_notes.lock().expect("notes") = notes.to_string();
+        let conv_id = read_recover(&self.current_conversation_id).clone();
+        *lock_recover(&self.pinned_notes) = notes.to_string();
         let _ = self.conversations_db.set_pinned_notes(&conv_id, notes);
         self.refresh_saved_conversation(&conv_id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
@@ -1928,7 +1926,7 @@ impl AppController {
     pub fn refresh_saved_conversation(&self, id: &str) {
         match self.conversations_db.get_conversation(id) {
             Ok(Some(fresh)) => {
-                let mut guard = self.saved_conversations.write().expect("convs");
+                let mut guard = write_recover(&self.saved_conversations);
                 let vec = Arc::make_mut(&mut guard);
                 if let Some(slot) = vec.iter_mut().find(|c| c.id == id) {
                     *slot = fresh;
@@ -1938,7 +1936,7 @@ impl AppController {
                 sort_conversations(vec);
             }
             Ok(None) => {
-                let mut guard = self.saved_conversations.write().expect("convs");
+                let mut guard = write_recover(&self.saved_conversations);
                 Arc::make_mut(&mut guard).retain(|c| c.id != id);
             }
             Err(_) => {}
@@ -1963,9 +1961,8 @@ impl AppController {
     }
 
     pub fn is_conversation_pinned(&self, id: &str) -> bool {
-        self.saved_conversations
-            .read()
-            .expect("convs")
+        read_recover(&self.saved_conversations
+            )
             .iter()
             .find(|c| c.id == id)
             .is_some_and(|c| c.pinned)
@@ -1988,10 +1985,9 @@ impl AppController {
 
     pub fn delete_folder(&self, folder_id: &str) {
         // Unassign any conversations in this folder first
-        let to_clear: Vec<String> = self
+        let to_clear: Vec<String> = read_recover(&self
             .saved_conversations
-            .read()
-            .expect("convs")
+            )
             .iter()
             .filter(|c| c.folder_id.as_deref() == Some(folder_id))
             .map(|c| c.id.clone())
@@ -2000,8 +1996,8 @@ impl AppController {
             let _ = self.conversations_db.set_conversation_folder(cid, None);
         }
         let _ = self.settings.delete_folder(folder_id);
-        if self.selected_folder_id.read().expect("sf").as_deref() == Some(folder_id) {
-            *self.selected_folder_id.write().expect("sf") = None;
+        if read_recover(&self.selected_folder_id).as_deref() == Some(folder_id) {
+            *write_recover(&self.selected_folder_id) = None;
         }
         for cid in &to_clear {
             self.refresh_saved_conversation(cid);
@@ -2011,7 +2007,7 @@ impl AppController {
 
     pub fn search_conversations(&self, query: &str) -> Vec<Conversation> {
         if query.trim().is_empty() {
-            return self.saved_conversations.read().expect("convs").as_ref().clone();
+            return read_recover(&self.saved_conversations).as_ref().clone();
         }
         self.conversations_db
             .search_conversations(query)
@@ -2043,7 +2039,7 @@ impl AppController {
         };
         let speed = self.settings.tts_speed();
         let pitch = self.settings.tts_pitch();
-        *self.is_speaking_msg_id.write().expect("spk") = Some(msg_id.clone());
+        *write_recover(&self.is_speaking_msg_id) = Some(msg_id.clone());
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
         let this = Arc::clone(self);
@@ -2054,7 +2050,7 @@ impl AppController {
                 .await;
             if res.is_err() {
                 {
-                    let mut g = this.is_speaking_msg_id.write().expect("spk");
+                    let mut g = write_recover(&this.is_speaking_msg_id);
                     if g.as_deref() == Some(msg_id.as_str()) {
                         *g = None;
                     }
@@ -2065,7 +2061,7 @@ impl AppController {
                 return;
             }
             // Re-check immediately after spawn in case speech was cancelled or superseded while spawning.
-            if this.is_speaking_msg_id.read().expect("spk").as_deref() != Some(msg_id.as_str()) {
+            if read_recover(&this.is_speaking_msg_id).as_deref() != Some(msg_id.as_str()) {
                 this.tts.stop();
                 return;
             }
@@ -2074,7 +2070,7 @@ impl AppController {
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 if !this.tts.is_speaking() {
                     {
-                        let mut g = this.is_speaking_msg_id.write().expect("spk");
+                        let mut g = write_recover(&this.is_speaking_msg_id);
                         if g.as_deref() == Some(msg_id.as_str()) {
                             *g = None;
                         }
@@ -2084,7 +2080,7 @@ impl AppController {
                     this.resume_voice_listening();
                     break;
                 }
-                if this.is_speaking_msg_id.read().expect("spk").as_deref()
+                if read_recover(&this.is_speaking_msg_id).as_deref()
                     != Some(msg_id.as_str())
                 {
                     break;
@@ -2095,7 +2091,7 @@ impl AppController {
 
     pub fn stop_speaking(&self) {
         self.tts.stop();
-        *self.is_speaking_msg_id.write().expect("spk") = None;
+        *write_recover(&self.is_speaking_msg_id) = None;
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
@@ -2103,13 +2099,13 @@ impl AppController {
         if self.is_dictating.load(Ordering::SeqCst) {
             self.stt.stop();
             self.is_dictating.store(false, Ordering::SeqCst);
-            *self.dictation_partial.write().expect("dp") = String::new();
+            *write_recover(&self.dictation_partial) = String::new();
             let _ = self.ui_tx.send(UiNotification::Refresh);
             return;
         }
 
         self.is_dictating.store(true, Ordering::SeqCst);
-        *self.dictation_partial.write().expect("dp") = "Listening...".into();
+        *write_recover(&self.dictation_partial) = "Listening...".into();
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
         // Test hook: with GESTU_FAKE_STT=1 the microphone is never opened; utterances arrive
@@ -2123,12 +2119,12 @@ impl AppController {
         let _guard = self.runtime.enter();
         let res = self.stt.start(Arc::new(move |ev| match ev {
             SttEvent::Partial(text) => {
-                *this.dictation_partial.write().expect("dp") = text;
+                *write_recover(&this.dictation_partial) = text;
                 let _ = this.ui_tx.send(UiNotification::Refresh);
             }
             SttEvent::Final(text) => {
                 this.voice_silent_restarts.store(0, Ordering::SeqCst);
-                *this.dictation_partial.write().expect("dp") = String::new();
+                *write_recover(&this.dictation_partial) = String::new();
                 if !text.trim().is_empty() && !this.voice_take_utterance(&text) {
                     let _ = this.ui_tx.send(UiNotification::DictationText(text));
                 }
@@ -2148,7 +2144,7 @@ impl AppController {
     }
 
     pub fn dismiss_quota_lockout(&self) {
-        *self.quota_lockout.write().expect("ql") = None;
+        *write_recover(&self.quota_lockout) = None;
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
@@ -2192,10 +2188,10 @@ impl AppController {
     pub fn delete_conversation(&self, id: &str) {
         let _ = self.conversations_db.delete_conversation(id);
         let list = self.conversations_db.list_conversations().unwrap_or_default();
-        let was_current = *self.current_conversation_id.read().expect("cid") == id;
-        *self.saved_conversations.write().expect("convs") = Arc::new(list);
+        let was_current = *read_recover(&self.current_conversation_id) == id;
+        *write_recover(&self.saved_conversations) = Arc::new(list);
         if was_current {
-            if let Some(first) = self.saved_conversations.read().expect("convs").first().cloned() {
+            if let Some(first) = read_recover(&self.saved_conversations).first().cloned() {
                 self.select_conversation(&first.id);
             } else {
                 self.new_conversation();
@@ -2207,12 +2203,12 @@ impl AppController {
 
     pub fn delete_conversation_with_undo(self: &Arc<Self>, id: &str) {
         let snapshot = self.conversations_db.get_conversation(id).ok().flatten();
-        let was_current = *self.current_conversation_id.read().expect("cid") == id;
+        let was_current = *read_recover(&self.current_conversation_id) == id;
         self.delete_conversation(id);
 
         if let Some(conv) = snapshot {
             let token = self.undo_token_seq.fetch_add(1, Ordering::SeqCst);
-            *self.pending_undo_delete.lock().expect("undo") = Some(PendingUndoDelete {
+            *lock_recover(&self.pending_undo_delete) = Some(PendingUndoDelete {
                 conversation: conv,
                 was_current,
                 expires_at: Instant::now() + UNDO_DELETE_DURATION,
@@ -2222,7 +2218,7 @@ impl AppController {
             self.runtime.spawn(async move {
                 tokio::time::sleep(UNDO_DELETE_DURATION).await;
                 let cleared = {
-                    let mut guard = this.pending_undo_delete.lock().expect("undo");
+                    let mut guard = lock_recover(&this.pending_undo_delete);
                     if guard.as_ref().is_some_and(|p| p.token == token) {
                         *guard = None;
                         true
@@ -2239,13 +2235,13 @@ impl AppController {
     }
 
     pub fn undo_last_delete(&self) {
-        let pending = self.pending_undo_delete.lock().expect("undo").take();
+        let pending = lock_recover(&self.pending_undo_delete).take();
         if let Some(item) = pending
             && Instant::now() <= item.expires_at
         {
             let id = item.conversation.id.clone();
             let _ = self.conversations_db.upsert_conversation(&item.conversation);
-            *self.saved_conversations.write().expect("convs") =
+            *write_recover(&self.saved_conversations) =
                 Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
             if item.was_current {
                 self.select_conversation(&id);
@@ -2256,7 +2252,7 @@ impl AppController {
     }
 
     pub fn active_undo_delete_title(&self) -> Option<String> {
-        let mut guard = self.pending_undo_delete.lock().expect("undo");
+        let mut guard = lock_recover(&self.pending_undo_delete);
         if let Some(item) = guard.as_ref() {
             if Instant::now() <= item.expires_at {
                 return Some(if item.conversation.title.trim().is_empty() {
@@ -2322,7 +2318,7 @@ impl AppController {
             file_name: file_name.or_else(|| Some("pasted-image.jpg".to_string())),
             uri: None,
         };
-        self.pending_attachments.write().expect("att").push(att);
+        write_recover(&self.pending_attachments).push(att);
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(())
     }
@@ -2336,7 +2332,7 @@ impl AppController {
         att.data.hash(&mut hasher);
         let key = hasher.finish();
 
-        if let Some(cached) = self.image_cache.lock().expect("img cache").get(&key) {
+        if let Some(cached) = lock_recover(&self.image_cache).get(&key) {
             return Some(Arc::clone(cached));
         }
 
@@ -2349,7 +2345,7 @@ impl AppController {
             _ => gpui_kit::ImageFormat::Jpeg,
         };
         let img = Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
-        let mut cache = self.image_cache.lock().expect("img cache");
+        let mut cache = lock_recover(&self.image_cache);
         if cache.len() > 128 {
             cache.clear();
         }
@@ -2400,13 +2396,13 @@ impl AppController {
             file_name,
             uri: Some(path.display().to_string()),
         };
-        self.pending_attachments.write().expect("att").push(att);
+        write_recover(&self.pending_attachments).push(att);
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(())
     }
 
     pub fn remove_pending_attachment(&self, idx: usize) {
-        let mut guard = self.pending_attachments.write().expect("att");
+        let mut guard = write_recover(&self.pending_attachments);
         if idx < guard.len() {
             guard.remove(idx);
         }
@@ -2478,7 +2474,7 @@ impl AppController {
             }
             return;
         }
-        let attachments = std::mem::take(&mut *self.pending_attachments.write().expect("att"));
+        let attachments = std::mem::take(&mut *write_recover(&self.pending_attachments));
         if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
@@ -2506,7 +2502,7 @@ impl AppController {
         };
 
         let history_snapshot = {
-            let mut guard = self.chat_messages.write().expect("msgs");
+            let mut guard = write_recover(&self.chat_messages);
             let list = Arc::make_mut(&mut *guard);
             list.push(user_msg.clone());
             list.clone()
@@ -2519,7 +2515,7 @@ impl AppController {
         if history_snapshot.len() == 1 && !trimmed.is_empty() {
             let title: String = trimmed.chars().take(48).collect();
             let _ = self.conversations_db.rename_conversation(&conv_id, &title);
-            *self.saved_conversations.write().expect("convs") =
+            *write_recover(&self.saved_conversations) =
                 Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
         }
 
@@ -2539,7 +2535,7 @@ impl AppController {
         }
 
         let history_snapshot = {
-            let mut guard = self.chat_messages.write().expect("msgs");
+            let mut guard = write_recover(&self.chat_messages);
             let list = Arc::make_mut(&mut *guard);
             if msg_index >= list.len() || list[msg_index].role != ChatRole::User {
                 turn_rt.end();
@@ -2565,9 +2561,8 @@ impl AppController {
             list.clone()
         };
 
-        self.message_versions
-            .write()
-            .expect("vers")
+        write_recover(&self.message_versions
+            )
             .truncate_from(&conv_id, msg_index);
         self.rewrite_persisted_messages(&conv_id, &history_snapshot);
         self.spawn_turn_from_history(conv_id, history_snapshot, None);
@@ -2581,7 +2576,7 @@ impl AppController {
             return;
         }
         let (existing_msg, history_snapshot) = {
-            let mut guard = self.chat_messages.write().expect("msgs");
+            let mut guard = write_recover(&self.chat_messages);
             let list = Arc::make_mut(&mut *guard);
             if msg_index >= list.len() || list[msg_index].role != ChatRole::Assistant {
                 turn_rt.end();
@@ -2598,7 +2593,7 @@ impl AppController {
         };
 
         {
-            let mut vers = self.message_versions.write().expect("vers");
+            let mut vers = write_recover(&self.message_versions);
             vers.truncate_from(&conv_id, msg_index + 1);
             if !existing_msg.status_note {
                 vers.record_existing(&conv_id, msg_index, existing_msg);
@@ -2616,7 +2611,7 @@ impl AppController {
             return;
         }
         let history_snapshot = {
-            let mut guard = self.chat_messages.write().expect("msgs");
+            let mut guard = write_recover(&self.chat_messages);
             let list = Arc::make_mut(&mut *guard);
             if msg_index >= list.len() {
                 turn_rt.end();
@@ -2639,17 +2634,16 @@ impl AppController {
         if self.active_runtime().is_active() {
             return;
         }
-        let conv_id = self.current_conversation_id.read().expect("cid").clone();
-        let Some(chosen) = self
+        let conv_id = read_recover(&self.current_conversation_id).clone();
+        let Some(chosen) = write_recover(&self
             .message_versions
-            .write()
-            .expect("vers")
+            )
             .switch(&conv_id, msg_index, delta)
         else {
             return;
         };
         {
-            let mut guard = self.chat_messages.write().expect("msgs");
+            let mut guard = write_recover(&self.chat_messages);
             let list = Arc::make_mut(&mut *guard);
             if msg_index < list.len() {
                 list[msg_index] = chosen.clone();
@@ -2666,24 +2660,22 @@ impl AppController {
     }
 
     pub fn message_version_info(&self, msg_index: usize) -> Option<(usize, usize)> {
-        let conv_id = self.current_conversation_id.read().expect("cid").clone();
-        self.message_versions
-            .read()
-            .expect("vers")
+        let conv_id = read_recover(&self.current_conversation_id).clone();
+        read_recover(&self.message_versions
+            )
             .info(&conv_id, msg_index)
     }
 
     pub fn branch_conversation_from(&self, msg_index: usize) -> Option<String> {
-        let cur_id = self.current_conversation_id.read().expect("cid").clone();
-        let source_title = self
+        let cur_id = read_recover(&self.current_conversation_id).clone();
+        let source_title = read_recover(&self
             .saved_conversations
-            .read()
-            .expect("convs")
+            )
             .iter()
             .find(|c| c.id == cur_id)
             .map(|c| c.title.clone())
             .unwrap_or_else(|| "Chat".into());
-        let msgs = Arc::clone(&*self.chat_messages.read().expect("msgs"));
+        let msgs = Arc::clone(&*read_recover(&self.chat_messages));
         let branched = build_branched_conversation(&source_title, &msgs, msg_index)?;
         let new_id = branched.id.clone();
         let _ = self.conversations_db.upsert_conversation(&branched);
@@ -2693,20 +2685,20 @@ impl AppController {
             Some(&cur_id),
             &new_id,
         );
-        *self.last_ui_issues.write().expect("ui_issues") = None;
-        *self.last_widget_report.write().expect("widget_report") = None;
+        *write_recover(&self.last_ui_issues) = None;
+        *write_recover(&self.last_widget_report) = None;
         self.settings.set_current_conversation_id(&new_id);
-        *self.current_conversation_id.write().expect("conv id") = new_id.clone();
-        *self.chat_messages.write().expect("msgs") = Arc::new(
+        *write_recover(&self.current_conversation_id) = new_id.clone();
+        *write_recover(&self.chat_messages) = Arc::new(
             branched
                 .messages
                 .iter()
                 .map(|m| m.to_chat_message())
                 .collect(),
         );
-        *self.saved_conversations.write().expect("convs") =
+        *write_recover(&self.saved_conversations) =
             Arc::new(self.conversations_db.list_conversations().unwrap_or_default());
-        *self.active_route.write().expect("route") = AppRoute::Chat;
+        *write_recover(&self.active_route) = AppRoute::Chat;
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Some(new_id)
     }
@@ -2823,7 +2815,7 @@ impl AppController {
                                         elapsed_ms,
                                         estimated_cost_usd,
                                     } => {
-                                        *this_ev.last_telemetry.write().expect("tel") =
+                                        *write_recover(&this_ev.last_telemetry) =
                                             Some(TelemetrySnapshot {
                                                 input_tokens,
                                                 output_tokens,
@@ -2921,10 +2913,9 @@ impl AppController {
                                             && idx == slot_idx
                                             && msg.role == ChatRole::Assistant
                                         {
-                                            this_ev
+                                            write_recover(&this_ev
                                                 .message_versions
-                                                .write()
-                                                .expect("vers")
+                                                )
                                                 .push_new_version(
                                                     &conv_id,
                                                     slot_idx,
@@ -2961,11 +2952,11 @@ impl AppController {
                                                 idx as i64,
                                                 &msg.to_persisted(),
                                             );
-                                            if *this_ev.current_conversation_id.read().expect("cid")
+                                            if *read_recover(&this_ev.current_conversation_id)
                                                 == conv_id
                                             {
                                                 let mut guard =
-                                                    this_ev.chat_messages.write().expect("msgs");
+                                                    write_recover(&this_ev.chat_messages);
                                                 let list = Arc::make_mut(&mut *guard);
                                                 if idx < list.len() && list[idx].id == msg.id {
                                                     list[idx].stat = Some(stat);
@@ -3102,7 +3093,7 @@ impl AppController {
                 ..
             }) = turn_res
             {
-                *this.quota_lockout.write().expect("ql") = Some(QuotaLockoutInfo {
+                *write_recover(&this.quota_lockout) = Some(QuotaLockoutInfo {
                     is_free_tier,
                     resets_at,
                     message,
@@ -3114,7 +3105,7 @@ impl AppController {
             // Release only THIS turn's runtime slot (concurrent turns on
             // other conversations keep streaming).
             turn_rt.finish_turn();
-            *this.saved_conversations.write().expect("convs") =
+            *write_recover(&this.saved_conversations) =
                 Arc::new(this.conversations_db.list_conversations().unwrap_or_default());
             let _ = this.ui_tx.send(UiNotification::Refresh);
             // A turn that ended with nothing to read aloud still hands the floor back.
@@ -3243,7 +3234,7 @@ impl AppController {
             .map(|f| f.path)
             .collect();
         let (cat, loaded) = self.registry.catalog_sections();
-        let notes = self.pinned_notes.lock().expect("notes").clone();
+        let notes = lock_recover(&self.pinned_notes).clone();
         let email_accounts: Vec<String> = self
             .email_store
             .list()
@@ -3252,12 +3243,12 @@ impl AppController {
             .filter(|e| !e.trim().is_empty())
             .collect();
         let last_ui_issues = if chat_ui {
-            self.last_ui_issues.write().expect("ui_issues").take()
+            write_recover(&self.last_ui_issues).take()
         } else {
             None
         };
         let last_widget_report = if chat_ui {
-            self.last_widget_report.write().expect("widget_report").take()
+            write_recover(&self.last_widget_report).take()
         } else {
             None
         };
@@ -3341,9 +3332,8 @@ impl AppController {
             let client = reqwest::Client::new();
             match fetch_models(&client, &svc, &creds).await {
                 Ok(models) => {
-                    this.fetched_models_cache
-                        .write()
-                        .expect("cache")
+                    write_recover(&this.fetched_models_cache
+                        )
                         .insert(instance_id, models);
                     let _ = this.ui_tx.send(UiNotification::StatusMessage(
                         "Fetched models successfully".into(),
@@ -3434,7 +3424,7 @@ impl AppController {
     }
 
     pub fn list_tts_voices(&self) -> Vec<String> {
-        self.tts_voices_cache.read().expect("tts voices").clone()
+        read_recover(&self.tts_voices_cache).clone()
     }
 
     pub fn test_tts_speak(&self, sample: &str) {
@@ -3462,7 +3452,7 @@ impl AppController {
     }
 
     pub fn usage_stats_summary(&self) -> (usize, i64, i64, f64) {
-        let convs = self.saved_conversations.read().expect("convs");
+        let convs = read_recover(&self.saved_conversations);
         let mut assistant_msgs: usize = 0;
         let mut total_in: i64 = 0;
         let mut total_out: i64 = 0;
@@ -3533,15 +3523,15 @@ impl AppController {
             if !has_existing {
                 self.add_service_instance(provider_id);
             }
-            *self.active_settings_section.write().expect("sec") = SettingsSection::Services;
-            *self.active_route.write().expect("route") = AppRoute::Settings;
+            *write_recover(&self.active_settings_section) = SettingsSection::Services;
+            *write_recover(&self.active_route) = AppRoute::Settings;
         } else if !draft.total_privacy
             && !draft.prefer_local
             && draft.api_key_provider.as_deref() == Some("gestu-pro")
         {
             // Pro is bought, not configured: land on the Pro card's plans.
-            *self.active_settings_section.write().expect("sec") = SettingsSection::Services;
-            *self.active_route.write().expect("route") = AppRoute::Settings;
+            *write_recover(&self.active_settings_section) = SettingsSection::Services;
+            *write_recover(&self.active_route) = AppRoute::Settings;
         }
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
@@ -3721,7 +3711,7 @@ impl AppController {
                     message,
                     ..
                 }) => {
-                    *this.quota_lockout.write().expect("ql") = Some(QuotaLockoutInfo {
+                    *write_recover(&this.quota_lockout) = Some(QuotaLockoutInfo {
                         is_free_tier,
                         resets_at,
                         message: message.clone(),
@@ -4016,7 +4006,7 @@ impl AppController {
     /// conversation, capped to ~12k chars total (each ≤2000 chars).
     fn side_context_pairs(&self) -> Vec<(ChatRole, String)> {
         let snapshot = {
-            let guard = self.chat_messages.read().expect("msgs");
+            let guard = read_recover(&self.chat_messages);
             Arc::clone(&guard)
         };
         let mut pairs: Vec<(ChatRole, String)> = snapshot
@@ -4052,15 +4042,15 @@ impl AppController {
             return;
         }
         {
-            let mut msgs = self.side_chat.messages.write().expect("side msgs");
+            let mut msgs = write_recover(&self.side_chat.messages);
             msgs.push((true, prompt.clone()));
         }
-        *self.side_chat.streaming.write().expect("side stream") = String::new();
+        *write_recover(&self.side_chat.streaming) = String::new();
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
         let candidates = self.build_candidates();
         if candidates.is_empty() {
-            self.side_chat.messages.write().expect("side msgs").push((
+            write_recover(&self.side_chat.messages).push((
                 false,
                 "No AI provider configured. Open Settings → Services & Local AI to add one."
                     .into(),
@@ -4114,7 +4104,7 @@ impl AppController {
                 while let Some(ev) = ev_rx.recv().await {
                     match ev {
                         TurnEvent::TextDelta(t) => {
-                            side.streaming.write().expect("side stream").push_str(&t);
+                            write_recover(&side.streaming).push_str(&t);
                             let _ = ui_tx.send(UiNotification::Refresh);
                         }
                         TurnEvent::MessageAppended(msg) => {
@@ -4161,15 +4151,14 @@ impl AppController {
                 .await;
             drop(ev_tx);
             let final_text = fwd.await.ok().flatten();
-            let mut streaming = this.side_chat.streaming.write().expect("side stream");
+            let mut streaming = write_recover(&this.side_chat.streaming);
             let answer = final_text.unwrap_or_else(|| streaming.clone());
             *streaming = String::new();
             drop(streaming);
             if !answer.trim().is_empty() {
-                this.side_chat
+                write_recover(&this.side_chat
                     .messages
-                    .write()
-                    .expect("side msgs")
+                    )
                     .push((false, answer));
             }
             this.side_chat
@@ -4930,7 +4919,7 @@ impl AppController {
                     message,
                     ..
                 }) => {
-                    *self.quota_lockout.write().expect("ql") = Some(QuotaLockoutInfo {
+                    *write_recover(&self.quota_lockout) = Some(QuotaLockoutInfo {
                         is_free_tier,
                         resets_at,
                         message: message.clone(),
@@ -4947,7 +4936,7 @@ impl AppController {
             WorkTaskStatus::Failed
         };
         let _ = store.update_work_task_status(task_id, status);
-        *self.saved_conversations.write().expect("convs") =
+        *write_recover(&self.saved_conversations) =
             Arc::new(store.list_conversations().unwrap_or_default());
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
@@ -4977,7 +4966,7 @@ impl AppController {
         self.runtime.spawn(async move {
             mcp_manager.sync_all(&registry).await;
             let st = mcp_manager.status_snapshot().await;
-            *mcp_statuses.write().expect("mcp status") = st;
+            *write_recover(&mcp_statuses) = st;
             let _ = ui_tx.send(UiNotification::Refresh);
         });
     }
@@ -5086,11 +5075,11 @@ impl DebugBridge for ControllerDebugBridge {
             let (pname, model) = c.active_provider_label();
             json!({
                 "ok": true,
-                "activeRoute": c.active_route.read().expect("r").as_str(),
-                "currentConversationId": *c.current_conversation_id.read().expect("cid"),
+                "activeRoute": read_recover(&c.active_route).as_str(),
+                "currentConversationId": *read_recover(&c.current_conversation_id),
                 "isTurnRunning": c.is_streaming.load(Ordering::SeqCst),
-                "chatHistoryCount": c.chat_messages.read().expect("m").len(),
-                "savedConversationsCount": c.saved_conversations.read().expect("sc").len(),
+                "chatHistoryCount": read_recover(&c.chat_messages).len(),
+                "savedConversationsCount": read_recover(&c.saved_conversations).len(),
                 "activeService": pname,
                 "activeModel": model,
                 "themeMode": c.settings.theme_mode().as_name(),
@@ -5106,7 +5095,7 @@ impl DebugBridge for ControllerDebugBridge {
     }
 
     fn active_route(&self) -> String {
-        self.with_ctrl(|c| c.active_route.read().expect("r").as_str().to_string())
+        self.with_ctrl(|c| read_recover(&c.active_route).as_str().to_string())
             .unwrap_or_else(|| "chat".into())
     }
 
@@ -5115,7 +5104,7 @@ impl DebugBridge for ControllerDebugBridge {
             format!("Unknown route: '{route}' (expected chat|today|studio|harness|activity|stats|settings)")
         })?;
         self.with_ctrl(|c| {
-            *c.active_route.write().expect("r") = parsed;
+            *write_recover(&c.active_route) = parsed;
             let _ = c.ui_tx.send(UiNotification::Navigate(parsed));
         });
         Ok(())
@@ -5135,10 +5124,9 @@ impl DebugBridge for ControllerDebugBridge {
 
     fn list_conversations(&self) -> Value {
         self.with_ctrl(|c| {
-            let list: Vec<Value> = c
+            let list: Vec<Value> = read_recover(&c
                 .saved_conversations
-                .read()
-                .expect("sc")
+                )
                 .iter()
                 .map(|conv| {
                     json!({

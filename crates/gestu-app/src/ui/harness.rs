@@ -1,4 +1,5 @@
 use std::fs;
+use crate::turn_runtime::{write_recover, read_recover};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -261,74 +262,74 @@ impl HarnessWorkspaceState {
     }
 
     pub fn set_skills_context(&self, settings: AppSettings, data_dir: PathBuf) {
-        *self.skills_context.write().expect("skills ctx") = Some((settings, data_dir));
+        *write_recover(&self.skills_context) = Some((settings, data_dir));
         self.reload_skills();
     }
 
     pub fn set_attach_child_pid(&self, attach: Option<AttachToJobFn>) {
-        *self.attach_child_pid.write().expect("attach pid") = attach;
+        *write_recover(&self.attach_child_pid) = attach;
     }
 
     pub fn set_on_agent_prompt(&self, cb: AgentPromptCallback) {
-        *self.on_agent_prompt.write().expect("agent cb") = Some(cb);
+        *write_recover(&self.on_agent_prompt) = Some(cb);
     }
 
     pub fn set_on_refresh(&self, cb: HarnessRefreshCallback) {
-        *self.on_refresh.write().expect("refresh cb") = Some(cb);
+        *write_recover(&self.on_refresh) = Some(cb);
     }
 
     fn trigger_refresh(&self) {
-        if let Some(cb) = self.on_refresh.read().expect("refresh cb").clone() {
+        if let Some(cb) = read_recover(&self.on_refresh).clone() {
             cb();
         }
     }
 
     pub fn workspace_root(&self) -> PathBuf {
-        self.workspace_root.read().expect("ws root").clone()
+        read_recover(&self.workspace_root).clone()
     }
 
     pub fn current_browse_dir(&self) -> PathBuf {
-        self.current_browse_dir.read().expect("browse dir").clone()
+        read_recover(&self.current_browse_dir).clone()
     }
 
     pub fn follow_enabled(&self) -> bool {
-        *self.follow_enabled.read().expect("follow")
+        *read_recover(&self.follow_enabled)
     }
 
     pub fn center_split(&self) -> bool {
-        *self.center_split.read().expect("split")
+        *read_recover(&self.center_split)
     }
 
     pub fn set_center_split(&self, on: bool) {
-        *self.center_split.write().expect("split") = on;
+        *write_recover(&self.center_split) = on;
     }
 
     /// S15: current Files-preview width in split mode (px), always clamped.
     pub fn split_preview_width(&self) -> f32 {
-        clamp_split_width(*self.split_preview_width.read().expect("split width"))
+        clamp_split_width(*read_recover(&self.split_preview_width))
     }
 
     /// S15: set the split-preview width; clamping happens inside the setter.
     pub fn set_split_preview_width(&self, w: f32) {
-        *self.split_preview_width.write().expect("split width") = clamp_split_width(w);
+        *write_recover(&self.split_preview_width) = clamp_split_width(w);
     }
 
     /// S15: record a divider drag start `(mouse_x, start_width)`.
     pub fn begin_split_drag(&self, mouse_x: f32) {
         let start_width = self.split_preview_width();
-        *self.split_drag_start.write().expect("split drag") = Some((mouse_x, start_width));
+        *write_recover(&self.split_drag_start) = Some((mouse_x, start_width));
     }
 
     /// S15: apply a drag move; returns true when a drag was active (and the
     /// width changed), so the caller can refresh. Dragging right shrinks
     /// the right-hand preview (see `split_width_for_drag`).
     pub fn update_split_drag(&self, mouse_x: f32) -> bool {
-        let start = *self.split_drag_start.read().expect("split drag");
+        let start = *read_recover(&self.split_drag_start);
         let Some((start_x, start_width)) = start else {
             return false;
         };
         let next = split_width_for_drag(start_width, start_x, mouse_x);
-        let mut slot = self.split_preview_width.write().expect("split width");
+        let mut slot = write_recover(&self.split_preview_width);
         if *slot == next {
             return false;
         }
@@ -338,17 +339,17 @@ impl HarnessWorkspaceState {
 
     /// S15: end an active divider drag; returns true if one was active.
     pub fn end_split_drag(&self) -> bool {
-        self.split_drag_start.write().expect("split drag").take().is_some()
+        write_recover(&self.split_drag_start).take().is_some()
     }
 
     pub fn split_drag_active(&self) -> bool {
-        self.split_drag_start.read().expect("split drag").is_some()
+        read_recover(&self.split_drag_start).is_some()
     }
 
     pub fn set_follow_enabled(&self, on: bool) {
-        *self.follow_enabled.write().expect("follow") = on;
+        *write_recover(&self.follow_enabled) = on;
         if on {
-            *self.last_followed.write().expect("followed") = None;
+            *write_recover(&self.last_followed) = None;
         }
     }
 
@@ -359,42 +360,42 @@ impl HarnessWorkspaceState {
             return;
         }
         let mods = self.modified_files();
-        let last = self.last_followed.read().expect("followed").clone();
+        let last = read_recover(&self.last_followed).clone();
         if let Some(target) = follow_target(&mods, last.as_deref()) {
-            *self.last_followed.write().expect("followed") = Some(target.clone());
+            *write_recover(&self.last_followed) = Some(target.clone());
             self.open_file_preview(&target);
         }
     }
 
     pub fn active_tab(&self) -> HarnessTab {
-        *self.active_tab.read().expect("tab")
+        *read_recover(&self.active_tab)
     }
 
     pub fn set_active_tab(&self, tab: HarnessTab) {
-        *self.active_tab.write().expect("tab") = tab;
+        *write_recover(&self.active_tab) = tab;
         self.trigger_refresh();
     }
 
     pub fn sandbox_mode(&self) -> HarnessSandboxMode {
-        *self.sandbox_mode.read().expect("sandbox")
+        *read_recover(&self.sandbox_mode)
     }
 
     pub fn set_sandbox_mode(&self, mode: HarnessSandboxMode) {
-        *self.sandbox_mode.write().expect("sandbox") = mode;
+        *write_recover(&self.sandbox_mode) = mode;
         self.trigger_refresh();
     }
 
     pub fn plan_mode(&self) -> bool {
-        *self.plan_mode.read().expect("plan")
+        *read_recover(&self.plan_mode)
     }
 
     pub fn set_plan_mode(&self, enabled: bool) {
-        *self.plan_mode.write().expect("plan") = enabled;
+        *write_recover(&self.plan_mode) = enabled;
         self.trigger_refresh();
     }
 
     pub fn toggle_plan_mode(&self) -> bool {
-        let mut g = self.plan_mode.write().expect("plan");
+        let mut g = write_recover(&self.plan_mode);
         *g = !*g;
         let val = *g;
         drop(g);
@@ -403,52 +404,52 @@ impl HarnessWorkspaceState {
     }
 
     pub fn inspector_open(&self) -> bool {
-        *self.inspector_open.read().expect("inspector")
+        *read_recover(&self.inspector_open)
     }
 
     pub fn toggle_inspector(&self) {
-        let mut g = self.inspector_open.write().expect("inspector");
+        let mut g = write_recover(&self.inspector_open);
         *g = !*g;
         drop(g);
         self.trigger_refresh();
     }
 
     pub fn goal_paused(&self) -> bool {
-        *self.goal_paused.read().expect("goal paused")
+        *read_recover(&self.goal_paused)
     }
 
     pub fn toggle_goal_paused(&self) {
-        let mut g = self.goal_paused.write().expect("goal paused");
+        let mut g = write_recover(&self.goal_paused);
         *g = !*g;
         drop(g);
         self.trigger_refresh();
     }
 
     pub fn goal_state(&self) -> HarnessGoalState {
-        self.goal_state.read().expect("goal").clone()
+        read_recover(&self.goal_state).clone()
     }
 
     pub fn set_goal(&self, objective: impl Into<String>) {
-        let mut g = self.goal_state.write().expect("goal");
+        let mut g = write_recover(&self.goal_state);
         g.set_goal(objective);
-        *self.goal_paused.write().expect("goal paused") = false;
+        *write_recover(&self.goal_paused) = false;
         drop(g);
         self.trigger_refresh();
     }
 
     pub fn clear_goal(&self) {
-        *self.goal_state.write().expect("goal") = HarnessGoalState::default();
-        *self.goal_paused.write().expect("goal paused") = false;
+        *write_recover(&self.goal_state) = HarnessGoalState::default();
+        *write_recover(&self.goal_paused) = false;
         self.trigger_refresh();
     }
 
     pub fn upsert_todo(&self, item: HarnessTodoItem) {
-        self.goal_state.write().expect("goal").upsert_item(item);
+        write_recover(&self.goal_state).upsert_item(item);
         self.trigger_refresh();
     }
 
     pub fn cycle_todo_status(&self, id: &str) {
-        let mut g = self.goal_state.write().expect("goal");
+        let mut g = write_recover(&self.goal_state);
         if let Some(item) = g.items.iter_mut().find(|i| i.id == id) {
             item.status = match item.status {
                 TodoStatus::Pending => TodoStatus::InProgress,
@@ -463,7 +464,7 @@ impl HarnessWorkspaceState {
     }
 
     pub fn transcript(&self) -> Vec<HarnessTranscriptEntry> {
-        self.transcript.read().expect("transcript").clone()
+        read_recover(&self.transcript).clone()
     }
 
     pub fn append_transcript(&self, role: HarnessEntryRole, content: impl Into<String>) {
@@ -471,9 +472,8 @@ impl HarnessWorkspaceState {
         if text.trim().is_empty() {
             return;
         }
-        self.transcript
-            .write()
-            .expect("transcript")
+        write_recover(&self.transcript
+            )
             .push(HarnessTranscriptEntry {
                 id: Uuid::new_v4().to_string(),
                 role,
@@ -484,48 +484,48 @@ impl HarnessWorkspaceState {
     }
 
     pub fn clear_transcript(&self) {
-        self.transcript.write().expect("transcript").clear();
+        write_recover(&self.transcript).clear();
         self.trigger_refresh();
     }
 
     pub fn directory_entries(&self) -> Vec<WorkspaceFileEntry> {
-        self.directory_entries.read().expect("dir entries").clone()
+        read_recover(&self.directory_entries).clone()
     }
 
     pub fn instructions(&self) -> Vec<WorkspaceInstruction> {
-        self.instructions.read().expect("instructions").clone()
+        read_recover(&self.instructions).clone()
     }
 
     pub fn skills(&self) -> Vec<SkillEntry> {
-        self.skills.read().expect("skills").clone()
+        read_recover(&self.skills).clone()
     }
 
     pub fn observed_files(&self) -> Vec<PathBuf> {
-        self.observed_files.read().expect("observed").clone()
+        read_recover(&self.observed_files).clone()
     }
 
     pub fn modified_files(&self) -> Vec<PathBuf> {
-        self.modified_files.read().expect("modified").clone()
+        read_recover(&self.modified_files).clone()
     }
 
     pub fn terminal_lines(&self) -> Vec<HarnessTerminalLine> {
-        self.terminal_lines.read().expect("term lines").clone()
+        read_recover(&self.terminal_lines).clone()
     }
 
     pub fn clear_terminal(&self) {
-        self.terminal_lines.write().expect("term lines").clear();
+        write_recover(&self.terminal_lines).clear();
         self.trigger_refresh();
     }
 
     pub fn terminal_running(&self) -> bool {
-        *self.terminal_running.read().expect("term running")
+        *read_recover(&self.terminal_running)
     }
 
     pub fn preview_snapshot(&self) -> (Option<PathBuf>, String, bool) {
         (
-            self.preview_path.read().expect("prev path").clone(),
-            self.preview_content.read().expect("prev content").clone(),
-            *self.preview_truncated.read().expect("prev trunc"),
+            read_recover(&self.preview_path).clone(),
+            read_recover(&self.preview_content).clone(),
+            *read_recover(&self.preview_truncated),
         )
     }
 
@@ -533,12 +533,12 @@ impl HarnessWorkspaceState {
         if !new_root.is_dir() {
             return;
         }
-        *self.workspace_root.write().expect("ws root") = new_root.clone();
-        *self.current_browse_dir.write().expect("browse dir") = new_root;
-        *self.preview_path.write().expect("prev path") = None;
-        *self.preview_content.write().expect("prev content") = String::new();
-        *self.preview_truncated.write().expect("prev trunc") = false;
-        *self.preview_editor_synced.write().expect("prev synced") = None;
+        *write_recover(&self.workspace_root) = new_root.clone();
+        *write_recover(&self.current_browse_dir) = new_root;
+        *write_recover(&self.preview_path) = None;
+        *write_recover(&self.preview_content) = String::new();
+        *write_recover(&self.preview_truncated) = false;
+        *write_recover(&self.preview_editor_synced) = None;
         self.reload_workspace_metadata();
 
         // Reset persistent PowerShell session so the next command starts in the new workspace root.
@@ -555,14 +555,14 @@ impl HarnessWorkspaceState {
     pub fn reload_workspace_metadata(&self) {
         let root = self.workspace_root();
         let browse = self.current_browse_dir();
-        *self.directory_entries.write().expect("dir entries") = list_directory_entries(&browse);
-        *self.instructions.write().expect("instructions") = discover_workspace_instructions(&root);
+        *write_recover(&self.directory_entries) = list_directory_entries(&browse);
+        *write_recover(&self.instructions) = discover_workspace_instructions(&root);
         self.reload_skills();
     }
 
     fn reload_skills(&self) {
         let root = self.workspace_root();
-        let ctx = self.skills_context.read().expect("skills ctx").clone();
+        let ctx = read_recover(&self.skills_context).clone();
         let list = if let Some((settings, data_dir)) = ctx {
             SkillManager::new(settings, data_dir, Some(root)).list_skills()
         } else {
@@ -583,15 +583,15 @@ impl HarnessWorkspaceState {
                 })
                 .collect()
         };
-        *self.skills.write().expect("skills") = list;
+        *write_recover(&self.skills) = list;
     }
 
     pub fn navigate_dir(&self, dir: PathBuf) {
         if !dir.is_dir() {
             return;
         }
-        *self.current_browse_dir.write().expect("browse dir") = dir.clone();
-        *self.directory_entries.write().expect("dir entries") = list_directory_entries(&dir);
+        *write_recover(&self.current_browse_dir) = dir.clone();
+        *write_recover(&self.directory_entries) = list_directory_entries(&dir);
         self.trigger_refresh();
     }
 
@@ -630,30 +630,30 @@ impl HarnessWorkspaceState {
         };
         let content = String::from_utf8_lossy(slice).into_owned();
 
-        *self.preview_path.write().expect("prev path") = Some(path.to_path_buf());
-        *self.preview_content.write().expect("prev content") = content;
-        *self.preview_truncated.write().expect("prev trunc") = truncated;
+        *write_recover(&self.preview_path) = Some(path.to_path_buf());
+        *write_recover(&self.preview_content) = content;
+        *write_recover(&self.preview_truncated) = truncated;
         // S16-editor: every load (even a reload of the same path, e.g.
         // from `apply_patch`) marks the editor sync pending.
-        *self.preview_editor_synced.write().expect("prev synced") = None;
-        *self.active_tab.write().expect("tab") = HarnessTab::Files;
+        *write_recover(&self.preview_editor_synced) = None;
+        *write_recover(&self.active_tab) = HarnessTab::Files;
         self.trigger_refresh();
     }
 
     /// S16-editor: `(path, content)` the shell editor must be synced to,
     /// when the last load has not been pushed into the editor entity yet.
     pub fn preview_editor_sync_pending(&self) -> Option<(PathBuf, String)> {
-        let path = self.preview_path.read().expect("prev path").clone()?;
-        let synced = self.preview_editor_synced.read().expect("prev synced").clone();
+        let path = read_recover(&self.preview_path).clone()?;
+        let synced = read_recover(&self.preview_editor_synced).clone();
         if synced.as_deref() == Some(path.as_path()) {
             return None;
         }
-        let content = self.preview_content.read().expect("prev content").clone();
+        let content = read_recover(&self.preview_content).clone();
         Some((path, content))
     }
 
     pub fn mark_preview_editor_synced(&self, path: &Path) {
-        *self.preview_editor_synced.write().expect("prev synced") = Some(path.to_path_buf());
+        *write_recover(&self.preview_editor_synced) = Some(path.to_path_buf());
     }
 
     /// S16-editor: after a gated save succeeds, the preview content IS
@@ -661,17 +661,17 @@ impl HarnessWorkspaceState {
     /// `modified_files` (inspector/follow see the edit, like
     /// `apply_patch`), and the directory listing refreshes.
     pub fn reload_preview_after_save(&self, path: &Path, content: &str) {
-        *self.preview_path.write().expect("prev path") = Some(path.to_path_buf());
-        *self.preview_content.write().expect("prev content") = content.to_string();
-        *self.preview_truncated.write().expect("prev trunc") = false;
-        *self.preview_editor_synced.write().expect("prev synced") = Some(path.to_path_buf());
+        *write_recover(&self.preview_path) = Some(path.to_path_buf());
+        *write_recover(&self.preview_content) = content.to_string();
+        *write_recover(&self.preview_truncated) = false;
+        *write_recover(&self.preview_editor_synced) = Some(path.to_path_buf());
         self.record_modified_file(path.to_path_buf());
         self.reload_workspace_metadata();
         self.trigger_refresh();
     }
 
     fn record_observed_file(&self, path: PathBuf) {
-        let mut obs = self.observed_files.write().expect("observed");
+        let mut obs = write_recover(&self.observed_files);
         if !obs.iter().any(|p| p == &path) {
             obs.push(path);
         }
@@ -679,7 +679,7 @@ impl HarnessWorkspaceState {
 
     #[allow(dead_code)]
     fn record_modified_file(&self, path: PathBuf) {
-        let mut mods = self.modified_files.write().expect("modified");
+        let mut mods = write_recover(&self.modified_files);
         if !mods.iter().any(|p| p == &path) {
             mods.push(path);
         }
@@ -706,7 +706,7 @@ impl HarnessWorkspaceState {
             self.record_modified_file(root.join(rel));
         }
         self.reload_workspace_metadata();
-        let open_preview = self.preview_path.read().expect("prev path").clone();
+        let open_preview = read_recover(&self.preview_path).clone();
         if let Some(p) = open_preview
             && p.is_file()
         {
@@ -858,7 +858,7 @@ impl HarnessWorkspaceState {
             HarnessSlashCommandOutcome::Handled(_) => {}
             HarnessSlashCommandOutcome::DispatchToAgent(prompt) => {
                 self.append_transcript(HarnessEntryRole::User, trimmed.to_string());
-                let cb = self.on_agent_prompt.read().expect("agent cb").clone();
+                let cb = read_recover(&self.on_agent_prompt).clone();
                 if let Some(handler) = cb {
                     handler(prompt);
                 } else {
@@ -872,7 +872,7 @@ impl HarnessWorkspaceState {
     }
 
     pub fn push_terminal_line(&self, text: impl Into<String>, is_error: bool) {
-        let mut lines = self.terminal_lines.write().expect("term lines");
+        let mut lines = write_recover(&self.terminal_lines);
         for l in text.into().lines() {
             if lines.len() >= MAX_TERMINAL_LINES {
                 lines.remove(0);
@@ -902,11 +902,11 @@ impl HarnessWorkspaceState {
             return;
         }
 
-        *self.terminal_running.write().expect("term running") = true;
+        *write_recover(&self.terminal_running) = true;
         self.trigger_refresh();
 
         let this = self.clone();
-        let attach = self.attach_child_pid.read().expect("attach pid").clone();
+        let attach = read_recover(&self.attach_child_pid).clone();
         self.runtime.spawn(async move {
             let mut slot = this.ps_session.lock().await;
             if slot.is_none() {
@@ -914,7 +914,7 @@ impl HarnessWorkspaceState {
                     Ok(session) => *slot = Some(session),
                     Err(err) => {
                         this.push_terminal_line(err, true);
-                        *this.terminal_running.write().expect("term running") = false;
+                        *write_recover(&this.terminal_running) = false;
                         this.trigger_refresh();
                         return;
                     }
@@ -948,7 +948,7 @@ impl HarnessWorkspaceState {
                 }
             }
             drop(slot);
-            *this.terminal_running.write().expect("term running") = false;
+            *write_recover(&this.terminal_running) = false;
             this.reload_workspace_metadata();
             this.trigger_refresh();
         });

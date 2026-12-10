@@ -3,6 +3,7 @@
 //! installed skills, and built-in tools).
 
 use std::sync::Arc;
+use crate::turn_runtime::{write_recover};
 use std::time::Instant;
 
 use gestu_llm::catalog::service_by_id;
@@ -689,9 +690,9 @@ pub fn render_search_results(
                         .justify_between()
                         .gap(px(10.0))
                         .on_click(move |_, window, cx| {
-                            *c_nav.active_settings_section.write().expect("sec") = sec;
+                            *write_recover(&c_nav.active_settings_section) = sec;
                             search_in.update(cx, |s, c| s.set_value("", window, c));
-                            *hl_slot.write().expect("hl") = Some((card_id.clone(), Instant::now()));
+                            *write_recover(&hl_slot) = Some((card_id.clone(), Instant::now()));
                             cx.refresh_windows();
                         })
                         .child(

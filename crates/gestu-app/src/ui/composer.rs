@@ -5,6 +5,7 @@
 //! and close on a click anywhere else; the shell draws the click-away layer while one is open.
 
 use std::sync::Arc;
+use crate::turn_runtime::{read_recover, write_recover};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{
@@ -35,11 +36,11 @@ pub enum ComposerMenu {
 
 impl AppController {
     pub fn composer_menu(&self) -> Option<ComposerMenu> {
-        *self.composer_menu.read().expect("menu")
+        *read_recover(&self.composer_menu)
     }
 
     pub fn set_composer_menu(&self, menu: Option<ComposerMenu>) {
-        *self.composer_menu.write().expect("menu") = menu;
+        *write_recover(&self.composer_menu) = menu;
     }
 
     fn toggle_composer_menu(&self, menu: ComposerMenu) {
@@ -284,8 +285,8 @@ fn menu_row(
 
 fn open_model_settings(ctrl: &Arc<AppController>) {
     ctrl.set_composer_menu(None);
-    *ctrl.active_settings_section.write().expect("sec") = SettingsSection::Services;
-    *ctrl.active_route.write().expect("r") = AppRoute::Settings;
+    *write_recover(&ctrl.active_settings_section) = SettingsSection::Services;
+    *write_recover(&ctrl.active_route) = AppRoute::Settings;
 }
 
 /// The model picker's contents: cloud instances, local files, and the folder/settings actions.

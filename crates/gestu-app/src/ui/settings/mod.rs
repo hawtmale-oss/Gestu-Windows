@@ -13,6 +13,7 @@ mod sections_services;
 mod theme_picker;
 
 use std::collections::BTreeSet;
+use crate::turn_runtime::{read_recover};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -208,7 +209,7 @@ impl SettingsInputs {
     }
 
     pub fn is_highlighted(&self, card_id: &str) -> bool {
-        let guard = self.highlighted_card.read().expect("hl");
+        let guard = read_recover(&self.highlighted_card);
         match guard.as_ref() {
             Some((id, at)) => id == card_id && at.elapsed() < HIGHLIGHT_RING_DURATION,
             None => false,
@@ -290,7 +291,7 @@ pub fn render_settings(
     status_banner: Option<&str>,
     cx_app: &App,
 ) -> impl IntoElement {
-    let active_section = *ctrl.active_settings_section.read().expect("sec");
+    let active_section = *read_recover(&ctrl.active_settings_section);
     let query = inputs.search.read(cx_app).value().trim().to_string();
     let is_searching = !query.is_empty();
 

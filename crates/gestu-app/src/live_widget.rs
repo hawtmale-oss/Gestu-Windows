@@ -11,6 +11,7 @@
 //! it starts; doing that inside a gpui handler would re-enter gpui and abort the app.
 
 use std::collections::BTreeSet;
+use crate::turn_runtime::{write_recover};
 use std::sync::Arc;
 
 use crate::state::{AppController, AppRoute, UiNotification};
@@ -570,7 +571,7 @@ pub fn set_controller(ctrl: Arc<AppController>) {
 /// A widget's `Gestu.send`: brings the chat forward and sends the text as the user's next message.
 pub fn send_from_widget(text: &str) {
     let Some(ctrl) = CONTROLLER.get() else { return };
-    *ctrl.active_route.write().expect("route") = AppRoute::Chat;
+    *write_recover(&ctrl.active_route) = AppRoute::Chat;
     let _ = ctrl.ui_tx.send(UiNotification::Navigate(AppRoute::Chat));
     let _ = ctrl.ui_tx.send(UiNotification::WindowActivate);
     ctrl.send_user_message(text.to_string());
@@ -705,7 +706,7 @@ fn run_widget_window(
                     if let Some(text) = msg.get("v").and_then(|v| v.as_str())
                         && !text.trim().is_empty()
                     {
-                        *ipc_ctrl.active_route.write().expect("route") = AppRoute::Chat;
+                        *write_recover(&ipc_ctrl.active_route) = AppRoute::Chat;
                         let _ = ipc_ctrl.ui_tx.send(UiNotification::Navigate(AppRoute::Chat));
                         let _ = ipc_ctrl.ui_tx.send(UiNotification::WindowActivate);
                         ipc_ctrl.send_user_message(text.to_string());

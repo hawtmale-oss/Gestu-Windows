@@ -4,6 +4,7 @@
 //! message button toggles it.
 
 use std::sync::Arc;
+use crate::turn_runtime::{read_recover};
 
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -45,13 +46,12 @@ pub fn render_side_chat(
     if !ctrl.side_chat_is_open() {
         return None;
     }
-    let messages: Vec<(bool, String)> = ctrl
+    let messages: Vec<(bool, String)> = read_recover(&ctrl
         .side_chat
         .messages
-        .read()
-        .expect("side msgs")
+        )
         .clone();
-    let streaming = ctrl.side_chat.streaming.read().expect("side stream").clone();
+    let streaming = read_recover(&ctrl.side_chat.streaming).clone();
     let line = hairline(palette);
 
     let ctrl_close = ctrl.clone();

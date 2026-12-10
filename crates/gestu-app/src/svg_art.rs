@@ -10,6 +10,7 @@
 //! because the SVG parser is strict and a stray `&` would otherwise blank the picture.
 
 use std::collections::HashSet;
+use crate::turn_runtime::{lock_recover};
 
 /// A sanitised drawing.
 #[derive(Debug, Clone, PartialEq)]
@@ -574,7 +575,7 @@ pub fn art_image(art: &SvgArt) -> std::sync::Arc<gpui_kit::Image> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     art.svg.hash(&mut h);
     let key = h.finish();
-    let mut guard = CACHE.lock().expect("art cache");
+    let mut guard = lock_recover(&CACHE);
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() > 64 {
         map.clear();

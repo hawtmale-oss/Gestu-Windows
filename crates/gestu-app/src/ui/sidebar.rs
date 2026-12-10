@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use crate::turn_runtime::{read_recover, write_recover};
 use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Local};
@@ -57,7 +58,7 @@ pub fn render_collapsed_sidebar(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
 ) -> impl IntoElement + use<> {
-    let active_route = *ctrl.active_route.read().expect("route");
+    let active_route = *read_recover(&ctrl.active_route);
     let line = hairline(palette);
     let ctrl_expand = ctrl.clone();
     let ctrl_new = ctrl.clone();
@@ -144,7 +145,7 @@ pub fn render_collapsed_sidebar(
             .items_center()
             .justify_center()
             .on_click(move |_, _, cx| {
-                *c_nav.active_route.write().expect("r") = target;
+                *write_recover(&c_nav.active_route) = target;
                 cx.refresh_windows();
             });
         if is_active {
@@ -172,7 +173,7 @@ pub fn render_collapsed_sidebar(
                 .items_center()
                 .justify_center()
                 .on_click(move |_, _, cx| {
-                    *ctrl_settings.active_route.write().expect("r") = AppRoute::Settings;
+                    *write_recover(&ctrl_settings.active_route) = AppRoute::Settings;
                     cx.refresh_windows();
                 })
                 .child(icon(
@@ -195,14 +196,14 @@ pub fn render_sidebar(
     cx_app: &gpui_kit::App,
 ) -> impl IntoElement + use<> {
     let query = search_input.read(cx_app).value().trim().to_string();
-    let active_route = *ctrl.active_route.read().expect("route");
-    let current_id = ctrl.current_conversation_id.read().expect("cid").clone();
-    let selected_folder = ctrl.selected_folder_id.read().expect("sf").clone();
+    let active_route = *read_recover(&ctrl.active_route);
+    let current_id = read_recover(&ctrl.current_conversation_id).clone();
+    let selected_folder = read_recover(&ctrl.selected_folder_id).clone();
     let folders = ctrl.folders();
     let undo_title = ctrl.active_undo_delete_title();
 
     // Full-text SQLCipher search when query is non-empty; otherwise zero-clone Arc snapshot
-    let all_cached = Arc::clone(&*ctrl.saved_conversations.read().expect("convs"));
+    let all_cached = Arc::clone(&*read_recover(&ctrl.saved_conversations));
     let search_results: Option<Vec<Conversation>> = if query.is_empty() {
         None
     } else {
@@ -258,7 +259,7 @@ pub fn render_sidebar(
                 active_route == route,
                 palette,
                 move || {
-                    *c_nav.active_route.write().expect("r") = route;
+                    *write_recover(&c_nav.active_route) = route;
                 },
             ));
         }
@@ -500,7 +501,7 @@ pub fn render_sidebar(
                                     palette.on_background
                                 }))
                                 .on_click(move |_, _, cx| {
-                                    *ctrl_all_folder.selected_folder_id.write().expect("sf") = None;
+                                    *write_recover(&ctrl_all_folder.selected_folder_id) = None;
                                     cx.refresh_windows();
                                 })
                                 .child("All chats")
@@ -548,7 +549,7 @@ pub fn render_sidebar(
                                         .justify_between()
                                         .gap(px(6.0))
                                         .on_click(move |_, _, cx| {
-                                            *c_sel.selected_folder_id.write().expect("sf") =
+                                            *write_recover(&c_sel.selected_folder_id) =
                                                 Some(fid_sel.clone());
                                             cx.refresh_windows();
                                         })
@@ -1088,7 +1089,7 @@ pub fn render_sidebar(
                             ctrl_nav_set.update_available().is_some(),
                             palette,
                             move || {
-                                *ctrl_nav_set.active_route.write().expect("r") =
+                                *write_recover(&ctrl_nav_set.active_route) =
                                     AppRoute::Settings;
                             },
                         )),

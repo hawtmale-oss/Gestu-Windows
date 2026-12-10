@@ -38,9 +38,13 @@ use std::time::Instant;
 use gestu_llm::engine::SteeringQueue;
 use tokio::sync::watch;
 
-/// Poison-recovering lock helpers. Code touched by the S1b extraction
-/// uses these instead of `.lock().expect(...)` so a panicking holder
-/// can never wedge (or crash) every later turn on the same runtime.
+/// Poison-recovering lock helpers. Use these instead of expecting on
+/// lock poisoning so a panicking holder can never wedge (or crash)
+/// every later caller on the same lock: poisoning is the only failure
+/// mode of `lock()`/`read()`/`write()`, and the recovered guard is the
+/// same value a successful lock would return. (If the holder panicked
+/// mid-mutation its data may be inconsistent either way — wedging
+/// every later lock into a cascading panic is strictly worse.)
 pub(crate) fn lock_recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -320,9 +324,9 @@ impl StreamSlot {
 
 /// Owned snapshot returned by [`ActiveStringSlot::read`]. Derefs to
 /// `String` (so `.len()`, `.is_empty()`, string formatting all work)
-/// and is deliberately NOT `Clone`: existing callers write
-/// `.read().expect(..).clone()`, which must resolve through the deref
-/// to `String::clone` and yield a `String`, not a snapshot copy.
+/// and is deliberately NOT `Clone`: existing callers clone the
+/// snapshot, which must resolve through the deref to `String::clone`
+/// and yield a `String`, not a snapshot copy.
 pub struct ActiveStringSnapshot(String);
 
 impl Deref for ActiveStringSnapshot {
@@ -341,8 +345,8 @@ impl DerefMut for ActiveStringSnapshot {
 
 /// Write-back guard returned by [`ActiveStringSlot::write`]. Holds a
 /// snapshot taken at `write()` time and writes it back to the active
-/// runtime's slot on drop, so `*slot.write().expect(..) = ...` and
-/// `slot.write().expect(..).push_str(..)` keep working. This is a
+/// runtime's slot on drop, so assignment through the guard and
+/// `push_str` on it keep working. This is a
 /// compatibility shim only — two live write guards do not see each
 /// other's edits; new code writes the `TurnRuntime` fields directly.
 pub struct ActiveStringWriteGuard {
@@ -374,9 +378,10 @@ impl Drop for ActiveStringWriteGuard {
 
 /// Shim for the former `pub stream_text/stream_reasoning/stream_status:
 /// RwLock<String>` fields (UI and debug endpoints read them). `read()`
-/// returns a snapshot `Result` so `.expect(..)` call sites compile
-/// unchanged; the error type is `String` (always `Ok` today — poison
-/// is recovered internally instead of surfaced).
+/// and `write()` return snapshot `Result`s (always `Ok` — poison is
+/// recovered internally instead of surfaced); prefer the inherent
+/// `read_recover()` below for reads, which hands back the snapshot
+/// directly and can never panic.
 #[derive(Clone)]
 pub struct ActiveStringSlot {
     active: ActiveRuntimeRef,
@@ -415,6 +420,14 @@ impl ActiveStringSlot {
             slot: self.slot,
             buffer,
         })
+    }
+
+    /// Panic-free snapshot: `read()` is always `Ok` (poison is
+    /// recovered internally), so the `Err` fallback is unreachable in
+    /// practice and yields an empty snapshot rather than panicking.
+    pub fn read_recover(&self) -> ActiveStringSnapshot {
+        self.read()
+            .unwrap_or_else(|_| ActiveStringSnapshot(String::new()))
     }
 }
 

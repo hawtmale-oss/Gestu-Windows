@@ -5,6 +5,7 @@
 //! question.
 
 use std::sync::Arc;
+use crate::turn_runtime::{read_recover, write_recover};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -84,7 +85,7 @@ impl AppController {
     pub fn voice_phase(&self) -> VoicePhase {
         compute_voice_phase(
             self.voice_mode(),
-            self.is_speaking_msg_id.read().expect("spk").is_some(),
+            read_recover(&self.is_speaking_msg_id).is_some(),
             self.is_streaming.load(Ordering::SeqCst),
             self.is_dictating.load(Ordering::SeqCst),
         )
@@ -111,7 +112,7 @@ impl AppController {
         if self.voice_mode()
             && !self.is_dictating.load(Ordering::SeqCst)
             && !self.is_streaming.load(Ordering::SeqCst)
-            && self.is_speaking_msg_id.read().expect("spk").is_none()
+            && read_recover(&self.is_speaking_msg_id).is_none()
         {
             self.toggle_dictation();
         }
@@ -126,7 +127,7 @@ impl AppController {
         self.voice_silent_restarts.store(0, Ordering::SeqCst);
         self.stt.stop();
         self.is_dictating.store(false, Ordering::SeqCst);
-        *self.dictation_partial.write().expect("dp") = String::new();
+        *write_recover(&self.dictation_partial) = String::new();
         self.send_user_message(text.to_string());
         true
     }
@@ -134,7 +135,7 @@ impl AppController {
     /// Handles an STT failure cleanly so hands-free voice mode never stays stuck in a zombie state.
     pub(crate) fn handle_stt_error(&self, err: &str) {
         self.is_dictating.store(false, Ordering::SeqCst);
-        *self.dictation_partial.write().expect("dp") = String::new();
+        *write_recover(&self.dictation_partial) = String::new();
         self.voice_silent_restarts.store(0, Ordering::SeqCst);
         let was_voice = self.voice_mode.swap(false, Ordering::SeqCst);
         let msg = if was_voice {
@@ -150,11 +151,11 @@ impl AppController {
     /// with capped backoff (at most [`MAX_SILENT_VOICE_RESTARTS`] consecutive silent restarts).
     pub(crate) fn handle_stt_stopped(self: &Arc<Self>) {
         self.is_dictating.store(false, Ordering::SeqCst);
-        *self.dictation_partial.write().expect("dp") = String::new();
+        *write_recover(&self.dictation_partial) = String::new();
 
         let should_recover = self.voice_mode()
             && !self.is_streaming.load(Ordering::SeqCst)
-            && self.is_speaking_msg_id.read().expect("spk").is_none();
+            && read_recover(&self.is_speaking_msg_id).is_none();
 
         if should_recover {
             let attempt = self.voice_silent_restarts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -165,7 +166,7 @@ impl AppController {
                     if this.voice_mode()
                         && !this.is_dictating.load(Ordering::SeqCst)
                         && !this.is_streaming.load(Ordering::SeqCst)
-                        && this.is_speaking_msg_id.read().expect("spk").is_none()
+                        && read_recover(&this.is_speaking_msg_id).is_none()
                     {
                         this.resume_voice_listening();
                     }

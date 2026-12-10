@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use crate::turn_runtime::{read_recover, write_recover};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -204,7 +205,7 @@ pub fn render_chat(
     window: &mut Window,
     cx_app: &mut gpui_kit::App,
 ) -> impl IntoElement {
-    let messages = Arc::clone(&*ctrl.chat_messages.read().expect("msgs"));
+    let messages = Arc::clone(&*read_recover(&ctrl.chat_messages));
     let total_privacy = ctrl.settings.total_privacy_mode();
     let full_access = ctrl.settings.is_full_access_mode();
     let dry_run = ctrl.settings.dry_run_mode();
@@ -212,7 +213,7 @@ pub fn render_chat(
     let live_reasoning_open = expanded_reasoning.contains(LIVE_REASONING_KEY);
     let show_tool_runs = ctrl.settings.show_tool_runs_in_chat();
     let show_stats = ctrl.settings.show_response_stats_in_chat();
-    let speaking_id = ctrl.is_speaking_msg_id.read().expect("spk").clone();
+    let speaking_id = read_recover(&ctrl.is_speaking_msg_id).clone();
     let is_dictating = ctrl.is_dictating.load(Ordering::SeqCst);
     let voice_on = ctrl.voice_mode();
     let voice_phase = ctrl.voice_phase();
@@ -220,7 +221,7 @@ pub fn render_chat(
     let win_width_px = f32::from(window.bounds().size.width);
     let open_focus_count = DailyFocusStore::new(ctrl.settings.clone()).open_items().len();
     let dictation_partial = if is_dictating {
-        ctrl.dictation_partial.read().expect("dp").clone()
+        read_recover(&ctrl.dictation_partial).clone()
     } else {
         String::new()
     };
@@ -266,10 +267,9 @@ pub fn render_chat(
         _ => Vec::new(),
     };
 
-    let pending_views: Vec<PendingAttachmentView> = ctrl
+    let pending_views: Vec<PendingAttachmentView> = read_recover(&ctrl
         .pending_attachments
-        .read()
-        .expect("att")
+        )
         .iter()
         .enumerate()
         .map(|(i, att)| PendingAttachmentView {
@@ -295,14 +295,14 @@ pub fn render_chat(
     let stream_elapsed = ctrl.stream_elapsed_secs();
     let (stream_text, stream_reasoning, stream_status) = if is_streaming {
         (
-            ctrl.stream_text.read().expect("st").clone(),
-            ctrl.stream_reasoning.read().expect("sr").clone(),
-            ctrl.stream_status.read().expect("ss").clone(),
+            ctrl.stream_text.read_recover().clone(),
+            ctrl.stream_reasoning.read_recover().clone(),
+            ctrl.stream_status.read_recover().clone(),
         )
     } else {
         (String::new(), String::new(), String::new())
     };
-    let last_telemetry = ctrl.last_telemetry.read().expect("tel").clone();
+    let last_telemetry = read_recover(&ctrl.last_telemetry).clone();
 
     let action_req = ctrl.gates.action.current_pending();
     let root_req = ctrl.gates.root.current_pending();
@@ -408,7 +408,7 @@ pub fn render_chat(
         max.y <= px(1.0) || (-off.y) >= max.y - px(48.0)
     };
     {
-        let conv_id = ctrl.current_conversation_id.read().expect("cid").clone();
+        let conv_id = read_recover(&ctrl.current_conversation_id).clone();
         let mut memo = callbacks.scroll_memo.borrow_mut();
         let switched = memo.0 != conv_id;
         let grew = messages.len() > memo.1;
@@ -1398,7 +1398,7 @@ pub fn render_chat(
                                                     .today_drawer_open
                                                     .store(!prev, Ordering::SeqCst);
                                             } else {
-                                                *ctrl_today_top.active_route.write().expect("r") =
+                                                *write_recover(&ctrl_today_top.active_route) =
                                                     AppRoute::Today;
                                             }
                                             cx.refresh_windows();
@@ -2185,11 +2185,10 @@ fn render_horizon_home(
         .count();
     let activity_badge = pending_tasks + failed_runs + open_commitments;
 
-    let cur_id = ctrl.current_conversation_id.read().expect("cid").clone();
-    let recent: Vec<(String, String)> = ctrl
+    let cur_id = read_recover(&ctrl.current_conversation_id).clone();
+    let recent: Vec<(String, String)> = read_recover(&ctrl
         .saved_conversations
-        .read()
-        .expect("convs")
+        )
         .iter()
         .filter(|c| c.id != cur_id && !c.messages.is_empty())
         .take(4)
@@ -2233,7 +2232,7 @@ fn render_horizon_home(
                     let prev = c_today.today_drawer_open.load(Ordering::SeqCst);
                     c_today.today_drawer_open.store(!prev, Ordering::SeqCst);
                 } else {
-                    *c_today.active_route.write().expect("r") = AppRoute::Today;
+                    *write_recover(&c_today.active_route) = AppRoute::Today;
                 }
             },
         ))
@@ -2259,7 +2258,7 @@ fn render_horizon_home(
             None,
             palette,
             move |_| {
-                *c_studio.active_route.write().expect("r") = AppRoute::Studio;
+                *write_recover(&c_studio.active_route) = AppRoute::Studio;
             },
         ))
         .child(horizon_shortcut(
@@ -2270,7 +2269,7 @@ fn render_horizon_home(
             None,
             palette,
             move |_| {
-                *c_harness.active_route.write().expect("r") = AppRoute::Harness;
+                *write_recover(&c_harness.active_route) = AppRoute::Harness;
             },
         ))
         .child(horizon_shortcut(
@@ -2285,7 +2284,7 @@ fn render_horizon_home(
             },
             palette,
             move |_| {
-                *c_activity.active_route.write().expect("r") = AppRoute::Ledger;
+                *write_recover(&c_activity.active_route) = AppRoute::Ledger;
             },
         ));
 
@@ -3340,11 +3339,10 @@ fn render_message_bubble(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(argb_to_hsla(palette.on_background))
                                     .on_click(move |_, _, cx| {
-                                        *ctrl_open_settings
+                                        *write_recover(&ctrl_open_settings
                                             .active_settings_section
-                                            .write()
-                                            .expect("sec") = SettingsSection::Services;
-                                        *ctrl_open_settings.active_route.write().expect("r") =
+                                            ) = SettingsSection::Services;
+                                        *write_recover(&ctrl_open_settings.active_route) =
                                             AppRoute::Settings;
                                         cx.refresh_windows();
                                     })

@@ -1,6 +1,7 @@
 //! Settings Sections: General, Theme & Canvas, Agent/Soul/Memory, and Voice & Audio.
 
 use std::sync::Arc;
+use crate::turn_runtime::{read_recover, write_recover};
 use std::sync::atomic::Ordering;
 
 use gestu_storage::import_export::{ImportSection, export_to_json, import_from_json};
@@ -45,7 +46,7 @@ pub fn render_general(
     let dry_run = ctrl.settings.dry_run_mode();
     let full_access = ctrl.settings.is_full_access_mode();
     let autostart = ctrl.is_auto_start_enabled();
-    let selected_backup = inputs.backup_sections.read().expect("backup sec").clone();
+    let selected_backup = read_recover(&inputs.backup_sections).clone();
     let line = hairline(palette);
     let sem = GestuSemantics::for_palette(palette);
 
@@ -432,7 +433,7 @@ pub fn render_general(
                                 active,
                                 palette,
                                 move |_, cx| {
-                                    let mut g = slot.write().expect("backup sec");
+                                    let mut g = write_recover(&slot);
                                     if g.contains(&sec) {
                                         g.remove(&sec);
                                     } else {
@@ -507,7 +508,7 @@ pub fn render_general(
                                     false,
                                     palette,
                                     move |_, cx| {
-                                        let secs = sec_exp_gss1.read().expect("backup sec").clone();
+                                        let secs = read_recover(&sec_exp_gss1).clone();
                                         if secs.is_empty() {
                                             let _ = c_exp_gss1.ui_tx.send(
                                                 UiNotification::StatusMessage(
@@ -585,7 +586,7 @@ pub fn render_general(
                                     false,
                                     palette,
                                     move |_, cx| {
-                                        let secs = sec_imp_gss1.read().expect("backup sec").clone();
+                                        let secs = read_recover(&sec_imp_gss1).clone();
                                         if secs.is_empty() {
                                             let _ = c_imp_gss1.ui_tx.send(
                                                 UiNotification::StatusMessage(
@@ -710,7 +711,7 @@ pub fn render_general(
                                     false,
                                     palette,
                                     move |_, cx| {
-                                        let secs = sec_exp_json.read().expect("backup sec").clone();
+                                        let secs = read_recover(&sec_exp_json).clone();
                                         if secs.is_empty() {
                                             let _ = c_exp_json.ui_tx.send(
                                                 UiNotification::StatusMessage(
@@ -767,7 +768,7 @@ pub fn render_general(
                                     false,
                                     palette,
                                     move |_, cx| {
-                                        let secs = sec_imp_json.read().expect("backup sec").clone();
+                                        let secs = read_recover(&sec_imp_json).clone();
                                         if secs.is_empty() {
                                             let _ = c_imp_json.ui_tx.send(
                                                 UiNotification::StatusMessage(

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use crate::turn_runtime::{lock_recover};
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
@@ -1212,13 +1213,11 @@ fn render_widget_card(
     let notes: Vec<&'static str> = w.findings.iter().map(|f| f.note()).collect();
     let id_str = id.to_string();
     let show_code = !streaming
-        && widget_code_open()
-            .lock()
-            .expect("widget code open")
+        && lock_recover(&widget_code_open()
+            )
             .contains(&id_str);
-    let is_saved = widget_saved_ids()
-        .lock()
-        .expect("widget saved")
+    let is_saved = lock_recover(&widget_saved_ids()
+        )
         .contains(&id_str);
 
     let source_open = code.to_string();
@@ -1354,7 +1353,7 @@ fn render_widget_card(
                                 argb_to_hsla(palette.on_surface_variant)
                             })
                             .on_click(move |_, _, app| {
-                                let mut set = widget_code_open().lock().expect("widget code open");
+                                let mut set = lock_recover(&widget_code_open());
                                 if !set.remove(&id_toggle) {
                                     set.insert(id_toggle.clone());
                                 }
@@ -1540,9 +1539,8 @@ fn render_widget_card(
                                         &title_save,
                                         &source_save,
                                     );
-                                    widget_saved_ids()
-                                        .lock()
-                                        .expect("widget saved")
+                                    lock_recover(&widget_saved_ids()
+                                        )
                                         .insert(id_save_mark.clone());
                                     app.refresh_windows();
                                 })
@@ -1720,11 +1718,11 @@ fn cached_highlight(code: &str, lang: &str) -> Vec<SyntaxSpan> {
     lang.hash(&mut h);
     code.hash(&mut h);
     let key = h.finish();
-    if let Some(hit) = CACHE.lock().expect("hl cache").as_ref().and_then(|m| m.get(&key)) {
+    if let Some(hit) = lock_recover(&CACHE).as_ref().and_then(|m| m.get(&key)) {
         return hit.clone();
     }
     let spans = highlight_code(code, lang);
-    let mut guard = CACHE.lock().expect("hl cache");
+    let mut guard = lock_recover(&CACHE);
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= 256 {
         map.clear();
@@ -2258,16 +2256,15 @@ fn cached_blocks(md: &str) -> Vec<Block> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     md.hash(&mut h);
     let key = h.finish();
-    if let Some(hit) = CACHE
-        .lock()
-        .expect("md cache")
+    if let Some(hit) = lock_recover(&CACHE
+        )
         .as_ref()
         .and_then(|m| m.get(&key))
     {
         return hit.clone();
     }
     let blocks = parse_blocks(md);
-    let mut guard = CACHE.lock().expect("md cache");
+    let mut guard = lock_recover(&CACHE);
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= CAPACITY {
         map.clear();
@@ -2381,7 +2378,7 @@ fn cached_streaming_blocks(md: &str) -> Vec<Block> {
     let prefix_hash = h.finish();
 
     let mut prefix_blocks = {
-        let guard = STREAM_CACHE.lock().expect("stream md cache");
+        let guard = lock_recover(&STREAM_CACHE);
         if let Some(cached) = guard.as_ref()
             && cached.prefix_len == split
             && cached.prefix_hash == prefix_hash
@@ -2390,7 +2387,7 @@ fn cached_streaming_blocks(md: &str) -> Vec<Block> {
         } else {
             drop(guard);
             let parsed = parse_blocks(prefix);
-            let mut w = STREAM_CACHE.lock().expect("stream md cache");
+            let mut w = lock_recover(&STREAM_CACHE);
             *w = Some(StreamPrefixCache {
                 prefix_len: split,
                 prefix_hash,

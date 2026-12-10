@@ -5,6 +5,7 @@
 //! workspace with a live `gestu-ui` Preview & Runner pane.
 
 use std::cell::RefCell;
+use crate::turn_runtime::{lock_recover, write_recover};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -49,7 +50,7 @@ pub fn register_controller(ctrl: Arc<AppController>) {
 
 fn flush_pending_saved_apps(ctrl: &Arc<AppController>) {
     let queued: Vec<SavedInteractiveApp> = {
-        let mut guard = pending_saved_apps().lock().expect("pending saved apps");
+        let mut guard = lock_recover(&pending_saved_apps());
         std::mem::take(&mut *guard)
     };
     if queued.is_empty() {
@@ -110,9 +111,8 @@ fn persist_or_queue_saved_app(app: SavedInteractiveApp) {
             "Saved \"{title}\" to Interactive Studio"
         )));
     } else {
-        pending_saved_apps()
-            .lock()
-            .expect("pending saved apps")
+        lock_recover(&pending_saved_apps()
+            )
             .push(app);
     }
 }
@@ -1443,14 +1443,14 @@ fn launch_studio_prompt_in_chat(ctrl: &Arc<AppController>, prompt: String, app: 
     if trimmed.is_empty() {
         return;
     }
-    *ctrl.active_route.write().expect("r") = AppRoute::Chat;
+    *write_recover(&ctrl.active_route) = AppRoute::Chat;
     ctrl.new_conversation();
     ctrl.send_user_message(trimmed.to_string());
     app.refresh_windows();
 }
 
 fn load_template_demo(tpl: &InteractiveTemplate) {
-    let mut st = studio_state().lock().expect("studio state");
+    let mut st = lock_recover(&studio_state());
     st.preview = Some(ActivePreview {
         key: format!("studio-demo-{}", tpl.id),
         title: tpl.title.to_string(),
@@ -1467,7 +1467,7 @@ fn load_template_demo(tpl: &InteractiveTemplate) {
 
 fn open_customizer_for(tpl: &InteractiveTemplate) {
     let custom = CustomizerState::for_template(tpl);
-    let mut st = studio_state().lock().expect("studio state");
+    let mut st = lock_recover(&studio_state());
     st.customizer = Some(custom);
     CUSTOMIZER_PROMPT_ENTITY.with(|slot| *slot.borrow_mut() = None);
 }
@@ -1499,7 +1499,7 @@ pub fn render_studio(
         saved_preview_flash,
         confirm_delete_saved_id,
     ) = {
-        let st = studio_state().lock().expect("studio state");
+        let st = lock_recover(&studio_state());
         (
             st.mode,
             st.category_filter,
@@ -1556,7 +1556,7 @@ pub fn render_studio(
                             mode == StudioMode::DashboardsAndTools,
                             palette,
                             |app| {
-                                studio_state().lock().expect("studio").mode =
+                                lock_recover(&studio_state()).mode =
                                     StudioMode::DashboardsAndTools;
                                 app.refresh_windows();
                             },
@@ -1568,7 +1568,7 @@ pub fn render_studio(
                             mode == StudioMode::RoleplayAndStories,
                             palette,
                             |app| {
-                                studio_state().lock().expect("studio").mode =
+                                lock_recover(&studio_state()).mode =
                                     StudioMode::RoleplayAndStories;
                                 app.refresh_windows();
                             },
@@ -1580,7 +1580,7 @@ pub fn render_studio(
                             mode == StudioMode::SavedLibrary,
                             palette,
                             |app| {
-                                studio_state().lock().expect("studio").mode =
+                                lock_recover(&studio_state()).mode =
                                     StudioMode::SavedLibrary;
                                 app.refresh_windows();
                             },
@@ -1940,7 +1940,7 @@ fn render_dashboards_mode(
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::BOLD)
                                         .on_click(|_, _, app| {
-                                            let mut st = studio_state().lock().expect("studio");
+                                            let mut st = lock_recover(&studio_state());
                                             st.playground_budget =
                                                 (st.playground_budget - 500).max(500);
                                             app.refresh_windows();
@@ -1967,7 +1967,7 @@ fn render_dashboards_mode(
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::BOLD)
                                         .on_click(|_, _, app| {
-                                            let mut st = studio_state().lock().expect("studio");
+                                            let mut st = lock_recover(&studio_state());
                                             st.playground_budget =
                                                 (st.playground_budget + 500).min(10_000);
                                             app.refresh_windows();
@@ -2034,7 +2034,7 @@ fn render_dashboards_mode(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(argb_to_hsla(palette.on_background))
                                 .on_click(|_, _, app| {
-                                    let mut st = studio_state().lock().expect("studio");
+                                    let mut st = lock_recover(&studio_state());
                                     st.preview = Some(ActivePreview {
                                         key: "studio-playground".to_string(),
                                         title: "Reactive Budget Sandbox".to_string(),
@@ -2124,7 +2124,7 @@ fn render_dashboards_mode(
                         .items_center()
                         .gap(px(5.0))
                         .on_click(move |_, _, app| {
-                            studio_state().lock().expect("studio").category_filter = cat;
+                            lock_recover(&studio_state()).category_filter = cat;
                             app.refresh_windows();
                         })
                         .child(icon(
@@ -2241,9 +2241,8 @@ fn render_roleplay_mode(
                 argb_to_hsla(palette.on_background)
             })
             .on_mouse_down(MouseButton::Left, move |_, window, app| {
-                let initial = studio_state()
-                    .lock()
-                    .expect("studio")
+                let initial = lock_recover(&studio_state()
+                    )
                     .blank_roleplay_seed
                     .clone();
                 let ent = app.new(|cx_in| {
@@ -2349,7 +2348,7 @@ fn render_roleplay_mode(
                                     argb_to_hsla(palette.on_background)
                                 })
                                 .on_click(move |_, window, app| {
-                                    studio_state().lock().expect("studio").blank_roleplay_seed =
+                                    lock_recover(&studio_state()).blank_roleplay_seed =
                                         seed.to_string();
                                     ROLEPLAY_INPUT_ENTITY.with(|slot| {
                                         if let Some(ent) = slot.borrow().as_ref() {
@@ -2673,9 +2672,8 @@ fn render_customizer_panel(
             .line_height(px(18.0))
             .text_color(argb_to_hsla(palette.on_background))
             .on_mouse_down(MouseButton::Left, move |_, window, app| {
-                let text = studio_state()
-                    .lock()
-                    .expect("studio")
+                let text = lock_recover(&studio_state()
+                    )
                     .customizer
                     .as_ref()
                     .map(|c| c.prompt_text.clone())
@@ -2742,7 +2740,7 @@ fn render_customizer_panel(
                     })
                     .on_click(move |_, window, app| {
                         let next_prompt = {
-                            let mut st = studio_state().lock().expect("studio");
+                            let mut st = lock_recover(&studio_state());
                             if let Some(c) = st.customizer.as_mut() {
                                 c.selected_options
                                     .insert(group_name.to_string(), opt.to_string());
@@ -2857,7 +2855,7 @@ fn render_customizer_panel(
                                 .text_color(argb_to_hsla(palette.primary))
                                 .on_click(move |_, window, app| {
                                     let next_prompt = {
-                                        let mut st = studio_state().lock().expect("studio");
+                                        let mut st = lock_recover(&studio_state());
                                         if let Some(c) = st.customizer.as_mut() {
                                             c.surprise_counter = c.surprise_counter.wrapping_add(1);
                                             let seed = (chrono::Utc::now().timestamp_millis()
@@ -2918,7 +2916,7 @@ fn render_customizer_panel(
                                 .on_click(move |_, window, app| {
                                     let fresh = CustomizerState::for_template(tpl);
                                     let p = fresh.prompt_text.clone();
-                                    studio_state().lock().expect("studio").customizer = Some(fresh);
+                                    lock_recover(&studio_state()).customizer = Some(fresh);
                                     CUSTOMIZER_PROMPT_ENTITY.with(|slot| {
                                         if let Some((_, ent)) = slot.borrow().as_ref() {
                                             ent.update(app, |s, cx_in| {
@@ -2942,7 +2940,7 @@ fn render_customizer_panel(
                                 .items_center()
                                 .justify_center()
                                 .on_click(|_, _, app| {
-                                    studio_state().lock().expect("studio").customizer = None;
+                                    lock_recover(&studio_state()).customizer = None;
                                     CUSTOMIZER_PROMPT_ENTITY.with(|slot| *slot.borrow_mut() = None);
                                     app.refresh_windows();
                                 })
@@ -3007,7 +3005,7 @@ fn render_customizer_panel(
                                     })
                                     .on_click(move |_, window, app| {
                                         let next_prompt = {
-                                            let mut st = studio_state().lock().expect("studio");
+                                            let mut st = lock_recover(&studio_state());
                                             if let Some(c) = st.customizer.as_mut() {
                                                 c.story_length = len;
                                                 c.prompt_text = compose_customized_prompt(
@@ -3108,7 +3106,7 @@ fn render_customizer_panel(
                                         .map(|(_, ent)| ent.read(app).value().to_string())
                                 })
                                 .unwrap_or_else(|| fallback_prompt_wb.clone());
-                            studio_state().lock().expect("studio").customizer = None;
+                            lock_recover(&studio_state()).customizer = None;
                             let wb = build_adaptive_whiteboard_prompt(
                                 Some(tpl.title),
                                 Some(&current),
@@ -3141,7 +3139,7 @@ fn render_customizer_panel(
                                         .map(|(_, ent)| ent.read(app).value().to_string())
                                 })
                                 .unwrap_or_else(|| fallback_prompt_gen.clone());
-                            studio_state().lock().expect("studio").customizer = None;
+                            lock_recover(&studio_state()).customizer = None;
                             launch_studio_prompt_in_chat(&ctrl_gen, current, app);
                         })
                         .child(icon(
@@ -3322,7 +3320,7 @@ fn render_saved_library_mode(
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(argb_to_hsla(palette.on_primary))
                                     .on_click(move |_, _, app| {
-                                        let mut st = studio_state().lock().expect("studio");
+                                        let mut st = lock_recover(&studio_state());
                                         st.preview = Some(ActivePreview {
                                             key: format!("studio-saved-{}", run_app.id),
                                             title: run_app.title.clone(),
@@ -3430,9 +3428,8 @@ fn render_saved_library_mode(
                                     .on_click(move |_, _, app| {
                                         let store = SavedAppsStore::new(ctrl_del.settings.clone());
                                         store.remove(&del_id);
-                                        studio_state()
-                                            .lock()
-                                            .expect("studio")
+                                        lock_recover(&studio_state()
+                                            )
                                             .confirm_delete_saved_id = None;
                                         app.refresh_windows();
                                     })
@@ -3449,9 +3446,8 @@ fn render_saved_library_mode(
                                     .text_size(px(11.5))
                                     .text_color(argb_to_hsla(palette.on_surface_variant))
                                     .on_click(move |_, _, app| {
-                                        studio_state()
-                                            .lock()
-                                            .expect("studio")
+                                        lock_recover(&studio_state()
+                                            )
                                             .confirm_delete_saved_id = Some(ask_id.clone());
                                         app.refresh_windows();
                                     })
@@ -3600,7 +3596,7 @@ fn render_preview_pane(
                                             created_at_ms: 0,
                                             updated_at_ms: 0,
                                         });
-                                        studio_state().lock().expect("studio").saved_preview_flash =
+                                        lock_recover(&studio_state()).saved_preview_flash =
                                             Some(format!("Saved \"{}\" to Library", saved.title));
                                         let _ = ctrl_save.ui_tx.send(
                                             UiNotification::StatusMessage(format!(
@@ -3643,7 +3639,7 @@ fn render_preview_pane(
                                         argb_to_hsla(palette.on_surface_variant)
                                     })
                                     .on_click(|_, _, app| {
-                                        let mut st = studio_state().lock().expect("studio");
+                                        let mut st = lock_recover(&studio_state());
                                         st.show_source = !st.show_source;
                                         app.refresh_windows();
                                     })
@@ -3701,7 +3697,7 @@ fn render_preview_pane(
                                     .text_size(px(11.0))
                                     .text_color(argb_to_hsla(palette.on_surface_variant))
                                     .on_click(|_, _, app| {
-                                        let mut st = studio_state().lock().expect("studio");
+                                        let mut st = lock_recover(&studio_state());
                                         st.preview = None;
                                         st.show_source = false;
                                         st.last_callback = None;
@@ -3891,7 +3887,7 @@ fn render_preview_pane(
                                 } else {
                                     format!("[UI Action: {event}] {}", pairs.join(", "))
                                 };
-                                studio_state().lock().expect("studio").last_callback = Some(msg);
+                                lock_recover(&studio_state()).last_callback = Some(msg);
                             });
                             container = container.child(render_gestu_ui_preview(
                                 &node,

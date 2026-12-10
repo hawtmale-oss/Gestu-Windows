@@ -19,6 +19,7 @@
 //! always-installed-but-inert picker script armed from the host.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use crate::turn_runtime::{lock_recover};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -529,7 +530,7 @@ pub fn report(bounds: Bounds<Pixels>, window: &Window) {
     if clip[2] <= 0 || clip[3] <= 0 {
         return;
     }
-    *FRAME.lock().expect("frame") = Some(Placement { owner, rect, clip });
+    *lock_recover(&FRAME) = Some(Placement { owner, rect, clip });
 }
 
 /// Explicitly hide the pane NOW (no frame inference). Idempotent and
@@ -558,8 +559,8 @@ pub fn report(bounds: Bounds<Pixels>, window: &Window) {
 /// `end_frame` still flushes `Frame(None)`.
 pub fn hide() {
     let already = SUPPRESSED.swap(true, Ordering::SeqCst);
-    *FRAME.lock().expect("frame") = None;
-    let had_placement = LAST_SENT.lock().expect("last").is_some();
+    *lock_recover(&FRAME) = None;
+    let had_placement = lock_recover(&LAST_SENT).is_some();
     // Never spawn the host just to hide: with no host thread there is
     // no window to hide. (The shell render tail calls this every
     // closed frame; the fast path below makes repeats free, and this
@@ -576,7 +577,7 @@ pub fn hide() {
         .as_ref()
         .is_some_and(|p| p.send_event(HostCmd::Hide).is_ok());
     if sent {
-        let _ = LAST_SENT.lock().expect("last").take();
+        let _ = lock_recover(&LAST_SENT).take();
     }
     tracing::info!(
         already,
@@ -591,12 +592,12 @@ pub fn hide() {
 /// flush). `covered` hides the pane (a menu/dialog/modal is over it).
 /// Geometry only — visibility off-transitions go through [`hide`].
 pub fn end_frame(covered: bool) {
-    let mut frame = FRAME.lock().expect("frame").take();
+    let mut frame = lock_recover(&FRAME).take();
     let suppressed = SUPPRESSED.load(Ordering::SeqCst);
     if covered || suppressed {
         frame = None;
     }
-    let mut last = LAST_SENT.lock().expect("last");
+    let mut last = lock_recover(&LAST_SENT);
     if *last == frame {
         return;
     }
@@ -701,7 +702,7 @@ pub fn set_design_mode(on: bool) {
 
 fn host_proxy() -> Option<tao::event_loop::EventLoopProxy<HostCmd>> {
     let slot = HOST.get_or_init(|| Mutex::new(None));
-    let mut guard = slot.lock().expect("host");
+    let mut guard = lock_recover(&slot);
     if guard.is_none() {
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()

@@ -5,6 +5,7 @@
 //! newest-first response history grouped by hour/day/month.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::turn_runtime::{read_recover, lock_recover};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
@@ -419,7 +420,7 @@ fn load_effective_stats(ctrl: &Arc<AppController>) -> (Vec<ResponseStat>, bool) 
         return (stored, false);
     }
     // Read-only fallback: aggregate `PersistedMessage.stat` from saved conversations
-    let convs = ctrl.saved_conversations.read().expect("convs");
+    let convs = read_recover(&ctrl.saved_conversations);
     let mut fallback: Vec<ResponseStat> = convs
         .iter()
         .flat_map(|conv| conv.messages.iter())
@@ -445,7 +446,7 @@ pub fn render_stats(
     let now_ms = Utc::now().timestamp_millis();
 
     let (interval, confirm_reset) = {
-        let st = stats_state().lock().expect("stats state");
+        let st = lock_recover(&stats_state());
         (st.interval, st.confirm_reset)
     };
 
@@ -457,7 +458,7 @@ pub fn render_stats(
     // Ensure the first bucket is expanded by default whenever the interval changes
     let first_key = groups.first().map(|g| g.key);
     let expanded_snapshot: HashSet<i64> = {
-        let mut st = stats_state().lock().expect("stats state");
+        let mut st = lock_recover(&stats_state());
         let seed_sig = (interval, first_key);
         if st.expanded_seeded_for != Some(seed_sig) {
             st.expanded_groups.clear();
@@ -525,7 +526,7 @@ pub fn render_stats(
                                             .on_click(move |_, _, app| {
                                                 ctrl_reset.settings.clear_response_stats();
                                                 let mut st =
-                                                    stats_state().lock().expect("stats state");
+                                                    lock_recover(&stats_state());
                                                 st.confirm_reset = false;
                                                 st.expanded_groups.clear();
                                                 st.expanded_seeded_for = None;
@@ -551,9 +552,8 @@ pub fn render_stats(
                                             .text_size(px(12.0))
                                             .text_color(argb_to_hsla(palette.on_surface_variant))
                                             .on_click(|_, _, app| {
-                                                stats_state()
-                                                    .lock()
-                                                    .expect("stats state")
+                                                lock_recover(&stats_state()
+                                                    )
                                                     .confirm_reset = false;
                                                 app.refresh_windows();
                                             })
@@ -578,7 +578,7 @@ pub fn render_stats(
                                     .text_size(px(12.0))
                                     .text_color(argb_to_hsla(palette.on_surface_variant))
                                     .on_click(|_, _, app| {
-                                        stats_state().lock().expect("stats state").confirm_reset =
+                                        lock_recover(&stats_state()).confirm_reset =
                                             true;
                                         app.refresh_windows();
                                     })
@@ -640,7 +640,7 @@ pub fn render_stats(
                                             argb_to_hsla(palette.on_background)
                                         })
                                         .on_click(move |_, _, app| {
-                                            let mut st = stats_state().lock().expect("stats state");
+                                            let mut st = lock_recover(&stats_state());
                                             st.interval = win;
                                             st.confirm_reset = false;
                                             app.refresh_windows();
@@ -733,7 +733,7 @@ fn render_empty_window(interval: StatsInterval, palette: &GestuPalette) -> impl 
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(argb_to_hsla(palette.on_secondary_container))
                     .on_click(|_, _, app| {
-                        stats_state().lock().expect("stats state").interval = StatsInterval::Yearly;
+                        lock_recover(&stats_state()).interval = StatsInterval::Yearly;
                         app.refresh_windows();
                     })
                     .child("View Yearly (365d)"),
@@ -1021,7 +1021,7 @@ fn render_stats_dashboard(
                             .justify_between()
                             .gap(px(GestuSpacing::MD))
                             .on_click(move |_, _, app| {
-                                let mut st = stats_state().lock().expect("stats state");
+                                let mut st = lock_recover(&stats_state());
                                 if !st.expanded_groups.remove(&gkey) {
                                     st.expanded_groups.insert(gkey);
                                 }

@@ -4,6 +4,7 @@
 //! backed by `DailyFocusStore`, `TaskStore`, and `CommitmentStore`.
 
 use std::cell::RefCell;
+use crate::turn_runtime::{lock_recover, write_recover};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -367,7 +368,7 @@ fn submit_focus_item(
             if let Some(ent) = entity {
                 ent.update(app, |st, cx_in| st.set_value("", window, cx_in));
             }
-            let mut st = today_state().lock().expect("today state");
+            let mut st = lock_recover(&today_state());
             st.input_error = None;
         }
         Err(err) => {
@@ -380,7 +381,7 @@ fn submit_focus_item(
                     format!("Limit of {max} open focus items reached. Complete or remove one first.")
                 }
             };
-            let mut st = today_state().lock().expect("today state");
+            let mut st = lock_recover(&today_state());
             st.input_error = Some(msg);
         }
     }
@@ -488,7 +489,7 @@ pub fn render_today_drawer(
                                 .justify_center()
                                 .on_click(move |_, _, app| {
                                     ctrl_expand.today_drawer_open.store(false, Ordering::SeqCst);
-                                    *ctrl_expand.active_route.write().expect("r") = AppRoute::Today;
+                                    *write_recover(&ctrl_expand.active_route) = AppRoute::Today;
                                     app.refresh_windows();
                                 })
                                 .child(icon(
@@ -540,7 +541,7 @@ fn render_today_body(
     cx_app: &gpui_kit::App,
     compact: bool,
 ) -> impl IntoElement {
-    let view = today_state().lock().expect("today state").clone();
+    let view = lock_recover(&today_state()).clone();
     let focus_store = DailyFocusStore::new(ctrl.settings.clone());
     let open_items = focus_store.open_items();
     let today_ymd = Local::now().format("%Y-%m-%d").to_string();
@@ -587,7 +588,7 @@ fn render_today_body(
                     false,
                     palette,
                     |app| {
-                        today_state().lock().expect("today state").active_tab = TodayTab::Focus;
+                        lock_recover(&today_state()).active_tab = TodayTab::Focus;
                         app.refresh_windows();
                     },
                 ))
@@ -603,7 +604,7 @@ fn render_today_body(
                     upcoming.overdue_count > 0,
                     palette,
                     |app| {
-                        today_state().lock().expect("today state").active_tab = TodayTab::Upcoming;
+                        lock_recover(&today_state()).active_tab = TodayTab::Upcoming;
                         app.refresh_windows();
                     },
                 )),
@@ -1006,7 +1007,7 @@ fn render_focus_section(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(argb_to_hsla(palette.primary))
                     .on_click(move |_, _, app| {
-                        let mut st = today_state().lock().expect("today state");
+                        let mut st = lock_recover(&today_state());
                         st.show_all_focus = !st.show_all_focus;
                         app.refresh_windows();
                     })
@@ -1097,7 +1098,7 @@ fn render_focus_section(
                                 .items_center()
                                 .gap(px(6.0))
                                 .on_click(move |_, _, app| {
-                                    let mut st = today_state().lock().expect("today state");
+                                    let mut st = lock_recover(&today_state());
                                     st.completed_expanded = !st.completed_expanded;
                                     app.refresh_windows();
                                 })
@@ -1202,10 +1203,10 @@ fn render_focus_row(
                     let store = DailyFocusStore::new(ctrl_toggle.settings.clone());
                     match store.toggle(&item_id_toggle) {
                         Ok(_) => {
-                            today_state().lock().expect("today state").input_error = None;
+                            lock_recover(&today_state()).input_error = None;
                         }
                         Err(DailyFocusError::UnfinishedLimitReached { max }) => {
-                            today_state().lock().expect("today state").input_error = Some(format!(
+                            lock_recover(&today_state()).input_error = Some(format!(
                                 "Cannot reopen: already at the {max} open item limit."
                             ));
                         }
@@ -1276,7 +1277,7 @@ fn render_focus_row(
                         .on_click(move |_, _, app| {
                             let store = DailyFocusStore::new(ctrl_del.settings.clone());
                             store.remove(&item_id_del);
-                            today_state().lock().expect("today state").confirm_delete_id = None;
+                            lock_recover(&today_state()).confirm_delete_id = None;
                             app.refresh_windows();
                         })
                         .child("Delete?"),
@@ -1292,7 +1293,7 @@ fn render_focus_row(
                         .text_size(px(11.0))
                         .text_color(argb_to_hsla(palette.on_surface_variant))
                         .on_click(move |_, _, app| {
-                            today_state().lock().expect("today state").confirm_delete_id = None;
+                            lock_recover(&today_state()).confirm_delete_id = None;
                             app.refresh_windows();
                         })
                         .child("Cancel"),
@@ -1311,7 +1312,7 @@ fn render_focus_row(
                 .items_center()
                 .justify_center()
                 .on_click(move |_, _, app| {
-                    today_state().lock().expect("today state").confirm_delete_id =
+                    lock_recover(&today_state()).confirm_delete_id =
                         Some(item_id_ask.clone());
                     app.refresh_windows();
                 })
@@ -1587,9 +1588,9 @@ fn render_upcoming_section(
                         .text_color(argb_to_hsla(palette.primary))
                         .on_click(move |_, _, app| {
                             ctrl_manage.today_drawer_open.store(false, Ordering::SeqCst);
-                            *ctrl_manage.active_settings_section.write().expect("sec") =
+                            *write_recover(&ctrl_manage.active_settings_section) =
                                 SettingsSection::Agent;
-                            *ctrl_manage.active_route.write().expect("r") = AppRoute::Settings;
+                            *write_recover(&ctrl_manage.active_route) = AppRoute::Settings;
                             app.refresh_windows();
                         })
                         .child("Manage automations →"),
@@ -1610,7 +1611,7 @@ fn render_upcoming_section(
                         .text_color(argb_to_hsla(palette.secondary))
                         .on_click(move |_, _, app| {
                             ctrl_activity.today_drawer_open.store(false, Ordering::SeqCst);
-                            *ctrl_activity.active_route.write().expect("r") = AppRoute::Ledger;
+                            *write_recover(&ctrl_activity.active_route) = AppRoute::Ledger;
                             app.refresh_windows();
                         })
                         .child("Open Activity →"),
@@ -1709,7 +1710,7 @@ fn render_everyday_drafts(
                     .items_center()
                     .gap(px(8.0))
                     .on_click(move |_, _, app| {
-                        let mut st = today_state().lock().expect("today state");
+                        let mut st = lock_recover(&today_state());
                         if st.preview_quickstart_id == Some(sid) {
                             st.preview_quickstart_id = None;
                         } else {
@@ -1797,7 +1798,7 @@ fn render_everyday_drafts(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(argb_to_hsla(palette.primary))
                         .on_click(move |_, _, app| {
-                            let mut st = today_state().lock().expect("today state");
+                            let mut st = lock_recover(&today_state());
                             st.expanded_quickstarts = !st.expanded_quickstarts;
                             app.refresh_windows();
                         })
@@ -1849,9 +1850,8 @@ fn render_everyday_drafts(
                                     .items_center()
                                     .justify_center()
                                     .on_click(move |_, _, app| {
-                                        today_state()
-                                            .lock()
-                                            .expect("today state")
+                                        lock_recover(&today_state()
+                                            )
                                             .preview_quickstart_id = None;
                                         app.refresh_windows();
                                     })
@@ -1898,9 +1898,8 @@ fn render_everyday_drafts(
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(argb_to_hsla(palette.on_primary))
                                     .on_click(move |_, _, app| {
-                                        today_state()
-                                            .lock()
-                                            .expect("today state")
+                                        lock_recover(&today_state()
+                                            )
                                             .preview_quickstart_id = None;
                                         ctrl_draft
                                             .today_drawer_open

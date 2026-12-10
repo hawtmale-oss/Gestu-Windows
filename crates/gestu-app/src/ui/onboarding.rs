@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use crate::turn_runtime::{lock_recover};
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
@@ -114,7 +115,7 @@ static ONBOARDING_EXTRAS: Mutex<OnboardingUiExtras> = Mutex::new(OnboardingUiExt
 });
 
 fn current_extras(draft: &OnboardingDraft) -> OnboardingUiExtras {
-    let mut ex = *ONBOARDING_EXTRAS.lock().expect("onboarding extras");
+    let mut ex = *lock_recover(&ONBOARDING_EXTRAS);
     if draft.total_privacy || draft.prefer_local {
         ex.mode = ModelRunMode::Local;
     }
@@ -122,11 +123,11 @@ fn current_extras(draft: &OnboardingDraft) -> OnboardingUiExtras {
 }
 
 fn set_depth(depth: WorkspaceDepth) {
-    ONBOARDING_EXTRAS.lock().expect("onboarding extras").depth = depth;
+    lock_recover(&ONBOARDING_EXTRAS).depth = depth;
 }
 
 fn set_mode(mode: ModelRunMode) {
-    ONBOARDING_EXTRAS.lock().expect("onboarding extras").mode = mode;
+    lock_recover(&ONBOARDING_EXTRAS).mode = mode;
 }
 
 /// User choices collected across the 5-step FirstNight onboarding wizard.

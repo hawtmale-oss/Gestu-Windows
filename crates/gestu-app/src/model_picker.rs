@@ -8,6 +8,7 @@
 //! whole load time.
 
 use std::path::{Path, PathBuf};
+use crate::turn_runtime::{lock_recover, write_recover, read_recover};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -55,7 +56,7 @@ pub fn cached_local_models(llama: &LocalLlamaEngine) -> Vec<LocalModelEntry> {
     let mut key = vec![cfg.effective_models_dir()];
     key.extend(cfg.extra_model_dirs.iter().cloned());
     {
-        let guard = MODEL_SCAN.lock().expect("scan");
+        let guard = lock_recover(&MODEL_SCAN);
         if let Some(c) = guard.as_ref()
             && c.key == key
             && c.at.elapsed() < MODEL_SCAN_TTL
@@ -64,7 +65,7 @@ pub fn cached_local_models(llama: &LocalLlamaEngine) -> Vec<LocalModelEntry> {
         }
     }
     let entries = llama.discover_model_entries();
-    *MODEL_SCAN.lock().expect("scan") = Some(ModelScanCache {
+    *lock_recover(&MODEL_SCAN) = Some(ModelScanCache {
         at: Instant::now(),
         key,
         entries: entries.clone(),
@@ -74,7 +75,7 @@ pub fn cached_local_models(llama: &LocalLlamaEngine) -> Vec<LocalModelEntry> {
 
 /// Drops the cached scan so the next read walks the folders again.
 pub fn invalidate_model_scan() {
-    *MODEL_SCAN.lock().expect("scan") = None;
+    *lock_recover(&MODEL_SCAN) = None;
 }
 
 /// Places people usually keep local models (`.gguf`, `.basalt`, SafeTensors): `<drive>:\Models`
@@ -135,7 +136,7 @@ pub fn start_model_folder_suggestions(llama: Arc<LocalLlamaEngine>, ui_tx: tokio
                 found.push((dir.to_string_lossy().into_owned(), n));
             }
         }
-        *SUGGESTED_FOLDERS.lock().expect("suggest") = found;
+        *lock_recover(&SUGGESTED_FOLDERS) = found;
         let _ = ui_tx.send(UiNotification::Refresh);
     });
 }
@@ -319,9 +320,8 @@ impl AppController {
     /// Folders found to hold `.gguf` files that are not model folders yet.
     pub fn suggested_model_folders(&self) -> Vec<(String, usize)> {
         let added = self.model_folders();
-        SUGGESTED_FOLDERS
-            .lock()
-            .expect("suggest")
+        lock_recover(&SUGGESTED_FOLDERS
+            )
             .iter()
             .filter(|(dir, _)| !added.iter().any(|a| same_file(Path::new(a), Path::new(dir))))
             .cloned()
@@ -481,7 +481,7 @@ impl AppController {
         let Some(path) = self.selected_local_model_path() else {
             return;
         };
-        *WARMUP_STARTED.lock().expect("warmup") = Some(Instant::now());
+        *lock_recover(&WARMUP_STARTED) = Some(Instant::now());
         let llama = self.local_llama.clone();
         let ui_tx = self.ui_tx.clone();
         let selector = path.to_string_lossy().into_owned();
@@ -493,7 +493,7 @@ impl AppController {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let _ = ticker_tx.send(UiNotification::Refresh);
                 if ticker_llama.status_snapshot().state != LocalEngineState::Initializing
-                    && WARMUP_STARTED.lock().expect("warmup").is_none()
+                    && lock_recover(&WARMUP_STARTED).is_none()
                 {
                     break;
                 }
@@ -501,7 +501,7 @@ impl AppController {
         });
         self.runtime.spawn(async move {
             let res = llama.ensure_started(&selector, None).await;
-            *WARMUP_STARTED.lock().expect("warmup") = None;
+            *lock_recover(&WARMUP_STARTED) = None;
             if let Err(e) = res {
                 let _ = ui_tx.send(UiNotification::StatusMessage(format!(
                     "Local model failed to load: {e}"
@@ -517,7 +517,7 @@ impl AppController {
             return LocalEngineBadge::Idle;
         }
         let status = self.local_llama.status_snapshot();
-        let started = *WARMUP_STARTED.lock().expect("warmup");
+        let started = *lock_recover(&WARMUP_STARTED);
         match status.state {
             LocalEngineState::Initializing => LocalEngineBadge::Loading(
                 started.map(|t| t.elapsed().as_secs()).unwrap_or(0),
@@ -722,16 +722,16 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
                 created_files: Vec::new(),
             };
             {
-                let mut guard = c.chat_messages.write().expect("msgs");
+                let mut guard = write_recover(&c.chat_messages);
                 std::sync::Arc::make_mut(&mut *guard).push(msg);
             }
             refresh();
             json!({ "ok": true })
         }
         "open_services" => {
-            *c.active_settings_section.write().expect("sec") =
+            *write_recover(&c.active_settings_section) =
                 crate::state::SettingsSection::Services;
-            *c.active_route.write().expect("route") = crate::state::AppRoute::Settings;
+            *write_recover(&c.active_route) = crate::state::AppRoute::Settings;
             refresh();
             json!({ "ok": true })
         }
@@ -754,9 +754,9 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             "phase": format!("{:?}", c.voice_phase()),
             "dictating": c.is_dictating.load(std::sync::atomic::Ordering::SeqCst),
             "streaming": c.is_streaming.load(std::sync::atomic::Ordering::SeqCst),
-            "speaking": c.is_speaking_msg_id.read().expect("spk").is_some(),
-            "status": c.stream_status.read().expect("ss").clone(),
-            "messages": c.chat_messages.read().expect("m").len(),
+            "speaking": read_recover(&c.is_speaking_msg_id).is_some(),
+            "status": c.stream_status.read_recover().clone(),
+            "messages": read_recover(&c.chat_messages).len(),
         }),
         "picker_state" => {
             let (cloud, local) = c.model_choices();
@@ -764,7 +764,7 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
                 json!({ "title": m.title, "subtitle": m.subtitle, "active": m.active })
             };
             let menu = c.thinking_menu();
-            let msgs = c.chat_messages.read().expect("m").clone();
+            let msgs = read_recover(&c.chat_messages).clone();
             let last = msgs.iter().rev().find(|m| m.role == gestu_storage::models::ChatRole::Assistant);
             json!({
                 "ok": true,
@@ -779,7 +779,7 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
                     "adjustable": menu.adjustable,
                 },
                 "streaming": c.is_streaming.load(std::sync::atomic::Ordering::SeqCst),
-                "streamReasoningChars": c.stream_reasoning.read().expect("sr").len(),
+                "streamReasoningChars": c.stream_reasoning.read_recover().len(),
                 "lastAssistant": last.map(|m| json!({
                     "text": m.text(),
                     "stat": m.stat.as_ref().map(|s| format!("{s:?}")),

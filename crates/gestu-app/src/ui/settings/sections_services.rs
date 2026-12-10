@@ -2,6 +2,7 @@
 //! Local Models & Engines, Free Managed Cloud & Pro Licence).
 
 use std::path::PathBuf;
+use crate::turn_runtime::{read_recover, write_recover};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -93,7 +94,7 @@ fn get_or_refresh_probe(
     inputs: &SettingsInputs,
 ) -> LocalEngineProbeSnapshot {
     {
-        let guard = inputs.local_engine_probe.read().expect("probe");
+        let guard = read_recover(&inputs.local_engine_probe);
         if let Some(snap) = guard.as_ref()
             && snap.probed_at.elapsed() < Duration::from_secs(20)
         {
@@ -101,7 +102,7 @@ fn get_or_refresh_probe(
         }
     }
     let fresh = LocalEngineProbeSnapshot::probe(ctrl);
-    *inputs.local_engine_probe.write().expect("probe") = Some(fresh.clone());
+    *write_recover(&inputs.local_engine_probe) = Some(fresh.clone());
     fresh
 }
 
@@ -293,10 +294,9 @@ fn render_providers_card(
                 let iid_del = iid.clone();
                 let c_fetch = ctrl.clone();
                 let c_del = ctrl.clone();
-                let cached_models = ctrl
+                let cached_models = read_recover(&ctrl
                     .fetched_models_cache
-                    .read()
-                    .expect("cache")
+                    )
                     .get(&iid)
                     .cloned()
                     .unwrap_or_default();
@@ -969,7 +969,7 @@ fn render_local_engines_card(
                         palette,
                         move |_, cx| {
                             let fresh = LocalEngineProbeSnapshot::probe(&c_rescan);
-                            *probe_rescan.write().expect("probe") = Some(fresh);
+                            *write_recover(&probe_rescan) = Some(fresh);
                             cx.refresh_windows();
                         },
                     )),
@@ -1267,7 +1267,7 @@ fn render_local_engines_card(
                                         .settings
                                         .set_local_engine_launch_config(&next);
                                     c_apply_llama.reload_local_llama_config();
-                                    *probe_apply_llama.write().expect("probe") =
+                                    *write_recover(&probe_apply_llama) =
                                         Some(LocalEngineProbeSnapshot::probe(&c_apply_llama));
                                     let _ = c_apply_llama.ui_tx.send(
                                         UiNotification::StatusMessage(
@@ -1362,7 +1362,7 @@ fn render_local_engines_card(
                                                     st.set_value(s.clone(), window, c)
                                                 });
                                             });
-                                            *probe_basalt_pick.write().expect("probe") = Some(
+                                            *write_recover(&probe_basalt_pick) = Some(
                                                 LocalEngineProbeSnapshot::probe(&c_pick_basalt),
                                             );
                                             let _ = c_pick_basalt.ui_tx.send(
@@ -1384,7 +1384,7 @@ fn render_local_engines_card(
                                 move |_, cx| {
                                     let val = basalt_in.read(cx).value().trim().to_string();
                                     c_save_basalt.settings.set_basalt_exe_path(&val);
-                                    *probe_basalt.write().expect("probe") =
+                                    *write_recover(&probe_basalt) =
                                         Some(LocalEngineProbeSnapshot::probe(&c_save_basalt));
                                     let _ = c_save_basalt.ui_tx.send(
                                         UiNotification::StatusMessage(if val.is_empty() {
@@ -1438,7 +1438,7 @@ fn render_local_engines_card(
                                 move |_, cx| {
                                     let val = st_in.read(cx).value().trim().to_string();
                                     c_save_st.settings.set_safetensors_runtime_cmd(&val);
-                                    *probe_st.write().expect("probe") =
+                                    *write_recover(&probe_st) =
                                         Some(LocalEngineProbeSnapshot::probe(&c_save_st));
                                     let _ = c_save_st.ui_tx.send(
                                         UiNotification::StatusMessage(if val.is_empty() {

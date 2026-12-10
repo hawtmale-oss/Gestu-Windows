@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use crate::turn_runtime::{lock_recover};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::component::input::{Input, InputState};
@@ -967,27 +968,24 @@ impl<'a, 'b> UiRenderState<'a, 'b> {
         let Some(store) = self.store_clone() else {
             return false;
         };
-        store
-            .lock()
-            .expect("dui")
+        lock_recover(&store
+            )
             .card(&self.card_key)
             .is_some_and(|c| c.hidden_ids.contains(nid))
     }
 
     fn get_value(&self, field_id: &str) -> Option<String> {
         let store = self.store_clone()?;
-        store
-            .lock()
-            .expect("dui")
+        lock_recover(&store
+            )
             .card(&self.card_key)
             .and_then(|c| c.values.get(field_id).cloned())
     }
 
     fn get_multi(&self, field_id: &str) -> Option<Vec<String>> {
         let store = self.store_clone()?;
-        store
-            .lock()
-            .expect("dui")
+        lock_recover(&store
+            )
             .card(&self.card_key)
             .and_then(|c| c.multi_values.get(field_id).cloned())
     }
@@ -1092,9 +1090,8 @@ pub fn render_gestu_ui_card_with_source(
     };
 
     let sem = GestuSemantics::for_palette(palette);
-    let is_saved = saved_ui_card_keys()
-        .lock()
-        .expect("saved ui keys")
+    let is_saved = lock_recover(&saved_ui_card_keys()
+        )
         .contains(card_key);
     let title = extract_node_title(node);
     let json_owned = json_src.to_string();
@@ -1152,9 +1149,8 @@ pub fn render_gestu_ui_card_with_source(
                                 "Saved from chat",
                                 &json_owned,
                             );
-                            saved_ui_card_keys()
-                                .lock()
-                                .expect("saved ui keys")
+                            lock_recover(&saved_ui_card_keys()
+                                )
                                 .insert(ck_owned.clone());
                             app.refresh_windows();
                         })
@@ -1222,7 +1218,7 @@ static COUNTDOWNS: Mutex<Option<HashMap<String, (std::time::Instant, bool)>>> = 
 
 /// Seconds left on a countdown that started the first time it was drawn.
 fn countdown_remaining(key: &str, seconds: u64) -> u64 {
-    let mut guard = COUNTDOWNS.lock().expect("countdowns");
+    let mut guard = lock_recover(&COUNTDOWNS);
     let map = guard.get_or_insert_with(HashMap::new);
     let (start, _) = *map
         .entry(key.to_string())
@@ -1232,7 +1228,7 @@ fn countdown_remaining(key: &str, seconds: u64) -> u64 {
 
 /// True exactly once per countdown, when it reaches zero.
 fn countdown_fire_once(key: &str) -> bool {
-    let mut guard = COUNTDOWNS.lock().expect("countdowns");
+    let mut guard = lock_recover(&COUNTDOWNS);
     let map = guard.get_or_insert_with(HashMap::new);
     match map.get_mut(key) {
         Some(entry) if !entry.1 => {
@@ -1305,13 +1301,13 @@ fn execute_action(
             collect_from,
         } => {
             let live_inputs: HashMap<String, String> = {
-                let guard = inputs.lock().expect("dui inputs");
+                let guard = lock_recover(&inputs);
                 guard
                     .iter()
                     .map(|(k, ent)| (k.clone(), ent.read(cx).value().to_string()))
                     .collect()
             };
-            let mut merged = store.lock().expect("dui").collect_form_values(
+            let mut merged = lock_recover(&store).collect_form_values(
                 card_key,
                 (!collect_from.is_empty()).then_some(collect_from.as_slice()),
                 &live_inputs,
@@ -1323,7 +1319,7 @@ fn execute_action(
         }
         UiAction::Toggle { target_id } => {
             if !target_id.is_empty() {
-                let mut guard = store.lock().expect("dui");
+                let mut guard = lock_recover(&store);
                 let c = guard.card_mut(card_key);
                 if !c.hidden_ids.remove(target_id) {
                     c.hidden_ids.insert(target_id.clone());
@@ -1346,7 +1342,7 @@ fn execute_action(
         }
         UiAction::LocalReset { target_form_ids } => {
             {
-                let mut guard = store.lock().expect("dui");
+                let mut guard = lock_recover(&store);
                 let c = guard.card_mut(card_key);
                 if target_form_ids.is_empty() {
                     c.values.clear();
@@ -1360,7 +1356,7 @@ fn execute_action(
             }
             let prefix = format!("{card_key}:");
             let to_clear: Vec<Entity<InputState>> = {
-                let guard = inputs.lock().expect("dui inputs");
+                let guard = lock_recover(&inputs);
                 guard
                     .iter()
                     .filter(|(k, _)| {
@@ -1382,7 +1378,7 @@ fn execute_action(
             }
             let prefix = format!("{card_key}:");
             let live_inputs: HashMap<String, String> = {
-                let guard = inputs.lock().expect("dui inputs");
+                let guard = lock_recover(&inputs);
                 guard
                     .iter()
                     .filter_map(|(k, ent)| {
@@ -1391,9 +1387,8 @@ fn execute_action(
                     })
                     .collect()
             };
-            let mut vars = store
-                .lock()
-                .expect("dui")
+            let mut vars = lock_recover(&store
+                )
                 .card(card_key)
                 .map(|c| c.values.clone())
                 .unwrap_or_default();
@@ -1402,15 +1397,13 @@ fn execute_action(
                 return;
             };
             let text = format_calc(result);
-            store
-                .lock()
-                .expect("dui")
+            lock_recover(&store
+                )
                 .card_mut(card_key)
                 .values
                 .insert(target_id.clone(), text.clone());
-            let target_input = inputs
-                .lock()
-                .expect("dui inputs")
+            let target_input = lock_recover(&inputs
+                )
                 .get(&format!("{card_key}:{target_id}"))
                 .cloned();
             if let Some(ent) = target_input {
@@ -2279,7 +2272,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             }
             if let Some(ctx) = st.ui_ctx.as_deref_mut() {
                 let entity = {
-                    let mut map = ctx.inputs.lock().expect("dui inputs");
+                    let mut map = lock_recover(&ctx.inputs);
                     map.entry(input_key)
                         .or_insert_with(|| {
                             let ph = placeholder.clone().unwrap_or_default();
@@ -2309,7 +2302,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         .child(Input::new(&entity).appearance(false).bordered(false)),
                 );
             } else if let Some(inputs_arc) = st.preview_inputs.clone() {
-                let existing = inputs_arc.lock().expect("dui inputs").get(&input_key).cloned();
+                let existing = lock_recover(&inputs_arc).get(&input_key).cloned();
                 if let Some(entity) = existing {
                     wrap = wrap.child(
                         div()
@@ -2358,7 +2351,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                                 });
                                 let fh = ent.read(app).focus_handle(app);
                                 fh.focus(window, app);
-                                inputs_arc.lock().expect("dui inputs").insert(ik.clone(), ent);
+                                lock_recover(&inputs_arc).insert(ik.clone(), ent);
                                 app.refresh_windows();
                             })
                             .child(display),
@@ -2430,7 +2423,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 let ck = st.card_key.clone();
                 let fid = id.clone();
                 row = row.on_click(move |_, _, cx| {
-                    let mut guard = store.lock().expect("dui");
+                    let mut guard = lock_recover(&store);
                     guard
                         .card_mut(&ck)
                         .values
@@ -2492,7 +2485,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 let ck = st.card_key.clone();
                 let fid = id.clone();
                 row = row.on_click(move |_, _, cx| {
-                    let mut guard = store.lock().expect("dui");
+                    let mut guard = lock_recover(&store);
                     guard
                         .card_mut(&ck)
                         .values
@@ -2552,9 +2545,8 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                     let fid = id.clone();
                     let val = opt.clone();
                     pill = pill.on_click(move |_, _, cx| {
-                        store
-                            .lock()
-                            .expect("dui")
+                        lock_recover(&store
+                            )
                             .card_mut(&ck)
                             .values
                             .insert(fid.clone(), val.clone());
@@ -2614,7 +2606,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                         let val = chip.value.clone();
                         let is_multi = *multi;
                         el = el.on_click(move |_, _, cx| {
-                            let mut guard = store.lock().expect("dui");
+                            let mut guard = lock_recover(&store);
                             let c = guard.card_mut(&ck);
                             if is_multi {
                                 let list = c.multi_values.entry(fid.clone()).or_default();
@@ -2728,7 +2720,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                     let val = opt.value.clone();
                     let seed = selected.clone();
                     row = row.on_click(move |_, _, cx| {
-                        let mut guard = store.lock().expect("dui");
+                        let mut guard = lock_recover(&store);
                         let c = guard.card_mut(&ck);
                         let list = c.multi_values.entry(fid.clone()).or_insert_with(|| seed.clone());
                         if let Some(pos) = list.iter().position(|x| x == &val) {
@@ -2769,7 +2761,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 let seed = selected.clone();
                 confirm_btn = confirm_btn.on_click(move |_, window, cx| {
                     {
-                        let mut guard = store.lock().expect("dui");
+                        let mut guard = lock_recover(&store);
                         guard
                             .card_mut(&ck)
                             .multi_values
@@ -2826,8 +2818,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 let f1 = id.clone();
                 let next_down = (current - *step).clamp(*min, *max);
                 dec = dec.on_click(move |_, _, cx| {
-                    s1.lock()
-                        .expect("dui")
+                    lock_recover(&s1)
                         .card_mut(&ck1)
                         .values
                         .insert(f1.clone(), format!("{next_down:.2}"));
@@ -2838,8 +2829,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 let f2 = id.clone();
                 let next_up = (current + *step).clamp(*min, *max);
                 inc = inc.on_click(move |_, _, cx| {
-                    s2.lock()
-                        .expect("dui")
+                    lock_recover(&s2)
                         .card_mut(&ck2)
                         .values
                         .insert(f2.clone(), format!("{next_up:.2}"));
@@ -2899,9 +2889,8 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             let active = st
                 .store_clone()
                 .and_then(|store| {
-                    store
-                        .lock()
-                        .expect("dui")
+                    lock_recover(&store
+                        )
                         .card(&st.card_key)
                         .and_then(|c| c.active_tabs.get(&tab_key).copied())
                 })
@@ -2939,9 +2928,8 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                     let ck = st.card_key.clone();
                     let tk = tab_key.clone();
                     pill = pill.on_click(move |_, _, cx| {
-                        store
-                            .lock()
-                            .expect("dui")
+                        lock_recover(&store
+                            )
                             .card_mut(&ck)
                             .active_tabs
                             .insert(tk.clone(), idx);
@@ -3118,9 +3106,8 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             let is_open = st
                 .store_clone()
                 .and_then(|store| {
-                    store
-                        .lock()
-                        .expect("dui")
+                    lock_recover(&store
+                        )
                         .card(&st.card_key)
                         .and_then(|c| c.accordion_open.get(&acc_key).copied())
                 })
@@ -3147,9 +3134,8 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 let ck = st.card_key.clone();
                 let ak = acc_key.clone();
                 hdr = hdr.on_click(move |_, _, cx| {
-                    store
-                        .lock()
-                        .expect("dui")
+                    lock_recover(&store
+                        )
                         .card_mut(&ck)
                         .accordion_open
                         .insert(ak.clone(), !is_open);

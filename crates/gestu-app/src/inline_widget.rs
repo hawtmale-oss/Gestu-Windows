@@ -11,6 +11,7 @@
 //! menu open over it) is hidden.
 
 use std::collections::{HashMap, HashSet};
+use crate::turn_runtime::{lock_recover};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -75,9 +76,8 @@ pub fn set_data_dir(dir: std::path::PathBuf) {
 
 /// Snapshot of active inline widget placements and reported heights (for diagnostics/debug).
 pub fn debug_snapshot() -> serde_json::Value {
-    let placements: Vec<serde_json::Value> = LAST_SENT
-        .lock()
-        .expect("last")
+    let placements: Vec<serde_json::Value> = lock_recover(&LAST_SENT
+        )
         .iter()
         .map(|p| {
             serde_json::json!({
@@ -88,9 +88,8 @@ pub fn debug_snapshot() -> serde_json::Value {
             })
         })
         .collect();
-    let reported_heights: HashMap<String, f32> = HEIGHTS
-        .lock()
-        .expect("heights")
+    let reported_heights: HashMap<String, f32> = lock_recover(&HEIGHTS
+        )
         .as_ref()
         .cloned()
         .unwrap_or_default();
@@ -113,9 +112,8 @@ pub fn widget_key(card_id: &str, source: &str, palette: &GestuPalette) -> String
 
 /// The height to reserve for a widget's box (logical px).
 pub fn height_for(key: &str) -> f32 {
-    HEIGHTS
-        .lock()
-        .expect("heights")
+    lock_recover(&HEIGHTS
+        )
         .as_ref()
         .and_then(|m| m.get(key).copied())
         .unwrap_or(DEFAULT_HEIGHT)
@@ -123,7 +121,7 @@ pub fn height_for(key: &str) -> f32 {
 }
 
 fn ensure_page(key: &str, source: &str, palette: &GestuPalette) {
-    let mut guard = PAGES.lock().expect("pages");
+    let mut guard = lock_recover(&PAGES);
     let map = guard.get_or_insert_with(HashMap::new);
     if map.contains_key(key) {
         return;
@@ -168,7 +166,7 @@ pub fn report(key: &str, source: &str, palette: &GestuPalette, bounds: Bounds<Pi
     if clip[2] <= 0 || clip[3] <= 0 {
         return;
     }
-    FRAME.lock().expect("frame").push(Placement {
+    lock_recover(&FRAME).push(Placement {
         key: key.to_string(),
         owner,
         rect,
@@ -200,11 +198,11 @@ pub fn inline_area(card_id: &str, source: &str, palette: &GestuPalette) -> gpui_
 /// Called once at the end of every frame. `suppress` hides every widget (a menu, dialog or modal
 /// is open over the transcript and must not be covered).
 pub fn end_frame(suppress: bool) {
-    let mut frame = std::mem::take(&mut *FRAME.lock().expect("frame"));
+    let mut frame = std::mem::take(&mut *lock_recover(&FRAME));
     if suppress {
         frame.clear();
     }
-    let mut last = LAST_SENT.lock().expect("last");
+    let mut last = lock_recover(&LAST_SENT);
     if *last == frame {
         return;
     }
@@ -220,7 +218,7 @@ pub fn end_frame(suppress: bool) {
 
 fn host_proxy() -> Option<tao::event_loop::EventLoopProxy<HostCmd>> {
     let slot = HOST.get_or_init(|| Mutex::new(None));
-    let mut guard = slot.lock().expect("host");
+    let mut guard = lock_recover(&slot);
     if guard.is_none() {
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -425,7 +423,7 @@ fn create_widget(
 ) -> Option<Live> {
     use tao::platform::windows::WindowBuilderExtWindows;
     let (page, token) = {
-        let guard = PAGES.lock().expect("pages");
+        let guard = lock_recover(&PAGES);
         let entry = guard.as_ref()?.get(&p.key)?;
         (entry.page.clone(), entry.token.clone())
     };
@@ -496,7 +494,7 @@ fn handle_ipc(key: &str, token: &str, owner: isize, body: &str) {
             let h = msg.get("v").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
             if h > 0.0 {
                 let changed = {
-                    let mut guard = HEIGHTS.lock().expect("heights");
+                    let mut guard = lock_recover(&HEIGHTS);
                     let map = guard.get_or_insert_with(HashMap::new);
                     let prev = map.insert(key.to_string(), h);
                     prev.is_none_or(|p| (p - h).abs() > 1.0)

@@ -2,6 +2,7 @@
 //! Lucide icons, SemiBold titles, 1-line subtitles, and cross-category search input.
 
 use std::sync::Arc;
+use crate::turn_runtime::{read_recover, write_recover};
 
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -94,7 +95,7 @@ pub fn render_category_rail(
     active_section: SettingsSection,
     searching: bool,
 ) -> Div {
-    let collapsed = *inputs.rail_collapsed.read().expect("rail_collapsed");
+    let collapsed = *read_recover(&inputs.rail_collapsed);
     let line = hairline(palette);
     let width = if collapsed {
         RAIL_COLLAPSED_WIDTH
@@ -162,7 +163,7 @@ pub fn render_category_rail(
                         .items_center()
                         .justify_center()
                         .on_click(move |_, _, cx| {
-                            let mut g = toggle_slot.write().expect("rail_collapsed");
+                            let mut g = write_recover(&toggle_slot);
                             *g = !*g;
                             drop(g);
                             cx.refresh_windows();
@@ -198,7 +199,7 @@ pub fn render_category_rail(
                 .items_center()
                 .justify_center()
                 .on_click(move |_, _, cx| {
-                    *expand_for_search.write().expect("rail_collapsed") = false;
+                    *write_recover(&expand_for_search) = false;
                     cx.refresh_windows();
                 })
                 .child(icon(
@@ -279,11 +280,11 @@ pub fn render_category_rail(
                         .flex_row()
                         .items_center()
                         .on_click(move |_, window, cx| {
-                            *c.active_settings_section.write().expect("sec") = sec;
+                            *write_recover(&c.active_settings_section) = sec;
                             if !search_clear.read(cx).value().is_empty() {
                                 search_clear.update(cx, |s, c| s.set_value("", window, c));
                             }
-                            *hl_clear.write().expect("hl") = None;
+                            *write_recover(&hl_clear) = None;
                             cx.refresh_windows();
                         });
 

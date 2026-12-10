@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use crate::turn_runtime::{lock_recover, write_recover, read_recover};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -274,7 +275,7 @@ impl GestuShell {
         let palette_search_sub =
             cx.subscribe_in(&palette_search, window, move |_this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    palette_sub_state.lock().expect("palette").selected = 0;
+                    lock_recover(&palette_sub_state).selected = 0;
                     cx.notify();
                 }
             });
@@ -285,7 +286,7 @@ impl GestuShell {
             window,
             move |_this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    pj_state_change.lock().expect("projects").form_error = None;
+                    lock_recover(&pj_state_change).form_error = None;
                     cx.notify();
                 }
             },
@@ -305,7 +306,7 @@ impl GestuShell {
                     if crate::browser_pane::navigate(&text) {
                         let url = crate::browser_pane::current_url();
                         let pid = {
-                            let g = ba_state.lock().expect("projects");
+                            let g = lock_recover(&ba_state);
                             effective_selected_id(
                                 &ba_ctrl.projects_snapshot(),
                                 g.selected_project_id.as_deref(),
@@ -339,7 +340,7 @@ impl GestuShell {
         sync_gpui_theme(&init_pal, cx);
 
         // Background async UI notification bridge (coalesces consecutive Refresh bursts)
-        if let Some(mut ui_rx) = ctrl.ui_rx.lock().expect("ui_rx").take() {
+        if let Some(mut ui_rx) = lock_recover(&ctrl.ui_rx).take() {
             let win_handle = gpui_kit::Window::window_handle(window);
             cx.spawn(async move |weak_this, cx| {
                 while let Some(first) = ui_rx.recv().await {
@@ -357,15 +358,15 @@ impl GestuShell {
                         for notif in &batch {
                             match notif {
                                 UiNotification::Navigate(r) => {
-                                    *this.ctrl.active_route.write().expect("r") = *r;
+                                    *write_recover(&this.ctrl.active_route) = *r;
                                 }
                                 UiNotification::NewChat => {
                                     this.ctrl.new_conversation();
                                 }
                                 UiNotification::ShowOnboarding => {
-                                    *this.onboarding_step.lock().expect("ob step") =
+                                    *lock_recover(&this.onboarding_step) =
                                         OnboardingStep::Welcome;
-                                    *this.onboarding_draft.lock().expect("ob draft") =
+                                    *lock_recover(&this.onboarding_draft) =
                                         OnboardingDraft {
                                             total_privacy: this.ctrl.settings.total_privacy_mode(),
                                             read_replies_aloud: this
@@ -375,7 +376,7 @@ impl GestuShell {
                                             prefer_local: this.ctrl.settings.total_privacy_mode(),
                                             api_key_provider: None,
                                         };
-                                    *this.show_onboarding.lock().expect("ob show") = true;
+                                    *lock_recover(&this.show_onboarding) = true;
                                 }
                                 UiNotification::StatusMessage(msg) => {
                                     this.status_banner = Some(msg.clone());
@@ -394,7 +395,7 @@ impl GestuShell {
                                     });
                                 }
                                 UiNotification::PrefillDraft(draft) => {
-                                    *this.ctrl.active_route.write().expect("r") = AppRoute::Chat;
+                                    *write_recover(&this.ctrl.active_route) = AppRoute::Chat;
                                     let comp = this.composer.clone();
                                     let draft_owned = draft.clone();
                                     let _ = cx_view.update_window(win_handle, |_, win, app| {
@@ -444,7 +445,7 @@ impl GestuShell {
                                     // hide), and reset the UI flag.
                                     let was_popped = {
                                         let mut g =
-                                            this.projects_state.lock().expect("projects");
+                                            lock_recover(&this.projects_state);
                                         let was = g.browser_popped;
                                         g.browser_popped = false;
                                         was
@@ -458,12 +459,12 @@ impl GestuShell {
                                     {
                                         let prompt_ent = {
                                             let mut g =
-                                                this.projects_state.lock().expect("projects");
+                                                lock_recover(&this.projects_state);
                                             g.browser_open = false;
                                             g.browser_popped = false;
                                             g.prompt.clone()
                                         };
-                                        *this.ctrl.active_route.write().expect("r") =
+                                        *write_recover(&this.ctrl.active_route) =
                                             AppRoute::Projects;
                                         let _ = cx_view.update_window(
                                             win_handle,
@@ -487,10 +488,9 @@ impl GestuShell {
                                     // after the user switched projects.
                                     if url == &crate::browser_pane::current_url() {
                                         let (pid, addr_ent) = {
-                                            let g = this
+                                            let g = lock_recover(&this
                                                 .projects_state
-                                                .lock()
-                                                .expect("projects");
+                                                );
                                             (
                                                 effective_selected_id(
                                                     &this.ctrl.projects_snapshot(),
@@ -652,7 +652,7 @@ fn build_palette_entries(ctrl: &AppController) -> Vec<PaletteEntry> {
     }
     out.extend(awaiting_review);
 
-    let conversations = Arc::clone(&*ctrl.saved_conversations.read().expect("convs"));
+    let conversations = Arc::clone(&*read_recover(&ctrl.saved_conversations));
     for conv in conversations.iter().take(MAX_CONVERSATIONS) {
         let label = if conv.title.trim().is_empty() {
             "Untitled chat".to_string()
@@ -708,7 +708,7 @@ impl Render for GestuShell {
         );
         let palette = self.ctrl.current_palette(sys_dark);
         let ui_scale = self.ctrl.settings.ui_scale().clamp(0.85, 1.35);
-        let active_route = *self.ctrl.active_route.read().expect("route");
+        let active_route = *read_recover(&self.ctrl.active_route);
 
         // Schedule debounced geometry persistence off the UI thread (>=400ms settle or on shutdown)
         let bounds = window.bounds();
@@ -721,43 +721,42 @@ impl Render for GestuShell {
         self.ctrl.schedule_geometry_save(cur_geom);
 
         let composer = self.composer.clone();
-        let expanded = self.expanded_reasoning.lock().expect("exp").clone();
+        let expanded = lock_recover(&self.expanded_reasoning).clone();
         let expanded_ref = self.expanded_reasoning.clone();
-        let expanded_runs = self.expanded_runs.lock().expect("er").clone();
+        let expanded_runs = lock_recover(&self.expanded_runs).clone();
         let expanded_runs_ref = self.expanded_runs.clone();
         let sidebar_search = self.sidebar_search.clone();
         let new_folder_input = self.new_folder_input.clone();
-        let folders_expanded = *self.folders_expanded.lock().expect("fe");
+        let folders_expanded = *lock_recover(&self.folders_expanded);
         let folders_toggle_ref = self.folders_expanded.clone();
         let ctrl = self.ctrl.clone();
         let status_banner = self.status_banner.clone();
-        let editing_snapshot = self.editing_message.lock().expect("edit").clone();
-        let renaming_snapshot = self.renaming_conversation.lock().expect("ren").clone();
-        let lightbox_snapshot = self.lightbox_image.lock().expect("lb").clone();
-        let help_open_snapshot = self.help_state.lock().expect("help").open;
+        let editing_snapshot = lock_recover(&self.editing_message).clone();
+        let renaming_snapshot = lock_recover(&self.renaming_conversation).clone();
+        let lightbox_snapshot = lock_recover(&self.lightbox_image).clone();
+        let help_open_snapshot = lock_recover(&self.help_state).open;
         let help_query = self.help_search.read(cx).value().to_string();
-        let palette_open_snapshot = self.palette_state.lock().expect("palette").open;
+        let palette_open_snapshot = lock_recover(&self.palette_state).open;
         let palette_query = self.palette_search.read(cx).value().to_string();
         let palette_ranked = rank_entries(
             &palette_query,
-            self.palette_state.lock().expect("palette").entries.clone(),
+            lock_recover(&self.palette_state).entries.clone(),
         );
         let palette_selected = if palette_ranked.is_empty() {
             0
         } else {
-            self.palette_state
-                .lock()
-                .expect("palette")
+            lock_recover(&self.palette_state
+                )
                 .selected
                 .min(palette_ranked.len() - 1)
         };
         if palette_open_snapshot
-            && self.palette_state.lock().expect("palette").selected != palette_selected
+            && lock_recover(&self.palette_state).selected != palette_selected
         {
-            self.palette_state.lock().expect("palette").selected = palette_selected;
+            lock_recover(&self.palette_state).selected = palette_selected;
         }
-        let ctx_menu_snapshot = self.context_menu.lock().expect("ctx").clone();
-        let quota_lockout = self.ctrl.quota_lockout.read().expect("ql").clone();
+        let ctx_menu_snapshot = lock_recover(&self.context_menu).clone();
+        let quota_lockout = read_recover(&self.ctrl.quota_lockout).clone();
 
         // Sidebar callbacks
         let ren_slot_start = self.renaming_conversation.clone();
@@ -775,11 +774,11 @@ impl Render for GestuShell {
                 });
                 let fh = ent.read(app).focus_handle(app);
                 fh.focus(window, app);
-                *ren_slot_start.lock().expect("ren") = Some((cid, ent));
+                *lock_recover(&ren_slot_start) = Some((cid, ent));
                 app.refresh_windows();
             }),
             on_commit_rename: Arc::new(move |app| {
-                let item = ren_slot_commit.lock().expect("ren").take();
+                let item = lock_recover(&ren_slot_commit).take();
                 if let Some((cid, ent)) = item {
                     let title = ent.read(app).value().to_string();
                     ctrl_ren_commit.rename_conversation(&cid, &title);
@@ -787,16 +786,16 @@ impl Render for GestuShell {
                 app.refresh_windows();
             }),
             on_cancel_rename: Arc::new(move |app| {
-                *ren_slot_cancel.lock().expect("ren") = None;
+                *lock_recover(&ren_slot_cancel) = None;
                 app.refresh_windows();
             }),
             on_toggle_folders: Arc::new(move |app| {
-                let mut g = folders_toggle_ref.lock().expect("fe");
+                let mut g = lock_recover(&folders_toggle_ref);
                 *g = !*g;
                 app.refresh_windows();
             }),
             on_open_context_menu: Arc::new(move |pos, id, title, is_pinned, folder_id, app| {
-                *ctx_slot_sidebar.lock().expect("ctx") = Some(ActiveContextMenu {
+                *lock_recover(&ctx_slot_sidebar) = Some(ActiveContextMenu {
                     position: pos,
                     kind: ContextMenuKind::SidebarConversation {
                         id,
@@ -811,7 +810,7 @@ impl Render for GestuShell {
                 let help_slot = self.help_state.clone();
                 let help_search_ent = self.help_search.clone();
                 Arc::new(move |window, app| {
-                    help_slot.lock().expect("help").open = true;
+                    lock_recover(&help_slot).open = true;
                     let fh = help_search_ent.read(app).focus_handle(app);
                     fh.focus(window, app);
                     app.refresh_windows();
@@ -842,7 +841,7 @@ impl Render for GestuShell {
 
         let chat_callbacks = ChatCallbacks {
             on_toggle_reasoning: Arc::new(move |msg_id| {
-                let mut guard = expanded_ref.lock().expect("exp");
+                let mut guard = lock_recover(&expanded_ref);
                 if !guard.remove(&msg_id) {
                     guard.insert(msg_id);
                 }
@@ -855,11 +854,11 @@ impl Render for GestuShell {
                 });
                 let fh = ent.read(app).focus_handle(app);
                 fh.focus(window, app);
-                *edit_slot_start.lock().expect("edit") = Some((idx, ent));
+                *lock_recover(&edit_slot_start) = Some((idx, ent));
                 app.refresh_windows();
             }),
             on_commit_edit: Arc::new(move |app| {
-                let item = edit_slot_commit.lock().expect("edit").take();
+                let item = lock_recover(&edit_slot_commit).take();
                 if let Some((idx, ent)) = item {
                     let text = ent.read(app).value().to_string();
                     ctrl_edit_commit.edit_and_resend_message(idx, text);
@@ -867,15 +866,15 @@ impl Render for GestuShell {
                 app.refresh_windows();
             }),
             on_cancel_edit: Arc::new(move |app| {
-                *edit_slot_cancel.lock().expect("edit") = None;
+                *lock_recover(&edit_slot_cancel) = None;
                 app.refresh_windows();
             }),
             on_open_image_preview: Arc::new(move |label, img_h, app| {
-                *lb_slot_open.lock().expect("lb") = Some((label, img_h));
+                *lock_recover(&lb_slot_open) = Some((label, img_h));
                 app.refresh_windows();
             }),
             on_open_context_menu: Arc::new(move |pos, index, _id, role, text, is_error, app| {
-                *ctx_slot_chat.lock().expect("ctx") = Some(ActiveContextMenu {
+                *lock_recover(&ctx_slot_chat) = Some(ActiveContextMenu {
                     position: pos,
                     kind: ContextMenuKind::ChatMessage {
                         index,
@@ -914,7 +913,7 @@ impl Render for GestuShell {
         let projects_callbacks = ProjectsCallbacks {
             on_select_project: Arc::new(move |pid, app| {
                 let (browser_open, was_popped) = {
-                    let mut g = pj_slot_select.lock().expect("projects");
+                    let mut g = lock_recover(&pj_slot_select);
                     g.selected_project_id = Some(pid.clone());
                     g.error = None;
                     g.form_error = None;
@@ -942,7 +941,7 @@ impl Render for GestuShell {
             }),
             on_toggle_browser: Arc::new(move |window, app| {
                 let opening = {
-                    let mut g = pj_slot_toggle.lock().expect("projects");
+                    let mut g = lock_recover(&pj_slot_toggle);
                     g.browser_open = !g.browser_open;
                     if g.browser_open {
                         // S4b: reopening always starts docked (the
@@ -954,14 +953,14 @@ impl Render for GestuShell {
                 tracing::info!(browser_open = opening, "projects on_toggle_browser");
                 if opening {
                     let pid = {
-                        let g = pj_slot_toggle.lock().expect("projects");
+                        let g = lock_recover(&pj_slot_toggle);
                         effective_selected_id(
                             &ctrl_pj_toggle.projects_snapshot(),
                             g.selected_project_id.as_deref(),
                         )
                     };
                     let (url, addr_ent) = {
-                        let g = pj_slot_toggle.lock().expect("projects");
+                        let g = lock_recover(&pj_slot_toggle);
                         (pid.as_deref().and_then(|p| ctrl_pj_toggle.browser_url_for(p)), g.browser_address.clone())
                     };
                     let url = url.unwrap_or_else(|| {
@@ -979,7 +978,7 @@ impl Render for GestuShell {
                     // invisibly. S4b: closing while popped docks
                     // first, then hides.
                     let was_popped = {
-                        let mut g = pj_slot_toggle.lock().expect("projects");
+                        let mut g = lock_recover(&pj_slot_toggle);
                         let was = g.browser_popped;
                         g.browser_popped = false;
                         was
@@ -998,7 +997,7 @@ impl Render for GestuShell {
             // the pending/idempotent state machine).
             on_pop_out_toggle: Arc::new(move |_window, app| {
                 let popped = {
-                    let mut g = pj_slot_pop.lock().expect("projects");
+                    let mut g = lock_recover(&pj_slot_pop);
                     g.browser_popped = !g.browser_popped;
                     g.browser_popped
                 };
@@ -1013,7 +1012,7 @@ impl Render for GestuShell {
             // S6a: finished-filter toggle (Done/Cancelled visibility).
             on_toggle_finished: Arc::new(move |app| {
                 {
-                    let mut g = pj_slot_finished.lock().expect("projects");
+                    let mut g = lock_recover(&pj_slot_finished);
                     g.show_finished = !g.show_finished;
                 }
                 app.refresh_windows();
@@ -1023,7 +1022,7 @@ impl Render for GestuShell {
             // prompt is cleared only on success, like `on_start_job`.
             on_create_scheduled: Arc::new(move |window, app| {
                 let (pid, prompt_ent, time_ent, kind, weekday, preset) = {
-                    let g = pj_slot_sched_create.lock().expect("projects");
+                    let g = lock_recover(&pj_slot_sched_create);
                     (
                         effective_selected_id(
                             &ctrl_pj_sched_create.projects_snapshot(),
@@ -1047,7 +1046,7 @@ impl Render for GestuShell {
                     scheduled_form_cron(&prompt_text, &time_text, kind, weekday_opt);
                 match validated {
                     Err(e) => {
-                        let mut g = pj_slot_sched_create.lock().expect("projects");
+                        let mut g = lock_recover(&pj_slot_sched_create);
                         g.scheduled_error = Some(e);
                     }
                     Ok((prompt, cron)) => {
@@ -1060,7 +1059,7 @@ impl Render for GestuShell {
                             Some(preset.id()),
                         );
                         {
-                            let mut g = pj_slot_sched_create.lock().expect("projects");
+                            let mut g = lock_recover(&pj_slot_sched_create);
                             g.scheduled_error = None;
                         }
                         prompt_ent.update(app, |st, c| st.set_value("", window, c));
@@ -1075,21 +1074,21 @@ impl Render for GestuShell {
                 app.refresh_windows();
             }),
             on_scheduled_kind_change: Arc::new(move |kind, app| {
-                let mut g = pj_slot_sched_kind.lock().expect("projects");
+                let mut g = lock_recover(&pj_slot_sched_kind);
                 g.scheduled_kind = kind;
                 g.scheduled_error = None;
                 drop(g);
                 app.refresh_windows();
             }),
             on_scheduled_weekday_change: Arc::new(move |weekday, app| {
-                let mut g = pj_slot_sched_weekday.lock().expect("projects");
+                let mut g = lock_recover(&pj_slot_sched_weekday);
                 g.scheduled_weekday = weekday;
                 g.scheduled_error = None;
                 drop(g);
                 app.refresh_windows();
             }),
             on_scheduled_preset_change: Arc::new(move |preset, app| {
-                let mut g = pj_slot_sched_preset.lock().expect("projects");
+                let mut g = lock_recover(&pj_slot_sched_preset);
                 g.scheduled_preset = preset;
                 g.scheduled_error = None;
                 drop(g);
@@ -1102,7 +1101,7 @@ impl Render for GestuShell {
                     app,
                     || rfd::FileDialog::new().pick_folder(),
                     move |path, _app| {
-                        let mut g = slot_new.lock().expect("projects");
+                        let mut g = lock_recover(&slot_new);
                         match ctrl_new.create_project_from_folder(path) {
                             Ok(project) => {
                                 g.selected_project_id = Some(project.id);
@@ -1116,7 +1115,7 @@ impl Render for GestuShell {
                 );
             }),
             on_preset_change: Arc::new(move |preset, app| {
-                let mut g = pj_slot_preset.lock().expect("projects");
+                let mut g = lock_recover(&pj_slot_preset);
                 g.preset = preset;
                 g.form_error = None;
                 drop(g);
@@ -1124,7 +1123,7 @@ impl Render for GestuShell {
             }),
             on_start_job: Arc::new(move |window, app| {
                 let (pid, prompt_ent, preset) = {
-                    let g = pj_slot_start.lock().expect("projects");
+                    let g = lock_recover(&pj_slot_start);
                     (
                         effective_selected_id(
                             &ctrl_pj_start.projects_snapshot(),
@@ -1139,7 +1138,7 @@ impl Render for GestuShell {
                 let title = title_from_prompt(&text);
                 let result =
                     ctrl_pj_start.start_dispatch(&pid, &title, &text, Some(preset));
-                let mut g = pj_slot_start.lock().expect("projects");
+                let mut g = lock_recover(&pj_slot_start);
                 match result {
                     Ok(_) => {
                         g.form_error = None;
@@ -1157,7 +1156,7 @@ impl Render for GestuShell {
                 let help_slot = self.help_state.clone();
                 let help_search_ent = self.help_search.clone();
                 Arc::new(move |window, app| {
-                    help_slot.lock().expect("help").open = true;
+                    lock_recover(&help_slot).open = true;
                     let fh = help_search_ent.read(app).focus_handle(app);
                     fh.focus(window, app);
                     app.refresh_windows();
@@ -1172,20 +1171,20 @@ impl Render for GestuShell {
                 Arc::new(move |action, window, app| {
                     match action {
                         ReviewUiAction::Open(id) => {
-                            let mut g = slot_r.lock().expect("projects");
+                            let mut g = lock_recover(&slot_r);
                             g.review_task_id = Some(id);
                             g.review_error = None;
                             g.annotation_target = None;
                         }
                         ReviewUiAction::Close => {
-                            let mut g = slot_r.lock().expect("projects");
+                            let mut g = lock_recover(&slot_r);
                             g.review_task_id = None;
                             g.review_error = None;
                             g.annotation_target = None;
                         }
                         ReviewUiAction::Line { path, line, side } => {
                             let existing = {
-                                let g = slot_r.lock().expect("projects");
+                                let g = lock_recover(&slot_r);
                                 g.annotation_input.clone()
                             };
                             let ent = match existing {
@@ -1195,14 +1194,14 @@ impl Render for GestuShell {
                                         InputState::new(window, cx_in)
                                             .placeholder(REVIEW_NOTE_PLACEHOLDER)
                                     });
-                                    slot_r.lock().expect("projects").annotation_input =
+                                    lock_recover(&slot_r).annotation_input =
                                         Some(e.clone());
                                     e
                                 }
                             };
                             ent.update(app, |st, c| st.set_value("", window, c));
                             {
-                                let mut g = slot_r.lock().expect("projects");
+                                let mut g = lock_recover(&slot_r);
                                 g.annotation_target = Some(AnnotationTarget {
                                     path,
                                     line,
@@ -1215,7 +1214,7 @@ impl Render for GestuShell {
                         }
                         ReviewUiAction::AddNote { task_id } => {
                             let (target, input_ent) = {
-                                let g = slot_r.lock().expect("projects");
+                                let g = lock_recover(&slot_r);
                                 (g.annotation_target.clone(), g.annotation_input.clone())
                             };
                             if let (Some(t), Some(ent)) = (target, input_ent) {
@@ -1227,7 +1226,7 @@ impl Render for GestuShell {
                                     Some(&t.side),
                                     &body,
                                 );
-                                let mut g = slot_r.lock().expect("projects");
+                                let mut g = lock_recover(&slot_r);
                                 match result {
                                     Ok(_) => {
                                         g.annotation_target = None;
@@ -1243,7 +1242,7 @@ impl Render for GestuShell {
                         }
                         ReviewUiAction::Resolve(id) => {
                             let result = ctrl_r.remove_review_annotation(&id);
-                            let mut g = slot_r.lock().expect("projects");
+                            let mut g = lock_recover(&slot_r);
                             match result {
                                 Ok(()) => g.review_error = None,
                                 Err(e) => g.review_error = Some(e),
@@ -1252,23 +1251,23 @@ impl Render for GestuShell {
                         ReviewUiAction::Ask { task_id } => {
                             match ctrl_r.request_changes(&task_id) {
                                 Ok(_) => {
-                                    let mut g = slot_r.lock().expect("projects");
+                                    let mut g = lock_recover(&slot_r);
                                     g.review_task_id = None;
                                     g.annotation_target = None;
                                     g.review_error = None;
                                 }
                                 Err(e) => {
-                                    slot_r.lock().expect("projects").review_error = Some(e);
+                                    lock_recover(&slot_r).review_error = Some(e);
                                 }
                             }
                         }
                         ReviewUiAction::Keep { task_id } => {
                             let ctrl_k = ctrl_r.clone();
                             let slot_k = slot_r.clone();
-                            slot_r.lock().expect("projects").review_error = None;
+                            lock_recover(&slot_r).review_error = None;
                             ctrl_k.clone().runtime.spawn(async move {
                                 let res = ctrl_k.keep_changes(&task_id).await;
-                                let mut g = slot_k.lock().expect("projects");
+                                let mut g = lock_recover(&slot_k);
                                 match res {
                                     Ok(()) => {
                                         g.review_task_id = None;
@@ -1282,10 +1281,10 @@ impl Render for GestuShell {
                         ReviewUiAction::Undo { task_id } => {
                             let ctrl_u = ctrl_r.clone();
                             let slot_u = slot_r.clone();
-                            slot_r.lock().expect("projects").review_error = None;
+                            lock_recover(&slot_r).review_error = None;
                             ctrl_u.clone().runtime.spawn(async move {
                                 let res = ctrl_u.undo_worktree_changes(&task_id).await;
-                                let mut g = slot_u.lock().expect("projects");
+                                let mut g = lock_recover(&slot_u);
                                 match res {
                                     Ok(()) => {
                                         g.review_task_id = None;
@@ -1299,10 +1298,10 @@ impl Render for GestuShell {
                         ReviewUiAction::Push { task_id } => {
                             let ctrl_p = ctrl_r.clone();
                             let slot_p = slot_r.clone();
-                            slot_r.lock().expect("projects").review_error = None;
+                            lock_recover(&slot_r).review_error = None;
                             ctrl_p.clone().runtime.spawn(async move {
                                 let res = ctrl_p.push_work_task(&task_id).await;
-                                let mut g = slot_p.lock().expect("projects");
+                                let mut g = lock_recover(&slot_p);
                                 match res {
                                     Ok(()) => g.review_error = None,
                                     Err(e) => g.review_error = Some(e),
@@ -1312,10 +1311,10 @@ impl Render for GestuShell {
                         ReviewUiAction::CreatePr { task_id } => {
                             let ctrl_p = ctrl_r.clone();
                             let slot_p = slot_r.clone();
-                            slot_r.lock().expect("projects").review_error = None;
+                            lock_recover(&slot_r).review_error = None;
                             ctrl_p.clone().runtime.spawn(async move {
                                 let res = ctrl_p.create_pr_for_task(&task_id).await;
-                                let mut g = slot_p.lock().expect("projects");
+                                let mut g = lock_recover(&slot_p);
                                 match res {
                                     Ok(_) => g.review_error = None,
                                     Err(e) => g.review_error = Some(e),
@@ -1347,38 +1346,38 @@ impl Render for GestuShell {
             let on_new_project_a = projects_callbacks.on_new_project.clone();
             let on_select_project_a = projects_callbacks.on_select_project.clone();
             Arc::new(move |action, window, app| {
-                slot_a.lock().expect("palette").open = false;
+                lock_recover(&slot_a).open = false;
                 match action {
                     PaletteAction::GotoRoute(route) => {
-                        *ctrl_a.active_route.write().expect("r") = route;
+                        *write_recover(&ctrl_a.active_route) = route;
                     }
                     PaletteAction::NewProject => {
                         on_new_project_a(app);
                     }
                     PaletteAction::NewJob => {
-                        *ctrl_a.active_route.write().expect("r") = AppRoute::Projects;
+                        *write_recover(&ctrl_a.active_route) = AppRoute::Projects;
                         let fh = {
-                            let g = pj_slot_a.lock().expect("projects");
+                            let g = lock_recover(&pj_slot_a);
                             g.prompt.read(app).focus_handle(app)
                         };
                         fh.focus(window, app);
                     }
                     PaletteAction::OpenHelp => {
-                        help_slot_a.lock().expect("help").open = true;
+                        lock_recover(&help_slot_a).open = true;
                         let fh = help_search_a.read(app).focus_handle(app);
                         fh.focus(window, app);
                     }
                     PaletteAction::OpenProject(pid) => {
-                        *ctrl_a.active_route.write().expect("r") = AppRoute::Projects;
+                        *write_recover(&ctrl_a.active_route) = AppRoute::Projects;
                         on_select_project_a(pid, app);
                     }
                     PaletteAction::OpenReviewTask {
                         project_id,
                         task_id,
                     } => {
-                        *ctrl_a.active_route.write().expect("r") = AppRoute::Projects;
+                        *write_recover(&ctrl_a.active_route) = AppRoute::Projects;
                         on_select_project_a(project_id, app);
-                        let mut g = pj_slot_a.lock().expect("projects");
+                        let mut g = lock_recover(&pj_slot_a);
                         g.review_task_id = Some(task_id);
                         g.review_error = None;
                         g.annotation_target = None;
@@ -1398,7 +1397,7 @@ impl Render for GestuShell {
                             ctrl_a
                                 .harness
                                 .open_file_preview(&join_relative(&root_path, &path));
-                            *ctrl_a.active_route.write().expect("r") = AppRoute::Harness;
+                            *write_recover(&ctrl_a.active_route) = AppRoute::Harness;
                         }
                     }
                 }
@@ -1409,11 +1408,10 @@ impl Render for GestuShell {
         // Keyboard shortcut handler state clones
         let ctrl_kb = ctrl.clone();
         let search_kb = sidebar_search.clone();
-        let projects_prompt_kb = self.projects_state.lock().expect("projects").prompt.clone();
-        let browser_address_kb = self
+        let projects_prompt_kb = lock_recover(&self.projects_state).prompt.clone();
+        let browser_address_kb = lock_recover(&self
             .projects_state
-            .lock()
-            .expect("projects")
+            )
             .browser_address
             .clone();
         let lb_kb = self.lightbox_image.clone();
@@ -1507,7 +1505,7 @@ impl Render for GestuShell {
                     &self.preview_editor,
                     on_save_preview,
                     move |app| {
-                        *ctrl_exit.active_route.write().expect("r") = AppRoute::Chat;
+                        *write_recover(&ctrl_exit.active_route) = AppRoute::Chat;
                         app.refresh_windows();
                     },
                     window,
@@ -1520,7 +1518,7 @@ impl Render for GestuShell {
                 &palette,
                 &expanded_runs,
                 move |run_id| {
-                    let mut guard = expanded_runs_ref.lock().expect("er");
+                    let mut guard = lock_recover(&expanded_runs_ref);
                     if !guard.remove(&run_id) {
                         guard.insert(run_id);
                     }
@@ -1529,7 +1527,7 @@ impl Render for GestuShell {
             )
             .into_any_element(),
             AppRoute::Projects => {
-                let pj_guard = self.projects_state.lock().expect("projects");
+                let pj_guard = lock_recover(&self.projects_state);
                 render_projects(&ctrl, &palette, &pj_guard, &projects_callbacks, cx)
                     .into_any_element()
             }
@@ -1575,7 +1573,7 @@ impl Render for GestuShell {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(argb_to_hsla(palette.on_secondary_container))
                                     .on_click(move |_, _, app| {
-                                        *ctrl_back.active_route.write().expect("r") =
+                                        *write_recover(&ctrl_back.active_route) =
                                             AppRoute::Chat;
                                         app.refresh_windows();
                                     })
@@ -1598,7 +1596,7 @@ impl Render for GestuShell {
                                         IconName::CalendarDays,
                                         &palette,
                                         move |app| {
-                                            *ctrl_jump_today.active_route.write().expect("r") =
+                                            *write_recover(&ctrl_jump_today.active_route) =
                                                 AppRoute::Today;
                                             app.refresh_windows();
                                         },
@@ -1609,7 +1607,7 @@ impl Render for GestuShell {
                                         IconName::Sparkles,
                                         &palette,
                                         move |app| {
-                                            *ctrl_jump_studio.active_route.write().expect("r") =
+                                            *write_recover(&ctrl_jump_studio.active_route) =
                                                 AppRoute::Studio;
                                             app.refresh_windows();
                                         },
@@ -1620,7 +1618,7 @@ impl Render for GestuShell {
                                         IconName::Activity,
                                         &palette,
                                         move |app| {
-                                            *ctrl_jump_ledger.active_route.write().expect("r") =
+                                            *write_recover(&ctrl_jump_ledger.active_route) =
                                                 AppRoute::Ledger;
                                             app.refresh_windows();
                                         },
@@ -1657,10 +1655,10 @@ impl Render for GestuShell {
         };
 
         // FirstNight Onboarding Overlay
-        let show_onboarding = *self.show_onboarding.lock().expect("ob show");
+        let show_onboarding = *lock_recover(&self.show_onboarding);
         let onboarding_el = if show_onboarding {
-            let ob_step = *self.onboarding_step.lock().expect("ob step");
-            let ob_draft = self.onboarding_draft.lock().expect("ob draft").clone();
+            let ob_step = *lock_recover(&self.onboarding_step);
+            let ob_draft = lock_recover(&self.onboarding_draft).clone();
             let step_slot = self.onboarding_step.clone();
             let draft_slot = self.onboarding_draft.clone();
             let show_slot_skip = self.show_onboarding.clone();
@@ -1669,21 +1667,21 @@ impl Render for GestuShell {
             let ctrl_done = ctrl.clone();
             let callbacks = OnboardingCallbacks {
                 on_step_change: Arc::new(move |next_step, app| {
-                    *step_slot.lock().expect("ob step") = next_step;
+                    *lock_recover(&step_slot) = next_step;
                     app.refresh_windows();
                 }),
                 on_draft_change: Arc::new(move |next_draft, app| {
-                    *draft_slot.lock().expect("ob draft") = next_draft;
+                    *lock_recover(&draft_slot) = next_draft;
                     app.refresh_windows();
                 }),
                 on_skip: Arc::new(move |app| {
                     ctrl_skip.settings.set_first_night_completed(true);
-                    *show_slot_skip.lock().expect("ob show") = false;
+                    *lock_recover(&show_slot_skip) = false;
                     app.refresh_windows();
                 }),
                 on_complete: Arc::new(move |final_draft, app| {
                     ctrl_done.apply_onboarding(&final_draft);
-                    *show_slot_done.lock().expect("ob show") = false;
+                    *lock_recover(&show_slot_done) = false;
                     app.refresh_windows();
                 }),
             };
@@ -1729,7 +1727,7 @@ impl Render for GestuShell {
                 .justify_center()
                 .p(px(32.0))
                 .on_click(move |_, _, app| {
-                    *lb_slot_close.lock().expect("lb") = None;
+                    *lock_recover(&lb_slot_close) = None;
                     app.refresh_windows();
                 })
                 .child(
@@ -1776,7 +1774,7 @@ impl Render for GestuShell {
                                         .text_size(px(12.0))
                                         .text_color(argb_to_hsla(palette.on_background))
                                         .on_click(move |_, _, app| {
-                                            *lb_slot_close_btn.lock().expect("lb") = None;
+                                            *lock_recover(&lb_slot_close_btn) = None;
                                             app.refresh_windows();
                                         })
                                         .child("Close (Esc)"),
@@ -1814,7 +1812,7 @@ impl Render for GestuShell {
         let help_slot_close = self.help_state.clone();
         let help_callbacks = HelpCallbacks {
             on_close: Arc::new(move |app| {
-                help_slot_close.lock().expect("help").open = false;
+                lock_recover(&help_slot_close).open = false;
                 app.refresh_windows();
             }),
         };
@@ -1830,7 +1828,7 @@ impl Render for GestuShell {
         let palette_slot_close = self.palette_state.clone();
         let palette_callbacks = PaletteCallbacks {
             on_close: Arc::new(move |app| {
-                palette_slot_close.lock().expect("palette").open = false;
+                lock_recover(&palette_slot_close).open = false;
                 app.refresh_windows();
             }),
             on_activate: palette_on_activate.clone(),
@@ -1859,7 +1857,7 @@ impl Render for GestuShell {
 
         // S4 defensive hide (render tail): snapshot only; the lock is
         // released immediately, never held across the frame build.
-        let browser_open_now = self.projects_state.lock().expect("projects").browser_open;
+        let browser_open_now = lock_recover(&self.projects_state).browser_open;
 
         div()
             .relative()
@@ -1916,7 +1914,7 @@ impl Render for GestuShell {
                             .focus_handle(app)
                             .is_focused(window);
                     if !any_input_focused {
-                        help_kb.lock().expect("help").open = true;
+                        lock_recover(&help_kb).open = true;
                         let fh = help_search_kb.read(app).focus_handle(app);
                         fh.focus(window, app);
                         app.refresh_windows();
@@ -1931,18 +1929,18 @@ impl Render for GestuShell {
                 // Ctrl+K (toggle, below). Every other key falls through:
                 // typing reaches the palette search input and the route
                 // chords still fire while the palette is open.
-                if palette_kb.lock().expect("palette").open {
+                if lock_recover(&palette_kb).open {
                     let palette_len = {
                         let q = palette_search_kb.read(app).value().to_string();
                         rank_entries(
                             &q,
-                            palette_kb.lock().expect("palette").entries.clone(),
+                            lock_recover(&palette_kb).entries.clone(),
                         )
                         .len()
                     };
                     match key {
                         "up" | "arrowup" => {
-                            let mut g = palette_kb.lock().expect("palette");
+                            let mut g = lock_recover(&palette_kb);
                             g.selected = step_selection(g.selected, palette_len, false);
                             drop(g);
                             app.refresh_windows();
@@ -1950,7 +1948,7 @@ impl Render for GestuShell {
                             return;
                         }
                         "down" | "arrowdown" => {
-                            let mut g = palette_kb.lock().expect("palette");
+                            let mut g = lock_recover(&palette_kb);
                             g.selected = step_selection(g.selected, palette_len, true);
                             drop(g);
                             app.refresh_windows();
@@ -1961,12 +1959,11 @@ impl Render for GestuShell {
                             let q = palette_search_kb.read(app).value().to_string();
                             let ranked = rank_entries(
                                 &q,
-                                palette_kb.lock().expect("palette").entries.clone(),
+                                lock_recover(&palette_kb).entries.clone(),
                             );
                             if !ranked.is_empty() {
-                                let idx = palette_kb
-                                    .lock()
-                                    .expect("palette")
+                                let idx = lock_recover(&palette_kb
+                                    )
                                     .selected
                                     .min(ranked.len() - 1);
                                 let action = ranked[idx].action.clone();
@@ -1982,15 +1979,15 @@ impl Render for GestuShell {
                 if ctrl_mod && shift_mod && !alt_mod {
                     match key.to_ascii_lowercase().as_str() {
                         "t" => {
-                            let cur_route = *ctrl_kb.active_route.read().expect("r");
+                            let cur_route = *read_recover(&ctrl_kb.active_route);
                             let cur_width = f32::from(window.bounds().size.width);
                             if cur_route == AppRoute::Chat && cur_width >= 1180.0 {
                                 let prev = ctrl_kb.today_drawer_open.load(Ordering::SeqCst);
                                 ctrl_kb.today_drawer_open.store(!prev, Ordering::SeqCst);
                             } else if cur_route == AppRoute::Today {
-                                *ctrl_kb.active_route.write().expect("r") = AppRoute::Chat;
+                                *write_recover(&ctrl_kb.active_route) = AppRoute::Chat;
                             } else {
-                                *ctrl_kb.active_route.write().expect("r") = AppRoute::Today;
+                                *write_recover(&ctrl_kb.active_route) = AppRoute::Today;
                             }
                             app.refresh_windows();
                             app.stop_propagation();
@@ -2019,25 +2016,25 @@ impl Render for GestuShell {
                     }
                     match key {
                         "1" => {
-                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Chat;
+                            *write_recover(&ctrl_kb.active_route) = AppRoute::Chat;
                             app.refresh_windows();
                             app.stop_propagation();
                             return;
                         }
                         "2" => {
-                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Today;
+                            *write_recover(&ctrl_kb.active_route) = AppRoute::Today;
                             app.refresh_windows();
                             app.stop_propagation();
                             return;
                         }
                         "3" => {
-                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Studio;
+                            *write_recover(&ctrl_kb.active_route) = AppRoute::Studio;
                             app.refresh_windows();
                             app.stop_propagation();
                             return;
                         }
                         "4" => {
-                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Harness;
+                            *write_recover(&ctrl_kb.active_route) = AppRoute::Harness;
                             app.refresh_windows();
                             app.stop_propagation();
                             return;
@@ -2045,21 +2042,21 @@ impl Render for GestuShell {
                         // S6a: Ctrl+5 -> Ledger (merged Activity+Usage).
                         // Ctrl+6 deliberately unbound (Settings is Ctrl+,).
                         "5" => {
-                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Ledger;
+                            *write_recover(&ctrl_kb.active_route) = AppRoute::Ledger;
                             app.refresh_windows();
                             app.stop_propagation();
                             return;
                         }
                         "7" => {
-                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Projects;
+                            *write_recover(&ctrl_kb.active_route) = AppRoute::Projects;
                             app.refresh_windows();
                             app.stop_propagation();
                             return;
                         }
                         "b" => {
-                            let cur_route = *ctrl_kb.active_route.read().expect("r");
+                            let cur_route = *read_recover(&ctrl_kb.active_route);
                             if matches!(cur_route, AppRoute::Settings | AppRoute::Harness) {
-                                *ctrl_kb.active_route.write().expect("r") = AppRoute::Chat;
+                                *write_recover(&ctrl_kb.active_route) = AppRoute::Chat;
                                 ctrl_kb.sidebar_collapsed.store(false, Ordering::SeqCst);
                             } else {
                                 let prev = ctrl_kb.sidebar_collapsed.load(Ordering::SeqCst);
@@ -2100,13 +2097,13 @@ impl Render for GestuShell {
                             // Opening captures a fresh entry list, clears
                             // and focuses the palette search, and selects
                             // the first row; closing just hides it.
-                            let was_open = palette_kb.lock().expect("palette").open;
+                            let was_open = lock_recover(&palette_kb).open;
                             if was_open {
-                                palette_kb.lock().expect("palette").open = false;
+                                lock_recover(&palette_kb).open = false;
                             } else {
                                 let entries = build_palette_entries(&ctrl_kb);
                                 {
-                                    let mut g = palette_kb.lock().expect("palette");
+                                    let mut g = lock_recover(&palette_kb);
                                     g.entries = entries;
                                     g.open = true;
                                     g.selected = 0;
@@ -2121,7 +2118,7 @@ impl Render for GestuShell {
                             return;
                         }
                         "," => {
-                            *ctrl_kb.active_route.write().expect("r") = AppRoute::Settings;
+                            *write_recover(&ctrl_kb.active_route) = AppRoute::Settings;
                             app.refresh_windows();
                             app.stop_propagation();
                             return;
@@ -2179,12 +2176,12 @@ impl Render for GestuShell {
                     // Center is showing (non-Chat routes; Chat's banners
                     // are likewise gate-owned, not Esc-dismissible state).
                     if ctrl_kb.gates.pending_count() > 0
-                        && *ctrl_kb.active_route.read().expect("r") != AppRoute::Chat
+                        && *read_recover(&ctrl_kb.active_route) != AppRoute::Chat
                     {
                         app.stop_propagation();
                         return;
                     }
-                    if ctrl_kb.quota_lockout.read().expect("ql").is_some() {
+                    if read_recover(&ctrl_kb.quota_lockout).is_some() {
                         ctrl_kb.dismiss_quota_lockout();
                         app.refresh_windows();
                         app.stop_propagation();
@@ -2192,13 +2189,13 @@ impl Render for GestuShell {
                         ctrl_kb.set_composer_menu(None);
                         app.refresh_windows();
                         app.stop_propagation();
-                    } else if lb_kb.lock().expect("lb").take().is_some() {
+                    } else if lock_recover(&lb_kb).take().is_some() {
                         app.refresh_windows();
                         app.stop_propagation();
                     } else if {
                         // Esc order: lightbox, then palette, then help,
                         // then menus/edits.
-                        let mut p = palette_kb.lock().expect("palette");
+                        let mut p = lock_recover(&palette_kb);
                         let was_open = p.open;
                         if was_open {
                             p.open = false;
@@ -2208,7 +2205,7 @@ impl Render for GestuShell {
                         app.refresh_windows();
                         app.stop_propagation();
                     } else if {
-                        let mut h = help_kb.lock().expect("help");
+                        let mut h = lock_recover(&help_kb);
                         let was_open = h.open;
                         if was_open {
                             h.open = false;
@@ -2217,9 +2214,9 @@ impl Render for GestuShell {
                     } {
                         app.refresh_windows();
                         app.stop_propagation();
-                    } else if ctx_kb.lock().expect("ctx").take().is_some()
-                        || edit_kb.lock().expect("edit").take().is_some()
-                        || ren_kb.lock().expect("ren").take().is_some()
+                    } else if lock_recover(&ctx_kb).take().is_some()
+                        || lock_recover(&edit_kb).take().is_some()
+                        || lock_recover(&ren_kb).take().is_some()
                     {
                         app.refresh_windows();
                         app.stop_propagation();
@@ -2398,9 +2395,9 @@ fn render_quota_lockout_modal(
                                 .text_color(argb_to_hsla(palette.on_primary))
                                 .on_click(move |_, _, app| {
                                     ctrl_settings.dismiss_quota_lockout();
-                                    *ctrl_settings.active_settings_section.write().expect("sec") =
+                                    *write_recover(&ctrl_settings.active_settings_section) =
                                         SettingsSection::Services;
-                                    *ctrl_settings.active_route.write().expect("r") =
+                                    *write_recover(&ctrl_settings.active_route) =
                                         AppRoute::Settings;
                                     app.refresh_windows();
                                 })
@@ -2461,7 +2458,7 @@ fn render_context_menu_overlay(
                 false,
                 palette,
                 move |w, app| {
-                    *m1.lock().expect("ctx") = None;
+                    *lock_recover(&m1) = None;
                     on_start_rename(id1.clone(), t1.clone(), w, app);
                 },
             ));
@@ -2475,7 +2472,7 @@ fn render_context_menu_overlay(
                 false,
                 palette,
                 move |_, app| {
-                    *m2.lock().expect("ctx") = None;
+                    *lock_recover(&m2) = None;
                     c2.toggle_pin_conversation(&id2);
                     app.refresh_windows();
                 },
@@ -2494,7 +2491,7 @@ fn render_context_menu_overlay(
                         false,
                         palette,
                         move |_, app| {
-                            *mf.lock().expect("ctx") = None;
+                            *lock_recover(&mf) = None;
                             cf.set_conversation_folder(&idf, None);
                             app.refresh_windows();
                         },
@@ -2517,7 +2514,7 @@ fn render_context_menu_overlay(
                         false,
                         palette,
                         move |_, app| {
-                            *mf.lock().expect("ctx") = None;
+                            *lock_recover(&mf) = None;
                             cf.set_conversation_folder(&idf, Some(&fid));
                             app.refresh_windows();
                         },
@@ -2536,7 +2533,7 @@ fn render_context_menu_overlay(
                 false,
                 palette,
                 move |_, app| {
-                    *m3.lock().expect("ctx") = None;
+                    *lock_recover(&m3) = None;
                     export_conversation_with_dialog(&c3, &id3, &t3, app);
                     app.refresh_windows();
                 },
@@ -2550,7 +2547,7 @@ fn render_context_menu_overlay(
                 true,
                 palette,
                 move |_, app| {
-                    *m4.lock().expect("ctx") = None;
+                    *lock_recover(&m4) = None;
                     c4.delete_conversation_with_undo(&id);
                     app.refresh_windows();
                 },
@@ -2570,7 +2567,7 @@ fn render_context_menu_overlay(
                 false,
                 palette,
                 move |_, app| {
-                    *m1.lock().expect("ctx") = None;
+                    *lock_recover(&m1) = None;
                     app.write_to_clipboard(ClipboardItem::new_string(copy_txt.clone()));
                     app.refresh_windows();
                 },
@@ -2585,7 +2582,7 @@ fn render_context_menu_overlay(
                     false,
                     palette,
                     move |w, app| {
-                        *m2.lock().expect("ctx") = None;
+                        *lock_recover(&m2) = None;
                         on_start_edit(index, edit_txt.clone(), w, app);
                     },
                 ));
@@ -2598,7 +2595,7 @@ fn render_context_menu_overlay(
                     false,
                     palette,
                     move |_, app| {
-                        *m2.lock().expect("ctx") = None;
+                        *lock_recover(&m2) = None;
                         if is_error {
                             c2.retry_failed_message(index);
                         } else {
@@ -2617,7 +2614,7 @@ fn render_context_menu_overlay(
                 false,
                 palette,
                 move |_, app| {
-                    *m3.lock().expect("ctx") = None;
+                    *lock_recover(&m3) = None;
                     c3.branch_conversation_from(index);
                     app.refresh_windows();
                 },
@@ -2630,11 +2627,11 @@ fn render_context_menu_overlay(
         .absolute()
         .inset_0()
         .on_click(move |_, _, app| {
-            *dismiss_bg.lock().expect("ctx") = None;
+            *lock_recover(&dismiss_bg) = None;
             app.refresh_windows();
         })
         .on_mouse_down(MouseButton::Right, move |_, _, app| {
-            *dismiss_right.lock().expect("ctx") = None;
+            *lock_recover(&dismiss_right) = None;
             app.refresh_windows();
         })
         .child(card)
