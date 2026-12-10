@@ -13,6 +13,7 @@ pub const KEY_CURRENT_SERVICE_ID: &str = "current_service_id";
 pub const KEY_CONFIGURED_SERVICES: &str = "configured_services";
 pub const KEY_CURRENT_CONVERSATION_ID: &str = "current_conversation_id";
 pub const KEY_PM_CONVERSATION_ID: &str = "pm_conversation_id";
+pub const KEY_RELAY_BOT_ALIAS: &str = "relay_bot_alias";
 pub const KEY_CONVERSATION_FOLDERS: &str = "conversation_folders";
 pub const KEY_THEME_MODE: &str = "theme_mode";
 pub const KEY_CANVAS_BACKGROUND: &str = "canvas_background";
@@ -364,6 +365,17 @@ impl AppSettings {
     }
     pub fn set_pm_conversation_id(&self, id: &str) {
         self.store.put_string(KEY_PM_CONVERSATION_ID, id);
+    }
+
+    /// This desktop's bot-ingress alias (the `{alias}` segment of the public
+    /// hook URL Slack/GitHub post to). Generated once by the relay poller.
+    pub fn relay_bot_alias(&self) -> Option<String> {
+        self.store
+            .get_string(KEY_RELAY_BOT_ALIAS)
+            .filter(|s| !s.is_empty())
+    }
+    pub fn set_relay_bot_alias(&self, id: &str) {
+        self.store.put_string(KEY_RELAY_BOT_ALIAS, id);
     }
 
     pub fn theme_mode(&self) -> ThemeMode {

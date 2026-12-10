@@ -25,7 +25,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::state::{
     AppController, approve_on_ctrl, needs_you_value, pm_chat_history_value, pm_retry_task,
-    pm_snapshot_value, pm_task_action, record_phone_pm_event, rename_pm_conversation,
+    pm_snapshot_value, pm_task_action, pm_task_result_preview, record_phone_pm_event,
+    rename_pm_conversation,
     send_pm_chat_message, set_pm_turbo, start_pm_task, validate_dispatch_prompt,
 };
 use crate::mobile_server::{gen_code, hash_token};
@@ -36,7 +37,7 @@ const CLAIM_POLL_SECS: u64 = 5;
 const CLAIM_POLLS: u32 = 60;
 /// S54: 5s (was 20s) — approve round-trips were visibly spinning for up
 /// to two poll cycles; 12 tiny KV reads/min is negligible load.
-const INBOX_POLL_SECS: u64 = 5;
+const INBOX_POLL_SECS: u64 = 2;
 
 fn relay_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -633,6 +634,9 @@ pub fn start_relay_poller(ctrl: &Arc<AppController>) {
                     }
                 }
             }
+            // Bot ingress (Slack/GitHub/generic): drain anything the Worker
+            // queued for our alias and turn each message into a PM job.
+            drain_bot_queue(&ctrl_poll, &client, &pairing).await;
             // Edge-triggered phone push: notify only when a pending approval
             // appears that was not in last cycle's snapshot. Best-effort and
             // inline — a failed notify (including a non-configured relay, which
@@ -691,6 +695,193 @@ pub async fn revoke_relay(pairing: &RelayPairing) -> Result<(), String> {
 pub fn start_relay_poller_if_paired(ctrl: &Arc<AppController>) {
     if ctrl.settings.relay_pairing().is_some() {
         start_relay_poller(ctrl);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bot ingress: Slack / GitHub / generic posts queued by the Worker at
+// POST /relay/bot/hook/{alias}/{secret}; the desktop drains them here over
+// the device-authenticated relay channel and turns each into a PM job.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct BotMessage {
+    #[serde(default)]
+    id: String,
+    #[serde(default = "default_bot_source")]
+    source: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    reply_ref: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    ts: i64,
+}
+
+fn default_bot_source() -> String {
+    "webhook".to_string()
+}
+
+fn parse_bot_messages(v: &Value) -> Vec<BotMessage> {
+    v.get("messages")
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| serde_json::from_value::<BotMessage>(x.clone()).ok())
+                .filter(|m| !m.text.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn bot_source_label(source: &str) -> &'static str {
+    match source {
+        "slack" => "Slack",
+        "github" => "GitHub",
+        _ => "Bot",
+    }
+}
+
+async fn post_bot_reply(
+    client: &reqwest::Client,
+    secret: &str,
+    device_id: &str,
+    reply_ref: &str,
+    text: &str,
+) {
+    let _ = client
+        .post(format!("{RELAY_BASE_URL}/relay/bot/reply"))
+        .bearer_auth(secret)
+        .json(&json!({ "device_id": device_id, "reply_ref": reply_ref, "text": text }))
+        .send()
+        .await;
+}
+
+async fn drain_bot_queue(ctrl: &Arc<AppController>, client: &reqwest::Client, pairing: &RelayPairing) {
+    let alias = match ctrl.settings.relay_bot_alias() {
+        Some(a) if !a.is_empty() => a,
+        _ => {
+            let a = uuid::Uuid::new_v4().to_string();
+            ctrl.settings.set_relay_bot_alias(&a);
+            a
+        }
+    };
+    let resp = client
+        .get(format!(
+            "{RELAY_BASE_URL}/relay/bot/drain?device_id={}&alias={}",
+            pairing.device_id, alias
+        ))
+        .bearer_auth(&pairing.secret)
+        .send()
+        .await;
+    let Ok(resp) = resp else { return };
+    if !resp.status().is_success() {
+        return;
+    }
+    let Ok(v) = resp.json::<Value>().await else { return };
+    for msg in parse_bot_messages(&v) {
+        dispatch_bot_message(ctrl, client, pairing, &msg);
+    }
+}
+
+fn dispatch_bot_message(
+    ctrl: &Arc<AppController>,
+    client: &reqwest::Client,
+    pairing: &RelayPairing,
+    msg: &BotMessage,
+) {
+    let label = bot_source_label(&msg.source);
+    let store = &ctrl.conversations_db;
+    let project = msg
+        .project_id
+        .as_deref()
+        .and_then(|pid| store.get_project(pid).ok().flatten().filter(|p| !p.archived))
+        .or_else(|| {
+            store
+                .list_projects(false)
+                .ok()
+                .and_then(|mut ps| if ps.is_empty() { None } else { Some(ps.remove(0)) })
+        });
+    let Some(project) = project else {
+        record_phone_pm_event(
+            ctrl,
+            format!(
+                "[{label}] No project is configured yet — message not started: {}",
+                msg.text.trim()
+            ),
+        );
+        return;
+    };
+    let title = pm_task_title("", msg.text.trim());
+    match start_pm_task(ctrl, &project.id, &title, msg.text.trim(), None) {
+        Ok(task_id) => {
+            record_phone_pm_event(
+                ctrl,
+                format!("[{label}] Started job '{title}' in {}.", project.name),
+            );
+            if let Some(reply_ref) = msg.reply_ref.as_deref().filter(|r| !r.is_empty()) {
+                let client2 = client.clone();
+                let secret = pairing.secret.clone();
+                let device_id = pairing.device_id.clone();
+                let reply_ref = reply_ref.to_string();
+                let ctrl2 = ctrl.clone();
+                let title2 = title.clone();
+                ctrl.runtime.spawn(async move {
+                    use gestu_storage::WorkTaskStatus;
+                    for _ in 0..24 {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        let task = ctrl2.conversations_db.get_work_task(&task_id).ok().flatten();
+                        let Some(task) = task else { continue };
+                        let done_text = match task.status {
+                            WorkTaskStatus::AwaitingReview | WorkTaskStatus::Done => {
+                                let preview =
+                                    pm_task_result_preview(&ctrl2, &task).unwrap_or_default();
+                                format!("Job finished: '{title2}' — {preview}")
+                            }
+                            WorkTaskStatus::Failed => format!(
+                                "Job failed: '{title2}'. Open Gestu on the computer for details."
+                            ),
+                            WorkTaskStatus::Cancelled => {
+                                format!("Job cancelled: '{title2}'.")
+                            }
+                            _ => continue,
+                        };
+                        post_bot_reply(&client2, &secret, &device_id, &reply_ref, &done_text)
+                            .await;
+                        return;
+                    }
+                    post_bot_reply(
+                        &client2,
+                        &secret,
+                        &device_id,
+                        &reply_ref,
+                        &format!("Job '{title2}' is still running on Gestu — check the app for progress."),
+                    )
+                    .await;
+                });
+            }
+        }
+        Err(e) => {
+            record_phone_pm_event(ctrl, format!("[{label}] Couldn't start that job: {e}"));
+            if let Some(reply_ref) = msg.reply_ref.as_deref().filter(|r| !r.is_empty()) {
+                let reply_ref = reply_ref.to_string();
+                let secret = pairing.secret.clone();
+                let device_id = pairing.device_id.clone();
+                let client2 = client.clone();
+                ctrl.runtime.spawn(async move {
+                    post_bot_reply(
+                        &client2,
+                        &secret,
+                        &device_id,
+                        &reply_ref,
+                        &format!("Couldn't start that job: {e}"),
+                    )
+                    .await;
+                });
+            }
+        }
     }
 }
 
@@ -831,6 +1022,24 @@ mod tests {
         assert_eq!(pick_pm_project_id(&projects, None).as_deref(), Some("p1"));
         assert_eq!(pick_pm_project_id(&[], Some("p1")), None);
         assert_eq!(pick_pm_project_id(&[], None), None);
+    }
+
+    #[test]
+    fn parse_bot_messages_filters_blanks_and_defaults_source() {
+        let v = json!({
+            "ok": true,
+            "messages": [
+                {"id": "1", "source": "slack", "text": "fix it", "reply_ref": "https://hooks.slack.com/x", "project_id": null, "ts": 5},
+                {"id": "2", "text": "  "},
+                {"id": "3", "text": "github thing"}
+            ]
+        });
+        let msgs = parse_bot_messages(&v);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].source, "slack");
+        assert_eq!(msgs[0].reply_ref.as_deref(), Some("https://hooks.slack.com/x"));
+        assert_eq!(msgs[1].source, "webhook");
+        assert!(parse_bot_messages(&json!({"ok": true})).is_empty());
     }
 
     #[test]
