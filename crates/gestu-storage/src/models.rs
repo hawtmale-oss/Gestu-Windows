@@ -1078,6 +1078,16 @@ pub struct TaskExecutionLogEntry {
     pub message: Option<String>,
 }
 
+/// Lifetime of a newly paired-device bearer token (S23 audit):
+/// 90 days. Long enough that a phone used daily does not need
+/// re-pairing every few weeks, short enough that a token leaked off
+/// the (cleartext) LAN stops working within a quarter even if the
+/// user never revokes the device. Home is here, next to
+/// [`PairedDevice`], because the expiry is part of the persisted
+/// device record's contract; `settings.rs` only stamps it at
+/// construction time.
+pub const TOKEN_LIFETIME_MS: i64 = 90 * 24 * 3600 * 1000;
+
 /// A phone paired with this desktop for approve/view control (S8b).
 /// Only the SHA-256 hash of the device token is stored — never the
 /// token itself.
@@ -1091,6 +1101,13 @@ pub struct PairedDevice {
     /// S16: "lan" (direct HTTP pairing) or "relay" (E2E via gestu.ca).
     #[serde(default = "default_pairing_transport")]
     pub transport: String,
+    /// S23: token expiry (epoch ms). `None` = never expires. Old
+    /// stored JSON without this field decodes to `None`, so tokens
+    /// for devices paired before this field existed stay valid
+    /// (intended backward compatibility); devices paired afterwards
+    /// get `Some(created + TOKEN_LIFETIME_MS)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_epoch_ms: Option<i64>,
 }
 
 fn default_pairing_transport() -> String {
@@ -1449,6 +1466,36 @@ mod tests {
         assert!(full.allows_shell());
         assert!(full.allows_network());
         assert!(full.allows_unattended());
+    }
+
+    #[test]
+    fn paired_device_serde_with_and_without_expiry() {
+        // Old stored JSON has no expiresAtEpochMs key -> None
+        // (never expires; pre-S23 tokens stay valid) and the field
+        // is omitted again on serialize.
+        let old_json = r#"{"id":"d1","name":"Pixel","tokenHash":"h","createdAtEpochMs":5,"transport":"lan"}"#;
+        let old: PairedDevice = serde_json::from_str(old_json).expect("old JSON parses");
+        assert_eq!(old.expires_at_epoch_ms, None);
+        let old_out = serde_json::to_string(&old).expect("serialize");
+        assert!(
+            !old_out.contains("expiresAtEpochMs"),
+            "None expiry must be skipped, got {old_out}"
+        );
+
+        // New shape: expiry present round-trips exactly.
+        let device = PairedDevice {
+            id: "d2".into(),
+            name: "Tablet".into(),
+            token_hash: "h2".into(),
+            created_at_epoch_ms: 5,
+            transport: "relay".into(),
+            expires_at_epoch_ms: Some(5 + TOKEN_LIFETIME_MS),
+        };
+        let json = serde_json::to_string(&device).expect("serialize");
+        assert!(json.contains(r#""expiresAtEpochMs":7776000005"#), "got {json}");
+        let back: PairedDevice = serde_json::from_str(&json).expect("round-trip parses");
+        assert_eq!(back, device);
+        assert_eq!(TOKEN_LIFETIME_MS, 90 * 24 * 3600 * 1000);
     }
 
     #[test]

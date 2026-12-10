@@ -3,8 +3,10 @@
 //! Threat model (v1, honest): a loopback-era debug bridge is NOT
 //! reused here because phones are on the LAN, not loopback. Instead:
 //! - The listener binds `0.0.0.0` ONLY after the user presses
-//!   "Pair phone" in Settings; it stays up for the app's lifetime
-//!   once started (abort with the controller).
+//!   "Pair phone" in Settings. If the pairing window expires
+//!   unpaired, a closer task aborts the listener (S23); after a
+//!   successful pairing the listener stays up to serve the paired
+//!   device's authenticated requests, until app exit or restart.
 //! - Pairing requires a fresh 6-digit code shown on the desktop,
 //!   valid 3 minutes, 5 attempts max, one successful use.
 //! - After pairing, every request needs `Authorization: Bearer
@@ -88,6 +90,35 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
+/// S23: has a paired-device token expired? `None` (devices paired
+/// before token expiry existed, decoded from old JSON) never
+/// expires; `Some(t)` expires at `t` inclusive (`now >= t`).
+pub fn token_expired(expires_at: Option<i64>, now_ms: i64) -> bool {
+    matches!(expires_at, Some(t) if now_ms >= t)
+}
+
+/// S23: should the closer task shut the listener down? True iff a
+/// window is currently stored, it is still the *same* window the
+/// closer was spawned for (same code + expiry pair — a re-pairing
+/// installs a new window and must not be aborted by the old
+/// closer), and that window has expired.
+///
+/// Signature fits the existing [`PairWindow`], whose expiry is an
+/// [`Instant`] (monotonic, for the in-memory window) rather than an
+/// epoch-ms timestamp (used only for the persisted device token,
+/// see [`token_expired`]).
+pub fn should_close_listener(
+    current: Option<&PairWindow>,
+    captured_code: &str,
+    captured_expires: Instant,
+    now: Instant,
+) -> bool {
+    let Some(window) = current else {
+        return false;
+    };
+    window.code == captured_code && window.expires == captured_expires && now >= window.expires
+}
+
 /// Best-effort LAN IP of the primary outbound interface.
 pub fn lan_ip() -> Option<String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -128,11 +159,12 @@ pub fn start_pairing(
             .map_err(|e| format!("Couldn't start phone pairing: {e}"))?
             .port();
         let code = gen_code();
+        let expires = Instant::now() + Duration::from_secs(PAIR_WINDOW_SECS);
         {
             let mut w = pairing.window.lock().await;
             *w = Some(PairWindow {
                 code: code.clone(),
-                expires: Instant::now() + Duration::from_secs(PAIR_WINDOW_SECS),
+                expires,
                 attempts: 0,
             });
         }
@@ -172,6 +204,50 @@ pub fn start_pairing(
             old.abort();
         }
         *abort_slot = Some(join.abort_handle());
+        drop(abort_slot);
+        // S23 closer: if this window expires unpaired, shut the
+        // listener down instead of leaving 0.0.0.0 bound until app
+        // exit. Spawned on the controller runtime (this `block_on`
+        // runs on it). The captured (code, expires) pair identifies
+        // this window: after a successful pairing the window is
+        // consumed (None) and the closer no-ops (the listener must
+        // stay up for the paired device's authenticated requests);
+        // after a re-pairing the stored window no longer matches
+        // and the closer no-ops (the new listener, with its own
+        // closer, is untouched).
+        let closer_pairing = pairing.clone();
+        let closer_code = code.clone();
+        tokio::spawn(async move {
+            let wake_at = expires + Duration::from_secs(1);
+            let now = Instant::now();
+            let wait = if wake_at > now {
+                wake_at.duration_since(now)
+            } else {
+                Duration::ZERO
+            };
+            tokio::time::sleep(wait).await;
+            // Hold the window lock across the check-and-abort so a
+            // concurrent re-pairing cannot slip a new window +
+            // listener in between the identity check and the abort.
+            // Lock order window -> abort is safe: no other path
+            // holds abort while taking window.
+            let mut window_guard = closer_pairing.window.lock().await;
+            if should_close_listener(
+                window_guard.as_ref(),
+                &closer_code,
+                expires,
+                Instant::now(),
+            ) {
+                *window_guard = None;
+                let mut abort_slot = closer_pairing.abort.lock().await;
+                if let Some(handle) = abort_slot.take() {
+                    handle.abort();
+                }
+                drop(abort_slot);
+                drop(window_guard);
+                tracing::info!("mobile listener closed (pairing window expired)");
+            }
+        });
         Ok((port, code, ip))
     })
 }
@@ -272,10 +348,19 @@ fn authed(state: &ServerState, auth: &Option<String>) -> bool {
     let Some(token) = bearer_token(auth) else {
         return false;
     };
-    state
+    let Some(device) = state
         .settings
         .find_paired_device_by_token_hash(&hash_token(&token))
-        .is_some()
+    else {
+        return false;
+    };
+    // S23: expired tokens (90d from pairing, see TOKEN_LIFETIME_MS)
+    // are unauthorized, same 401 shape as an unknown token. Legacy
+    // devices with no expiry (`None`) are unaffected.
+    !token_expired(
+        device.expires_at_epoch_ms,
+        chrono::Utc::now().timestamp_millis(),
+    )
 }
 
 async fn route(req: &Request, state: &Arc<ServerState>) -> (u16, String) {
@@ -422,6 +507,76 @@ mod tests {
     }
 
     #[test]
+    fn token_expired_table() {
+        // None = legacy device, never expires.
+        assert!(!token_expired(None, 0));
+        assert!(!token_expired(None, i64::MAX));
+        // Past expiry -> expired; future -> valid.
+        assert!(token_expired(Some(1_000), 1_001));
+        assert!(!token_expired(Some(1_000), 999));
+        // Boundary: exactly at expiry counts as expired (now >= t).
+        assert!(token_expired(Some(1_000), 1_000));
+    }
+
+    #[test]
+    fn should_close_listener_table() {
+        let t0 = Instant::now();
+        let fresh = PairWindow {
+            code: "123456".into(),
+            expires: t0 + Duration::from_secs(60),
+            attempts: 0,
+        };
+        // No window (consumed by a successful pairing) -> never close.
+        assert!(!should_close_listener(None, "123456", fresh.expires, t0));
+        // Fresh matching window -> keep listening.
+        assert!(!should_close_listener(
+            Some(&fresh),
+            "123456",
+            fresh.expires,
+            t0
+        ));
+        // Expired matching window, boundary inclusive -> close.
+        assert!(should_close_listener(
+            Some(&fresh),
+            "123456",
+            fresh.expires,
+            fresh.expires
+        ));
+        assert!(should_close_listener(
+            Some(&fresh),
+            "123456",
+            fresh.expires,
+            fresh.expires + Duration::from_secs(1)
+        ));
+        // Different window (re-paired: different code and/or expiry)
+        // -> old closer must not abort the new listener.
+        let repaired = PairWindow {
+            code: "999999".into(),
+            expires: t0 + Duration::from_secs(180),
+            attempts: 0,
+        };
+        assert!(!should_close_listener(
+            Some(&repaired),
+            "123456",
+            fresh.expires,
+            repaired.expires
+        ));
+        // Same code but different expiry instant (re-pair minted a
+        // new window) -> still a different window.
+        let repaired_same_code = PairWindow {
+            code: "123456".into(),
+            expires: t0 + Duration::from_secs(180),
+            attempts: 0,
+        };
+        assert!(!should_close_listener(
+            Some(&repaired_same_code),
+            "123456",
+            fresh.expires,
+            repaired_same_code.expires
+        ));
+    }
+
+    #[test]
     fn token_hash_is_stable_hex() {
         let h = hash_token("abc");
         assert_eq!(h.len(), 64);
@@ -461,6 +616,38 @@ mod tests {
             "POST {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    #[test]
+    fn authed_rejects_expired_token_but_allows_legacy_none() {
+        let settings = AppSettings::new(Arc::new(gestu_crypto::InMemorySettings::new()));
+        let pairing = Arc::new(MobilePairing::default());
+        let state = ServerState {
+            bridge: Arc::new(FakeBridge),
+            settings: settings.clone(),
+            pairing,
+        };
+        let token = "expired-token";
+        let hash = hash_token(token);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let device = |expires_at_epoch_ms| gestu_storage::models::PairedDevice {
+            id: "d1".into(),
+            name: "Pixel".into(),
+            token_hash: hash.clone(),
+            created_at_epoch_ms: now_ms - 1_000,
+            transport: "lan".into(),
+            expires_at_epoch_ms,
+        };
+        // Expired token -> unauthorized.
+        settings.set_paired_devices(&[device(Some(now_ms - 1))]);
+        assert!(!authed(&state, &Some(format!("Bearer {token}"))));
+        // Legacy device with no expiry -> still authorized.
+        settings.set_paired_devices(&[device(None)]);
+        assert!(authed(&state, &Some(format!("Bearer {token}"))));
+        // Future expiry -> authorized; unknown token never is.
+        settings.set_paired_devices(&[device(Some(now_ms + 60_000))]);
+        assert!(authed(&state, &Some(format!("Bearer {token}"))));
+        assert!(!authed(&state, &Some("Bearer nope".into())));
     }
 
     #[tokio::test]
@@ -526,6 +713,14 @@ mod tests {
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].token_hash, hash_token(&token));
         assert_ne!(devices[0].token_hash, token);
+        // S23: newly paired token carries the 90-day expiry.
+        assert_eq!(
+            devices[0].expires_at_epoch_ms,
+            Some(
+                devices[0].created_at_epoch_ms
+                    + gestu_storage::models::TOKEN_LIFETIME_MS
+            )
+        );
 
         server.abort();
     }

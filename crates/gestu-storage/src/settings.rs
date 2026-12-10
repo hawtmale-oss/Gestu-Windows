@@ -563,12 +563,17 @@ impl AppSettings {
         token_hash: &str,
         transport: &str,
     ) -> PairedDevice {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let device = PairedDevice {
             id: uuid::Uuid::new_v4().to_string(),
             name: name.trim().to_string(),
             token_hash: token_hash.to_string(),
-            created_at_epoch_ms: chrono::Utc::now().timestamp_millis(),
+            created_at_epoch_ms: now_ms,
             transport: transport.to_string(),
+            // S23: newly paired tokens expire after TOKEN_LIFETIME_MS
+            // (see models.rs for why 90d). Existing devices keep
+            // `None` (never expires) via serde default.
+            expires_at_epoch_ms: Some(now_ms + crate::models::TOKEN_LIFETIME_MS),
         };
         let mut devices = self.paired_devices();
         devices.push(device.clone());
@@ -1085,6 +1090,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(old.transport, "lan");
+    }
+
+    #[test]
+    fn add_paired_device_stamps_90_day_expiry() {
+        let s = test_settings();
+        let d = s.add_paired_device_with_transport("Pixel", "hash1", "lan");
+        assert_eq!(
+            d.expires_at_epoch_ms,
+            Some(d.created_at_epoch_ms + crate::models::TOKEN_LIFETIME_MS)
+        );
+        // Persisted + found by token hash with the expiry intact.
+        let found = s.find_paired_device_by_token_hash("hash1").expect("found");
+        assert_eq!(found.expires_at_epoch_ms, d.expires_at_epoch_ms);
     }
 
     fn paired_devices_round_trip_find_and_revoke() {
