@@ -80,6 +80,7 @@ pub struct GestuShell {
     new_folder_input: Entity<InputState>,
     folders_expanded: Arc<Mutex<bool>>,
     composer: Entity<TextareaState>,
+    side_chat_input: Entity<TextareaState>,
     harness_prompt: Entity<TextareaState>,
     harness_terminal: Entity<InputState>,
     projects_state: Arc<Mutex<ProjectsUiState>>,
@@ -116,6 +117,11 @@ impl GestuShell {
             TextareaState::new(window, cx)
                 .auto_grow(1, 5)
                 .placeholder("Message Gestu (Enter to send, Shift+Enter for newline)...")
+        });
+        let side_chat_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 4)
+                .placeholder(crate::ui::side_chat::SIDE_CHAT_PLACEHOLDER)
         });
         let harness_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -528,6 +534,7 @@ impl GestuShell {
             new_folder_input,
             folders_expanded: Arc::new(Mutex::new(false)),
             composer,
+            side_chat_input,
             harness_prompt,
             harness_terminal,
             projects_state,
@@ -787,6 +794,19 @@ impl Render for GestuShell {
                     help_slot.lock().expect("help").open = true;
                     let fh = help_search_ent.read(app).focus_handle(app);
                     fh.focus(window, app);
+                    app.refresh_windows();
+                })
+            },
+            on_toggle_side_chat: {
+                let side_ctrl = ctrl.clone();
+                let side_ent = self.side_chat_input.clone();
+                Arc::new(move |window, app| {
+                    let next = !side_ctrl.side_chat_is_open();
+                    side_ctrl.side_chat_set_open(next);
+                    if next {
+                        let fh = side_ent.read(app).focus_handle(app);
+                        fh.focus(window, app);
+                    }
                     app.refresh_windows();
                 })
             },
@@ -1353,6 +1373,7 @@ impl Render for GestuShell {
         let help_search_kb = self.help_search.clone();
         let palette_kb = self.palette_state.clone();
         let palette_search_kb = self.palette_search.clone();
+        let side_input_kb = self.side_chat_input.clone();
         let palette_activate_kb = palette_on_activate.clone();
         let composer_kb = composer.clone();
         let harness_prompt_kb = self.harness_prompt.clone();
@@ -1542,6 +1563,11 @@ impl Render for GestuShell {
         };
 
         // Today right-side drawer when on Chat and window width >= 1180px
+        let side_chat_el = if active_route == AppRoute::Chat {
+            crate::ui::side_chat::render_side_chat(&ctrl, &palette, &self.side_chat_input)
+        } else {
+            None
+        };
         let today_drawer_el = if active_route == AppRoute::Chat
             && today_drawer_open
             && win_width_px >= 1180.0
@@ -1746,6 +1772,7 @@ impl Render for GestuShell {
             || lightbox_el.is_some()
             || help_el.is_some()
             || palette_el.is_some()
+            || side_chat_el.is_some()
             || onboarding_el.is_some()
             || today_drawer_el.is_some()
             || approve_center_el.is_some()
@@ -1804,6 +1831,7 @@ impl Render for GestuShell {
                             .focus_handle(app)
                             .is_focused(window)
                         || new_folder_kb.read(app).focus_handle(app).is_focused(window)
+                        || side_input_kb.read(app).focus_handle(app).is_focused(window)
                         || settings_search_kb
                             .read(app)
                             .focus_handle(app)
@@ -1976,6 +2004,18 @@ impl Render for GestuShell {
                             app.stop_propagation();
                             return;
                         }
+                        ";" => {
+                            // S9d: Ctrl+; toggles the side chat drawer.
+                            let next = !ctrl_kb.side_chat_is_open();
+                            ctrl_kb.side_chat_set_open(next);
+                            if next {
+                                let fh = side_input_kb.read(app).focus_handle(app);
+                                fh.focus(window, app);
+                            }
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
                         "k" => {
                             // S6b: Ctrl+K toggles the command palette.
                             // Opening captures a fresh entry list, clears
@@ -2126,6 +2166,7 @@ impl Render for GestuShell {
                     .child(main_el),
             )
             .when_some(today_drawer_el, |el, drawer| el.child(drawer))
+        .when_some(side_chat_el, |el, side| el.child(side))
             // Click-away layer for the composer pickers; the picker itself floats above it.
             .when(ctrl.composer_menu().is_some(), |el| {
                 let c_close = ctrl.clone();

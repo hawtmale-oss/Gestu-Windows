@@ -11,6 +11,7 @@ pub mod markdown;
 pub mod onboarding;
 pub mod palette;
 pub mod projects;
+pub mod side_chat;
 pub mod settings;
 pub mod shell;
 pub mod sidebar;

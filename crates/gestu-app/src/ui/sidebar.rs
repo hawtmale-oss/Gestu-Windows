@@ -31,6 +31,7 @@ pub struct SidebarCallbacks {
     /// Opens the help overlay (footer `?` button; window needed to focus
     /// the help search input, like `on_start_rename`).
     pub on_open_help: Arc<dyn Fn(&mut Window, &mut gpui_kit::App) + 'static>,
+    pub on_toggle_side_chat: Arc<dyn Fn(&mut Window, &mut gpui_kit::App) + 'static>,
 }
 
 // S6a demotions: Today (Ctrl+2, right drawer on Chat) and Studio
@@ -1091,6 +1092,25 @@ pub fn render_sidebar(
                             },
                         )),
                 )
+                .child({
+                    let on_side = callbacks.on_toggle_side_chat.clone();
+                    div()
+                        .id("sidebar-side-chat-btn")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .w(px(36.0))
+                        .h(px(34.0))
+                        .rounded(px(GestuRadius::CONTROL))
+                        .bg(argb_to_hsla(palette.surface_container))
+                        .border_1()
+                        .border_color(line)
+                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(move |_, window, cx| on_side(window, cx))
+                        .child(icon(IconName::MessageCircle, px(16.0), argb_to_hsla(palette.on_background)))
+                })
                 .child({
                     let on_help = callbacks.on_open_help.clone();
                     div()

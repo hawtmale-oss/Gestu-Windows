@@ -100,6 +100,11 @@ pub fn glossary() -> &'static [Entry] {
             keywords: "permission approve ask command internet consent",
         },
         Entry {
+            term: "Side chat",
+            body: "A quick question pane. It borrows this chat for context but never changes it \u{2014} close it and nothing is saved.",
+            keywords: "side chat quick question ephemeral context",
+        },
+        Entry {
             term: "Project",
             body: "A folder Gestu may work in, plus every job started in it.",
             keywords: "project folder jobs",
@@ -353,10 +358,11 @@ mod tests {
                 "Tokens and cost",
                 "Access levels",
                 "Permission",
+                "Side chat",
                 "Project",
             ]
         );
-        assert_eq!(glossary().len(), 9);
+        assert_eq!(glossary().len(), 10);
     }
 
     #[test]
@@ -439,8 +445,8 @@ mod tests {
 
     #[test]
     fn filter_empty_query_returns_everything() {
-        assert_eq!(filter_entries("").len(), 9);
-        assert_eq!(filter_entries("   ").len(), 9);
+        assert_eq!(filter_entries("").len(), 10);
+        assert_eq!(filter_entries("   ").len(), 10);
         assert_eq!(filter_recipes("").len(), 3);
     }
 

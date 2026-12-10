@@ -737,6 +737,39 @@ pub struct AppController {
     pub browser_design_mode: AtomicBool,
     /// S8b: phone-pairing window + listener handle for status.
     pub mobile_pairing: Arc<crate::mobile_server::MobilePairing>,
+    /// S9d: ephemeral side-chat (quick ask, never persisted).
+    pub side_chat: Arc<SideChatState>,
+}
+
+/// S9d: side-chat state. Borrows the active conversation as context
+/// for each answer but writes NOTHING back — neither to the main
+/// conversation nor to storage. Discarded on close.
+#[derive(Default)]
+pub struct SideChatState {
+    pub open: std::sync::atomic::AtomicBool,
+    pub busy: std::sync::atomic::AtomicBool,
+    pub messages: RwLock<Vec<(bool, String)>>,
+    pub streaming: RwLock<String>,
+}
+
+/// S9d: cap borrowed side-chat context to the newest messages within
+/// a total char budget (keeps order; drops from the front).
+pub fn cap_side_context(
+    pairs: Vec<(ChatRole, String)>,
+    max_chars: usize,
+) -> Vec<(ChatRole, String)> {
+    let mut total = 0usize;
+    let mut kept: Vec<(ChatRole, String)> = Vec::new();
+    for (role, text) in pairs.into_iter().rev() {
+        let len = text.chars().count();
+        if !kept.is_empty() && total + len > max_chars {
+            break;
+        }
+        total += len;
+        kept.push((role, text));
+    }
+    kept.reverse();
+    kept
 }
 
 /// S3b: plain-words label for a dispatch/task status (Projects UI).
@@ -1428,6 +1461,7 @@ impl AppController {
             browser_url_by_project: RwLock::new(HashMap::new()),
             browser_design_mode: AtomicBool::new(false),
             mobile_pairing: Arc::new(crate::mobile_server::MobilePairing::default()),
+            side_chat: Arc::new(SideChatState::default()),
         };
 
         let arc_tmp = Arc::new(controller);
@@ -3790,6 +3824,186 @@ impl AppController {
         self.settings.revoke_paired_device(device_id)
     }
 
+    // --- S9d: side chat (ephemeral quick ask) ----------------------------
+
+    pub fn side_chat_set_open(&self, open: bool) {
+        self.side_chat
+            .open
+            .store(open, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    pub fn side_chat_is_open(&self) -> bool {
+        self.side_chat.open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Borrowed context: newest 12 user/assistant texts from the active
+    /// conversation, capped to ~12k chars total (each ≤2000 chars).
+    fn side_context_pairs(&self) -> Vec<(ChatRole, String)> {
+        let snapshot = {
+            let guard = self.chat_messages.read().expect("msgs");
+            Arc::clone(&guard)
+        };
+        let mut pairs: Vec<(ChatRole, String)> = snapshot
+            .iter()
+            .rev()
+            .take(24)
+            .filter_map(|m| {
+                let role = match m.role {
+                    ChatRole::User => ChatRole::User,
+                    ChatRole::Assistant => ChatRole::Assistant,
+                    _ => return None,
+                };
+                let text: String = m.text().trim().chars().take(2000).collect();
+                if text.is_empty() { None } else { Some((role, text)) }
+            })
+            .collect();
+        pairs.reverse();
+        cap_side_context(pairs, 12_000)
+    }
+
+    /// Ask a side question: one tool-free turn borrowing the active
+    /// conversation as context. Result lands only in side-chat state.
+    pub fn ask_side_chat(self: &Arc<Self>, raw_prompt: String) {
+        let prompt = raw_prompt.trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        if self
+            .side_chat
+            .busy
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        {
+            let mut msgs = self.side_chat.messages.write().expect("side msgs");
+            msgs.push((true, prompt.clone()));
+        }
+        *self.side_chat.streaming.write().expect("side stream") = String::new();
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+
+        let candidates = self.build_candidates();
+        if candidates.is_empty() {
+            self.side_chat.messages.write().expect("side msgs").push((
+                false,
+                "No AI provider configured. Open Settings → Services & Local AI to add one."
+                    .into(),
+            ));
+            self.side_chat
+                .busy
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.ui_tx.send(UiNotification::Refresh);
+            return;
+        }
+        let mut history: Vec<ChatMessage> = self
+            .side_context_pairs()
+            .into_iter()
+            .map(|(role, text)| ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role,
+                parts: vec![MessagePart::Text(text)],
+                attachments: Vec::new(),
+                ui_submission: None,
+                pending: false,
+                fallback_service_name: None,
+                status_note: false,
+                responses_id: None,
+                timestamp_epoch_ms: chrono::Utc::now().timestamp_millis(),
+                stat: None,
+                created_files: Vec::new(),
+            })
+            .collect();
+        history.push(ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text(prompt)],
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: chrono::Utc::now().timestamp_millis(),
+            stat: None,
+            created_files: Vec::new(),
+        });
+
+        let this = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+            let side = this.side_chat.clone();
+            let ui_tx = this.ui_tx.clone();
+            let fwd = tokio::spawn(async move {
+                let mut final_text: Option<String> = None;
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        TurnEvent::TextDelta(t) => {
+                            side.streaming.write().expect("side stream").push_str(&t);
+                            let _ = ui_tx.send(UiNotification::Refresh);
+                        }
+                        TurnEvent::MessageAppended(msg) => {
+                            if msg.role == ChatRole::Assistant {
+                                let txt = msg.text();
+                                if !txt.trim().is_empty() {
+                                    final_text = Some(txt);
+                                }
+                            }
+                        }
+                        TurnEvent::Failed(err) => {
+                            final_text = Some(format!("Couldn't answer: {err}"));
+                        }
+                        _ => {}
+                    }
+                }
+                final_text
+            });
+            let turn_opts = TurnOptions {
+                total_privacy: Some(this.settings.total_privacy_mode()),
+                dry_run: Some(this.settings.dry_run_mode()),
+                ..Default::default()
+            };
+            let _ = this
+                .engine
+                .run_turn_with_options(
+                    TurnParams {
+                        candidates,
+                        history,
+                        system_prompt: Some(
+                            "You are answering a quick side question in Gestu. Be brief and \
+                             direct. The conversation context is background only — do not \
+                             continue it unless asked. No tools are available."
+                                .into(),
+                        ),
+                        request_timeout: Some(std::time::Duration::from_secs(120)),
+                        allow_tools: false,
+                    },
+                    Some(&*this.registry),
+                    Some(&ev_tx),
+                    None,
+                    turn_opts,
+                )
+                .await;
+            drop(ev_tx);
+            let final_text = fwd.await.ok().flatten();
+            let mut streaming = this.side_chat.streaming.write().expect("side stream");
+            let answer = final_text.unwrap_or_else(|| streaming.clone());
+            *streaming = String::new();
+            drop(streaming);
+            if !answer.trim().is_empty() {
+                this.side_chat
+                    .messages
+                    .write()
+                    .expect("side msgs")
+                    .push((false, answer));
+            }
+            this.side_chat
+                .busy
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = this.ui_tx.send(UiNotification::Refresh);
+        });
+    }
+
     /// Queued consent-gate requests across all five gates (the
     /// approvals half of the needs-you strip).
     pub fn pending_approvals_count(&self) -> usize {
@@ -4776,6 +4990,25 @@ mod tests {
         assert_eq!(err, "Unknown preset 'yolo'. Use safe, standard or full_access.");
         assert!(parse_preset_arg("").is_err());
         assert!(parse_preset_arg("FULL_ACCESS").is_err());
+    }
+
+    #[test]
+    fn cap_side_context_keeps_newest_within_budget() {
+        let pairs = vec![
+            (ChatRole::User, "aaaa".into()),
+            (ChatRole::Assistant, "bbbb".into()),
+            (ChatRole::User, "cccc".into()),
+        ];
+        let kept = cap_side_context(pairs.clone(), 9);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].1, "bbbb");
+        assert_eq!(kept[1].1, "cccc");
+        let all = cap_side_context(pairs, 100);
+        assert_eq!(all.len(), 3);
+        assert!(cap_side_context(vec![], 10).is_empty());
+        // Single oversized message is still kept (never empty when input non-empty).
+        let big = cap_side_context(vec![(ChatRole::User, "x".repeat(50))], 10);
+        assert_eq!(big.len(), 1);
     }
 
     #[test]
