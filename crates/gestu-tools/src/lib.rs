@@ -1,7 +1,9 @@
 pub mod common;
 pub mod desktop_control;
+pub mod dispatch;
 pub mod email;
 pub mod gates;
+pub mod git;
 pub mod harness;
 pub mod mcp;
 pub mod patch_tool;

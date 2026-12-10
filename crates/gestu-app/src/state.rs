@@ -27,7 +27,8 @@ use gestu_storage::email::EmailAccountStore;
 use gestu_storage::models::{
     Attachment, ChatMessage, ChatRole, Conversation, ConversationFolder, CreatedFile,
     LocalEngineLaunchConfig, McpServerConfig, MemoryCategory, MessagePart, ResponseStat,
-    ServiceInstance, SharedFolderConfig, ThemeMode,
+    SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode, WorkTaskStatus, Worktree,
+    WorktreeStatus,
 };
 use gestu_storage::settings::AppSettings;
 use gestu_storage::{
@@ -35,7 +36,9 @@ use gestu_storage::{
     TrustLedgerStore,
 };
 use gestu_tools::all_builtin_tools;
+use gestu_tools::dispatch::{DispatchScope, ScopedExecutor};
 use gestu_tools::gates::ConsentGates;
+use gestu_tools::git;
 use gestu_tools::mcp::manager::{McpServerManager, McpServerStatus};
 use gestu_tools::mcp::presets::{PopularMcpServer, import_claude_desktop_config, popular_mcp_servers};
 use gestu_tools::powershell::default_documents_gestu_workspace;
@@ -3100,6 +3103,425 @@ impl AppController {
         });
     }
 
+    /// S2b v0 dispatch wallclock budget. `WorkTask` has no budget field in
+    /// the storage schema yet, so the interactive entry uses this fixed
+    /// budget; a per-task field is a follow-up. There is deliberately no
+    /// mid-turn token budget — the engine has no token-budget hook yet
+    /// (deferred); wallclock via `TurnRuntime::cancel` is the v0 budget.
+    /// Child dispatches are also deferred: a dispatch turn cannot spawn
+    /// another dispatch in v0 (depth 1 only, enforced by there being no
+    /// dispatch tool; see `gestu_tools::dispatch` module docs).
+    pub const DISPATCH_MAX_WALLCLOCK_S: u64 = 1800;
+
+    /// Preset resolution for a dispatch: the task's own `safety_preset`
+    /// when set (parsed via [`SafetyPreset::from_name`], whose documented
+    /// fallback for unknown values is Standard), else the settings default.
+    fn dispatch_preset_for(task_preset: Option<&str>, settings_preset: SafetyPreset) -> SafetyPreset {
+        match task_preset {
+            Some(raw) if !raw.trim().is_empty() => SafetyPreset::from_name(raw),
+            _ => settings_preset,
+        }
+    }
+
+    /// Filesystem/branch-safe rendering of a task id (real ids are uuids;
+    /// anything else is made safe instead of failing deep inside git).
+    fn dispatch_path_segment(task_id: &str) -> String {
+        let cleaned: String = task_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let cleaned = cleaned.trim_matches(['-', '.']);
+        if cleaned.is_empty() {
+            "task".to_string()
+        } else {
+            cleaned.to_string()
+        }
+    }
+
+    fn dispatch_worktree_path(project_root: &Path, task_id: &str) -> PathBuf {
+        project_root
+            .join(".gestu-worktrees")
+            .join(Self::dispatch_path_segment(task_id))
+    }
+
+    fn dispatch_branch_name(task_id: &str) -> String {
+        format!("gestu/{}", Self::dispatch_path_segment(task_id))
+    }
+
+    /// S2b: run ONE dispatch turn for a `WorkTask` ("dispatch") and return
+    /// when it settles. Interactive/attended entry (`unattended: false`):
+    ///
+    /// 1. Load the task; preset = task override or settings default.
+    /// 2. Resolve the worktree — the task's linked worktree, or a freshly
+    ///    created git worktree at `<project_root>/.gestu-worktrees/<task>`
+    ///    on branch `gestu/<task>` from `HEAD` (persisted + linked with
+    ///    `base_sha`).
+    /// 3. Resolve/create the conversation (title = task title, chat type,
+    ///    project/worktree/task ids set) with the task prompt persisted as
+    ///    the user message, and link it.
+    /// 4. Build the root-bound registry (`build_tool_registry_for_root`)
+    ///    wrapped in the preset-scoped [`ScopedExecutor`], then run one
+    ///    engine turn (harness-shaped: task prompt, worktree root) on the
+    ///    conversation's `TurnRuntime`. A timer task fires
+    ///    `TurnRuntime::cancel` after the wallclock budget; the engine's
+    ///    per-iteration cancel poll stops the turn.
+    /// 5. Status: `Running` at start → `AwaitingReview` on success,
+    ///    `Failed` on error/timeout. Appended messages persist via the
+    ///    origin-scoped `upsert_message` indices (S1b pattern). A toast
+    ///    announces the outcome. No UI is built here (S3 owns that).
+    #[allow(dead_code)] // S3 wires the UI caller
+    pub async fn run_dispatch(&self, task_id: &str) -> Result<(), String> {
+        let task = self
+            .conversations_db
+            .get_work_task(task_id)
+            .map_err(|e| format!("Couldn't load dispatch {task_id}: {e}"))?
+            .ok_or_else(|| format!("Dispatch {task_id} wasn't found. It may have been deleted."))?;
+
+        // From here on, failures should land the task in `Failed`.
+        let fail_early = |msg: String| -> String {
+            let _ = self
+                .conversations_db
+                .update_work_task_status(task_id, WorkTaskStatus::Failed);
+            msg
+        };
+
+        let preset = Self::dispatch_preset_for(
+            task.safety_preset.as_deref(),
+            self.settings.safety_preset(),
+        );
+        let project = self
+            .conversations_db
+            .get_project(&task.project_id)
+            .map_err(|e| fail_early(format!("Couldn't load this dispatch's project: {e}")))?
+            .ok_or_else(|| {
+                fail_early(format!(
+                    "Project '{}' wasn't found, so there's nowhere to run this dispatch.",
+                    task.project_id
+                ))
+            })?;
+
+        // --- Resolve worktree (existing link, or create + persist + link) ---
+        let store = &self.conversations_db;
+        let (worktree_path, worktree_id, base_sha) = match task.worktree_id.as_deref() {
+            Some(wt_id) => {
+                let row = store
+                    .list_worktrees(&task.project_id)
+                    .map_err(|e| fail_early(format!("Couldn't load the dispatch worktree: {e}")))?
+                    .into_iter()
+                    .find(|w| w.id == wt_id)
+                    .ok_or_else(|| {
+                        fail_early(
+                            "This dispatch's worktree record is missing. \
+                             Create a new dispatch to run it again."
+                                .to_string(),
+                        )
+                    })?;
+                (PathBuf::from(&row.path), row.id.clone(), task.base_sha.clone())
+            }
+            None => {
+                let project_root = PathBuf::from(&project.root_path);
+                let repo_root = git::top_level(&project_root).map_err(|e| {
+                    fail_early(format!(
+                        "This project folder isn't inside a git repository, so Gestu \
+                         can't create an isolated worktree for the dispatch: {e}"
+                    ))
+                })?;
+                let wt_path = Self::dispatch_worktree_path(&project_root, task_id);
+                let branch = Self::dispatch_branch_name(task_id);
+                let created = git::create_worktree(&repo_root, &wt_path, &branch, Some("HEAD"))
+                    .map_err(|e| {
+                        fail_early(format!(
+                            "Couldn't create the dispatch worktree at {}: {e}",
+                            wt_path.display()
+                        ))
+                    })?;
+                let now = Utc::now().timestamp_millis();
+                let row = Worktree {
+                    id: Uuid::new_v4().to_string(),
+                    project_id: task.project_id.clone(),
+                    path: created.path.to_string_lossy().into_owned(),
+                    branch: created.branch.clone(),
+                    base_ref: Some("HEAD".to_string()),
+                    status: WorktreeStatus::Active,
+                    created_at: now,
+                };
+                store.create_worktree(&row).map_err(|e| {
+                    fail_early(format!("Couldn't save the dispatch worktree record: {e}"))
+                })?;
+                store
+                    .update_work_task_links(
+                        task_id,
+                        task.conversation_id.as_deref(),
+                        Some(&row.id),
+                        task.pr_url.as_deref(),
+                        task.pr_number,
+                        Some(&created.head_sha),
+                    )
+                    .map_err(|e| {
+                        fail_early(format!("Couldn't link the worktree to this dispatch: {e}"))
+                    })?;
+                (created.path, row.id, Some(created.head_sha))
+            }
+        };
+        let _ = &base_sha; // persisted via link above / pre-existing task row
+
+        // --- Resolve conversation (existing, or create + persist prompt) ---
+        let now = Utc::now().timestamp_millis();
+        let (conv_id, mut history) = match task.conversation_id.as_deref() {
+            Some(cid) if store.get_conversation(cid).ok().flatten().is_some() => {
+                let conv = store.get_conversation(cid).ok().flatten().expect("checked above");
+                let history: Vec<ChatMessage> =
+                    conv.messages.iter().map(|m| m.to_chat_message()).collect();
+                (cid.to_string(), history)
+            }
+            _ => {
+                let mut conv = Conversation::new(Uuid::new_v4().to_string(), task.title.clone(), now);
+                conv.project_id = Some(task.project_id.clone());
+                conv.worktree_id = Some(worktree_id.clone());
+                conv.work_task_id = Some(task.id.clone());
+                store
+                    .upsert_conversation(&conv)
+                    .map_err(|e| fail_early(format!("Couldn't save the dispatch conversation: {e}")))?;
+                store
+                    .update_work_task_links(
+                        task_id,
+                        Some(&conv.id),
+                        Some(&worktree_id),
+                        task.pr_url.as_deref(),
+                        task.pr_number,
+                        base_sha.as_deref(),
+                    )
+                    .map_err(|e| {
+                        fail_early(format!("Couldn't link the conversation to this dispatch: {e}"))
+                    })?;
+                (conv.id, Vec::new())
+            }
+        };
+        let user_msg = ChatMessage {
+            id: Uuid::new_v4().to_string(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text(task.prompt.clone())],
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: now,
+            stat: None,
+            created_files: Vec::new(),
+        };
+        let origin_base_len = history.len();
+        let _ = store.upsert_message(&conv_id, origin_base_len as i64, &user_msg.to_persisted());
+        history.push(user_msg);
+
+        // --- Registry + preset scope -------------------------------------------
+        let registry = self.build_tool_registry_for_root(worktree_path.clone(), Some(conv_id.clone()));
+        let scope = DispatchScope {
+            preset,
+            root: worktree_path.clone(),
+            max_wallclock_s: Self::DISPATCH_MAX_WALLCLOCK_S,
+            unattended: false,
+        };
+        let scoped = ScopedExecutor::new(registry, scope);
+
+        // --- One harness-shaped turn on this conversation's runtime ------------
+        let candidates = self.build_candidates();
+        if candidates.is_empty() {
+            return Err(fail_early(
+                "No AI provider is configured, so the dispatch can't run. \
+                 Open Settings → Services & Local AI to add one."
+                    .to_string(),
+            ));
+        }
+        let turn_rt = self.runtime_for(&conv_id);
+        if turn_rt.begin() {
+            return Err(fail_early(
+                "This dispatch conversation is already running a turn.".to_string(),
+            ));
+        }
+        turn_rt.reset_for_turn();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        turn_rt.set_cancel(cancel_tx);
+
+        let _ = store.update_work_task_status(task_id, WorkTaskStatus::Running);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+
+        // Wallclock budget: timer fires the runtime cancel; the engine's
+        // per-iteration cancel poll (existing machinery) stops the turn.
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timer = if scoped.scope().max_wallclock_s > 0 {
+            let timed_out_t = Arc::clone(&timed_out);
+            let rt_t = Arc::clone(&turn_rt);
+            let budget = Duration::from_secs(scoped.scope().max_wallclock_s);
+            Some(self.runtime.spawn(async move {
+                tokio::time::sleep(budget).await;
+                timed_out_t.store(true, Ordering::SeqCst);
+                rt_t.cancel();
+            }))
+        } else {
+            None
+        };
+
+        let mut sys_prompt = self.build_system_prompt_for(&candidates[0], false);
+        sys_prompt.push_str("\n\n## Gestu Dispatch (isolated task run)\n");
+        sys_prompt.push_str(&format!(
+            "- Workspace (worktree) directory: {}\n\
+             - Safety preset: {} — {}\n\
+             - File tools are confined to the workspace directory above. \
+               Finish with a summary of what you changed; a human will review it.\n",
+            worktree_path.display(),
+            preset.id(),
+            preset.layman_summary(),
+        ));
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
+        let rt_ev = Arc::clone(&turn_rt);
+        let db_ev = Arc::clone(&self.conversations_db);
+        let conv_id_ev = conv_id.clone();
+        let saw_failure = Arc::new(AtomicBool::new(false));
+        let saw_failure_fwd = Arc::clone(&saw_failure);
+        let fwd = tokio::spawn(async move {
+            let mut turn_appended: usize = 0;
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    TurnEvent::Status(s) => rt_ev.set_status(s),
+                    TurnEvent::TextDelta(t) => rt_ev.append_text(&t),
+                    TurnEvent::ReasoningDelta(r) => rt_ev.append_reasoning(&r),
+                    TurnEvent::ToolCallStarted { name, .. } => {
+                        rt_ev.set_status(format!("Running {name}..."));
+                    }
+                    TurnEvent::MessageAppended(msg) => {
+                        rt_ev.clear_stream_deltas();
+                        // S1b origin-scoped indices: always persist to the
+                        // ORIGIN conversation at its own index. The visible
+                        // `chat_messages` list is NOT appended mid-turn
+                        // (v0: under `&self` the plain-field lock can't move
+                        // into this 'static forwarder; the end-of-turn
+                        // `saved_conversations` refresh surfaces the
+                        // conversation, and opening it reloads messages).
+                        let idx = (origin_base_len + 1 + turn_appended) as i64;
+                        turn_appended += 1;
+                        let _ = db_ev.upsert_message(&conv_id_ev, idx, &msg.to_persisted());
+                    }
+                    TurnEvent::Failed(err_msg) => {
+                        saw_failure_fwd.store(true, Ordering::SeqCst);
+                        let err_note = ChatMessage {
+                            id: Uuid::new_v4().to_string(),
+                            role: ChatRole::Assistant,
+                            parts: vec![MessagePart::Text(format!("Error: {err_msg}"))],
+                            attachments: Vec::new(),
+                            ui_submission: None,
+                            pending: false,
+                            fallback_service_name: None,
+                            status_note: true,
+                            responses_id: None,
+                            timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                            stat: None,
+                            created_files: Vec::new(),
+                        };
+                        // Origin-scoped index (see MessageAppended arm).
+                        let idx = (origin_base_len + 1 + turn_appended) as i64;
+                        turn_appended += 1;
+                        let _ = db_ev.upsert_message(&conv_id_ev, idx, &err_note.to_persisted());
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let turn_opts = TurnOptions {
+            total_privacy: Some(self.settings.total_privacy_mode()),
+            dry_run: Some(self.settings.dry_run_mode()),
+            steering_queue: Some(turn_rt.steering_queue.as_ref()),
+            ..Default::default()
+        };
+        let turn_res = self
+            .engine
+            .run_turn_with_options(
+                TurnParams {
+                    candidates,
+                    history,
+                    system_prompt: Some(sys_prompt),
+                    request_timeout: Some(Duration::from_secs(180)),
+                    allow_tools: true,
+                },
+                Some(&scoped),
+                Some(&ev_tx),
+                Some(&cancel_rx),
+                turn_opts,
+            )
+            .await;
+        drop(ev_tx);
+        let _ = fwd.await;
+        if let Some(timer) = timer {
+            timer.abort();
+        }
+        turn_rt.finish_turn();
+
+        // --- Settle status --------------------------------------------------------
+        let outcome: Result<(), String> = if timed_out.load(Ordering::SeqCst) {
+            Err(format!(
+                "The dispatch ran out of time ({} minutes) and was stopped. \
+                 Its partial work is saved in the worktree for review.",
+                Self::DISPATCH_MAX_WALLCLOCK_S / 60
+            ))
+        } else if saw_failure.load(Ordering::SeqCst) {
+            Err("The dispatch turn reported a failure. See the conversation for details.".to_string())
+        } else {
+            match turn_res {
+                Ok(_) => Ok(()),
+                Err(LlmError::QuotaExceeded {
+                    is_free_tier,
+                    resets_at,
+                    message,
+                    ..
+                }) => {
+                    *self.quota_lockout.write().expect("ql") = Some(QuotaLockoutInfo {
+                        is_free_tier,
+                        resets_at,
+                        message: message.clone(),
+                    });
+                    Err(format!("The dispatch stopped: provider quota exceeded — {message}"))
+                }
+                Err(err) => Err(format!("The dispatch failed: {err}")),
+            }
+        };
+
+        let status = if outcome.is_ok() {
+            WorkTaskStatus::AwaitingReview
+        } else {
+            WorkTaskStatus::Failed
+        };
+        let _ = store.update_work_task_status(task_id, status);
+        *self.saved_conversations.write().expect("convs") =
+            Arc::new(store.list_conversations().unwrap_or_default());
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+
+        match &outcome {
+            Ok(()) => {
+                show_windows_toast(
+                    "Gestu dispatch finished",
+                    &format!("“{}” is ready for your review.", task.title),
+                );
+                Ok(())
+            }
+            Err(msg) => {
+                show_windows_toast(
+                    "Gestu dispatch failed",
+                    &format!("{} stopped: see the conversation for details.", task.title),
+                );
+                Err(msg.clone())
+            }
+        }
+    }
+
     pub fn sync_mcp_servers(&self) {
         let mcp_manager = self.mcp_manager.clone();
         let registry = self.registry.clone();
@@ -3620,5 +4042,50 @@ mod tests {
             Some("- Issue A\n- Issue B")
         );
         assert_eq!(slot.read().unwrap().as_deref(), None);
+    }
+
+    /// S2b: dispatch preset resolution — task override wins when set,
+    /// settings default otherwise (unknown values follow
+    /// `SafetyPreset::from_name`'s documented Standard fallback).
+    #[test]
+    fn dispatch_preset_resolution_prefers_task_then_settings() {
+        assert_eq!(
+            AppController::dispatch_preset_for(Some("safe"), SafetyPreset::Standard),
+            SafetyPreset::Safe
+        );
+        assert_eq!(
+            AppController::dispatch_preset_for(Some("full_access"), SafetyPreset::Safe),
+            SafetyPreset::FullAccess
+        );
+        assert_eq!(
+            AppController::dispatch_preset_for(None, SafetyPreset::FullAccess),
+            SafetyPreset::FullAccess
+        );
+        assert_eq!(
+            AppController::dispatch_preset_for(Some("  "), SafetyPreset::Safe),
+            SafetyPreset::Safe
+        );
+        assert_eq!(
+            AppController::dispatch_preset_for(Some("garbage"), SafetyPreset::Safe),
+            SafetyPreset::Standard
+        );
+    }
+
+    /// S2b: worktree path/branch naming — `<root>/.gestu-worktrees/<task>`,
+    /// branch `gestu/<task>`, with unsafe id characters sanitized.
+    #[test]
+    fn dispatch_worktree_path_and_branch_are_sanitized() {
+        let root = Path::new("C:\\proj");
+        assert_eq!(
+            AppController::dispatch_worktree_path(root, "abc-123"),
+            PathBuf::from("C:\\proj\\.gestu-worktrees\\abc-123")
+        );
+        assert_eq!(AppController::dispatch_branch_name("abc-123"), "gestu/abc-123");
+        assert_eq!(
+            AppController::dispatch_branch_name("a/b c:d"),
+            "gestu/a-b-c-d"
+        );
+        assert_eq!(AppController::dispatch_path_segment("///"), "task");
+        assert_eq!(AppController::dispatch_path_segment(""), "task");
     }
 }

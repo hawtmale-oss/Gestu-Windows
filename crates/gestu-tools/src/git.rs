@@ -1,0 +1,701 @@
+//! Minimal `git` worktree / status / diff helpers (S2a).
+//!
+//! Thin synchronous wrappers around the `git` CLI using argv-array spawns
+//! (no shell), following the house timeout/capped-pipe pattern from
+//! `powershell.rs`, adapted to `std::process` because this API is sync:
+//! reader threads drain stdout/stderr (capped in memory, excess discarded
+//! so the child never blocks on a full pipe) while the main thread polls
+//! `try_wait` and kills the child on timeout.
+
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cap for captured stderr on ordinary commands (excess is drained/discarded).
+const MAX_STDERR_BYTES: usize = 256 * 1024;
+/// Cap for captured stdout on ordinary commands (excess is drained/discarded).
+const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+/// `diff_text` output cap: 512 KiB, truncated with a marker line beyond that.
+const MAX_DIFF_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitWorktree {
+    pub path: PathBuf,
+    pub branch: String,
+    pub head_sha: String,
+}
+
+struct GitOutput {
+    stdout: Vec<u8>,
+    stdout_truncated: bool,
+    stderr: Vec<u8>,
+    success: bool,
+    exit_code: Option<i32>,
+}
+
+/// Spawn a reader thread that stores at most `cap` bytes while draining the
+/// rest, so a noisy child cannot grow memory without bound or stall on a
+/// full pipe (same contract as `read_capped_stream` in `powershell.rs`).
+fn spawn_capped_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut out = Vec::with_capacity(cap.min(8192));
+        let mut buf = [0u8; 8192];
+        let mut truncated = false;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() < cap {
+                        let keep = (cap - out.len()).min(n);
+                        out.extend_from_slice(&buf[..keep]);
+                        if keep < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (out, truncated)
+    })
+}
+
+fn run_git(cwd: &Path, args: &[OsString], stdout_cap: usize) -> Result<GitOutput, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run `git {}`: {e}", args_display(args)))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = stdout_pipe.map(|p| spawn_capped_reader(p, stdout_cap));
+    let stderr_reader = stderr_pipe.map(|p| spawn_capped_reader(p, MAX_STDERR_BYTES));
+
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_reader {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "`git {}` timed out after {}s",
+                        args_display(args),
+                        GIT_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "failed waiting for `git {}`: {e}",
+                    args_display(args)
+                ));
+            }
+        }
+    };
+
+    let (stdout, stdout_truncated) = stdout_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let (stderr, _stderr_truncated) = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(GitOutput {
+        stdout,
+        stdout_truncated,
+        stderr,
+        success: status.success(),
+        exit_code: status.code(),
+    })
+}
+
+fn args_display(args: &[OsString]) -> String {
+    args.iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn git_stdout(cwd: &Path, args: &[OsString]) -> Result<String, String> {
+    git_stdout_capped(cwd, args, MAX_STDOUT_BYTES).map(|(out, _)| out)
+}
+
+fn git_stdout_capped(
+    cwd: &Path,
+    args: &[OsString],
+    stdout_cap: usize,
+) -> Result<(String, bool), String> {
+    let out = run_git(cwd, args, stdout_cap)?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.success {
+        Ok((stdout, out.stdout_truncated))
+    } else {
+        Err(error_from_output(&out, args))
+    }
+}
+
+fn error_from_output(out: &GitOutput, args: &[OsString]) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let trimmed = stderr.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        match out.exit_code {
+            Some(code) => format!("`git {}` exited with code {code}", args_display(args)),
+            None => format!("`git {}` failed", args_display(args)),
+        }
+    }
+}
+
+/// Minimal ref validation: nonempty, no whitespace/control characters, and
+/// no leading `-` (which git would parse as a flag rather than a ref).
+fn validate_ref_arg(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{what} must not be empty"));
+    }
+    if value.starts_with('-') {
+        return Err(format!("invalid {what} {value:?}: must not start with '-'"));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "invalid {what} {value:?}: must not contain whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn strings_to_args(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+pub fn create_worktree(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<GitWorktree, String> {
+    validate_ref_arg(branch, "branch")?;
+    if let Some(base) = base {
+        validate_ref_arg(base, "base")?;
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create parent directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let mut args: Vec<OsString> = strings_to_args(&["worktree", "add", "-b", branch]);
+    args.push(path.as_os_str().to_owned());
+    if let Some(base) = base {
+        args.push(OsString::from(base));
+    }
+    git_stdout(repo, &args)?;
+
+    let sha = head_sha(path).map_err(|e| {
+        format!(
+            "created worktree at {} but failed to resolve HEAD: {e}",
+            path.display()
+        )
+    })?;
+    Ok(GitWorktree {
+        path: path.to_path_buf(),
+        branch: branch.to_string(),
+        head_sha: sha,
+    })
+}
+
+pub fn list_worktrees(repo: &Path) -> Result<Vec<GitWorktree>, String> {
+    let text = git_stdout(repo, &strings_to_args(&["worktree", "list", "--porcelain"]))?;
+    Ok(parse_worktree_list(&text))
+}
+
+/// Parse `git worktree list --porcelain` output. Pure/helper so detached-HEAD
+/// handling can be unit-tested without a repo.
+fn parse_worktree_list(text: &str) -> Vec<GitWorktree> {
+    let mut worktrees = Vec::new();
+    let mut path: Option<PathBuf> = None;
+    let mut head = String::new();
+    let mut branch_ref: Option<String> = None;
+    let mut detached = false;
+
+    let flush = |worktrees: &mut Vec<GitWorktree>,
+                 path: &mut Option<PathBuf>,
+                 head: &mut String,
+                 branch_ref: &mut Option<String>,
+                 detached: &mut bool| {
+        if let Some(p) = path.take() {
+            let branch = if let Some(b) = branch_ref.take() {
+                b.strip_prefix("refs/heads/").unwrap_or(&b).to_string()
+            } else if *detached {
+                if head.is_empty() {
+                    "(detached)".to_string()
+                } else {
+                    head.get(..7).unwrap_or(head.as_str()).to_string()
+                }
+            } else {
+                String::new()
+            };
+            worktrees.push(GitWorktree {
+                path: p,
+                branch,
+                head_sha: std::mem::take(head),
+            });
+        } else {
+            head.clear();
+            branch_ref.take();
+        }
+        *detached = false;
+    };
+
+    for line in text.lines() {
+        if line.is_empty() {
+            flush(
+                &mut worktrees,
+                &mut path,
+                &mut head,
+                &mut branch_ref,
+                &mut detached,
+            );
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            flush(
+                &mut worktrees,
+                &mut path,
+                &mut head,
+                &mut branch_ref,
+                &mut detached,
+            );
+            path = Some(PathBuf::from(rest));
+        } else if let Some(rest) = line.strip_prefix("HEAD ") {
+            head = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            branch_ref = Some(rest.trim().to_string());
+        } else if line == "detached" {
+            detached = true;
+        }
+        // `bare`, `locked ...`, `prunable ...` lines need no handling.
+    }
+    flush(
+        &mut worktrees,
+        &mut path,
+        &mut head,
+        &mut branch_ref,
+        &mut detached,
+    );
+    worktrees
+}
+
+pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
+    let mut args: Vec<OsString> = strings_to_args(&["worktree", "remove"]);
+    if force {
+        args.push(OsString::from("--force"));
+    }
+    args.push(path.as_os_str().to_owned());
+    git_stdout(repo, &args)?;
+    Ok(())
+}
+
+pub fn head_sha(repo: &Path) -> Result<String, String> {
+    let text = git_stdout(repo, &strings_to_args(&["rev-parse", "HEAD"]))?;
+    let sha = text.trim().to_string();
+    if sha.is_empty() {
+        return Err("`git rev-parse HEAD` produced no output".to_string());
+    }
+    Ok(sha)
+}
+
+pub fn current_branch(repo: &Path) -> Result<Option<String>, String> {
+    let args = strings_to_args(&["symbolic-ref", "--short", "-q", "HEAD"]);
+    let out = run_git(repo, &args, MAX_STDOUT_BYTES)?;
+    if out.success {
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if name.is_empty() { None } else { Some(name) });
+    }
+    // Detached HEAD: symbolic-ref -q exits 1 with empty stderr.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.trim().is_empty() {
+        Ok(None)
+    } else {
+        Err(error_from_output(&out, &args))
+    }
+}
+
+pub fn top_level(path: &Path) -> Result<PathBuf, String> {
+    let text = git_stdout(path, &strings_to_args(&["rev-parse", "--show-toplevel"]))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("`git rev-parse --show-toplevel` produced no output".to_string());
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+pub fn status_porcelain(repo: &Path) -> Result<Vec<String>, String> {
+    let text = git_stdout(repo, &strings_to_args(&["status", "--porcelain"]))?;
+    Ok(text.lines().map(|l| l.to_string()).collect())
+}
+
+pub fn untracked_files(repo: &Path) -> Result<Vec<String>, String> {
+    Ok(status_porcelain(repo)?
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("?? ")
+                .or_else(|| line.strip_prefix("??"))
+                .map(|p| p.to_string())
+        })
+        .collect())
+}
+
+pub fn diff_text(repo: &Path, base: Option<&str>) -> Result<String, String> {
+    let args = match base {
+        Some(base) => {
+            validate_ref_arg(base, "base")?;
+            strings_to_args(&["diff", base])
+        }
+        None => strings_to_args(&["diff", "HEAD"]),
+    };
+    // Capture one byte past the cap so the reader flags truncation.
+    let (text, reader_truncated) = git_stdout_capped(repo, &args, MAX_DIFF_BYTES + 1)?;
+    if !reader_truncated && text.len() <= MAX_DIFF_BYTES {
+        return Ok(text);
+    }
+    let mut cut = MAX_DIFF_BYTES.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = text[..cut].to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("[... truncated: diff exceeded 512 KiB ...]\n");
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    fn git_available() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn tempfile_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_git_ok(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn git {args:?} in {}: {e}", cwd.display()));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Returns (base, repo): repo is `<base>/repo` with one committed file.
+    fn make_repo(prefix: &str) -> (PathBuf, PathBuf) {
+        let base = tempfile_dir(prefix);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["config", "user.email", "gestu-test@example.com"]);
+        run_git_ok(&repo, &["config", "user.name", "Gestu Test"]);
+        run_git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+        run_git_ok(&repo, &["config", "core.autocrlf", "false"]);
+        std::fs::write(repo.join("hello.txt"), "line1\nline2\n").unwrap();
+        run_git_ok(&repo, &["add", "hello.txt"]);
+        run_git_ok(&repo, &["commit", "-m", "init"]);
+        (base, repo)
+    }
+
+    fn cleanup(base: &Path) {
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn create_worktree_checks_out_branch_and_isolates_files() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_create_wt");
+        // Nested path: parent does not exist yet and must be created.
+        let wt_path = base.join("nested").join("wt-feature");
+
+        let wt = create_worktree(&repo, &wt_path, "feature/test", None).expect("create worktree");
+        assert_eq!(wt.path, wt_path);
+        assert_eq!(wt.branch, "feature/test");
+        assert_eq!(wt.head_sha, head_sha(&repo).unwrap());
+        assert!(wt_path.join("hello.txt").is_file());
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("hello.txt")).unwrap(),
+            "line1\nline2\n"
+        );
+        assert_eq!(
+            current_branch(&wt_path).unwrap().as_deref(),
+            Some("feature/test")
+        );
+
+        // Editing the worktree copy must not touch the main checkout.
+        std::fs::write(wt_path.join("hello.txt"), "line1\nWORKTREE_EDIT\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "line1\nline2\n",
+            "main repo file must be untouched by worktree edits"
+        );
+
+        // Existing branch must fail cleanly (no -B force).
+        let dup_path = base.join("wt-duplicate");
+        let dup_err = create_worktree(&repo, &dup_path, "feature/test", None)
+            .expect_err("duplicate branch must fail");
+        assert!(
+            dup_err.contains("already exists") || dup_err.contains("feature/test"),
+            "unexpected duplicate-branch error: {dup_err}"
+        );
+
+        // Restore clean state, then a plain remove succeeds.
+        std::fs::write(wt_path.join("hello.txt"), "line1\nline2\n").unwrap();
+        remove_worktree(&repo, &wt_path, false).expect("remove clean worktree");
+        assert!(!wt_path.exists());
+
+        cleanup(&base);
+    }
+
+    #[test]
+    fn list_worktrees_shows_main_and_created() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_list_wt");
+        let wt_path = base.join("wt-listed");
+        create_worktree(&repo, &wt_path, "feature/list", None).expect("create worktree");
+
+        let list = list_worktrees(&repo).expect("list worktrees");
+        assert_eq!(list.len(), 2, "expected main + created, got {list:?}");
+
+        let main = list
+            .iter()
+            .find(|w| w.path.file_name().map(|n| n == "repo").unwrap_or(false))
+            .expect("main worktree in list");
+        assert_eq!(main.branch, "main");
+        assert_eq!(main.head_sha, head_sha(&repo).unwrap());
+
+        let created = list
+            .iter()
+            .find(|w| {
+                w.path
+                    .file_name()
+                    .map(|n| n == "wt-listed")
+                    .unwrap_or(false)
+            })
+            .expect("created worktree in list");
+        assert_eq!(created.branch, "feature/list");
+        assert_eq!(created.head_sha, main.head_sha);
+
+        remove_worktree(&repo, &wt_path, false).expect("cleanup worktree");
+        cleanup(&base);
+    }
+
+    #[test]
+    fn remove_worktree_dirty_requires_force() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_remove_wt");
+        let wt_path = base.join("wt-dirty");
+        create_worktree(&repo, &wt_path, "feature/dirty", None).expect("create worktree");
+
+        std::fs::write(wt_path.join("hello.txt"), "dirty\n").unwrap();
+        let err = remove_worktree(&repo, &wt_path, false)
+            .expect_err("removing a dirty worktree without force must fail");
+        assert!(!err.is_empty(), "error must carry trimmed git stderr");
+        assert!(
+            wt_path.exists(),
+            "failed removal must leave worktree in place"
+        );
+
+        remove_worktree(&repo, &wt_path, true).expect("force remove dirty worktree");
+        assert!(!wt_path.exists());
+
+        cleanup(&base);
+    }
+
+    #[test]
+    fn status_porcelain_and_untracked_reflect_changes() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_status");
+
+        assert!(
+            status_porcelain(&repo).unwrap().is_empty(),
+            "fresh repo is clean"
+        );
+        assert!(untracked_files(&repo).unwrap().is_empty());
+
+        std::fs::write(repo.join("hello.txt"), "line1\nMODIFIED\n").unwrap();
+        std::fs::write(repo.join("untracked.txt"), "new\n").unwrap();
+
+        let status = status_porcelain(&repo).unwrap();
+        assert!(
+            status.iter().any(|l| l == " M hello.txt"),
+            "expected modified line, got {status:?}"
+        );
+        assert!(
+            status.iter().any(|l| l == "?? untracked.txt"),
+            "expected untracked line, got {status:?}"
+        );
+        assert_eq!(
+            untracked_files(&repo).unwrap(),
+            vec!["untracked.txt".to_string()]
+        );
+
+        cleanup(&base);
+    }
+
+    #[test]
+    fn diff_text_none_and_against_base_sha() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_diff");
+        let base_sha = head_sha(&repo).unwrap();
+
+        std::fs::write(repo.join("hello.txt"), "line1\nline2 CHANGED\nline3\n").unwrap();
+
+        let vs_head = diff_text(&repo, None).unwrap();
+        assert!(
+            vs_head.contains("+line2 CHANGED"),
+            "diff vs HEAD: {vs_head}"
+        );
+        assert!(vs_head.contains("-line2"), "diff vs HEAD: {vs_head}");
+
+        // Unstaged worktree-vs-base must also show the change.
+        let vs_base = diff_text(&repo, Some(&base_sha)).unwrap();
+        assert!(
+            vs_base.contains("+line2 CHANGED"),
+            "diff vs base: {vs_base}"
+        );
+
+        // After committing, vs HEAD is clean but vs base still shows it.
+        run_git_ok(&repo, &["add", "hello.txt"]);
+        run_git_ok(&repo, &["commit", "-m", "change line2"]);
+        assert!(diff_text(&repo, None).unwrap().trim().is_empty());
+        let vs_base_after = diff_text(&repo, Some(&base_sha)).unwrap();
+        assert!(
+            vs_base_after.contains("+line2 CHANGED"),
+            "post-commit diff vs base: {vs_base_after}"
+        );
+
+        cleanup(&base);
+    }
+
+    #[test]
+    fn head_branch_top_level_and_non_repo() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_sanity");
+
+        let sha = head_sha(&repo).unwrap();
+        assert_eq!(sha.len(), 40, "expected full SHA-1, got {sha}");
+        assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+
+        assert_eq!(current_branch(&repo).unwrap().as_deref(), Some("main"));
+
+        let top = top_level(&repo).unwrap();
+        assert!(
+            top.ends_with("repo"),
+            "top_level should end with repo dir, got {}",
+            top.display()
+        );
+        // Subdirectory resolves to the same top level.
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(top_level(&sub).unwrap(), top);
+
+        // Non-repo dir fails cleanly.
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(head_sha(&plain).is_err());
+        assert!(top_level(&plain).is_err());
+        assert!(status_porcelain(&plain).is_err());
+        assert!(current_branch(&plain).is_err());
+
+        // Branch validation.
+        assert!(create_worktree(&repo, &base.join("wt-bad"), "bad branch", None).is_err());
+        assert!(create_worktree(&repo, &base.join("wt-bad"), "", None).is_err());
+
+        cleanup(&base);
+    }
+
+    #[test]
+    fn parse_worktree_list_handles_detached_head() {
+        let text = "worktree C:/tmp/repo\nHEAD 0123456789abcdef0123456789abcdef01234567\nbranch refs/heads/main\n\nworktree C:/tmp/wt-detached\nHEAD abcdef0123456789abcdef0123456789abcdef01\ndetached\n";
+        let parsed = parse_worktree_list(&text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].branch, "main");
+        assert_eq!(parsed[0].head_sha.len(), 40);
+        assert_eq!(
+            parsed[1].branch, "abcdef0",
+            "detached branch is the short SHA"
+        );
+        assert_eq!(parsed[1].path, PathBuf::from("C:/tmp/wt-detached"));
+    }
+}

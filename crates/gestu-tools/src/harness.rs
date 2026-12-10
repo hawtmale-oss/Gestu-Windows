@@ -685,22 +685,25 @@ fn resolve_contained_path(
         });
     }
 
-    // If the file already exists, also verify its canonical path stays inside root (symlink check).
-    if clean.exists() {
-        let canon = fs::canonicalize(&clean).map_err(|e| PatchError::Apply {
-            path: rel.to_string(),
-            line_number,
-            reason: format!("Failed canonicalizing path: {e}"),
-        })?;
+    // Symlink check: canonicalize the nearest existing ancestor too, so a
+    // non-existent leaf under a symlinked/junction dir cannot escape (F4).
+    // Dangling symlink leaves are rejected outright (scoped_fs parity).
+    if let Ok(meta) = fs::symlink_metadata(&clean)
+        && meta.file_type().is_symlink()
+        && !clean.exists()
+    {
+        return Err(PatchError::Apply { path: rel.to_string(), line_number, reason: "Dangling symlink not allowed".into() });
+    }
+    let mut ancestor = clean.clone();
+    while !ancestor.exists() && !ancestor.pop() {}
+    if let Ok(canon) = fs::canonicalize(&ancestor) {
         let ck = canonical_path_key(&canon);
         if ck != root_key && !ck.starts_with(&prefix) {
-            return Err(PatchError::Apply {
-                path: rel.to_string(),
-                line_number,
-                reason: "Symlink resolves outside workspace root".into(),
-            });
+            return Err(PatchError::Apply { path: rel.to_string(), line_number, reason: "Symlink resolves outside workspace root".into() });
         }
-        return Ok(canon);
+        if ancestor == clean {
+            return Ok(canon);
+        }
     }
 
     Ok(clean)
