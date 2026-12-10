@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Local};
-use gestu_storage::models::{ChatRole, TaskTrigger, WorkTaskStatus};
+use gestu_storage::models::{ChatRole, SafetyPreset, TaskTrigger, WorkTaskStatus};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, Focusable as _,
@@ -33,7 +33,8 @@ use crate::ui::palette::{
 use crate::ui::projects::{
     AnnotationTarget, PROMPT_PLACEHOLDER, ProjectsCallbacks, ProjectsUiState, REVIEW_NOTE_PLACEHOLDER,
     ReviewUiAction, SCHEDULED_PROMPT_PLACEHOLDER, SCHEDULE_TIME_PLACEHOLDER, ScheduleKind,
-    effective_selected_id, render_projects, scheduled_form_cron, title_from_prompt,
+    effective_selected_id, render_projects, scheduled_edit_prefill, scheduled_form_cron,
+    title_from_prompt,
 };
 use crate::ui::settings::{SettingsInputs, render_settings};
 use crate::ui::sidebar::{
@@ -909,6 +910,10 @@ impl Render for GestuShell {
         let pj_slot_sched_weekday = self.projects_state.clone();
         let pj_slot_sched_preset = self.projects_state.clone();
         let ctrl_pj_sched_delete = ctrl.clone();
+        let pj_slot_sched_delete = self.projects_state.clone();
+        let pj_slot_sched_edit = self.projects_state.clone();
+        let ctrl_pj_sched_edit = ctrl.clone();
+        let pj_slot_sched_cancel = self.projects_state.clone();
 
         let projects_callbacks = ProjectsCallbacks {
             on_select_project: Arc::new(move |pid, app| {
@@ -1021,7 +1026,7 @@ impl Render for GestuShell {
             // projects.rs) and create the project-bound task; the
             // prompt is cleared only on success, like `on_start_job`.
             on_create_scheduled: Arc::new(move |window, app| {
-                let (pid, prompt_ent, time_ent, kind, weekday, preset) = {
+                let (pid, prompt_ent, time_ent, kind, weekday, preset, editing_id) = {
                     let g = lock_recover(&pj_slot_sched_create);
                     (
                         effective_selected_id(
@@ -1033,6 +1038,7 @@ impl Render for GestuShell {
                         g.scheduled_kind,
                         g.scheduled_weekday,
                         g.scheduled_preset,
+                        g.editing_scheduled_id.clone(),
                     )
                 };
                 let Some(pid) = pid else { return };
@@ -1050,19 +1056,50 @@ impl Render for GestuShell {
                         g.scheduled_error = Some(e);
                     }
                     Ok((prompt, cron)) => {
-                        ctrl_pj_sched_create.task_store.create_scheduled_task(
-                            &title_from_prompt(&prompt),
-                            &prompt,
-                            Some(&cron),
-                            TaskTrigger::Cron,
-                            Some(&pid),
-                            Some(preset.id()),
-                        );
-                        {
-                            let mut g = lock_recover(&pj_slot_sched_create);
-                            g.scheduled_error = None;
+                        // S31: in edit mode the same submit saves the
+                        // loaded task in place and clears edit state +
+                        // form; otherwise it creates as before.
+                        if let Some(edit_id) = editing_id {
+                            match ctrl_pj_sched_create.update_scheduled_task(
+                                &edit_id,
+                                &pid,
+                                &title_from_prompt(&prompt),
+                                &prompt,
+                                &cron,
+                                Some(preset.id()),
+                            ) {
+                                Ok(_) => {
+                                    {
+                                        let mut g = lock_recover(&pj_slot_sched_create);
+                                        g.scheduled_error = None;
+                                        g.editing_scheduled_id = None;
+                                        g.scheduled_kind = ScheduleKind::EveryDay;
+                                        g.scheduled_weekday = 1;
+                                        g.scheduled_preset = SafetyPreset::Standard;
+                                    }
+                                    prompt_ent.update(app, |st, c| st.set_value("", window, c));
+                                    time_ent.update(app, |st, c| st.set_value("", window, c));
+                                }
+                                Err(e) => {
+                                    let mut g = lock_recover(&pj_slot_sched_create);
+                                    g.scheduled_error = Some(e);
+                                }
+                            }
+                        } else {
+                            ctrl_pj_sched_create.task_store.create_scheduled_task(
+                                &title_from_prompt(&prompt),
+                                &prompt,
+                                Some(&cron),
+                                TaskTrigger::Cron,
+                                Some(&pid),
+                                Some(preset.id()),
+                            );
+                            {
+                                let mut g = lock_recover(&pj_slot_sched_create);
+                                g.scheduled_error = None;
+                            }
+                            prompt_ent.update(app, |st, c| st.set_value("", window, c));
                         }
-                        prompt_ent.update(app, |st, c| st.set_value("", window, c));
                     }
                 }
                 app.refresh_windows();
@@ -1071,6 +1108,15 @@ impl Render for GestuShell {
             // `ProjectsCallbacks::on_delete_scheduled`).
             on_delete_scheduled: Arc::new(move |task_id, app| {
                 ctrl_pj_sched_delete.task_store.remove_task(&task_id);
+                // S31: deleting the task loaded in the form exits
+                // edit mode (its id no longer exists to save).
+                {
+                    let mut g = lock_recover(&pj_slot_sched_delete);
+                    if g.editing_scheduled_id.as_deref() == Some(task_id.as_str()) {
+                        g.editing_scheduled_id = None;
+                        g.scheduled_error = None;
+                    }
+                }
                 app.refresh_windows();
             }),
             on_scheduled_kind_change: Arc::new(move |kind, app| {
@@ -1092,6 +1138,48 @@ impl Render for GestuShell {
                 g.scheduled_preset = preset;
                 g.scheduled_error = None;
                 drop(g);
+                app.refresh_windows();
+            }),
+            // S31: load the task into the scheduled form (prompt/time
+            // entities + kind/weekday/preset chips) and record it as
+            // the editing target; the submit handler branches on it.
+            on_edit_scheduled: Arc::new(move |task_id, window, app| {
+                let Some(task) = ctrl_pj_sched_edit
+                    .task_store
+                    .list_tasks()
+                    .into_iter()
+                    .find(|t| t.id == task_id)
+                else {
+                    app.refresh_windows();
+                    return;
+                };
+                let prefill = scheduled_edit_prefill(&task);
+                let (prompt_ent, time_ent) = {
+                    let mut g = lock_recover(&pj_slot_sched_edit);
+                    g.editing_scheduled_id = Some(task_id);
+                    g.scheduled_kind = prefill.kind;
+                    g.scheduled_weekday = prefill.weekday;
+                    g.scheduled_preset = prefill.preset;
+                    g.scheduled_error = None;
+                    (g.scheduled_prompt.clone(), g.scheduled_time.clone())
+                };
+                prompt_ent.update(app, |st, c| st.set_value(&prefill.prompt, window, c));
+                time_ent.update(app, |st, c| st.set_value(&prefill.time, window, c));
+                app.refresh_windows();
+            }),
+            // S31: exit edit mode, restoring the untouched form.
+            on_cancel_scheduled_edit: Arc::new(move |window, app| {
+                let (prompt_ent, time_ent) = {
+                    let mut g = lock_recover(&pj_slot_sched_cancel);
+                    g.editing_scheduled_id = None;
+                    g.scheduled_error = None;
+                    g.scheduled_kind = ScheduleKind::EveryDay;
+                    g.scheduled_weekday = 1;
+                    g.scheduled_preset = SafetyPreset::Standard;
+                    (g.scheduled_prompt.clone(), g.scheduled_time.clone())
+                };
+                prompt_ent.update(app, |st, c| st.set_value("", window, c));
+                time_ent.update(app, |st, c| st.set_value("", window, c));
                 app.refresh_windows();
             }),
             on_new_project: Arc::new(move |app| {

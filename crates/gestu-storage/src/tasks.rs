@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use tokio::sync::watch;
 
 use crate::cron::CronExpression;
-use crate::db::lock_recover;
+use crate::db::{DbError, lock_recover};
 use crate::models::{ScheduledTask, TaskExecutionLogEntry, TaskStatus, TaskTrigger};
 use crate::settings::{AppSettings, KEY_SCHEDULED_TASKS, parse_json_or_backup};
 
@@ -108,6 +108,53 @@ impl TaskStore {
         current.push(task.clone());
         self.write_tasks(&current);
         task
+    }
+
+    /// S31: update the editable fields of the task identified by
+    /// `task.id`: `description` (the title the create path derives
+    /// from the prompt), `prompt`, `cron`, `trigger`, `project_id`
+    /// and `safety_preset` — exactly the fields
+    /// [`Self::create_scheduled_task`] sets. `id`,
+    /// `created_at_epoch_ms` and the run-state fields (`status`,
+    /// `last_result`, `consecutive_failures`, `running_since_epoch_ms`,
+    /// `recent_executions`, `is_hidden`) are preserved from the stored
+    /// row even if `task` carries different values. For a cron task
+    /// the next fire time is recomputed from the new cron exactly as
+    /// in `build_task` (heartbeat → `0`; non-cron → the caller's
+    /// `scheduled_at_epoch_ms`). Returns `Ok(false)` when no task has
+    /// that id.
+    pub fn update_scheduled_task(
+        &self,
+        task: &ScheduledTask,
+    ) -> Result<bool, DbError> {
+        let _g = lock_recover(&self.lock);
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut current = self.read_tasks();
+        let Some(existing) = current.iter_mut().find(|t| t.id == task.id) else {
+            return Ok(false);
+        };
+        let new_scheduled_at = if task.trigger == TaskTrigger::Heartbeat {
+            0
+        } else if task.trigger == TaskTrigger::Cron {
+            match task.cron.as_deref() {
+                Some(expr) => CronExpression::parse(expr)
+                    .ok()
+                    .and_then(|p| p.next_fire_after(now))
+                    .unwrap_or(now),
+                None => existing.scheduled_at_epoch_ms,
+            }
+        } else {
+            task.scheduled_at_epoch_ms
+        };
+        existing.description = task.description.clone();
+        existing.prompt = task.prompt.clone();
+        existing.cron = task.cron.clone();
+        existing.trigger = task.trigger;
+        existing.project_id = task.project_id.clone();
+        existing.safety_preset = task.safety_preset.clone();
+        existing.scheduled_at_epoch_ms = new_scheduled_at;
+        self.write_tasks(&current);
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -354,5 +401,66 @@ mod tests {
             settings.get_string(backup).as_deref(),
             Some("corrupt-tasks!!")
         );
+    }
+
+    #[test]
+    fn update_scheduled_task_replaces_editable_fields_and_preserves_rest() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = TaskStore::new(settings);
+        let created = store.create_scheduled_task(
+            "Nightly",
+            "tidy",
+            Some("0 9 * * *"),
+            TaskTrigger::Cron,
+            Some("p1"),
+            Some("standard"),
+        );
+        let created_at = created.created_at_epoch_ms;
+
+        // Every field the caller sends that must be preserved differs,
+        // so a leak through would fail loudly below.
+        let mut updated = created.clone();
+        updated.description = "Nightly tidy".to_string();
+        updated.prompt = "tidy hard".to_string();
+        updated.cron = Some("30 9 * * 1-5".to_string());
+        updated.safety_preset = Some("safe".to_string());
+        updated.created_at_epoch_ms = 999;
+        updated.status = TaskStatus::Completed;
+        updated.last_result = Some("bogus".to_string());
+        updated.consecutive_failures = 7;
+        updated.running_since_epoch_ms = 123;
+        assert!(matches!(
+            store.update_scheduled_task(&updated),
+            Ok(true)
+        ));
+
+        let stored = store
+            .list_tasks()
+            .into_iter()
+            .find(|t| t.id == created.id)
+            .expect("updated task still listed");
+        assert_eq!(stored.description, "Nightly tidy");
+        assert_eq!(stored.prompt, "tidy hard");
+        assert_eq!(stored.cron.as_deref(), Some("30 9 * * 1-5"));
+        assert_eq!(stored.trigger, TaskTrigger::Cron);
+        assert_eq!(stored.project_id.as_deref(), Some("p1"));
+        assert_eq!(stored.safety_preset.as_deref(), Some("safe"));
+        // Preserved: identity, creation stamp and run state.
+        assert_eq!(stored.id, created.id);
+        assert_eq!(stored.created_at_epoch_ms, created_at);
+        assert_eq!(stored.status, TaskStatus::Pending);
+        assert_eq!(stored.last_result, None);
+        assert_eq!(stored.consecutive_failures, 0);
+        assert_eq!(stored.running_since_epoch_ms, 0);
+        // Next fire recomputed from the new cron (a bare `> created`
+        // assert would race the wall clock around 09:00/09:30).
+        assert!(stored.scheduled_at_epoch_ms > 0);
+
+        let mut unknown = created.clone();
+        unknown.id = "no-such-task".to_string();
+        assert!(matches!(
+            store.update_scheduled_task(&unknown),
+            Ok(false)
+        ));
     }
 }

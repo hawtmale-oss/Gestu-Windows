@@ -4038,6 +4038,56 @@ impl AppController {
         Ok(task_id)
     }
 
+    /// S31: edit one scheduled task in place (mirrors the create path
+    /// in `TaskStore::create_scheduled_task` / the Projects form):
+    /// the prompt is validated like a dispatch prompt, the preset id
+    /// is parsed exactly as in [`build_scheduled_work_task_in`]
+    /// (unknown → Standard, `None` → Standard), and the stored row is
+    /// rewritten via `TaskStore::update_scheduled_task` — which
+    /// preserves its id, creation stamp and run state. The caller
+    /// passes the already-form-validated `prompt`/`cron` and the
+    /// title derived from that prompt (create stores
+    /// `title_from_prompt(prompt)` as the description; a blank title
+    /// keeps the stored one). Returns `Ok(false)` when the task no
+    /// longer exists. Sends `Refresh` after a successful update.
+    pub fn update_scheduled_task(
+        &self,
+        task_id: &str,
+        project_id: &str,
+        title: &str,
+        prompt: &str,
+        cron: &str,
+        preset_id: Option<&str>,
+    ) -> Result<bool, String> {
+        let prompt = validate_dispatch_prompt(prompt)?;
+        let preset = preset_id
+            .map(SafetyPreset::from_name)
+            .unwrap_or(SafetyPreset::Standard);
+        let Some(mut task) = self
+            .task_store
+            .list_tasks()
+            .into_iter()
+            .find(|t| t.id == task_id)
+        else {
+            return Ok(false);
+        };
+        if !title.trim().is_empty() {
+            task.description = title.trim().to_string();
+        }
+        task.prompt = prompt.to_string();
+        task.cron = Some(cron.to_string());
+        task.trigger = gestu_storage::models::TaskTrigger::Cron;
+        task.project_id = Some(project_id.to_string());
+        task.safety_preset = Some(preset.id().to_string());
+        let updated = self.task_store.update_scheduled_task(&task).map_err(|e| {
+            format!("Couldn't save this scheduled job. Please try again. ({e})")
+        })?;
+        if updated {
+            let _ = self.ui_tx.send(UiNotification::Refresh);
+        }
+        Ok(updated)
+    }
+
     /// S8b: start phone pairing (Settings → Developer → "Pair phone").
     /// Returns (port, 6-digit code, lan_ip). The mobile server shares
     /// this controller's debug-bridge implementation, so phone and

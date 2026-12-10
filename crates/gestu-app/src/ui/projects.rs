@@ -77,6 +77,15 @@ pub const SCHEDULED_PROMPT_PLACEHOLDER: &str = "What should happen?";
 /// S7b: add-form submit label.
 pub const SCHEDULE_SUBMIT_LABEL: &str = "Schedule";
 
+/// S31: per-row edit button label.
+pub const EDIT_LABEL: &str = "Edit";
+
+/// S31: form submit label while editing an existing scheduled task.
+pub const SAVE_CHANGES_LABEL: &str = "Save changes";
+
+/// S31: button beside Save that exits edit mode.
+pub const CANCEL_EDIT_LABEL: &str = "Cancel edit";
+
 /// S7b: validation error, time not strictly `HH:MM` (24-hour).
 pub const SCHEDULE_TIME_ERROR: &str = "Use 24-hour time like 09:30.";
 
@@ -485,6 +494,9 @@ pub struct ProjectsUiState {
     pub scheduled_preset: SafetyPreset,
     /// S7b: scheduled-form validation error (layman text verbatim).
     pub scheduled_error: Option<String>,
+    /// S31: scheduled task currently loaded in the form for editing;
+    /// `None` = the form creates a new task.
+    pub editing_scheduled_id: Option<String>,
 }
 
 impl ProjectsUiState {
@@ -514,6 +526,7 @@ impl ProjectsUiState {
             scheduled_weekday: 1,
             scheduled_preset: SafetyPreset::Standard,
             scheduled_error: None,
+            editing_scheduled_id: None,
         }
     }
 }
@@ -588,6 +601,12 @@ pub struct ProjectsCallbacks {
     pub on_scheduled_weekday_change: Arc<dyn Fn(u8, &mut App) + 'static>,
     /// S7b: scheduled preset chips (separate from the new-job preset).
     pub on_scheduled_preset_change: Arc<dyn Fn(SafetyPreset, &mut App) + 'static>,
+    /// S31: load a scheduled task into the form for editing (shell
+    /// prefills the prompt/time entities and records the id in
+    /// `ProjectsUiState::editing_scheduled_id`).
+    pub on_edit_scheduled: Arc<dyn Fn(String, &mut Window, &mut App) + 'static>,
+    /// S31: exit edit mode, clearing the editing id and the form.
+    pub on_cancel_scheduled_edit: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
 }
 
 /// Short chip label for a preset (chip row, left to right in
@@ -769,6 +788,84 @@ pub fn schedule_label(task: &ScheduledTask) -> String {
 /// S7b: is this stored task bound to `project_id`?
 pub fn is_scheduled_for_project(task: &ScheduledTask, project_id: &str) -> bool {
     task.project_id.as_deref() == Some(project_id)
+}
+
+/// S31: scheduled-form values derived from a stored task when the user
+/// clicks Edit — the inverse of [`scheduled_form_cron`] /
+/// [`schedule_chip_to_cron`], so saving an untouched prefill rebuilds
+/// the same cron for every preset form the form supports. Stored
+/// crons outside those presets (`schedule_label`'s fallback forms)
+/// prefill as Every day at the stored next-fire time of day (local),
+/// or the `09:00` placeholder value when there is no usable stamp —
+/// the kind/time edits are then the user's, exactly like a fresh form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledEditPrefill {
+    pub prompt: String,
+    pub kind: ScheduleKind,
+    pub weekday: u8,
+    pub time: String,
+    pub preset: SafetyPreset,
+}
+
+pub fn scheduled_edit_prefill(task: &ScheduledTask) -> ScheduledEditPrefill {
+    let preset = task
+        .safety_preset
+        .as_deref()
+        .map(SafetyPreset::from_name)
+        .unwrap_or(SafetyPreset::Standard);
+    let fallback_time = if task.scheduled_at_epoch_ms > 0 {
+        DateTime::from_timestamp_millis(task.scheduled_at_epoch_ms)
+            .map(|dt| {
+                let local: DateTime<Local> = dt.into();
+                local.format("%H:%M").to_string()
+            })
+            .unwrap_or_else(|| SCHEDULE_TIME_PLACEHOLDER.to_string())
+    } else {
+        SCHEDULE_TIME_PLACEHOLDER.to_string()
+    };
+    let (kind, weekday, time) = scheduled_prefill_schedule(task.cron.as_deref())
+        .unwrap_or((ScheduleKind::EveryDay, 1, fallback_time));
+    ScheduledEditPrefill {
+        prompt: task.prompt.clone(),
+        kind,
+        weekday,
+        time,
+        preset,
+    }
+}
+
+/// S31: `(kind, weekday, HH:MM)` for the preset cron forms
+/// [`schedule_chip_to_cron`] builds; `None` for any other stored form
+/// (mirrors the accepted forms in [`schedule_label`], including
+/// Sunday written as `7`).
+fn scheduled_prefill_schedule(cron: Option<&str>) -> Option<(ScheduleKind, u8, String)> {
+    let expr = cron?.trim();
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 || fields[2] != "*" || fields[3] != "*" {
+        return None;
+    }
+    let minute: u32 = fields[0].parse().ok()?;
+    let hour: u32 = fields[1].parse().ok()?;
+    if minute > 59 || hour > 23
+        || !fields[0].bytes().all(|b| b.is_ascii_digit())
+        || !fields[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let time = format!("{hour:02}:{minute:02}");
+    match fields[4] {
+        "*" => Some((ScheduleKind::EveryDay, 1, time)),
+        "1-5" => Some((ScheduleKind::Weekdays, 1, time)),
+        dow if dow.bytes().all(|b| b.is_ascii_digit()) => {
+            let dow: u8 = dow.parse().ok()?;
+            match dow {
+                0..=6 => Some((ScheduleKind::Weekly, dow, time)),
+                7 => Some((ScheduleKind::Weekly, 0, time)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Needs-you strip text, e.g. `● 3 need your answer`.
@@ -2701,7 +2798,9 @@ fn scheduled_section(
     }
     for task in &scheduled {
         let on_delete = callbacks.on_delete_scheduled.clone();
+        let on_edit = callbacks.on_edit_scheduled.clone();
         let tid = task.id.clone();
+        let tid_edit = task.id.clone();
         let mut row = div()
             .id(SharedString::from(format!("project-scheduled-row-{}", task.id)))
             .w_full()
@@ -2751,6 +2850,24 @@ fn scheduled_section(
                     .child(preset),
             );
         }
+        row = row.child(
+            div()
+                .id(SharedString::from(format!(
+                    "project-scheduled-edit-{}",
+                    task.id
+                )))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(GestuRadius::PILL))
+                .text_size(px(GestuTypeScale::SMALL))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                .on_click(move |_, window, app| on_edit(tid_edit.clone(), window, app))
+                .child(EDIT_LABEL),
+        );
         row = row.child(
             div()
                 .id(SharedString::from(format!(
@@ -2908,6 +3025,30 @@ fn scheduled_form(
     } else {
         bottom = bottom.child(div().flex_1());
     }
+    // S31: while editing, the submit saves in place and a Cancel
+    // edit affordance appears beside it; otherwise this is the
+    // create form exactly as before.
+    let editing = state.editing_scheduled_id.is_some();
+    if editing {
+        let on_cancel_edit = callbacks.on_cancel_scheduled_edit.clone();
+        bottom = bottom.child(
+            div()
+                .id("project-scheduled-cancel-edit")
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px(px(14.0))
+                .py(px(7.0))
+                .rounded(px(GestuRadius::PILL))
+                .border_1()
+                .border_color(line)
+                .text_size(px(GestuTypeScale::SMALL))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                .on_click(move |_, window, app| on_cancel_edit(window, app))
+                .child(CANCEL_EDIT_LABEL),
+        );
+    }
     bottom = bottom.child(
         div()
             .id("project-scheduled-submit")
@@ -2922,7 +3063,11 @@ fn scheduled_form(
             .text_color(argb_to_hsla(palette.on_primary))
             .hover(|s| s.opacity(0.90))
             .on_click(move |_, window, app| on_create(window, app))
-            .child(SCHEDULE_SUBMIT_LABEL),
+            .child(if editing {
+                SAVE_CHANGES_LABEL
+            } else {
+                SCHEDULE_SUBMIT_LABEL
+            }),
     );
     form.child(bottom).into_any_element()
 }
@@ -3441,6 +3586,9 @@ index 666..000
         assert_eq!(SCHEDULE_TIME_PLACEHOLDER, "09:00");
         assert_eq!(SCHEDULED_PROMPT_PLACEHOLDER, "What should happen?");
         assert_eq!(SCHEDULE_SUBMIT_LABEL, "Schedule");
+        assert_eq!(EDIT_LABEL, "Edit");
+        assert_eq!(SAVE_CHANGES_LABEL, "Save changes");
+        assert_eq!(CANCEL_EDIT_LABEL, "Cancel edit");
         assert_eq!(SCHEDULE_TIME_ERROR, "Use 24-hour time like 09:30.");
         assert_eq!(SCHEDULE_PROMPT_ERROR, "Tell Gestu what should happen.");
     }
@@ -3522,6 +3670,60 @@ index 666..000
             scheduled_form_cron("  tidy  ", "09:30", ScheduleKind::Weekdays, None),
             Ok(("tidy".to_string(), "30 9 * * 1-5".to_string()))
         );
+    }
+
+    #[test]
+    fn scheduled_edit_prefill_round_trips_preset_crons() {
+        // chip → cron → prefill → chip must rebuild the identical cron
+        // for every form the schedule form supports.
+        let cases = [
+            (ScheduleKind::EveryDay, None, "09:00"),
+            (ScheduleKind::Weekdays, None, "09:30"),
+            (ScheduleKind::Weekly, Some(1), "09:05"),
+            (ScheduleKind::Weekly, Some(0), "00:00"),
+            (ScheduleKind::Weekly, Some(6), "23:15"),
+        ];
+        for (kind, weekday, time) in cases {
+            let cron = schedule_chip_to_cron(kind, weekday, time).expect("valid form");
+            let mut task = scheduled(Some(&cron), Some("p1"));
+            task.safety_preset = Some("safe".to_string());
+            let prefill = scheduled_edit_prefill(&task);
+            assert_eq!(prefill.prompt, "tidy");
+            assert_eq!(prefill.kind, kind, "{cron}");
+            assert_eq!(prefill.weekday, weekday.unwrap_or(1), "{cron}");
+            assert_eq!(prefill.time, time, "{cron}");
+            assert_eq!(prefill.preset, SafetyPreset::Safe);
+            let weekday_opt = (prefill.kind == ScheduleKind::Weekly)
+                .then_some(prefill.weekday);
+            assert_eq!(
+                schedule_chip_to_cron(prefill.kind, weekday_opt, &prefill.time),
+                Ok(cron.clone()),
+                "{cron}"
+            );
+        }
+        // Sunday stored as 7 prefills as Sunday 0.
+        let task = scheduled(Some("15 23 * * 7"), Some("p1"));
+        let prefill = scheduled_edit_prefill(&task);
+        assert_eq!(prefill.kind, ScheduleKind::Weekly);
+        assert_eq!(prefill.weekday, 0);
+        assert_eq!(prefill.time, "23:15");
+        // Unknown stored preset ids fall back to Standard, like dispatch.
+        assert_eq!(prefill.preset, SafetyPreset::Standard);
+    }
+
+    #[test]
+    fn scheduled_edit_prefill_falls_back_for_non_preset_crons() {
+        // No cron and no stamp: the untouched-form defaults.
+        let prefill = scheduled_edit_prefill(&scheduled(None, Some("p1")));
+        assert_eq!(prefill.kind, ScheduleKind::EveryDay);
+        assert_eq!(prefill.weekday, 1);
+        assert_eq!(prefill.time, SCHEDULE_TIME_PLACEHOLDER);
+        // A non-preset cron prefills like the fallback above (the
+        // stored next-fire time-of-day path is TZ-dependent, like
+        // `short_date`, so only the kind is asserted here).
+        let prefill = scheduled_edit_prefill(&scheduled(Some("*/15 9 * * 1"), Some("p1")));
+        assert_eq!(prefill.kind, ScheduleKind::EveryDay);
+        assert_eq!(prefill.weekday, 1);
     }
 
     #[test]
