@@ -53,7 +53,7 @@ gestu-cli approve action 42 yes
 
 ## JSON shapes
 
-- `GET /health` → `{ok, pid, uptimeMs, dataDir, activeRoute}`
+- `GET /health` → `{ok, pid, uptimeMs, dataDir, activeRoute}` (bearer-gated like every other route — there is no unauthenticated health exemption)
 - `GET /projects` → `{ok, projects:[{id,name,root_path}]}`
 - `GET /tasks?project_id=` → `{ok, tasks:[{id,title,status,safety_preset,conversation_id}]}`
 - `GET /needs-you` → `{approvals, awaiting_review, pending:[{gate,id,summary}]}`
