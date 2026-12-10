@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
 
 # Cancel superseded runs for the same ref; keep the runner lean.
@@ -56,3 +57,185 @@ jobs:
       - name: Clippy (informational)
         continue-on-error: true
         run: cargo clippy --workspace --all-targets
+
+  # Release job: runs ONLY on version tags (v*), never on branches or PRs.
+  # It builds the release binary, packages the per-user MSI via
+  # scripts/build-msi.ps1, optionally code-signs EXE+MSI, hashes the MSI,
+  # and uploads both as a workflow artifact. It does NOT create the GitHub
+  # Release itself -- publishing stays a manual step (see docs/RELEASE.md).
+  #
+  # Optional code-signing secrets (configure in repo Settings > Secrets and
+  # variables > Actions; the job stays green and unsigned when they are absent):
+  #   WIN_CERTIFICATE_BASE64    Base64-encoded .pfx/.p12 code-signing cert.
+  #                             e.g. ([Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx")))
+  #   WIN_CERTIFICATE_PASSWORD  Password for that .pfx file.
+  # Signing steps are each guarded by `secrets.WIN_CERTIFICATE_BASE64 != ''`,
+  # so no certificate configured means no signing attempt and no failure.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      # The tag, the Cargo workspace version, and the MSI version must all
+      # agree (the in-app updater compares release tags against the running
+      # app version). Fail here rather than packaging a mismatched MSI.
+      - name: Verify tag matches Cargo workspace version
+        shell: pwsh
+        run: |
+          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+          $content = Get-Content "Cargo.toml" -Raw
+          if ($content -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            $cargoVersion = $Matches[1]
+          } else {
+            throw "Could not parse [workspace.package] version from Cargo.toml"
+          }
+          if ($tagVersion -ne $cargoVersion) {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo workspace version $cargoVersion. Bump Cargo.toml workspace.package.version and re-tag."
+          }
+          Write-Host "Tag and Cargo workspace version both $cargoVersion"
+
+      - name: Build release binaries
+        run: cargo build --release -p gestu-app --bins
+
+      # scripts/build-msi.ps1 does NOT build the binary itself: it expects a
+      # prebuilt dist\Gestu.exe and throws if it is missing. Cargo emits
+      # target\release\gestu.exe, so stage it where the script looks.
+      # (Only the main gestu binary is packaged into the MSI; gestu-cli.exe
+      # is built by --bins but is not included by Product.wxs.)
+      - name: Stage Gestu.exe for MSI packaging
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item -Path "target\release\gestu.exe" -Destination "dist\Gestu.exe" -Force
+          Get-Item "dist\Gestu.exe"
+
+      # Import the optional code-signing certificate into the per-user cert
+      # store and publish its thumbprint + the signtool path for later steps.
+      - name: Import signing certificate (if configured)
+        if: secrets.WIN_CERTIFICATE_BASE64 != ''
+        shell: pwsh
+        env:
+          WIN_CERTIFICATE_BASE64: ${{ secrets.WIN_CERTIFICATE_BASE64 }}
+          WIN_CERTIFICATE_PASSWORD: ${{ secrets.WIN_CERTIFICATE_PASSWORD }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "gestu-signing.pfx"
+          [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CERTIFICATE_BASE64))
+          $password = ConvertTo-SecureString -String $env:WIN_CERTIFICATE_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfxPath -Password $password -CertStoreLocation "Cert:\CurrentUser\My"
+          "SIGN_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
+          if (-not $signtool) {
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+          }
+          if (-not $signtool) {
+            throw "signtool.exe not found on this runner"
+          }
+          "SIGNTOOL_PATH=$signtool" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Signing certificate imported; thumbprint $($cert.Thumbprint)"
+
+      # Sign the EXE before packaging so the signed binary is what lands
+      # inside the MSI (signing the MSI afterwards does not sign its payload).
+      - name: Sign Gestu.exe (if configured)
+        if: secrets.WIN_CERTIFICATE_BASE64 != ''
+        shell: pwsh
+        run: |
+          & $env:SIGNTOOL_PATH sign /fd SHA256 /sha1 $env:SIGN_THUMBPRINT /tr http://timestamp.digicert.com /td SHA256 "dist\Gestu.exe"
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool failed for Gestu.exe with exit code $LASTEXITCODE"
+          }
+
+      # build-msi.ps1 needs WiX Toolset v3 (candle.exe / light.exe). Install
+      # it only when the runner does not already provide it.
+      - name: Install WiX Toolset v3 (if missing)
+        shell: pwsh
+        run: |
+          $wixBin = "C:\Program Files (x86)\WiX Toolset v3.14\bin"
+          $onPath = Get-Command candle.exe -ErrorAction SilentlyContinue
+          if ((-not (Test-Path (Join-Path $wixBin "candle.exe"))) -and (-not $onPath)) {
+            choco install wixtoolset -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install wixtoolset failed with exit code $LASTEXITCODE"
+            }
+          }
+          Write-Host "WiX Toolset v3 available"
+
+      # CI runners have no llama.cpp runtime, so build the lightweight
+      # app-only MSI explicitly instead of relying on the script's local
+      # hardcoded fallback path (see docs/RELEASE.md).
+      - name: Build MSI
+        shell: pwsh
+        run: .\scripts\build-msi.ps1 -IncludeLlama:$false
+
+      - name: Locate MSI
+        shell: pwsh
+        run: |
+          $msis = @(Get-ChildItem -Path "dist" -Filter "Gestu-*.msi")
+          if ($msis.Count -ne 1) {
+            throw "Expected exactly one Gestu-*.msi in dist\, found $($msis.Count)"
+          }
+          "MSI_PATH=$($msis[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MSI_NAME=$($msis[0].Name)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "MSI: $($msis[0].FullName)"
+
+      - name: Sign MSI (if configured)
+        if: secrets.WIN_CERTIFICATE_BASE64 != ''
+        shell: pwsh
+        run: |
+          & $env:SIGNTOOL_PATH sign /fd SHA256 /sha1 $env:SIGN_THUMBPRINT /tr http://timestamp.digicert.com /td SHA256 $env:MSI_PATH
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool failed for MSI with exit code $LASTEXITCODE"
+          }
+
+      # Hash AFTER any signing: this digest describes the final artifact.
+      # The same value appears in the GitHub Release asset's `digest` field
+      # once the MSI is uploaded to a release (see docs/RELEASE.md).
+      - name: Compute MSI SHA256
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path $env:MSI_PATH -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hashLine = "$hash  $($env:MSI_NAME)"
+          $hashLine
+          $hashLine | Out-File -FilePath "dist\$($env:MSI_NAME).sha256" -Encoding ascii
+          "## Gestu MSI SHA256" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $hashLine | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gestu-${{ github.ref_name }}-msi
+          path: |
+            dist/Gestu-*.msi
+            dist/Gestu-*.msi.sha256
+          if-no-files-found: error
+
+      - name: Remove signing certificate (if configured)
+        if: ${{ always() && secrets.WIN_CERTIFICATE_BASE64 != '' }}
+        shell: pwsh
+        run: |
+          if ($env:SIGN_THUMBPRINT) {
+            Remove-Item -Path "Cert:\CurrentUser\My\$env:SIGN_THUMBPRINT" -Force -ErrorAction SilentlyContinue
+          }
+          Remove-Item -Path (Join-Path $env:RUNNER_TEMP "gestu-signing.pfx") -Force -ErrorAction SilentlyContinue
