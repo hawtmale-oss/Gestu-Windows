@@ -6101,6 +6101,11 @@ pub fn pm_chat_history_value(ctrl: &AppController, conversation_id: Option<&str>
             })
             .unwrap_or_default()
     };
+    tracing::info!(
+        conversation_id = ?conv_id,
+        count = messages.len(),
+        "pm_chat_history served"
+    );
     json!({
         "messages": messages,
         "active": active,
