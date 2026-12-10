@@ -2283,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-app"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2318,7 +2318,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-crypto"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "aes-gcm",
  "getrandom 0.3.4",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-llm"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2350,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-storage"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "cc",
  "chrono",
@@ -2369,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-tools"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-win"
-version = "2.9.0"
+version = "2.9.1"
 dependencies = [
  "chrono",
  "gestu-crypto",
