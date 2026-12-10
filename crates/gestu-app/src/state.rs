@@ -5600,6 +5600,73 @@ pub fn pm_snapshot_value(ctrl: &AppController) -> Value {
         .conversations_db
         .list_projects(false)
         .unwrap_or_default();
+    // Finalized decisions (Done/Cancelled/Failed) travel separately:
+    // the phone keeps them out of the active Jobs list and shows them
+    // in its Activity window instead.
+    let mut finalized: Vec<(i64, Value)> = projects
+        .iter()
+        .flat_map(|p| {
+            ctrl.conversations_db
+                .list_work_tasks(&p.id, None)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| {
+                    // Failed stays in the PM list (it still needs a
+                    // retry override); only user-finalized decisions
+                    // (kept/discarded/cancelled) move to Activity.
+                    matches!(t.status, WorkTaskStatus::Done | WorkTaskStatus::Cancelled)
+                })
+                .map(move |t| {
+                    (
+                        t.updated_at,
+                        json!({
+                            "id": t.id,
+                            "title": t.title,
+                            "status": t.status.as_name(),
+                            "project_name": p.name.clone(),
+                            "preset": t.safety_preset,
+                            "result_preview": pm_task_result_preview(ctrl, &t),
+                            "created_at": t.created_at,
+                            "updated_at": t.updated_at,
+                        }),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    finalized.sort_by(|a, b| b.0.cmp(&a.0));
+    let finalized: Vec<Value> = finalized.into_iter().take(20).map(|(_, v)| v).collect();
+    // Conversations the phone PM can pick from: every live desktop chat,
+    // newest first, so a phone command can continue an existing thread
+    // instead of always landing in the dedicated PM conversation.
+    let mut conversations: Vec<(i64, Value)> = ctrl
+        .conversations_db
+        .list_conversations()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| !c.archived)
+        .map(|c| {
+            (
+                c.updated_at,
+                json!({
+                    "id": c.id,
+                    "title": if c.title.trim().is_empty() {
+                        "Untitled chat"
+                    } else {
+                        c.title.as_str()
+                    },
+                    "updated_at": c.updated_at,
+                    "message_count": c.messages.len(),
+                }),
+            )
+        })
+        .collect();
+    conversations.sort_by(|a, b| b.0.cmp(&a.0));
+    let conversations: Vec<Value> = conversations
+        .into_iter()
+        .take(30)
+        .map(|(_, v)| v)
+        .collect();
     json!({
         "turbo": ctrl.settings.is_full_access_mode(),
         "safety_preset": ctrl.settings.safety_preset().id(),
@@ -5634,6 +5701,8 @@ pub fn pm_snapshot_value(ctrl: &AppController) -> Value {
                 })
             })
             .collect::<Vec<_>>(),
+        "finalized": finalized,
+        "conversations": conversations,
     })
 }
 
@@ -5869,12 +5938,39 @@ fn pm_chat_conversation_id(ctrl: &AppController) -> Result<String, String> {
 /// configured. A busy runtime takes the message as steering, exactly
 /// like the desktop chat input. The desktop active conversation is
 /// never touched.
-pub fn send_pm_chat_message(ctrl: &Arc<AppController>, text: String) -> Result<(), String> {
+pub fn send_pm_chat_message(
+    ctrl: &Arc<AppController>,
+    conversation_id: Option<String>,
+    text: String,
+) -> Result<(), String> {
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() {
         return Err("Message is empty.".to_string());
     }
-    let conv_id = pm_chat_conversation_id(ctrl)?;
+    // No explicit conversation -> the dedicated PM thread. An explicit
+    // id continues that desktop conversation instead of starting a new
+    // one per phone command.
+    let store = &ctrl.conversations_db;
+    let requested = conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pm_existing = store
+        .list_conversations()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|c| c.title == PM_CHAT_CONVERSATION_TITLE && !c.archived)
+        .map(|c| c.id);
+    let conv_id = match requested {
+        Some(id) => {
+            match store.get_conversation(id) {
+                Ok(Some(conv)) if !conv.archived => id.to_string(),
+                _ => return Err("That conversation couldn't be found.".to_string()),
+            }
+        }
+        None => pm_chat_conversation_id(ctrl)?,
+    };
+    let is_pm_thread = requested.is_none() || pm_existing.as_deref() == Some(conv_id.as_str());
     let turn_rt = ctrl.runtime_for(&conv_id);
     if turn_rt.is_active() {
         turn_rt.steering_queue.enqueue(trimmed);
@@ -5914,21 +6010,37 @@ pub fn send_pm_chat_message(ctrl: &Arc<AppController>, text: String) -> Result<(
         conv_id,
         history,
         None,
-        pm_local_instance_id(ctrl),
+        // Only the dedicated PM thread pins to the local instance; a
+        // picked desktop conversation keeps its own model routing.
+        if is_pm_thread {
+            pm_local_instance_id(ctrl)
+        } else {
+            None
+        },
     );
     Ok(())
 }
 
 /// Recent PM chat history for the phone (user/assistant text only,
 /// last 50, oldest first), plus whether a turn is currently running.
-pub fn pm_chat_history_value(ctrl: &AppController) -> Value {
+pub fn pm_chat_history_value(ctrl: &AppController, conversation_id: Option<&str>) -> Value {
     let store = &ctrl.conversations_db;
-    let conv_id = store
-        .list_conversations()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|c| c.title == PM_CHAT_CONVERSATION_TITLE && !c.archived)
-        .map(|c| c.id);
+    let requested = conversation_id.map(str::trim).filter(|s| !s.is_empty());
+    let resolved: Option<(String, String)> = match requested {
+        Some(id) => store
+            .get_conversation(id)
+            .ok()
+            .flatten()
+            .filter(|c| !c.archived)
+            .map(|c| (c.id.clone(), c.title.clone())),
+        None => store
+            .list_conversations()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.title == PM_CHAT_CONVERSATION_TITLE && !c.archived)
+            .map(|c| (c.id, c.title)),
+    };
+    let conv_id = resolved.as_ref().map(|(id, _)| id.clone());
     let (messages, active) = match conv_id.as_deref() {
         Some(cid) => {
             let active = ctrl.runtime_for(cid).is_active();
@@ -5989,7 +6101,13 @@ pub fn pm_chat_history_value(ctrl: &AppController) -> Value {
             })
             .unwrap_or_default()
     };
-    json!({ "messages": messages, "active": active, "model": model })
+    json!({
+        "messages": messages,
+        "active": active,
+        "model": model,
+        "conversation_id": conv_id,
+        "title": resolved.map(|(_, t)| t).unwrap_or_default(),
+    })
 }
 
 /// S16: shared approve path (debug bridge + relay poller). Decision
