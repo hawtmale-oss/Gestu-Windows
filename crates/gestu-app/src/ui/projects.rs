@@ -138,6 +138,7 @@ pub const REVIEW_UNDO_LABEL: &str = "Undo\u{2026}";
 pub const REVIEW_NEW_LABEL: &str = "New";
 pub const REVIEW_BINARY_LABEL: &str = "Binary file";
 pub const REVIEW_ADD_NOTE_LABEL: &str = "Add note";
+pub const STOP_JOB_LABEL: &str = "Stop job";
 pub const REVIEW_NOTE_PLACEHOLDER: &str = "What should change here?";
 
 /// Byte cap for the synthesized untracked-file view (mirrors the
@@ -545,6 +546,9 @@ pub enum ReviewUiAction {
         task_id: String,
     },
     CreatePr {
+        task_id: String,
+    },
+    CancelDispatch {
         task_id: String,
     },
 }
@@ -2523,6 +2527,13 @@ fn task_card(
             });
     }
 
+    // S25: "Stop job" cancel for Running dispatches (immediate, no
+    // consent gate — mirrors Chat stop). Styled like the Undo danger
+    // text button; stops propagation so the card's open-chat click
+    // doesn't also fire.
+    let on_stop_job = callbacks.on_review_action.clone();
+    let tid_stop_job = task.id.clone();
+
     card.child(
         div()
             .flex_1()
@@ -2568,6 +2579,35 @@ fn task_card(
             )
             .child(AppController::dispatch_status_label(&task.status)),
     )
+    .when(task.status == WorkTaskStatus::Running, move |el| {
+        el.child(
+            div()
+                .id(SharedString::from(format!(
+                    "project-task-stop-{}",
+                    tid_stop_job.clone()
+                )))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(GestuRadius::PILL))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb_to_hsla(palette.error))
+                .hover(|s| s.bg(argb_alpha(palette.error, 0.08)))
+                .on_click(move |_, window, app| {
+                    app.stop_propagation();
+                    on_stop_job(
+                        ReviewUiAction::CancelDispatch {
+                            task_id: tid_stop_job.clone(),
+                        },
+                        window,
+                        app,
+                    )
+                })
+                .child(STOP_JOB_LABEL),
+        )
+    })
     .into_any_element()
 }
 
@@ -3234,6 +3274,7 @@ mod tests {
         assert_eq!(REVIEW_NEW_LABEL, "New");
         assert_eq!(REVIEW_BINARY_LABEL, "Binary file");
         assert_eq!(REVIEW_ADD_NOTE_LABEL, "Add note");
+        assert_eq!(STOP_JOB_LABEL, "Stop job");
         assert_eq!(REVIEW_NOTE_PLACEHOLDER, "What should change here?");
         assert!(opens_review(WorkTaskStatus::AwaitingReview));
         assert!(opens_review(WorkTaskStatus::ChangesRequested));

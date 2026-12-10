@@ -1034,7 +1034,27 @@ pub fn contained_save_path(root: &Path, path: &Path) -> Result<PathBuf, String> 
     if !canon_parent.starts_with(&canon_root) {
         return Err(OUTSIDE.to_string());
     }
-    Ok(canon_parent.join(file_name))
+    let joined = canon_parent.join(file_name);
+    // S25 audit fix: the leaf itself must not be a symlink/junction —
+    // fs::write follows it, and a link planted in the workspace would
+    // otherwise redirect the save outside the root. Existing regular
+    // files must also canonicalize inside the root.
+    if let Ok(md) = std::fs::symlink_metadata(&joined) {
+        if md.file_type().is_symlink() {
+            return Err(
+                "That file is a link to somewhere else \u{2014} nothing was changed."
+                    .to_string(),
+            );
+        }
+        if md.is_file() {
+            if let Ok(canon) = std::fs::canonicalize(&joined) {
+                if !canon.starts_with(&canon_root) {
+                    return Err(OUTSIDE.to_string());
+                }
+            }
+        }
+    }
+    Ok(joined)
 }
 
 /// Load (task, project, contained worktree path) for a review action.
@@ -2397,6 +2417,28 @@ impl AppController {
     /// behaviour: the UI stop button only ever targets what it shows.)
     pub fn stop_streaming(&self) {
         self.active_runtime().cancel();
+    }
+
+    /// Cancel a dispatch's in-flight turn by task id (Projects screen
+    /// "Stop job"). Loads the task, then fires the cancel signal on
+    /// its conversation's `TurnRuntime` (same `cancel()` Chat stop
+    /// uses). Returns `true` iff the task was found, running or not —
+    /// the UI only shows the button for `Running` tasks, which by
+    /// then have a linked `conversation_id` and a cancel sender.
+    ///
+    /// No status write here: a user cancel makes the engine return
+    /// `Err(LlmError::Cancelled)` (gestu-llm engine turn loop), which
+    /// `run_dispatch_inner` settles as `Err` -> `WorkTaskStatus::Failed`,
+    /// so the task never stays `Running` forever.
+    pub fn cancel_dispatch(&self, task_id: &str) -> bool {
+        let task = match self.conversations_db.get_work_task(task_id) {
+            Ok(Some(task)) => task,
+            _ => return false,
+        };
+        if let Some(conv_id) = task.conversation_id.as_deref() {
+            self.runtime_for(conv_id).cancel();
+        }
+        true
     }
 
     pub fn submit_ui_callback(
@@ -4536,6 +4578,12 @@ impl AppController {
         if !confirmed {
             return Err("Nothing was changed.".to_string());
         }
+        // S25 audit fix: re-verify containment AFTER the gate await —
+        // a path component swapped for a junction while the prompt was
+        // open must not redirect the write. (Residual: a same-user
+        // process racing between this check and fs::write can still
+        // swap; closing that needs handle-based no-follow writes.)
+        let target = contained_save_path(&root, path)?;
         std::fs::write(&target, content).map_err(|_| "Nothing was changed.".to_string())?;
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(())
@@ -6066,6 +6114,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn contained_save_path_rejects_leaf_symlink() {
+        let base = std::env::temp_dir().join(format!("gestu-save-link-{}", uuid::Uuid::new_v4()));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let link = root.join("innocent.txt");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", link.to_str().unwrap(), victim.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made || std::fs::symlink_metadata(&link).map(|m| !m.file_type().is_symlink()).unwrap_or(true) {
+            eprintln!("SKIPPED contained_save_path_rejects_leaf_symlink (cannot create file symlink here)");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let err = contained_save_path(&root, &link).unwrap_err();
+        assert!(err.contains("link to somewhere else"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

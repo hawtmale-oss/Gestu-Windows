@@ -1322,6 +1322,11 @@ impl Render for GestuShell {
                                 }
                             });
                         }
+                        // S25: immediate cancel (no consent gate, sync —
+                        // the handler's trailing refresh re-renders).
+                        ReviewUiAction::CancelDispatch { task_id } => {
+                            ctrl_r.cancel_dispatch(&task_id);
+                        }
                     }
                     app.refresh_windows();
                 })
