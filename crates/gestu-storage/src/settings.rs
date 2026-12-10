@@ -12,6 +12,7 @@ use crate::models::{
 pub const KEY_CURRENT_SERVICE_ID: &str = "current_service_id";
 pub const KEY_CONFIGURED_SERVICES: &str = "configured_services";
 pub const KEY_CURRENT_CONVERSATION_ID: &str = "current_conversation_id";
+pub const KEY_PM_CONVERSATION_ID: &str = "pm_conversation_id";
 pub const KEY_CONVERSATION_FOLDERS: &str = "conversation_folders";
 pub const KEY_THEME_MODE: &str = "theme_mode";
 pub const KEY_CANVAS_BACKGROUND: &str = "canvas_background";
@@ -352,6 +353,17 @@ impl AppSettings {
     }
     pub fn set_current_conversation_id(&self, id: &str) {
         self.store.put_string(KEY_CURRENT_CONVERSATION_ID, id);
+    }
+
+    /// The dedicated phone PM conversation's id, persisted so renaming that
+    /// conversation (from the phone picker) never orphans the PM thread.
+    pub fn pm_conversation_id(&self) -> Option<String> {
+        self.store
+            .get_string(KEY_PM_CONVERSATION_ID)
+            .filter(|s| !s.is_empty())
+    }
+    pub fn set_pm_conversation_id(&self, id: &str) {
+        self.store.put_string(KEY_PM_CONVERSATION_ID, id);
     }
 
     pub fn theme_mode(&self) -> ThemeMode {

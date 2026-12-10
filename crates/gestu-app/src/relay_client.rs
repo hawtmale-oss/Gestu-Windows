@@ -25,8 +25,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::state::{
     AppController, approve_on_ctrl, needs_you_value, pm_chat_history_value, pm_retry_task,
-    pm_snapshot_value, pm_task_action, record_phone_pm_event, send_pm_chat_message, set_pm_turbo,
-    start_pm_task, validate_dispatch_prompt,
+    pm_snapshot_value, pm_task_action, record_phone_pm_event, rename_pm_conversation,
+    send_pm_chat_message, set_pm_turbo, start_pm_task, validate_dispatch_prompt,
 };
 use crate::mobile_server::{gen_code, hash_token};
 
@@ -482,6 +482,24 @@ fn handle_relay_command(ctrl: &Arc<AppController>, payload: &Value) -> Option<Va
                     "ok": true,
                 })),
                 Err(e) => Some(json!({ "type": "pm_task_action_result", "error": e })),
+            }
+        }
+        Some("pm_rename_conversation") => {
+            let conversation_id = payload
+                .get("conversation_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let title = payload.get("title").and_then(|x| x.as_str()).unwrap_or("");
+            match rename_pm_conversation(ctrl, conversation_id, title) {
+                Ok(new_title) => Some(json!({
+                    "type": "pm_rename_result",
+                    "conversation_id": conversation_id,
+                    "title": new_title,
+                })),
+                Err(e) => Some(json!({
+                    "type": "pm_rename_result",
+                    "error": e,
+                })),
             }
         }
         Some("pm_set_turbo") => {

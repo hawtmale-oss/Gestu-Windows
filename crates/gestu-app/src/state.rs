@@ -5918,16 +5918,31 @@ pub fn record_phone_pm_event(ctrl: &AppController, text: String) {
     let _ = ctrl.ui_tx.send(UiNotification::Refresh);
 }
 
-/// Find-or-create the dedicated phone PM conversation.
-fn pm_chat_conversation_id(ctrl: &AppController) -> Result<String, String> {
+/// The existing PM conversation id without creating one: persisted id first
+/// (survives renames), then the legacy title match.
+fn pm_existing_conversation_id(ctrl: &AppController) -> Option<String> {
     let store = &ctrl.conversations_db;
-    if let Some(found) = store
+    if let Some(id) = ctrl.settings.pm_conversation_id() {
+        if let Ok(Some(conv)) = store.get_conversation(&id) {
+            if !conv.archived {
+                return Some(id);
+            }
+        }
+    }
+    store
         .list_conversations()
         .unwrap_or_default()
         .into_iter()
         .find(|c| c.title == PM_CHAT_CONVERSATION_TITLE && !c.archived)
-    {
-        return Ok(found.id);
+        .map(|c| c.id)
+}
+
+/// Find-or-create the dedicated phone PM conversation.
+fn pm_chat_conversation_id(ctrl: &AppController) -> Result<String, String> {
+    let store = &ctrl.conversations_db;
+    if let Some(found_id) = pm_existing_conversation_id(ctrl) {
+        ctrl.settings.set_pm_conversation_id(&found_id);
+        return Ok(found_id);
     }
     let mut conv = Conversation::new(
         Uuid::new_v4().to_string(),
@@ -5938,7 +5953,39 @@ fn pm_chat_conversation_id(ctrl: &AppController) -> Result<String, String> {
     store
         .upsert_conversation(&conv)
         .map_err(|e| format!("Couldn't create the PM conversation. Please try again. ({e})"))?;
+    ctrl.settings.set_pm_conversation_id(&conv.id);
     Ok(conv.id)
+}
+
+/// Rename one conversation from the phone picker. Returns the settled title.
+pub fn rename_pm_conversation(
+    ctrl: &AppController,
+    conversation_id: &str,
+    title: &str,
+) -> Result<String, String> {
+    let new_title = title.trim();
+    if new_title.is_empty() {
+        return Err("Name is empty.".to_string());
+    }
+    if new_title.chars().count() > 80 {
+        return Err("Name is too long.".to_string());
+    }
+    let store = &ctrl.conversations_db;
+    let conv = store
+        .get_conversation(conversation_id)
+        .ok()
+        .flatten()
+        .filter(|c| !c.archived)
+        .ok_or_else(|| "That conversation couldn't be found.".to_string())?;
+    let old_title = conv.title.clone();
+    store
+        .rename_conversation(conversation_id, new_title)
+        .map_err(|e| format!("Couldn't rename the conversation. Please try again. ({e})"))?;
+    record_phone_pm_event(
+        ctrl,
+        format!("[Phone] Renamed conversation '{old_title}' to '{new_title}'."),
+    );
+    Ok(new_title.to_string())
 }
 
 /// Append a phone PM chat message and run its turn on the PM
@@ -5963,12 +6010,7 @@ pub fn send_pm_chat_message(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let pm_existing = store
-        .list_conversations()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|c| c.title == PM_CHAT_CONVERSATION_TITLE && !c.archived)
-        .map(|c| c.id);
+    let pm_existing = pm_existing_conversation_id(ctrl);
     let conv_id = match requested {
         Some(id) => {
             match store.get_conversation(id) {
@@ -6041,12 +6083,13 @@ pub fn pm_chat_history_value(ctrl: &AppController, conversation_id: Option<&str>
             .flatten()
             .filter(|c| !c.archived)
             .map(|c| (c.id.clone(), c.title.clone())),
-        None => store
-            .list_conversations()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|c| c.title == PM_CHAT_CONVERSATION_TITLE && !c.archived)
-            .map(|c| (c.id, c.title)),
+        None => pm_existing_conversation_id(ctrl).and_then(|id| {
+            store
+                .get_conversation(&id)
+                .ok()
+                .flatten()
+                .map(|c| (c.id.clone(), c.title.clone()))
+        }),
     };
     let conv_id = resolved.as_ref().map(|(id, _)| id.clone());
     let (messages, active) = match conv_id.as_deref() {
