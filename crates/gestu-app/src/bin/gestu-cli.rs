@@ -31,6 +31,8 @@ Commands:
                                            (gates: action root memory plan soul)
   goto <route>                             Switch the app's screen
                                            (chat today studio harness projects ledger settings)
+  browser navigate <url>                   Open the built-in browser at a URL
+  bot hook-url                             Print this desktop's bot ingress URL
 
 Gestu Desktop must be running with --debug-server for these to work.";
 
@@ -143,6 +145,8 @@ enum Command {
     Dispatch { project_id: String, title: Option<String>, prompt: String, preset: Option<String> },
     Approve { gate: String, id: u64, approved: bool },
     Goto(String),
+    BrowserNavigate(String),
+    BotHookUrl,
 }
 
 fn parse_args(args: &[String]) -> Result<(bool, Command), String> {
@@ -163,6 +167,23 @@ fn parse_args(args: &[String]) -> Result<(bool, Command), String> {
             let route = rest.get(1).ok_or_else(|| usage_line("goto needs a route name"))?;
             Command::Goto(route.to_string())
         }
+        "browser" => {
+            match rest.get(1).map(|s| s.as_str()) {
+                Some("navigate") => {
+                    let url_parts: Vec<String> =
+                        rest.iter().skip(2).map(|s| s.to_string()).collect();
+                    if url_parts.is_empty() {
+                        return Err(usage_line("browser navigate needs a URL"));
+                    }
+                    Command::BrowserNavigate(url_parts.join(" "))
+                }
+                _ => return Err(usage_line("browser needs a subcommand: navigate")),
+            }
+        }
+        "bot" => match rest.get(1).map(|s| s.as_str()) {
+            Some("hook-url") => Command::BotHookUrl,
+            _ => return Err(usage_line("bot needs a subcommand: hook-url")),
+        },
         "dispatch" => {
             let project_id = rest
                 .get(1)
@@ -300,6 +321,17 @@ fn fmt_needs_you(body: &str) -> String {
     out.trim_end().to_string()
 }
 
+fn fmt_bot_hook_url(body: &str) -> String {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let url = v.get("hook_url").and_then(|x| x.as_str()).unwrap_or("");
+    if url.is_empty() {
+        return "No bot hook URL available.".into();
+    }
+    format!(
+        "{url}\nReplace <BOT_SHARED_SECRET> with the secret set on the relay Worker (wrangler secret put BOT_SHARED_SECRET)."
+    )
+}
+
 fn approve_outcome_text(approved: bool, resolved: bool) -> &'static str {
     if !resolved {
         "That request is no longer waiting."
@@ -356,6 +388,14 @@ fn main() {
             "/navigate",
             Some(&json!({ "route": route }).to_string()),
         ),
+        Command::BrowserNavigate(url) => http_request(
+            port,
+            &token,
+            "POST",
+            "/browser/navigate",
+            Some(&json!({ "url": url }).to_string()),
+        ),
+        Command::BotHookUrl => http_request(port, &token, "GET", "/bot/hook-url", None),
     };
     let resp = match result {
         Ok(r) => r,
@@ -397,6 +437,12 @@ fn main() {
             let route = v.get("activeRoute").and_then(|x| x.as_str()).unwrap_or("?");
             println!("Showing: {route}");
         }
+        Command::BrowserNavigate(_) => {
+            let v: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+            let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+            println!("Navigating: {url}");
+        }
+        Command::BotHookUrl => println!("{}", fmt_bot_hook_url(&resp.body)),
     }
 }
 
@@ -462,6 +508,29 @@ mod tests {
         assert!(parse_args(&["frobnicate".into()]).is_err());
         assert!(parse_args(&["tasks".into()]).is_err());
         assert!(parse_args(&["goto".into()]).is_err());
+    }
+
+    #[test]
+    fn parse_browser_and_bot_variants() {
+        let (_, c) = parse_args(&[
+            "browser".into(),
+            "navigate".into(),
+            "example.com".into(),
+            "docs".into(),
+        ])
+        .unwrap();
+        assert_eq!(c, Command::BrowserNavigate("example.com docs".into()));
+        assert!(parse_args(&["browser".into()]).is_err());
+        assert!(parse_args(&["browser".into(), "navigate".into()]).is_err());
+        assert!(parse_args(&["browser".into(), "open".into(), "x".into()]).is_err());
+        let (_, c) = parse_args(&["bot".into(), "hook-url".into()]).unwrap();
+        assert_eq!(c, Command::BotHookUrl);
+        assert!(parse_args(&["bot".into()]).is_err());
+        assert!(parse_args(&["bot".into(), "status".into()]).is_err());
+        let out = fmt_bot_hook_url(r#"{"ok":true,"hook_url":"https://api.gestu.ca/relay/bot/hook/abc/<BOT_SHARED_SECRET>"}"#);
+        assert!(out.starts_with("https://api.gestu.ca/relay/bot/hook/abc/"));
+        assert!(out.contains("BOT_SHARED_SECRET"));
+        assert_eq!(fmt_bot_hook_url(r#"{"ok":true}"#), "No bot hook URL available.");
     }
 
     #[test]

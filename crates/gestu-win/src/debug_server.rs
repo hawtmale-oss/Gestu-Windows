@@ -76,6 +76,14 @@ pub trait DebugBridge: Send + Sync {
     fn relay_pair_start(&self) -> Result<String, String> {
         Err("relay pairing not implemented on this bridge".into())
     }
+    /// Navigate the built-in browser pane (address text normalized by the impl).
+    fn browser_navigate(&self, _url: &str) -> bool {
+        false
+    }
+    /// Public bot-ingress hook URL template for this desktop, if known.
+    fn bot_hook_url(&self) -> Option<String> {
+        None
+    }
 }
 
 pub struct DesktopDebugServer {
@@ -353,6 +361,24 @@ fn handle_connection(
         ("POST", "/relay/pair/start") => match bridge.relay_pair_start() {
             Ok(code) => (200, json!({ "ok": true, "code": code }).to_string()),
             Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
+        },
+        ("POST", "/browser/navigate") => {
+            let url = body_json.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if bridge.browser_navigate(url) {
+                (200, json!({ "ok": true, "url": url }).to_string())
+            } else {
+                (
+                    400,
+                    json!({ "ok": false, "error": "invalid or unsupported URL" }).to_string(),
+                )
+            }
+        }
+        ("GET", "/bot/hook-url") => match bridge.bot_hook_url() {
+            Some(u) => (200, json!({ "ok": true, "hook_url": u }).to_string()),
+            None => (
+                404,
+                json!({ "ok": false, "error": "no relay pairing on this bridge" }).to_string(),
+            ),
         },
         ("POST", "/quit") | ("POST", "/app/quit") => {
             bridge.request_quit();

@@ -5610,6 +5610,28 @@ impl DebugBridge for ControllerDebugBridge {
             .ok_or_else(|| "Controller unavailable".to_string())?;
         ctrl.block_on_runtime(ctrl.start_relay_pairing())
     }
+
+    fn browser_navigate(&self, url: &str) -> bool {
+        // Land on Projects first so an open pane is visible; navigate()
+        // normalizes + stores the URL even if the host thread is asleep.
+        let _ = self.navigate("projects");
+        crate::browser_pane::navigate(url)
+    }
+
+    fn bot_hook_url(&self) -> Option<String> {
+        self.with_ctrl(|c| {
+            let alias = c
+                .settings
+                .relay_bot_alias()
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| {
+                    let a = uuid::Uuid::new_v4().to_string();
+                    c.settings.set_relay_bot_alias(&a);
+                    a
+                });
+            format!("https://api.gestu.ca/relay/bot/hook/{alias}/<BOT_SHARED_SECRET>")
+        })
+    }
 }
 
 /// S16: shared needs-you payload (debug bridge + relay poller).
