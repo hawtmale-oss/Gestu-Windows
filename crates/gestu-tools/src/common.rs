@@ -980,6 +980,14 @@ impl Tool for SubmitPlanTool {
                     "success": true, "decision": "approved_workspace",
                     "message": "Plan approved for this workspace turn. Proceed with the steps."
                 }),
+                PlanApprovalDecision::ApprovedEdited { title, steps } => json!({
+                    "success": true, "decision": "approved_edited",
+                    "message": format!(
+                        "Plan approved with edits. Proceed with the amended plan: {}. Steps: {}",
+                        title,
+                        steps.join(" | ")
+                    )
+                }),
                 PlanApprovalDecision::Cancel => json!({
                     "success": false, "decision": "cancelled",
                     "message": "Plan was not approved. Do not proceed with these steps."

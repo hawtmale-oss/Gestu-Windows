@@ -635,10 +635,12 @@ impl MemoryConsentGate {
 }
 
 /// Gate 4: Plan approval gate for multi-step or workspace batches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanApprovalDecision {
     ApproveOnce,
     ApproveWorkspaceForTurn,
+    /// S54: approved with user-edited title/steps (phone/desktop edit).
+    ApprovedEdited { title: String, steps: Vec<String> },
     Cancel,
 }
 
@@ -724,6 +726,24 @@ impl PlanApprovalGate {
     /// Approve Center alias for `respond`: resolve any queued id.
     pub fn resolve(&self, id: u64, decision: PlanApprovalDecision) -> bool {
         self.respond(id, decision)
+    }
+
+    /// S54: approve with amended title/steps (project-manager edit):
+    /// updates the pending request, then resolves `ApprovedEdited` so
+    /// the requester proceeds with the edited plan, not the original.
+    pub fn resolve_edited(&self, id: u64, title: String, steps: Vec<String>) -> bool {
+        if steps.is_empty() {
+            return false;
+        }
+        {
+            let mut q = lock_queue(&self.pending);
+            let Some(slot) = q.iter_mut().find(|s| s.request.id == id) else {
+                return false;
+            };
+            slot.request.title = title.clone();
+            slot.request.steps = steps.clone();
+        }
+        self.respond(id, PlanApprovalDecision::ApprovedEdited { title, steps })
     }
 
     pub async fn request_plan(&self, title: &str, steps: Vec<String>) -> PlanApprovalDecision {
@@ -1110,6 +1130,34 @@ mod tests {
         assert_eq!(
             await_within(&mut h1, "first plan").await,
             PlanApprovalDecision::Cancel
+        );
+        assert_eq!(gate.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn plan_resolve_edited_amends_and_returns_payload() {
+        let gate =
+            Arc::new(PlanApprovalGate::new(test_settings()).with_timeout(Duration::from_secs(10)));
+        let g = gate.clone();
+        let mut h = tokio::spawn(async move {
+            g.request_plan("original", vec!["a".to_string()]).await
+        });
+        wait_for_count(|| gate.pending_count(), 1, "plan queued").await;
+        let id = gate.pending_requests()[0].id;
+        // Empty steps never resolve (stays queued for a real answer).
+        assert!(!gate.resolve_edited(id, "x".into(), vec![]));
+        assert_eq!(gate.pending_count(), 1);
+        assert!(gate.resolve_edited(
+            id,
+            "amended".into(),
+            vec!["one".to_string(), "two".to_string()]
+        ));
+        assert_eq!(
+            await_within(&mut h, "edited plan").await,
+            PlanApprovalDecision::ApprovedEdited {
+                title: "amended".into(),
+                steps: vec!["one".to_string(), "two".to_string()],
+            }
         );
         assert_eq!(gate.pending_count(), 0);
     }

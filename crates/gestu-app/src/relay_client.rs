@@ -29,7 +29,9 @@ pub const RELAY_BASE_URL: &str = "https://api.gestu.ca";
 const HKDF_INFO: &[u8] = b"gestu-relay-v1";
 const CLAIM_POLL_SECS: u64 = 5;
 const CLAIM_POLLS: u32 = 60;
-const INBOX_POLL_SECS: u64 = 20;
+/// S54: 5s (was 20s) — approve round-trips were visibly spinning for up
+/// to two poll cycles; 12 tiny KV reads/min is negligible load.
+const INBOX_POLL_SECS: u64 = 5;
 
 fn relay_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -262,6 +264,36 @@ fn handle_relay_command(ctrl: &AppController, payload: &Value) -> Option<Value> 
             let gate = payload.get("gate").and_then(|x| x.as_str()).unwrap_or("");
             let id = payload.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
             let approved = payload.get("approve").and_then(|x| x.as_bool()).unwrap_or(false);
+            // S54: plan edits from the phone (amended title/steps).
+            let edited_steps: Vec<String> = payload
+                .get("edited_steps")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if gate == "plan" && approved && !edited_steps.is_empty() {
+                let edited_title = payload
+                    .get("edited_title")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        ctrl.gates
+                            .plan
+                            .pending_requests()
+                            .iter()
+                            .find(|r| r.id == id)
+                            .map(|r| r.title.clone())
+                            .unwrap_or_default()
+                    });
+                let resolved =
+                    ctrl.gates.plan.resolve_edited(id, edited_title, edited_steps);
+                return Some(json!({ "type": "approve_result", "resolved": resolved }));
+            }
             match approve_on_ctrl(ctrl, gate, id, approved) {
                 Ok(resolved) => Some(json!({ "type": "approve_result", "resolved": resolved })),
                 Err(e) => Some(json!({ "type": "approve_result", "error": e })),
