@@ -88,6 +88,7 @@ impl DesktopDebugServer {
         let port_file = data_dir.join(DEBUG_PORT_FILENAME);
         let _ = fs::create_dir_all(data_dir);
         fs::write(&port_file, format!("PORT={port}\nTOKEN={token}\n"))?;
+        crate::file_acl::tighten_private_file_acl(&port_file);
 
         let started_at = Instant::now();
         let closed = Arc::new(AtomicBool::new(false));

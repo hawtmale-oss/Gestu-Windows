@@ -725,6 +725,8 @@ pub async fn spawn_webhook_listener(
         }
         if let Err(e) = std::fs::write(path, format!("PORT={port}\nTOKEN={token}\n")) {
             warn!(error = %e, path = %path.display(), "failed writing webhook port file");
+        } else {
+            crate::file_acl::tighten_private_file_acl(path);
         }
     }
 

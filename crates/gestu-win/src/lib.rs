@@ -2,6 +2,7 @@ pub mod chrome;
 pub mod debug_server;
 pub mod diagnostics;
 pub mod elevation;
+pub mod file_acl;
 pub mod host;
 pub mod hotkey;
 pub mod job_object;

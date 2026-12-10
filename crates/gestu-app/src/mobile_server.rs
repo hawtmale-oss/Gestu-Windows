@@ -139,13 +139,17 @@ pub fn start_pairing(
         let ip = lan_ip();
         let _ = std::fs::create_dir_all(&data_dir);
         let port_file = data_dir.join(MOBILE_PORT_FILENAME);
-        let _ = std::fs::write(
+        if std::fs::write(
             &port_file,
             format!(
                 "PORT={port}\nCODE={code}\nIP={}\n",
                 ip.as_deref().unwrap_or("")
             ),
-        );
+        )
+        .is_ok()
+        {
+            gestu_win::file_acl::tighten_private_file_acl(&port_file);
+        }
         let state = Arc::new(ServerState {
             bridge,
             settings,
