@@ -910,8 +910,9 @@ mod tests {
     async fn f4_all_builtins_classification_matrix_no_silent_allow() {
         let builtins = f4_all_builtins();
         // Tripwire: a newly added builtin must be classified by a human, not
-        // silently inherit an allow. (53 at time of writing.)
-        assert_eq!(builtins.len(), 53, "builtin count changed — reclassify f4 matrix: {builtins:?}");
+        // silently inherit an allow. (54 at time of writing; submit_plan
+        // classified ReadOnly — it only blocks on the plan gate.)
+        assert_eq!(builtins.len(), 54, "builtin count changed — reclassify f4 matrix: {builtins:?}");
         let effect_of: std::collections::HashMap<&str, ToolEffect> =
             builtins.iter().map(|(id, e)| (id.as_str(), *e)).collect();
 

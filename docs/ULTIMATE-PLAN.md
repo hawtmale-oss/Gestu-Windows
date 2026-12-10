@@ -105,3 +105,27 @@ Remaining (user-gated): hands-on visual review pass, real-phone
 pairing test, code-signing certificate, version bump + tag, and
 creating/pushing the `gestu-ai/gestu-windows` releases repo that the
 updater polls.
+
+## Audit closeout (S23 audits, remediated S23–S37)
+
+Two adversarial read-only audits (feature-completeness vs this plan;
+quality/security) produced 1 Blocker + 9 Majors + minors, all fixed
+and re-verified: relay low-order X25519 rejection; Key-merge into the
+original folder with plain skip reasons; Projects Stop-job; Chat
+approval-depth suffixes; desktop-side relay revoke; save-path leaf
+symlink + post-gate recheck; dangling-intermediate junction closure
+in apply_patch; scheduled-task editing; webhook ledger records;
+updater https+digest-or-refuse policy; depth≤1 enforcement;
+submit_plan tool wiring the previously producer-less plan gate;
+poison-lock recovery swept workspace-wide (0 non-test expects);
+corrupt-JSON backup-once readers; token-file ACL tightening; mobile
+listener auto-close + 90-day token expiry; swallowed-DB-error
+surfacing with a user-visible Chat banner; debug-server RST drain.
+
+Final evidence at this commit: 434 workspace tests green; live
+production-relay probe PASS; real Android app pair/refresh/unpair/
+re-pair + Approve-tap resolving a desktop plan gate (57.5s, approved);
+first-run walkthrough 12/12 on a fresh profile; release MSI rebuilt
+and COM-verified with both executables. Still user-gated: visual
+click-through verdict, physical-phone sanity, signing certificate,
+version bump/tag, releases repo creation.
