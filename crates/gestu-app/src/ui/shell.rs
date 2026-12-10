@@ -1102,11 +1102,18 @@ impl Render for GestuShell {
                 let slot_c = pj_slot_clear.clone();
                 {
                     let mut g = lock_recover(&slot_c);
+                    // One clear at a time: a second click while the consent
+                    // gate is outstanding must not spawn a duplicate gate.
+                    if g.clear_finished_pending {
+                        return;
+                    }
+                    g.clear_finished_pending = true;
                     g.error = None;
                 }
                 ctrl_c.clone().runtime.spawn(async move {
                     let res = ctrl_c.clear_finished_jobs(&pid).await;
                     let mut g = lock_recover(&slot_c);
+                    g.clear_finished_pending = false;
                     match res {
                         Ok(_) => g.error = None,
                         Err(e) => g.error = Some(e),

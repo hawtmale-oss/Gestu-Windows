@@ -42,6 +42,9 @@ pub const FINISHED_TOGGLE_LABEL: &str = "Finished";
 /// Clear-finished button label (tasks header, shown when finished jobs exist).
 pub const CLEAR_FINISHED_LABEL: &str = "Clear finished";
 
+/// Clear-finished button label while the confirmation gate is outstanding.
+pub const CLEARING_FINISHED_LABEL: &str = "Clearing\u{2026}";
+
 /// S6a: shown when every task is finished and the filter hides them.
 pub const NO_CURRENT_JOBS_TEXT: &str = "No current jobs.";
 
@@ -530,6 +533,7 @@ pub struct ProjectsUiState {
     pub annotation_input: Option<Entity<InputState>>,
     /// S6a: show finished (Done/Cancelled) tasks in the list.
     pub show_finished: bool,
+    pub clear_finished_pending: bool,
     /// S7b: scheduled-task prompt (mirrors the new-job `prompt`
     /// construction: a `TextareaState` owned by the shell).
     pub scheduled_prompt: Entity<TextareaState>,
@@ -573,6 +577,7 @@ impl ProjectsUiState {
             annotation_target: None,
             annotation_input: None,
             show_finished: false,
+            clear_finished_pending: false,
             scheduled_prompt,
             scheduled_time,
             scheduled_kind: ScheduleKind::EveryDay,
@@ -1403,12 +1408,13 @@ pub fn render_projects(
             if finished_count > 0 {
                 let on_clear = callbacks.on_clear_finished.clone();
                 let pid_clear = project.id.clone();
+                let clear_pending = state.clear_finished_pending;
                 header_row = header_row
                     .child(div().flex_1())
                     .child(
                         div()
                             .id("project-clear-finished")
-                            .cursor_pointer()
+                            .when(!clear_pending, |el| el.cursor_pointer())
                             .flex_shrink_0()
                             .px(px(10.0))
                             .py(px(4.0))
@@ -1418,8 +1424,16 @@ pub fn render_projects(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(argb_to_hsla(palette.on_primary_container))
                             .hover(|s| s.opacity(0.90))
-                            .on_click(move |_, _, app| on_clear(pid_clear.clone(), app))
-                            .child(CLEAR_FINISHED_LABEL),
+                            .on_click(move |_, _, app| {
+                                if !clear_pending {
+                                    on_clear(pid_clear.clone(), app)
+                                }
+                            })
+                            .child(if clear_pending {
+                                CLEARING_FINISHED_LABEL
+                            } else {
+                                CLEAR_FINISHED_LABEL
+                            }),
                     );
             }
             task_list = task_list.child(header_row);
