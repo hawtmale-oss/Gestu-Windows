@@ -11,7 +11,7 @@ use chrono::Utc;
 use gestu_crypto::{DpapiSettings, SettingsStore, get_or_create_db_key};
 use gestu_llm::catalog::{RemoteModelInfo, ServiceDef, all_services, fetch_models, service_by_id};
 use gestu_llm::engine::{
-    ChatTurnEngine, ProviderCandidate, SteeringQueue, TurnEvent, TurnOptions, TurnParams, TurnStats,
+    ChatTurnEngine, ProviderCandidate, TurnEvent, TurnOptions, TurnParams, TurnStats,
 };
 use gestu_llm::local_llama::{
     KvCacheQuant, LlamaLaunchConfig, LocalLlamaEngine, LocalModelEntry,
@@ -58,6 +58,10 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::theme::{GestuPalette, palette_for};
+use crate::turn_runtime::{
+    ActiveAtomicUsize, ActiveRuntimeRef, ActiveStreamingFlag, ActiveStringSlot, TurnRuntime,
+    TurnRuntimeRegistry,
+};
 use crate::ui::dynamic_ui::DynamicUiStore;
 use crate::ui::harness::{HarnessEntryRole, HarnessSandboxMode, HarnessWorkspaceState};
 use crate::ui::onboarding::OnboardingDraft;
@@ -482,6 +486,9 @@ pub fn build_branched_conversation(
         folder_id: None,
         archived: false,
         pinned_notes: String::new(),
+        project_id: None,
+        worktree_id: None,
+        work_task_id: None,
     })
 }
 
@@ -638,7 +645,6 @@ pub struct AppController {
     pub tts: Arc<WindowsTts>,
     pub stt: Arc<WindowsStt>,
     pub skills: Arc<SkillManager>,
-    pub steering_queue: Arc<SteeringQueue>,
     pub diagnostics: Arc<DiagnosticsLogBuffer>,
     pub email_store: Arc<EmailAccountStore>,
     pub harness: Arc<HarnessWorkspaceState>,
@@ -657,18 +663,34 @@ pub struct AppController {
     pub today_drawer_open: AtomicBool,
     pub sidebar_collapsed: AtomicBool,
     pub active_settings_section: RwLock<SettingsSection>,
-    pub current_conversation_id: RwLock<String>,
+    /// Shared with the `Active*` legacy-field proxies below so they can
+    /// resolve the active conversation's `TurnRuntime`. `Arc` wrapping
+    /// keeps every existing `.read()`/`.write()` call site source-valid.
+    pub current_conversation_id: Arc<RwLock<String>>,
     pub selected_folder_id: RwLock<Option<String>>,
     pub saved_conversations: RwLock<Arc<Vec<Conversation>>>,
+    /// Residual singleton (S3 will own per-conversation views): still
+    /// the ACTIVE conversation's message list. Turn-event forwarding
+    /// appends here only when the turn's conversation is active;
+    /// `chat.rs` needs no change. See `spawn_turn_from_history`.
     pub chat_messages: RwLock<Arc<Vec<ChatMessage>>>,
     pub pending_attachments: RwLock<Vec<Attachment>>,
-    pub is_streaming: AtomicBool,
-    pub stream_text: RwLock<String>,
-    pub stream_reasoning: RwLock<String>,
-    pub stream_status: RwLock<String>,
-    pub stream_started_at: Mutex<Option<Instant>>,
+    /// S1b: per-conversation turn runtimes (streaming guard, stream
+    /// buffers, cancel sender, steering queue, pending-steering count,
+    /// stream start stamp). Accessed via `runtime_for`/`active_runtime`.
+    turn_runtimes: Arc<TurnRuntimeRegistry>,
+    /// Legacy-field compatibility shims (S1b): these keep the exact
+    /// field names/types the UI (`ui/chat.rs`, `ui/shell.rs`,
+    /// `voice.rs`, `model_picker.rs`) reads — `load(...)` and
+    /// `.read().expect(..).clone()` — but delegate to the ACTIVE
+    /// conversation's `TurnRuntime`. New code must use
+    /// `runtime_for(..)`/`active_runtime()` instead of these fields.
+    pub is_streaming: ActiveStreamingFlag,
+    pub stream_text: ActiveStringSlot,
+    pub stream_reasoning: ActiveStringSlot,
+    pub stream_status: ActiveStringSlot,
     pub last_telemetry: RwLock<Option<TelemetrySnapshot>>,
-    pub pending_steering_count: AtomicUsize,
+    pub pending_steering_count: ActiveAtomicUsize,
     pub quota_lockout: RwLock<Option<QuotaLockoutInfo>>,
     pub is_dictating: AtomicBool,
     /// Hands-free voice conversation in progress (see `voice.rs`).
@@ -684,7 +706,6 @@ pub struct AppController {
     tts_voices_cache: Arc<RwLock<Vec<String>>>,
     pub fetched_models_cache: RwLock<HashMap<String, Vec<RemoteModelInfo>>>,
     pub mcp_statuses: Arc<RwLock<HashMap<String, McpServerStatus>>>,
-    turn_cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     geometry_debouncer: Mutex<GeometryDebouncer>,
     geometry_timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub message_versions: RwLock<MessageVersionStore>,
@@ -818,7 +839,6 @@ impl AppController {
             data_dir.clone(),
             Some(workspace_dir.clone()),
         ));
-        let steering_queue = Arc::new(SteeringQueue::new());
         let email_store = Arc::new(EmailAccountStore::new(settings.clone()));
         let harness_root = settings
             .shared_folders()
@@ -864,6 +884,9 @@ impl AppController {
                 folder_id: None,
                 archived: false,
                 pinned_notes: String::new(),
+                project_id: None,
+                worktree_id: None,
+                work_task_id: None,
             };
             let _ = conversations_db.upsert_conversation(&fresh);
             settings.set_current_conversation_id(&fresh.id);
@@ -878,6 +901,18 @@ impl AppController {
         let icon_png = include_bytes!("../../../assets/icons/gestu-icon.png");
         let (tray, mut tray_rx) = SystemTrayController::start(icon_png);
         let (hotkey, mut hotkey_rx) = GlobalHotkey::register_ctrl_alt_space();
+
+        // S1b: per-conversation turn-runtime registry + the shared
+        // current-conversation cell the legacy-field proxies resolve
+        // through. Register the initial conversation's runtime eagerly
+        // so the active view always has one.
+        let turn_runtimes: Arc<TurnRuntimeRegistry> = Arc::new(RwLock::new(HashMap::new()));
+        let current_conversation_id = Arc::new(RwLock::new(current_id.clone()));
+        let _ = crate::turn_runtime::runtime_for(&turn_runtimes, &current_id);
+        let legacy_active = ActiveRuntimeRef::new(
+            Arc::clone(&turn_runtimes),
+            Arc::clone(&current_conversation_id),
+        );
 
         let controller = Self {
             runtime,
@@ -899,7 +934,6 @@ impl AppController {
             tts,
             stt,
             skills,
-            steering_queue,
             diagnostics,
             email_store,
             harness,
@@ -916,18 +950,18 @@ impl AppController {
             today_drawer_open: AtomicBool::new(false),
             sidebar_collapsed: AtomicBool::new(false),
             active_settings_section: RwLock::new(SettingsSection::General),
-            current_conversation_id: RwLock::new(current_id),
+            current_conversation_id,
             selected_folder_id: RwLock::new(None),
             saved_conversations: RwLock::new(Arc::new(all_convs)),
             chat_messages: RwLock::new(Arc::new(current_msgs)),
             pending_attachments: RwLock::new(Vec::new()),
-            is_streaming: AtomicBool::new(false),
-            stream_text: RwLock::new(String::new()),
-            stream_reasoning: RwLock::new(String::new()),
-            stream_status: RwLock::new(String::new()),
-            stream_started_at: Mutex::new(None),
+            turn_runtimes: Arc::clone(&turn_runtimes),
+            is_streaming: ActiveStreamingFlag::new(legacy_active.clone()),
+            stream_text: ActiveStringSlot::text(legacy_active.clone()),
+            stream_reasoning: ActiveStringSlot::reasoning(legacy_active.clone()),
+            stream_status: ActiveStringSlot::status(legacy_active.clone()),
             last_telemetry: RwLock::new(None),
-            pending_steering_count: AtomicUsize::new(0),
+            pending_steering_count: ActiveAtomicUsize::new(legacy_active.clone()),
             quota_lockout: RwLock::new(None),
             is_dictating: AtomicBool::new(false),
             voice_mode: AtomicBool::new(false),
@@ -939,7 +973,6 @@ impl AppController {
             tts_voices_cache: Arc::new(RwLock::new(Vec::new())),
             fetched_models_cache: RwLock::new(HashMap::new()),
             mcp_statuses: Arc::new(RwLock::new(HashMap::new())),
-            turn_cancel_tx: Mutex::new(None),
             geometry_debouncer: Mutex::new(GeometryDebouncer::default()),
             geometry_timer: Mutex::new(None),
             message_versions: RwLock::new(MessageVersionStore::default()),
@@ -1193,6 +1226,9 @@ impl AppController {
             folder_id: None,
             archived: false,
             pinned_notes: String::new(),
+            project_id: None,
+            worktree_id: None,
+            work_task_id: None,
         };
         let _ = self.conversations_db.upsert_conversation(&fresh);
         sync_pinned_notes_on_switch(
@@ -1492,11 +1528,36 @@ impl AppController {
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
+    /// The turn runtime for `conversation_id`, created on first use.
+    /// Same id always yields the same `Arc` (see `turn_runtime.rs`).
+    pub fn runtime_for(&self, conversation_id: &str) -> Arc<TurnRuntime> {
+        crate::turn_runtime::runtime_for(&self.turn_runtimes, conversation_id)
+    }
+
+    /// The turn runtime of the currently active conversation — the one
+    /// the legacy global chat UI fields (`is_streaming`, `stream_text`,
+    /// ...) delegate to.
+    pub fn active_runtime(&self) -> Arc<TurnRuntime> {
+        let conv_id = crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
+        self.runtime_for(&conv_id)
+    }
+
+    /// Snapshot helpers over the active conversation's runtime (the
+    /// method-form equivalents of the legacy stream fields).
+    pub fn stream_text_snapshot(&self) -> String {
+        crate::turn_runtime::read_recover(&self.active_runtime().stream_text).clone()
+    }
+
+    pub fn stream_reasoning_snapshot(&self) -> String {
+        crate::turn_runtime::read_recover(&self.active_runtime().stream_reasoning).clone()
+    }
+
+    pub fn stream_status_snapshot(&self) -> String {
+        crate::turn_runtime::read_recover(&self.active_runtime().stream_status).clone()
+    }
+
     pub fn stream_elapsed_secs(&self) -> Option<f32> {
-        self.stream_started_at
-            .lock()
-            .expect("ss")
-            .map(|t| t.elapsed().as_secs_f32())
+        self.active_runtime().stream_elapsed_secs()
     }
 
     #[allow(dead_code)]
@@ -1724,10 +1785,16 @@ impl AppController {
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
+    /// Cancel the ACTIVE conversation's turn. (Legacy global-chat
+    /// behaviour: the UI stop button only ever targets what it shows.)
     pub fn stop_streaming(&self) {
-        if let Some(tx) = self.turn_cancel_tx.lock().expect("cancel").take() {
-            let _ = tx.send(true);
-        }
+        self.active_runtime().cancel();
+    }
+
+    /// Cancel a specific conversation's turn without touching any
+    /// other conversation streaming concurrently (S1b).
+    pub fn stop_streaming_for(&self, conversation_id: &str) {
+        self.runtime_for(conversation_id).cancel();
     }
 
     pub fn submit_ui_callback(
@@ -1752,12 +1819,17 @@ impl AppController {
 
     pub fn send_user_message(self: &Arc<Self>, raw_text: String) {
         let trimmed = raw_text.trim().to_string();
-        if self.is_streaming.load(Ordering::SeqCst) {
+        // S1b: the streaming guard + steering queue live on the ACTIVE
+        // conversation's runtime, so another conversation's turn no
+        // longer blocks (or receives steering meant for) this one.
+        let conv_id =
+            crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
+        let turn_rt = self.runtime_for(&conv_id);
+        if turn_rt.is_active() {
             if !trimmed.is_empty() {
-                self.steering_queue.enqueue(trimmed);
-                let count = self.pending_steering_count.fetch_add(1, Ordering::SeqCst) + 1;
-                *self.stream_status.write().expect("sstat") =
-                    format!("Steering queued ({count})...");
+                turn_rt.steering_queue.enqueue(trimmed);
+                let count = turn_rt.pending_steering_count.fetch_add(1, Ordering::SeqCst) + 1;
+                turn_rt.set_status(format!("Steering queued ({count})..."));
                 let _ = self.ui_tx.send(UiNotification::Refresh);
             }
             return;
@@ -1766,15 +1838,14 @@ impl AppController {
         if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
-        if self.is_streaming.swap(true, Ordering::SeqCst) {
+        if turn_rt.begin() {
             if !trimmed.is_empty() {
-                self.steering_queue.enqueue(trimmed);
-                self.pending_steering_count.fetch_add(1, Ordering::SeqCst);
+                turn_rt.steering_queue.enqueue(trimmed);
+                turn_rt.pending_steering_count.fetch_add(1, Ordering::SeqCst);
             }
             return;
         }
 
-        let conv_id = self.current_conversation_id.read().expect("cid").clone();
         let user_msg = ChatMessage {
             id: Uuid::new_v4().to_string(),
             role: ChatRole::User,
@@ -1816,16 +1887,18 @@ impl AppController {
         if trimmed.is_empty() {
             return;
         }
-        if self.is_streaming.swap(true, Ordering::SeqCst) {
+        let conv_id =
+            crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
+        let turn_rt = self.runtime_for(&conv_id);
+        if turn_rt.begin() {
             return;
         }
 
-        let conv_id = self.current_conversation_id.read().expect("cid").clone();
         let history_snapshot = {
             let mut guard = self.chat_messages.write().expect("msgs");
             let list = Arc::make_mut(&mut *guard);
             if msg_index >= list.len() || list[msg_index].role != ChatRole::User {
-                self.is_streaming.store(false, Ordering::SeqCst);
+                turn_rt.end();
                 return;
             }
             let preserved_att = list[msg_index].attachments.clone();
@@ -1857,22 +1930,24 @@ impl AppController {
     }
 
     pub fn regenerate_assistant_message(self: &Arc<Self>, msg_index: usize) {
-        if self.is_streaming.swap(true, Ordering::SeqCst) {
+        let conv_id =
+            crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
+        let turn_rt = self.runtime_for(&conv_id);
+        if turn_rt.begin() {
             return;
         }
-        let conv_id = self.current_conversation_id.read().expect("cid").clone();
         let (existing_msg, history_snapshot) = {
             let mut guard = self.chat_messages.write().expect("msgs");
             let list = Arc::make_mut(&mut *guard);
             if msg_index >= list.len() || list[msg_index].role != ChatRole::Assistant {
-                self.is_streaming.store(false, Ordering::SeqCst);
+                turn_rt.end();
                 return;
             }
             let existing = list[msg_index].clone();
             list.truncate(msg_index);
             if list.is_empty() {
                 list.push(existing);
-                self.is_streaming.store(false, Ordering::SeqCst);
+                turn_rt.end();
                 return;
             }
             (existing, list.clone())
@@ -1890,20 +1965,22 @@ impl AppController {
     }
 
     pub fn retry_failed_message(self: &Arc<Self>, msg_index: usize) {
-        if self.is_streaming.swap(true, Ordering::SeqCst) {
+        let conv_id =
+            crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
+        let turn_rt = self.runtime_for(&conv_id);
+        if turn_rt.begin() {
             return;
         }
-        let conv_id = self.current_conversation_id.read().expect("cid").clone();
         let history_snapshot = {
             let mut guard = self.chat_messages.write().expect("msgs");
             let list = Arc::make_mut(&mut *guard);
             if msg_index >= list.len() {
-                self.is_streaming.store(false, Ordering::SeqCst);
+                turn_rt.end();
                 return;
             }
             list.truncate(msg_index);
             if list.is_empty() {
-                self.is_streaming.store(false, Ordering::SeqCst);
+                turn_rt.end();
                 return;
             }
             list.clone()
@@ -1913,7 +1990,9 @@ impl AppController {
     }
 
     pub fn switch_message_version(&self, msg_index: usize, delta: isize) {
-        if self.is_streaming.load(Ordering::SeqCst) {
+        // Editing the visible (active) conversation's versions still
+        // waits for ITS turn; other conversations' turns don't block it.
+        if self.active_runtime().is_active() {
             return;
         }
         let conv_id = self.current_conversation_id.read().expect("cid").clone();
@@ -2002,16 +2081,22 @@ impl AppController {
         history_snapshot: Vec<ChatMessage>,
         version_slot: Option<usize>,
     ) {
-        *self.stream_text.write().expect("stext") = String::new();
-        *self.stream_reasoning.write().expect("sreas") = String::new();
-        *self.stream_status.write().expect("sstat") = "Thinking...".into();
-        *self.stream_started_at.lock().expect("ss") = Some(Instant::now());
-        self.steering_queue.clear();
-        self.pending_steering_count.store(0, Ordering::SeqCst);
+        // S1b: stream buffers / status / start stamp / steering /
+        // cancel all live on the ORIGINATING conversation's runtime.
+        // `rt_ev` is captured by the event forwarder below; `turn_rt`
+        // stays with the outer task for the engine call + teardown.
+        let turn_rt = self.runtime_for(&conv_id);
+        turn_rt.reset_for_turn();
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        *self.turn_cancel_tx.lock().expect("cancel") = Some(cancel_tx);
+        turn_rt.set_cancel(cancel_tx);
+        let rt_ev = Arc::clone(&turn_rt);
+        // Length of the originating conversation's history at turn
+        // start: base index for DB upserts when the origin is NOT the
+        // active conversation (its messages are not in the visible
+        // `chat_messages` list, so list length cannot supply the idx).
+        let origin_base_len = history_snapshot.len();
 
         let this = self.clone();
         self.runtime.spawn(async move {
@@ -2027,6 +2112,9 @@ impl AppController {
                 let mut flush_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
                 let mut pending_created_files: Vec<CreatedFile> = Vec::new();
                 let mut last_assistant_entry: Option<(usize, ChatMessage)> = None;
+                // Count of messages this turn has appended to its
+                // ORIGIN conversation (see `origin_base_len`).
+                let mut turn_appended: usize = 0;
 
                 loop {
                     tokio::select! {
@@ -2046,24 +2134,19 @@ impl AppController {
                             while let Some(ev) = next_ev {
                                 match ev {
                                     TurnEvent::Status(s) => {
-                                        *this_ev.stream_status.write().expect("sstat") = s;
+                                        rt_ev.set_status(s);
                                         immediate_refresh = true;
                                     }
                                     TurnEvent::TextDelta(t) => {
-                                        this_ev.stream_text.write().expect("stext").push_str(&t);
+                                        rt_ev.append_text(&t);
                                         had_delta = true;
                                     }
                                     TurnEvent::ReasoningDelta(r) => {
-                                        this_ev
-                                            .stream_reasoning
-                                            .write()
-                                            .expect("sreas")
-                                            .push_str(&r);
+                                        rt_ev.append_reasoning(&r);
                                         had_delta = true;
                                     }
                                     TurnEvent::ToolCallStarted { name, .. } => {
-                                        *this_ev.stream_status.write().expect("sstat") =
-                                            format!("Running {name}...");
+                                        rt_ev.set_status(format!("Running {name}..."));
                                         immediate_refresh = true;
                                     }
                                     TurnEvent::ToolCallFinished {
@@ -2108,10 +2191,7 @@ impl AppController {
                                         immediate_refresh = true;
                                     }
                                     TurnEvent::MessageAppended(mut msg) => {
-                                        *this_ev.stream_text.write().expect("stext") =
-                                            String::new();
-                                        *this_ev.stream_reasoning.write().expect("sreas") =
-                                            String::new();
+                                        rt_ev.clear_stream_deltas();
                                         if msg.role == ChatRole::Assistant
                                             && !pending_created_files.is_empty()
                                         {
@@ -2154,20 +2234,42 @@ impl AppController {
                                                 }
                                             }
                                         }
-                                        let speak_payload = crate::voice::should_auto_speak_message(
-                                            &msg,
-                                            this_ev.settings.read_replies_aloud(),
-                                            this_ev.voice_mode(),
-                                        )
-                                        .map(|sanitized| (msg.id.clone(), sanitized));
-                                        let idx = {
-                                            let mut guard =
-                                                this_ev.chat_messages.write().expect("msgs");
+                                        // S1b residual coupling: `chat_messages`
+                                        // is the ACTIVE conversation's visible
+                                        // list only. When this turn's origin is
+                                        // active, append exactly as before.
+                                        // When it is not (user switched away
+                                        // mid-turn), the message still persists
+                                        // to the ORIGIN conversation below at
+                                        // its origin-scoped idx, but the visible
+                                        // list is left untouched — S3 UI will own
+                                        // per-conversation views. Auto-speak is
+                                        // likewise gated on origin == active.
+                                        let origin_is_active = *crate::turn_runtime::read_recover(
+                                            &this_ev.current_conversation_id,
+                                        ) == conv_id;
+                                        let speak_payload = if origin_is_active {
+                                            crate::voice::should_auto_speak_message(
+                                                &msg,
+                                                this_ev.settings.read_replies_aloud(),
+                                                this_ev.voice_mode(),
+                                            )
+                                            .map(|sanitized| (msg.id.clone(), sanitized))
+                                        } else {
+                                            None
+                                        };
+                                        let idx = if origin_is_active {
+                                            let mut guard = crate::turn_runtime::write_recover(
+                                                &this_ev.chat_messages,
+                                            );
                                             let list = Arc::make_mut(&mut *guard);
                                             let idx = list.len();
                                             list.push((*msg).clone());
                                             idx
+                                        } else {
+                                            origin_base_len + turn_appended
                                         };
+                                        turn_appended += 1;
                                         if msg.role == ChatRole::Assistant && !msg.status_note {
                                             last_assistant_entry = Some((idx, (*msg).clone()));
                                         }
@@ -2250,14 +2352,26 @@ impl AppController {
                                             stat: None,
                                             created_files: Vec::new(),
                                         };
-                                        let idx = {
-                                            let mut guard =
-                                                this_ev.chat_messages.write().expect("msgs");
+                                        // Same S1b gating as MessageAppended:
+                                        // visible-list append only when the
+                                        // origin conversation is active; the
+                                        // error note always persists to the
+                                        // origin at its origin-scoped idx.
+                                        let origin_is_active = *crate::turn_runtime::read_recover(
+                                            &this_ev.current_conversation_id,
+                                        ) == conv_id;
+                                        let idx = if origin_is_active {
+                                            let mut guard = crate::turn_runtime::write_recover(
+                                                &this_ev.chat_messages,
+                                            );
                                             let list = Arc::make_mut(&mut *guard);
                                             let idx = list.len() as i64;
                                             list.push(err_note.clone());
                                             idx
+                                        } else {
+                                            (origin_base_len + turn_appended) as i64
                                         };
+                                        turn_appended += 1;
                                         let _ = this_ev.conversations_db.upsert_message(
                                             &conv_id,
                                             idx,
@@ -2272,8 +2386,7 @@ impl AppController {
                             let now = Instant::now();
                             // Adapt UI refresh cadence as streaming text grows so 3,000-word essays
                             // stay smooth without pegging the UI thread or GPU against local inference.
-                            let active_len = this_ev.stream_text.read().expect("stext").len()
-                                + this_ev.stream_reasoning.read().expect("sreas").len();
+                            let active_len = rt_ev.stream_deltas_len();
                             let adaptive_interval = if active_len >= 12_000 {
                                 Duration::from_millis(100)
                             } else if active_len >= 4_000 {
@@ -2316,7 +2429,8 @@ impl AppController {
             let turn_opts = TurnOptions {
                 total_privacy: Some(this.settings.total_privacy_mode()),
                 dry_run: Some(this.settings.dry_run_mode()),
-                steering_queue: Some(this.steering_queue.as_ref()),
+                // S1b: this turn drains ITS conversation's steering queue.
+                steering_queue: Some(turn_rt.steering_queue.as_ref()),
                 ..Default::default()
             };
 
@@ -2353,11 +2467,9 @@ impl AppController {
 
             drop(ev_tx);
             let _ = fwd.await;
-            this.is_streaming.store(false, Ordering::SeqCst);
-            *this.stream_started_at.lock().expect("ss") = None;
-            this.steering_queue.clear();
-            this.pending_steering_count.store(0, Ordering::SeqCst);
-            *this.stream_status.write().expect("sstat") = String::new();
+            // Release only THIS turn's runtime slot (concurrent turns on
+            // other conversations keep streaming).
+            turn_rt.finish_turn();
             *this.saved_conversations.write().expect("convs") =
                 Arc::new(this.conversations_db.list_conversations().unwrap_or_default());
             let _ = this.ui_tx.send(UiNotification::Refresh);
@@ -3401,6 +3513,9 @@ mod tests {
             folder_id: None,
             archived: false,
             pinned_notes: notes.into(),
+            project_id: None,
+            worktree_id: None,
+            work_task_id: None,
         };
         db.upsert_conversation(&make_conv("conv-a", "Alpha initial")).expect("upsert a");
         db.upsert_conversation(&make_conv("conv-b", "Beta initial")).expect("upsert b");

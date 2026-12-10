@@ -25,9 +25,9 @@ pub enum DbError {
     Migration(String),
 }
 
-/// Encrypted SQLCipher 4 conversation store matching `conversation.sq` schema (`user_version = 2`).
+/// Encrypted SQLCipher 4 conversation store matching `conversation.sq` schema (`user_version = 5`).
 pub struct ConversationStore {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
     path: PathBuf,
 }
 
@@ -64,7 +64,7 @@ impl ConversationStore {
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, DbError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId, archived, pinnedNotes
+            "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId, archived, pinnedNotes, projectId, worktreeId, workTaskId
              FROM conversationEntity
              ORDER BY pinned DESC, updatedAt DESC, createdAt DESC, id ASC",
         )?;
@@ -80,6 +80,9 @@ impl ConversationStore {
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, i64>(8)?,
                 row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
             ))
         })?;
 
@@ -96,6 +99,9 @@ impl ConversationStore {
                 folder_id,
                 archived_int,
                 pinned_notes,
+                project_id,
+                worktree_id,
+                work_task_id,
             ) = row?;
             let shell_transcript: Vec<TerminalLine> =
                 serde_json::from_str(&transcript_json).unwrap_or_default();
@@ -112,6 +118,9 @@ impl ConversationStore {
                 folder_id: folder_id.filter(|s| !s.trim().is_empty()),
                 archived: archived_int != 0,
                 pinned_notes,
+                project_id: project_id.filter(|s| !s.trim().is_empty()),
+                worktree_id: worktree_id.filter(|s| !s.trim().is_empty()),
+                work_task_id: work_task_id.filter(|s| !s.trim().is_empty()),
             });
         }
         Ok(out)
@@ -120,7 +129,7 @@ impl ConversationStore {
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, DbError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId, archived, pinnedNotes
+            "SELECT id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId, archived, pinnedNotes, projectId, worktreeId, workTaskId
              FROM conversationEntity WHERE id = ?",
         )?;
         let mut rows = stmt.query([id])?;
@@ -137,6 +146,9 @@ impl ConversationStore {
         let folder_id: Option<String> = row.get(7)?;
         let archived_int: i64 = row.get(8)?;
         let pinned_notes: String = row.get(9)?;
+        let project_id: Option<String> = row.get(10)?;
+        let worktree_id: Option<String> = row.get(11)?;
+        let work_task_id: Option<String> = row.get(12)?;
         let shell_transcript: Vec<TerminalLine> =
             serde_json::from_str(&transcript_json).unwrap_or_default();
         let messages = load_messages_for_id(&conn, &conv_id)?;
@@ -152,6 +164,9 @@ impl ConversationStore {
             folder_id: folder_id.filter(|s| !s.trim().is_empty()),
             archived: archived_int != 0,
             pinned_notes,
+            project_id: project_id.filter(|s| !s.trim().is_empty()),
+            worktree_id: worktree_id.filter(|s| !s.trim().is_empty()),
+            work_task_id: work_task_id.filter(|s| !s.trim().is_empty()),
         }))
     }
 
@@ -166,9 +181,24 @@ impl ConversationStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let project_id = conv
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let worktree_id = conv
+            .worktree_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let work_task_id = conv
+            .work_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         tx.execute(
-            "INSERT OR REPLACE INTO conversationEntity (id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId, archived, pinnedNotes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT OR REPLACE INTO conversationEntity (id, title, type, createdAt, updatedAt, shellTranscriptJson, pinned, folderId, archived, pinnedNotes, projectId, worktreeId, workTaskId)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 conv.id,
                 conv.title,
@@ -180,6 +210,9 @@ impl ConversationStore {
                 folder_id,
                 archived_int,
                 conv.pinned_notes,
+                project_id,
+                worktree_id,
+                work_task_id,
             ],
         )?;
         tx.execute("DELETE FROM messageEntity WHERE conversationId = ?1", params![conv.id])?;
@@ -418,17 +451,74 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             pinned INTEGER NOT NULL DEFAULT 0,
             folderId TEXT,
             archived INTEGER NOT NULL DEFAULT 0,
-            pinnedNotes TEXT NOT NULL DEFAULT ''
+            pinnedNotes TEXT NOT NULL DEFAULT '',
+            projectId TEXT,
+            worktreeId TEXT,
+            workTaskId TEXT
         );
         CREATE TABLE IF NOT EXISTS messageEntity (
             conversationId TEXT NOT NULL,
             orderIndex INTEGER NOT NULL,
             messageJson TEXT NOT NULL,
             PRIMARY KEY (conversationId, orderIndex)
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS projectEntity (
+            id TEXT NOT NULL PRIMARY KEY,
+            name TEXT NOT NULL,
+            rootPath TEXT NOT NULL,
+            remoteUrl TEXT,
+            defaultBranch TEXT,
+            createdAt INTEGER NOT NULL,
+            updatedAt INTEGER NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS worktreeEntity (
+            id TEXT NOT NULL PRIMARY KEY,
+            projectId TEXT NOT NULL,
+            path TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            baseRef TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            createdAt INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS workTaskEntity (
+            id TEXT NOT NULL PRIMARY KEY,
+            projectId TEXT NOT NULL,
+            worktreeId TEXT,
+            title TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued',
+            conversationId TEXT,
+            safetyPreset TEXT,
+            modelInstanceId TEXT,
+            modelId TEXT,
+            thinkingDepth TEXT,
+            baseSha TEXT,
+            prUrl TEXT,
+            prNumber INTEGER,
+            createdAt INTEGER NOT NULL,
+            updatedAt INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS reviewAnnotationEntity (
+            id TEXT NOT NULL PRIMARY KEY,
+            workTaskId TEXT NOT NULL,
+            path TEXT,
+            line INTEGER,
+            side TEXT,
+            body TEXT NOT NULL,
+            resolved INTEGER NOT NULL DEFAULT 0,
+            createdAt INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_worktreeEntity_projectId ON worktreeEntity (projectId);
+        CREATE INDEX IF NOT EXISTS idx_worktreeEntity_status ON worktreeEntity (status);
+        CREATE INDEX IF NOT EXISTS idx_workTaskEntity_projectId ON workTaskEntity (projectId);
+        CREATE INDEX IF NOT EXISTS idx_workTaskEntity_worktreeId ON workTaskEntity (worktreeId);
+        CREATE INDEX IF NOT EXISTS idx_workTaskEntity_status ON workTaskEntity (status);
+        CREATE INDEX IF NOT EXISTS idx_workTaskEntity_conversationId ON workTaskEntity (conversationId);
+        CREATE INDEX IF NOT EXISTS idx_reviewAnnotationEntity_workTaskId ON reviewAnnotationEntity (workTaskId);",
     )?;
 
-    // Safe, idempotent migration for existing `user_version = 2` / `3` databases.
+    // Safe, idempotent migration for existing `user_version = 2` / `3` / `4` databases.
     let existing_cols: Vec<String> = {
         let mut stmt = conn.prepare("PRAGMA table_info(conversationEntity)")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -464,8 +554,34 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             [],
         )?;
     }
+    if !existing_cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("projectId"))
+    {
+        conn.execute("ALTER TABLE conversationEntity ADD COLUMN projectId TEXT", [])?;
+    }
+    if !existing_cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("worktreeId"))
+    {
+        conn.execute("ALTER TABLE conversationEntity ADD COLUMN worktreeId TEXT", [])?;
+    }
+    if !existing_cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("workTaskId"))
+    {
+        conn.execute("ALTER TABLE conversationEntity ADD COLUMN workTaskId TEXT", [])?;
+    }
 
-    conn.execute_batch("PRAGMA user_version = 4;")?;
+    // Conversation binding indexes must come after the ALTERs above: on an
+    // upgraded DB the columns do not exist yet during the initial batch.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_conversationEntity_projectId ON conversationEntity (projectId);
+         CREATE INDEX IF NOT EXISTS idx_conversationEntity_worktreeId ON conversationEntity (worktreeId);
+         CREATE INDEX IF NOT EXISTS idx_conversationEntity_workTaskId ON conversationEntity (workTaskId);",
+    )?;
+
+    conn.execute_batch("PRAGMA user_version = 5;")?;
     Ok(())
 }
 

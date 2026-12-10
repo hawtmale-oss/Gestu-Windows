@@ -7,6 +7,7 @@ pub mod import_export;
 pub mod ledgers;
 pub mod memory;
 pub mod models;
+pub mod pm;
 pub mod saved_apps;
 pub mod settings;
 pub mod tasks;

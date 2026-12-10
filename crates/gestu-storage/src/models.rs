@@ -374,6 +374,12 @@ pub struct Conversation {
     pub archived: bool,
     #[serde(default)]
     pub pinned_notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_task_id: Option<String>,
 }
 
 fn default_conversation_type() -> String {
@@ -398,6 +404,9 @@ impl Conversation {
             folder_id: None,
             archived: false,
             pinned_notes: String::new(),
+            project_id: None,
+            worktree_id: None,
+            work_task_id: None,
         }
     }
 }
@@ -408,6 +417,178 @@ pub struct ConversationFolder {
     pub id: String,
     pub name: String,
     pub color_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeStatus {
+    #[default]
+    Active,
+    Missing,
+    Removed,
+    Merged,
+}
+
+impl WorktreeStatus {
+    pub const ALL: &'static [WorktreeStatus] =
+        &[Self::Active, Self::Missing, Self::Removed, Self::Merged];
+
+    /// Stable persisted id (snake_case, same strings as serde).
+    pub fn as_name(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Missing => "missing",
+            Self::Removed => "removed",
+            Self::Merged => "merged",
+        }
+    }
+
+    /// Inverse of [`WorktreeStatus::as_name`]; unknown/corrupt values fall
+    /// back to [`WorktreeStatus::Active`].
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().trim_matches('"') {
+            "missing" => Self::Missing,
+            "removed" => Self::Removed,
+            "merged" => Self::Merged,
+            _ => Self::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Worktree {
+    pub id: String,
+    pub project_id: String,
+    pub path: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub status: WorktreeStatus,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkTaskStatus {
+    #[default]
+    Queued,
+    Running,
+    AwaitingReview,
+    ChangesRequested,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl WorkTaskStatus {
+    pub const ALL: &'static [WorkTaskStatus] = &[
+        Self::Queued,
+        Self::Running,
+        Self::AwaitingReview,
+        Self::ChangesRequested,
+        Self::Done,
+        Self::Failed,
+        Self::Cancelled,
+    ];
+
+    /// Stable persisted id (snake_case, same strings as serde).
+    pub fn as_name(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::AwaitingReview => "awaiting_review",
+            Self::ChangesRequested => "changes_requested",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Inverse of [`WorkTaskStatus::as_name`]; unknown/corrupt values fall
+    /// back to [`WorkTaskStatus::Queued`].
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().trim_matches('"') {
+            "running" => Self::Running,
+            "awaiting_review" => Self::AwaitingReview,
+            "changes_requested" => Self::ChangesRequested,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Queued,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkTask {
+    pub id: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub status: WorkTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    /// Safety preset id string (`"safe"` / `"standard"` / `"full_access"`,
+    /// see [`SafetyPreset::id`]); `None` = inherit the default preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_depth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Docs call this concept a "Dispatch"; the type name stays `WorkTask` to
+/// avoid colliding with `ScheduledTask`.
+pub type Dispatch = WorkTask;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewAnnotation {
+    pub id: String,
+    pub work_task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    pub body: String,
+    #[serde(default)]
+    pub resolved: bool,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

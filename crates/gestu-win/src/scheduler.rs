@@ -300,6 +300,9 @@ pub fn persist_heartbeat_turn(
         folder_id: None,
         archived: false,
         pinned_notes: String::new(),
+        project_id: None,
+        worktree_id: None,
+        work_task_id: None,
     });
 
     conv.messages.push(PersistedMessage {
