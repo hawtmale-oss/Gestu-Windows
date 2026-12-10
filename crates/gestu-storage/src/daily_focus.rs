@@ -6,7 +6,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::db::lock_recover;
-use crate::settings::{AppSettings, KEY_DAILY_FOCUS_ITEMS};
+use crate::settings::{AppSettings, KEY_DAILY_FOCUS_ITEMS, parse_json_or_backup};
 
 /// Maximum length of a focus item's text in Unicode scalar values, measured after trimming.
 pub const MAX_DAILY_FOCUS_TEXT_LEN: usize = 180;
@@ -220,12 +220,50 @@ impl DailyFocusStore {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_DAILY_FOCUS_ITEMS,
+            |k| self.settings.get_string(k),
+            |k, v| self.settings.put_string(k, v),
+        )
     }
 
     fn write(&self, items: &[DailyFocusItem]) {
         if let Ok(json) = serde_json::to_string(items) {
             self.settings.put_string(KEY_DAILY_FOCUS_ITEMS, &json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gestu_crypto::InMemorySettings;
+    use std::sync::Arc;
+
+    #[test]
+    fn corrupt_daily_focus_json_is_backed_up_once() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let backup = "daily_focus_items.corrupt-backup";
+        let store = DailyFocusStore::new(settings.clone());
+        // Absent key: default, no backup.
+        assert!(store.list_all().is_empty());
+        assert_eq!(settings.get_string(backup), None);
+
+        // Corrupt value: default, exact bytes backed up.
+        settings.put_string(KEY_DAILY_FOCUS_ITEMS, "corrupt-daily-focus!!");
+        assert!(store.list_all().is_empty());
+        assert_eq!(
+            settings.get_string(backup).as_deref(),
+            Some("corrupt-daily-focus!!")
+        );
+
+        // Second different corrupt value: backup not overwritten.
+        settings.put_string(KEY_DAILY_FOCUS_ITEMS, "corrupt-again!!");
+        assert!(store.list_all().is_empty());
+        assert_eq!(
+            settings.get_string(backup).as_deref(),
+            Some("corrupt-daily-focus!!")
+        );
     }
 }

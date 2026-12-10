@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::db::lock_recover;
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, KEY_EMAIL_ACCOUNTS, parse_json_or_backup};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -293,12 +293,50 @@ impl EmailAccountStore {
         if raw.trim().is_empty() {
             return Vec::new();
         }
-        serde_json::from_str(&raw).unwrap_or_default()
+        parse_json_or_backup(
+            &raw,
+            KEY_EMAIL_ACCOUNTS,
+            |k| self.settings.get_string(k),
+            |k, v| self.settings.put_string(k, v),
+        )
     }
 
     fn write_accounts(&self, accounts: &[EmailAccountConfig]) {
         if let Ok(json) = serde_json::to_string(accounts) {
             self.settings.set_email_accounts_json(&json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gestu_crypto::InMemorySettings;
+    use std::sync::Arc;
+
+    #[test]
+    fn corrupt_email_accounts_json_is_backed_up_once() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let backup = "email_accounts_v1.corrupt-backup";
+        let store = EmailAccountStore::new(settings.clone());
+        // Absent key: default, no backup.
+        assert!(store.list().is_empty());
+        assert_eq!(settings.get_string(backup), None);
+
+        // Corrupt value: default, exact bytes backed up.
+        settings.put_string(KEY_EMAIL_ACCOUNTS, "corrupt-email-accounts!!");
+        assert!(store.list().is_empty());
+        assert_eq!(
+            settings.get_string(backup).as_deref(),
+            Some("corrupt-email-accounts!!")
+        );
+
+        // Second different corrupt value: backup not overwritten.
+        settings.put_string(KEY_EMAIL_ACCOUNTS, "corrupt-again!!");
+        assert!(store.list().is_empty());
+        assert_eq!(
+            settings.get_string(backup).as_deref(),
+            Some("corrupt-email-accounts!!")
+        );
     }
 }
