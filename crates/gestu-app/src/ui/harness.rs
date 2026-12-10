@@ -127,6 +127,8 @@ pub struct HarnessWorkspaceState {
     active_tab: RwLock<HarnessTab>,
     sandbox_mode: RwLock<HarnessSandboxMode>,
     plan_mode: RwLock<bool>,
+    follow_enabled: RwLock<bool>,
+    last_followed: RwLock<Option<PathBuf>>,
     inspector_open: RwLock<bool>,
     goal_paused: RwLock<bool>,
     goal_state: RwLock<HarnessGoalState>,
@@ -151,6 +153,17 @@ pub struct HarnessWorkspaceState {
     on_refresh: RwLock<Option<HarnessRefreshCallback>>,
 }
 
+/// S9e: follow-mode target — the newest modified file when it is not
+/// the one already being previewed.
+pub fn follow_target(modified: &[PathBuf], last: Option<&Path>) -> Option<PathBuf> {
+    let newest = modified.last()?;
+    if last == Some(newest.as_path()) {
+        None
+    } else {
+        Some(newest.clone())
+    }
+}
+
 impl HarnessWorkspaceState {
     pub fn new(workspace_root: PathBuf, runtime: tokio::runtime::Handle) -> Arc<Self> {
         let initial_dir = if workspace_root.is_dir() {
@@ -164,6 +177,8 @@ impl HarnessWorkspaceState {
             active_tab: RwLock::new(HarnessTab::Agent),
             sandbox_mode: RwLock::new(HarnessSandboxMode::WorkspaceWrite),
             plan_mode: RwLock::new(false),
+            follow_enabled: RwLock::new(false),
+            last_followed: RwLock::new(None),
             inspector_open: RwLock::new(true),
             goal_paused: RwLock::new(false),
             goal_state: RwLock::new(HarnessGoalState::default()),
@@ -228,6 +243,31 @@ impl HarnessWorkspaceState {
 
     pub fn current_browse_dir(&self) -> PathBuf {
         self.current_browse_dir.read().expect("browse dir").clone()
+    }
+
+    pub fn follow_enabled(&self) -> bool {
+        *self.follow_enabled.read().expect("follow")
+    }
+
+    pub fn set_follow_enabled(&self, on: bool) {
+        *self.follow_enabled.write().expect("follow") = on;
+        if on {
+            *self.last_followed.write().expect("followed") = None;
+        }
+    }
+
+    /// S9e: when follow is on, jump the preview to the newest modified
+    /// file (once per new file). Called at the top of render_harness.
+    pub fn apply_follow(&self) {
+        if !self.follow_enabled() {
+            return;
+        }
+        let mods = self.modified_files();
+        let last = self.last_followed.read().expect("followed").clone();
+        if let Some(target) = follow_target(&mods, last.as_deref()) {
+            *self.last_followed.write().expect("followed") = Some(target.clone());
+            self.open_file_preview(&target);
+        }
     }
 
     pub fn active_tab(&self) -> HarnessTab {
@@ -1002,6 +1042,8 @@ pub fn render_harness(
     let sandbox = state.sandbox_mode();
     let plan_mode = state.plan_mode();
     let inspector_open = state.inspector_open();
+    state.apply_follow();
+    let follow_enabled = state.follow_enabled();
 
     let prompt_has_text = !prompt_input.read(cx_app).value().trim().is_empty();
     let term_has_text = !terminal_input.read(cx_app).value().trim().is_empty();
@@ -1022,6 +1064,7 @@ pub fn render_harness(
             &workspace_root,
             sandbox,
             plan_mode,
+            follow_enabled,
             inspector_open,
             on_exit,
         ))
@@ -1063,12 +1106,14 @@ fn render_top_bar(
     workspace_root: &Path,
     sandbox: HarnessSandboxMode,
     plan_mode: bool,
+    follow_enabled: bool,
     inspector_open: bool,
     on_exit: impl Fn(&mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let line = hairline(palette);
     let st_open = state.clone();
     let st_plan = state.clone();
+    let st_follow = state.clone();
     let st_insp = state.clone();
 
     let folder_name = workspace_root
@@ -1293,6 +1338,58 @@ fn render_top_bar(
                             }),
                         ))
                         .child(if plan_mode { "Plan: ON" } else { "Plan Mode" }),
+                )
+                // Follow toggle (S9e): preview jumps to each file the agent touches
+                .child(
+                    div()
+                        .id("harness-follow-toggle")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .border_1()
+                        .border_color(if follow_enabled {
+                            argb_alpha(palette.secondary, 0.55)
+                        } else {
+                            line
+                        })
+                        .bg(if follow_enabled {
+                            argb_to_hsla(palette.secondary_container)
+                        } else {
+                            argb_to_hsla(palette.surface_container)
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(if follow_enabled {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if follow_enabled {
+                            argb_to_hsla(palette.on_secondary_container)
+                        } else {
+                            argb_to_hsla(palette.on_surface_variant)
+                        })
+                        .on_click(move |_, _, cx| {
+                            let next = !st_follow.follow_enabled();
+                            st_follow.set_follow_enabled(next);
+                            cx.refresh_windows();
+                        })
+                        .child(icon(
+                            IconName::Eye,
+                            px(13.0),
+                            argb_to_hsla(if follow_enabled {
+                                palette.on_secondary_container
+                            } else {
+                                palette.on_surface_variant
+                            }),
+                        ))
+                        .child(if follow_enabled { "Follow: ON" } else { "Follow" }),
                 )
                 // Inspector toggle
                 .child(
@@ -3088,6 +3185,16 @@ fn render_right_inspector_pane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_target_picks_newest_unseen_only() {
+        let a = PathBuf::from("a.rs");
+        let b = PathBuf::from("b.rs");
+        assert_eq!(follow_target(&[], None), None);
+        assert_eq!(follow_target(&[a.clone()], None), Some(a.clone()));
+        assert_eq!(follow_target(&[a.clone(), b.clone()], Some(&a)), Some(b.clone()));
+        assert_eq!(follow_target(&[a.clone(), b.clone()], Some(&b)), None);
+    }
 
     fn temp_workspace(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{name}-{}", Uuid::new_v4()));
