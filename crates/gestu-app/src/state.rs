@@ -5728,9 +5728,17 @@ pub fn pm_task_action(
     task_id: &str,
     action: &str,
 ) -> Result<(), String> {
+    let title = ctrl
+        .conversations_db
+        .get_work_task(task_id)
+        .ok()
+        .flatten()
+        .map(|t| t.title)
+        .unwrap_or_default();
     match action {
         "cancel" => {
             if ctrl.cancel_dispatch(task_id) {
+                record_phone_pm_event(&ctrl, format!("[Phone] Cancelled job '{title}'."));
                 Ok(())
             } else {
                 Err("That job couldn't be found.".to_string())
@@ -5740,14 +5748,39 @@ pub fn pm_task_action(
             let this = ctrl.clone();
             let id = task_id.to_string();
             let keep = action == "keep";
+            let verb = if keep { "Keep changes" } else { "Discard changes" };
+            record_phone_pm_event(
+                ctrl,
+                format!("[Phone] {verb} requested for job '{title}'."),
+            );
             ctrl.runtime.spawn(async move {
                 let res = if keep {
                     this.keep_changes(&id).await
                 } else {
                     this.undo_worktree_changes(&id).await
                 };
-                if let Err(e) = res {
-                    tracing::warn!(task_id = %id, action = %if keep { "keep" } else { "discard" }, error = %e, "phone PM job action failed");
+                match res {
+                    Ok(()) => {
+                        record_phone_pm_event(
+                            &this,
+                            format!(
+                                "[Phone] {} done for job '{}'.",
+                                if keep { "Keep changes" } else { "Discard changes" },
+                                title
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(task_id = %id, action = %if keep { "keep" } else { "discard" }, error = %e, "phone PM job action failed");
+                        record_phone_pm_event(
+                            &this,
+                            format!(
+                                "[Phone] {} failed for job '{}': {e}",
+                                if keep { "Keep changes" } else { "Discard changes" },
+                                title
+                            ),
+                        );
+                    }
                 }
             });
             Ok(())
@@ -5770,6 +5803,42 @@ pub fn set_pm_turbo(ctrl: &AppController, enabled: bool) -> bool {
         SafetyPreset::Safe
     });
     ctrl.settings.is_full_access_mode()
+}
+
+/// Record one phone-originated action in the PM conversation as a
+/// status-note message, so the desktop shows the same audit trail
+/// the phone acted on (approvals, job starts/retries, keep/discard/
+/// cancel outcomes, Turbo flips). Text is `[Phone]`-prefixed because
+/// the persisted format does not round-trip the status-note flag.
+pub fn record_phone_pm_event(ctrl: &AppController, text: String) {
+    let Ok(conv_id) = pm_chat_conversation_id(ctrl) else {
+        return;
+    };
+    let store = &ctrl.conversations_db;
+    let count = store
+        .get_conversation(&conv_id)
+        .ok()
+        .flatten()
+        .map(|c| c.messages.len())
+        .unwrap_or(0);
+    let msg = ChatMessage {
+        id: Uuid::new_v4().to_string(),
+        role: ChatRole::Assistant,
+        parts: vec![MessagePart::Text(text)],
+        attachments: Vec::new(),
+        ui_submission: None,
+        pending: false,
+        fallback_service_name: None,
+        status_note: true,
+        responses_id: None,
+        timestamp_epoch_ms: Utc::now().timestamp_millis(),
+        stat: None,
+        created_files: Vec::new(),
+    };
+    if let Err(e) = store.upsert_message(&conv_id, count as i64, &msg.to_persisted()) {
+        ctrl.report_db_error("record phone PM event", &e);
+    }
+    let _ = ctrl.ui_tx.send(UiNotification::Refresh);
 }
 
 /// Find-or-create the dedicated phone PM conversation.

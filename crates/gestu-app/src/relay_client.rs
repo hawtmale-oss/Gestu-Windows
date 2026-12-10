@@ -25,8 +25,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::state::{
     AppController, approve_on_ctrl, needs_you_value, pm_chat_history_value, pm_retry_task,
-    pm_snapshot_value, pm_task_action, send_pm_chat_message, set_pm_turbo, start_pm_task,
-    validate_dispatch_prompt,
+    pm_snapshot_value, pm_task_action, record_phone_pm_event, send_pm_chat_message, set_pm_turbo,
+    start_pm_task, validate_dispatch_prompt,
 };
 use crate::mobile_server::{gen_code, hash_token};
 
@@ -323,11 +323,35 @@ fn handle_relay_command(ctrl: &Arc<AppController>, payload: &Value) -> Option<Va
                             .unwrap_or_default()
                     });
                 let resolved =
-                    ctrl.gates.plan.resolve_edited(id, edited_title, edited_steps);
+                    ctrl.gates.plan.resolve_edited(id, edited_title.clone(), edited_steps);
+                if resolved {
+                    record_phone_pm_event(
+                        ctrl,
+                        format!("[Phone] Approved edited plan '{edited_title}'."),
+                    );
+                }
                 return Some(json!({ "type": "approve_result", "resolved": resolved }));
             }
+            let summary = ctrl
+                .gates
+                .pending_queue()
+                .iter()
+                .find(|e| e.kind == gate && e.id == id)
+                .map(|e| e.summary.clone())
+                .unwrap_or_else(|| format!("{gate} #{id}"));
             match approve_on_ctrl(ctrl, gate, id, approved) {
-                Ok(resolved) => Some(json!({ "type": "approve_result", "resolved": resolved })),
+                Ok(resolved) => {
+                    if resolved {
+                        record_phone_pm_event(
+                            ctrl,
+                            format!(
+                                "[Phone] {}: {summary}",
+                                if approved { "Approved" } else { "Denied" }
+                            ),
+                        );
+                    }
+                    Some(json!({ "type": "approve_result", "resolved": resolved }))
+                }
                 Err(e) => Some(json!({ "type": "approve_result", "error": e })),
             }
         }
@@ -376,11 +400,24 @@ fn handle_relay_command(ctrl: &Arc<AppController>, payload: &Value) -> Option<Va
                                 .filter(|s| !s.trim().is_empty())
                                 .map(SafetyPreset::from_name);
                             match start_pm_task(ctrl, &project_id, &title, prompt, preset) {
-                                Ok(task_id) => Some(json!({
-                                    "type": "pm_new_task_result",
-                                    "task_id": task_id,
-                                    "project_id": project_id,
-                                })),
+                                Ok(task_id) => {
+                                    let project_name = projects
+                                        .iter()
+                                        .find(|p| p.id == project_id)
+                                        .map(|p| p.name.clone())
+                                        .unwrap_or_else(|| project_id.clone());
+                                    record_phone_pm_event(
+                                        ctrl,
+                                        format!(
+                                            "[Phone] Started job '{title}' in {project_name}."
+                                        ),
+                                    );
+                                    Some(json!({
+                                        "type": "pm_new_task_result",
+                                        "task_id": task_id,
+                                        "project_id": project_id,
+                                    }))
+                                }
                                 Err(e) => {
                                     Some(json!({ "type": "pm_new_task_result", "error": e }))
                                 }
@@ -401,11 +438,24 @@ fn handle_relay_command(ctrl: &Arc<AppController>, payload: &Value) -> Option<Va
                 .filter(|s| !s.trim().is_empty())
                 .map(SafetyPreset::from_name);
             match pm_retry_task(ctrl, task_id, preset) {
-                Ok(new_id) => Some(json!({
-                    "type": "pm_retry_task_result",
-                    "task_id": task_id,
-                    "new_task_id": new_id,
-                })),
+                Ok(new_id) => {
+                    let orig_title = ctrl
+                        .conversations_db
+                        .get_work_task(task_id)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.title)
+                        .unwrap_or_else(|| task_id.to_string());
+                    record_phone_pm_event(
+                        ctrl,
+                        format!("[Phone] Retried job '{orig_title}' with write access."),
+                    );
+                    Some(json!({
+                        "type": "pm_retry_task_result",
+                        "task_id": task_id,
+                        "new_task_id": new_id,
+                    }))
+                }
                 Err(e) => Some(json!({ "type": "pm_retry_task_result", "error": e })),
             }
         }
@@ -429,10 +479,20 @@ fn handle_relay_command(ctrl: &Arc<AppController>, payload: &Value) -> Option<Va
         }
         Some("pm_set_turbo") => {
             match payload.get("enabled").and_then(|x| x.as_bool()) {
-                Some(enabled) => Some(json!({
-                    "type": "pm_turbo_result",
-                    "turbo": set_pm_turbo(ctrl, enabled),
-                })),
+                Some(enabled) => {
+                    let turbo = set_pm_turbo(ctrl, enabled);
+                    record_phone_pm_event(
+                        ctrl,
+                        format!(
+                            "[Phone] Turbo mode turned {}.",
+                            if turbo { "ON" } else { "OFF" }
+                        ),
+                    );
+                    Some(json!({
+                        "type": "pm_turbo_result",
+                        "turbo": turbo,
+                    }))
+                }
                 None => Some(json!({
                     "type": "pm_turbo_result",
                     "error": "Missing enabled flag.",

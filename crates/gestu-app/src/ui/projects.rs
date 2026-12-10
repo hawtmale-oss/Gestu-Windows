@@ -1491,7 +1491,6 @@ pub fn render_projects(
                             .cursor_col_resize()
                             .hover(move |s| s.bg(hover_line))
                             .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                                tracing::info!(x = f32::from(ev.position.x), "browser divider mousedown");
                                 drag_start(f32::from(ev.position.x), cx);
                                 cx.stop_propagation();
                             })
