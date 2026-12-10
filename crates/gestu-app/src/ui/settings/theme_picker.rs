@@ -121,7 +121,7 @@ pub fn render_theme_gallery(
         card.child(card_header(
             IconName::SunMoon,
             "Theme Gallery (17 Realms)",
-            Some("Preview each realm's advisor gold, seeker frost, and canvas before switching."),
+            Some("Preview a realm before switching"),
             palette,
         ))
         .child(theme_group_section(

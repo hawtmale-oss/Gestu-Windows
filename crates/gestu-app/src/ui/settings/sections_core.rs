@@ -85,7 +85,7 @@ pub fn render_general(
                 card.child(card_header(
                     IconName::FolderOpen,
                     "Shared Folders",
-                    Some("Folders Gestu can inspect and edit. The Primary (Default) folder is used as your default workspace."),
+                    Some("Folders Gestu may work in. Primary is the default."),
                     palette,
                 ))
                 .when(folders.is_empty(), |el| {
@@ -267,7 +267,7 @@ pub fn render_general(
                 card.child(card_header(
                     IconName::ShieldCheck,
                     "Privacy & Chat Display",
-                    Some("Control network isolation, reasoning visibility, tool ribbons, and safe dry-run mode."),
+                    Some("Privacy, thinking, tool ribbons & dry-run"),
                     palette,
                 ))
                 .child(toggle_row(
@@ -340,7 +340,7 @@ pub fn render_general(
                 card.child(card_header(
                     IconName::TriangleAlert,
                     "Full Access Mode",
-                    Some("Bypasses per-action confirmation prompts for file edits, shell commands, desktop automation, and background tasks."),
+                    Some("Skips permission prompts. Use with care."),
                     palette,
                 ))
                 .child(toggle_row(
@@ -397,7 +397,7 @@ pub fn render_general(
                 card.child(card_header(
                     IconName::Archive,
                     "System & Selective Backup / Import",
-                    Some("Configure Windows startup behavior and export/import selected settings as passphrase-encrypted .gss1 (AES-256-GCM + PBKDF2) or JSON."),
+                    Some("Startup & encrypted backup export/import"),
                     palette,
                 ))
                 .child(toggle_row(
@@ -885,7 +885,7 @@ pub fn render_theme(
                 card.child(card_header(
                     IconName::SlidersHorizontal,
                     "UI Scale",
-                    Some("Adjust text and interface density across chat, sidebar, and settings."),
+                    Some("Text size & interface density"),
                     palette,
                 ))
                 .child(
@@ -920,7 +920,7 @@ pub fn render_theme(
                 card.child(card_header(
                     IconName::Layers,
                     "Canvas Background",
-                    Some("Override the chat canvas with OLED Black, Deep Obsidian, Warm Parchment, or any custom hex color."),
+                    Some("Canvas color, or any custom hex"),
                     palette,
                 ))
                 .child(
@@ -985,7 +985,7 @@ pub fn render_theme(
                 card.child(card_header(
                     IconName::Palette,
                     "Custom Theme Colors",
-                    Some("Define custom Primary, Secondary, and Background hex values for the Custom theme."),
+                    Some("Custom theme colors as hex"),
                     palette,
                 ))
                 .child(
@@ -1121,7 +1121,7 @@ pub fn render_agent(
                 card.child(card_header(
                     IconName::Sparkles,
                     "System Soul & Persona",
-                    Some("Core identity, tone, and behavioral rules injected into every chat turn."),
+                    Some("Persona & behavioral rules"),
                     palette,
                 ))
                 .child(themed_textarea_box(
@@ -1178,7 +1178,7 @@ pub fn render_agent(
                 card.child(card_header(
                     IconName::Brain,
                     "Persistent Memory & Daily Log",
-                    Some("Structured long-term facts, daily memory logs, and pending memory consent proposals."),
+                    Some("Long-term facts & daily logs"),
                     palette,
                 ))
                 .child(toggle_row(
@@ -1278,7 +1278,7 @@ pub fn render_agent(
                 card.child(card_header(
                     IconName::Clock,
                     "Heartbeat & Scheduled Tasks",
-                    Some("Proactive background check-ins persisted to the dedicated Heartbeat thread, plus user-scheduled tasks."),
+                    Some("Background check-ins & scheduled tasks"),
                     palette,
                 ))
                 .child(toggle_row(
@@ -1530,7 +1530,7 @@ pub fn render_voice(
                 card.child(card_header(
                     IconName::Volume2,
                     "Windows Text-to-Speech (TTS)",
-                    Some("Offline Windows speech synthesis. Audio is synthesized locally on your PC."),
+                    Some("Offline Windows speech synthesis"),
                     palette,
                 ))
                 .child(toggle_row(
@@ -1662,7 +1662,7 @@ pub fn render_voice(
                 card.child(card_header(
                     IconName::Mic,
                     "Windows Dictation (STT)",
-                    Some("Use the Mic button in the chat composer or test here with native Windows Speech Recognition."),
+                    Some("Mic & dictation test"),
                     palette,
                 ))
                 .child(

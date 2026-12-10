@@ -84,7 +84,7 @@ pub fn render_tools(
                 card.child(card_header(
                     IconName::Shield,
                     "Windows Administrator & Safety Gates",
-                    Some("Manage UAC elevation, destructive action confirmations, and host shell execution gates."),
+                    Some("Elevation, confirmations & shell gates"),
                     palette,
                 ))
                 .child(
@@ -252,7 +252,7 @@ pub fn render_tools(
                 card.child(card_header(
                     IconName::Activity,
                     &format!("Recent Tool Audit ({} events)", trust.len()),
-                    Some("Local ledger of recent confirmation outcomes and automated tool executions."),
+                    Some("Recent approvals & tool executions"),
                     palette,
                 ))
                 .when(trust.is_empty(), |el| {
@@ -323,7 +323,7 @@ fn render_email_accounts_card(
             card.child(card_header(
                 IconName::Mail,
                 "Email Accounts (IMAP / SMTP)",
-                Some("Credentials are stored encrypted with Windows DPAPI. Major providers auto-detect IMAP/SMTP hosts."),
+                Some("Encrypted email credentials (DPAPI)"),
                 palette,
             ))
             .child(
@@ -586,7 +586,7 @@ fn render_mcp_card(
             card.child(card_header(
                 IconName::Server,
                 "MCP Servers (HTTP + Stdio)",
-                Some("Connect remote HTTP MCP servers, local stdio processes, or import directly from Claude Desktop."),
+                Some("HTTP & stdio MCP servers"),
                 palette,
             ))
             // Transport mode switcher
@@ -1007,7 +1007,7 @@ pub fn render_skills(
                         .child(card_header(
                             IconName::WandSparkles,
                             &format!("Installed Skills ({})", skills.len()),
-                            Some("Reusable SKILL.md workflows triggered via /skill-id or matching phrases in chat."),
+                            Some("Workflows run via /skill"),
                             palette,
                         ))
                         .child(action_pill_icon(
@@ -1505,7 +1505,7 @@ pub fn render_developer(
                         .child(card_header(
                             IconName::Terminal,
                             &format!("Diagnostics Log Viewer ({} entries)", logs.len()),
-                            Some("Live bounded tracing log buffer covering app events, local LLM, scheduler, and MCP."),
+                            Some("Live diagnostics log"),
                             palette,
                         ))
                         .child(
@@ -1611,7 +1611,7 @@ pub fn render_developer(
                 card.child(card_header(
                     IconName::Compass,
                     "FirstNight Onboarding",
-                    Some("Re-open the FirstNight setup wizard to review privacy, voice, and local/cloud model choices."),
+                    Some("Replay the setup wizard"),
                     palette,
                 ))
                 .child(

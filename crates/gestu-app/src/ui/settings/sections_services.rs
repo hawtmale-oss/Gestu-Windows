@@ -147,7 +147,7 @@ fn render_providers_card(
             card.child(card_header(
                 IconName::Cloud,
                 "Configured Providers & Fallback Order",
-                Some("Gestu routes to the active provider first and falls back down enabled providers in order."),
+                Some("Provider order & fallback"),
                 palette,
             ))
             .when(instances.is_empty(), |el| {
@@ -527,7 +527,7 @@ fn render_local_models_card(
             card.child(card_header(
                 IconName::HardDrive,
                 &format!("Local Models ({})", models.len()),
-                Some("Discovers .gguf, .basalt, and HuggingFace SafeTensors directories in place (3 levels deep) without copying multi-GB weights."),
+                Some("Finds local model folders in place"),
                 palette,
             ))
             // Format counts & actions bar
@@ -957,7 +957,7 @@ fn render_local_engines_card(
                     .child(card_header(
                         IconName::Cpu,
                         "Local Engines",
-                        Some("Auto-detected local runtimes for GGUF (llama-server), Basalt / Adamant (.basalt), and HuggingFace SafeTensors."),
+                        Some("Detected local runtimes"),
                         palette,
                     ))
                     .child(action_pill_icon(
@@ -1622,7 +1622,7 @@ fn render_free_and_pro_card(
         .child(card_header(
             IconName::Sparkles,
             "Gestu Pro",
-            Some("Gestu is free with your own API keys or local models. Gestu Pro adds managed AI — Gestu's cloud models with nothing to set up — billed monthly or yearly."),
+            Some("Free with your keys; Pro adds managed AI"),
             palette,
         ))
         .child(
