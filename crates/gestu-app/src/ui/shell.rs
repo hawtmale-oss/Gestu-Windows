@@ -839,6 +839,8 @@ impl Render for GestuShell {
         let ctrl_edit_commit = ctrl.clone();
         let lb_slot_open = self.lightbox_image.clone();
         let ctx_slot_chat = self.context_menu.clone();
+        let help_slot_chat = self.help_state.clone();
+        let help_search_chat = self.help_search.clone();
 
         let chat_callbacks = ChatCallbacks {
             on_toggle_reasoning: Arc::new(move |msg_id| {
@@ -889,6 +891,12 @@ impl Render for GestuShell {
             transcript_scroll: self.transcript_scroll.clone(),
             scroll_memo: self.scroll_memo.clone(),
             follow_lock: self.follow_lock.clone(),
+            on_open_help: Arc::new(move |window, app| {
+                lock_recover(&help_slot_chat).open = true;
+                let fh = help_search_chat.read(app).focus_handle(app);
+                fh.focus(window, app);
+                app.refresh_windows();
+            }),
         };
 
         // Projects callbacks: state-mutating actions against the shell-owned

@@ -53,6 +53,8 @@ pub struct ChatCallbacks {
     pub scroll_memo: std::rc::Rc<std::cell::RefCell<(String, usize, bool)>>,
     /// Whether the transcript follows the newest text (the follow-lock).
     pub follow_lock: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Opens the help overlay (tip bar "Learn more"; S32).
+    pub on_open_help: Arc<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App) + 'static>,
 }
 
 struct PendingAttachmentView {
@@ -1494,6 +1496,25 @@ pub fn render_chat(
                 )
                 .child(bar_hairline(palette)),
         )
+        // S32: contextual tip bar on the empty/new-chat home (same mount
+        // as Projects; shared dismissal persistence).
+        .when(show_horizon, |el| {
+            let tip_callbacks = crate::ui::tips::TipCallbacks {
+                on_open_help: callbacks.on_open_help.clone(),
+            };
+            match crate::ui::tips::render_tip_bar(ctrl, palette, &tip_callbacks) {
+                Some(tip_el) => el.child(
+                    div()
+                        .w_full()
+                        .max_w(px(780.0))
+                        .mx_auto()
+                        .px(px(24.0))
+                        .pt(px(12.0))
+                        .child(tip_el),
+                ),
+                None => el,
+            }
+        })
         // S30: conversation-store failure banner (dismissible).
         .when_some(ctrl.db_issue(), |el, issue| {
             let c_clear = ctrl.clone();

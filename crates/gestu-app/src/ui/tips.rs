@@ -1,6 +1,6 @@
 //! Contextual layman tips (S3d): one slim, dismissible bar shown at the
-//! top of Projects (the only mount this slice; Chat home can adopt the
-//! same bar later). First non-dismissed triggered tip wins, in the
+//! top of Projects and (S32) on Chat's empty/new-chat home. First
+//! non-dismissed triggered tip wins, in the
 //! priority order of [`ALL_TIPS`]. Dismissal persists via
 //! `AppSettings::dismiss_tip` (`ctrl.settings`); "Learn more" opens the
 //! help overlay through a shell callback.
