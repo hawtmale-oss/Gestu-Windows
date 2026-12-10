@@ -9,19 +9,24 @@
 //! resolves only via Approve/Deny or its gate timeout (deny-by-timeout).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use gestu_tools::gates::{
     ConsentGates, MemoryConsentOutcome, PendingQueueEntry, PlanApprovalDecision,
+    PlanApprovalRequest,
 };
 use gpui_kit::{
-    AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px,
 };
+use gpui_kit::component::input::{Textarea, TextareaState};
 
 use crate::icons::{IconName, icon};
 use crate::state::AppController;
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla};
+use crate::turn_runtime::{read_recover, write_recover};
+use crate::ui::settings::themed_textarea_box;
 use crate::ui::tokens::GestuRadius;
 
 /// Max characters kept from a one-line summary before truncation ("…").
@@ -71,6 +76,8 @@ pub struct Row {
     pub kind: &'static str,
     pub label: &'static str,
     pub summary: String,
+    /// S54: plan title for plan-gate rows (empty for other kinds).
+    pub title: String,
     /// S12: plan steps for plan-gate rows (empty for other kinds).
     pub steps: Vec<String>,
 }
@@ -89,6 +96,7 @@ pub fn flatten_pending(queues: &[Vec<PendingQueueEntry>]) -> Vec<Row> {
                 kind: entry.kind,
                 label: kind_label(entry.kind),
                 summary: truncate_summary(&entry.summary, SUMMARY_MAX_CHARS),
+                title: String::new(),
                 steps: Vec::new(),
             });
         }
@@ -104,6 +112,7 @@ pub fn attach_plan_steps(
     for row in rows.iter_mut() {
         if row.kind == "plan" {
             if let Some(req) = plan_reqs.iter().find(|r| r.id == row.id) {
+                row.title = req.title.clone();
                 row.steps = req.steps.clone();
             }
         }
@@ -164,6 +173,181 @@ pub fn resolve_entry(
     }
 }
 
+/// S54: shared plan-edit editor state (shell-owned text entities).
+/// One instance serves both the Approve Center and the Chat banner;
+/// at most one plan is being edited at a time.
+#[derive(Clone)]
+pub struct PlanEditorInputs {
+    pub title: Entity<TextareaState>,
+    pub steps: Entity<TextareaState>,
+    pub editing: Arc<RwLock<Option<u64>>>,
+}
+
+impl PlanEditorInputs {
+    pub fn new(window: &mut Window, cx: &mut App) -> Self {
+        Self {
+            title: cx.new(|cx| TextareaState::new(window, cx).placeholder("Plan title")),
+            steps: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(3, 8)
+                    .placeholder("Steps (one per line)")
+            }),
+            editing: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn editing_id(&self) -> Option<u64> {
+        *read_recover(&self.editing)
+    }
+
+    pub fn begin(&self, window: &mut Window, cx: &mut App, req: &PlanApprovalRequest) {
+        self.title
+            .update(cx, |s, c| s.set_value(req.title.clone(), window, c));
+        self.steps
+            .update(cx, |s, c| s.set_value(req.steps.join("\n"), window, c));
+        *write_recover(&self.editing) = Some(req.id);
+        cx.refresh_windows();
+    }
+
+    pub fn cancel(&self, cx: &mut App) {
+        *write_recover(&self.editing) = None;
+        cx.refresh_windows();
+    }
+}
+
+/// S54: clean edited steps text (one step per line; trim, drop blanks).
+pub fn clean_edited_steps(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// S54: plan title inside a pending summary ("Title (N steps)").
+pub fn plan_title_from_summary(summary: &str) -> String {
+    let t = summary.trim();
+    if t.ends_with(" steps)") {
+        if let Some(idx) = t.rfind(" (") {
+            return t[..idx].trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
+/// Render the plan editor fields (title + steps + Approve plan / Cancel)
+/// for one pending plan request. Shared by Approve Center and Chat banner.
+pub fn render_plan_edit_fields(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    editor: &PlanEditorInputs,
+    req: &PlanApprovalRequest,
+    id_prefix: &str,
+) -> AnyElement {
+    let gates = ctrl.gates.clone();
+    let editor_allow = editor.clone();
+    let editor_cancel = editor.clone();
+    let req_allow = req.clone();
+    let req_title_fallback = req.title.clone();
+    let req_id = req.id;
+    let title_ent = editor.title.clone();
+    let steps_ent = editor.steps.clone();
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(themed_textarea_box(palette, Textarea::new(&editor.title)))
+        .child(themed_textarea_box(palette, Textarea::new(&editor.steps)))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-approve-edited")))
+                        .cursor_pointer()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .bg(argb_to_hsla(palette.primary))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_primary))
+                        .on_click(move |_, _, app| {
+                            let steps = clean_edited_steps(&steps_ent.read(app).value().to_string());
+                            if steps.is_empty() {
+                                return;
+                            }
+                            let mut title = title_ent.read(app).value().trim().to_string();
+                            if title.is_empty() {
+                                title = req_title_fallback.clone();
+                            }
+                            if gates.plan.resolve_edited(req_id, title, steps) {
+                                *write_recover(&editor_allow.editing) = None;
+                            }
+                            app.refresh_windows();
+                        })
+                        .child("Approve plan"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-cancel-edit")))
+                        .cursor_pointer()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(GestuRadius::SMALL))
+                        .bg(argb_to_hsla(palette.surface_container_high))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .on_click(move |_, _, app| {
+                            editor_cancel.cancel(app);
+                        })
+                        .child("Cancel"),
+                ),
+        )
+        .into_any_element()
+}
+
+/// S54: banner-styled card hosting the plan editor (Chat surface).
+pub fn render_plan_edit_card(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    editor: &PlanEditorInputs,
+    req: &PlanApprovalRequest,
+    id_prefix: &str,
+) -> AnyElement {
+    div()
+        .w_full()
+        .max_w(px(780.0))
+        .mx_auto()
+        .px(px(24.0))
+        .pt(px(12.0))
+        .child(
+            div()
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(GestuRadius::CARD))
+                .border_1()
+                .border_color(argb_alpha(palette.primary, 0.45))
+                .bg(argb_to_hsla(palette.primary_container))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_primary_container))
+                        .child(format!("Approve plan: {}", req.title)),
+                )
+                .child(render_plan_edit_fields(ctrl, palette, editor, req, id_prefix)),
+        )
+        .into_any_element()
+}
+
 /// Render the Approve Center, or `None` when nothing is queued.
 /// Title appears once ("Needs your answer" + count badge), then one
 /// compact card per queued request. Chat route suppresses this (it shows
@@ -171,6 +355,7 @@ pub fn resolve_entry(
 pub fn render_approve_center(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
+    editor: &PlanEditorInputs,
 ) -> Option<AnyElement> {
     let rows = rows_for_gates(&ctrl.gates);
     if rows.is_empty() {
@@ -225,7 +410,7 @@ pub fn render_approve_center(
 
     for row in rows {
         let is_forget = forget_by_id.get(&row.id).copied().unwrap_or(false);
-        stack = stack.child(approve_card(ctrl, palette, &row, is_forget));
+        stack = stack.child(approve_card(ctrl, palette, editor, &row, is_forget));
     }
 
     Some(
@@ -255,6 +440,7 @@ pub fn render_approve_center(
 fn approve_card(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
+    editor: &PlanEditorInputs,
     row: &Row,
     is_forget: bool,
 ) -> AnyElement {
@@ -263,6 +449,19 @@ fn approve_card(
     let row_allow = row.clone();
     let row_deny = row.clone();
     let id_prefix = format!("approve-center-{}-{}", row.kind, row.id);
+    // S54: plan edit state for this row (editor fields replace steps/buttons).
+    let plan_req: Option<PlanApprovalRequest> = if row.kind == "plan" {
+        ctrl.gates
+            .plan
+            .pending_requests()
+            .into_iter()
+            .find(|r| r.id == row.id)
+    } else {
+        None
+    };
+    let editing_this = plan_req.is_some() && editor.editing_id() == Some(row.id);
+    let req_edit = plan_req.clone();
+    let editor_edit = editor.clone();
 
     div()
         .w_full()
@@ -337,15 +536,25 @@ fn approve_card(
                         );
                     }
                     steps_col
+                })
+                .when(editing_this, |col| {
+                    col.child(render_plan_edit_fields(
+                        ctrl,
+                        palette,
+                        editor,
+                        plan_req.as_ref().expect("editing implies a plan request"),
+                        &id_prefix,
+                    ))
                 }),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .gap(px(8.0))
-                .child(
+        .when(!editing_this, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(
                     div()
                         .id(SharedString::from(format!("{id_prefix}-allow")))
                         .cursor_pointer()
@@ -378,8 +587,29 @@ fn approve_card(
                             app.refresh_windows();
                         })
                         .child("Deny"),
-                ),
-        )
+                )
+                .when(row.kind == "plan" && plan_req.is_some(), |btns| {
+                    btns.child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-edit")))
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .bg(argb_to_hsla(palette.surface_container_high))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(argb_to_hsla(palette.on_background))
+                            .on_click(move |_, window, app| {
+                                if let Some(req) = &req_edit {
+                                    editor_edit.begin(window, app, req);
+                                }
+                            })
+                            .child("Edit"),
+                    )
+                }),
+            )
+        })
         .into_any_element()
 }
 
@@ -424,6 +654,24 @@ mod tests {
     }
 
     #[test]
+    fn clean_edited_steps_trims_and_drops_blanks() {
+        assert_eq!(
+            clean_edited_steps("  one  \n\n two\n   \nthree "),
+            vec!["one".to_string(), "two".to_string(), "three".to_string()]
+        );
+        assert!(clean_edited_steps("").is_empty());
+        assert!(clean_edited_steps(" \n\n ").is_empty());
+    }
+
+    #[test]
+    fn plan_title_from_summary_strips_step_count() {
+        assert_eq!(plan_title_from_summary("My plan (3 steps)"), "My plan");
+        assert_eq!(plan_title_from_summary("Solo"), "Solo");
+        assert_eq!(plan_title_from_summary("  Padded (12 steps)  "), "Padded");
+        assert_eq!(plan_title_from_summary("Weird (paren)"), "Weird (paren)");
+    }
+
+    #[test]
     fn attach_plan_steps_maps_by_id_only_for_plan_rows() {
         let mut rows = vec![
             Row {
@@ -431,6 +679,7 @@ mod tests {
                 kind: "action",
                 label: "Permission needed",
                 summary: "run cmd".into(),
+                title: String::new(),
                 steps: Vec::new(),
             },
             Row {
@@ -438,6 +687,7 @@ mod tests {
                 kind: "plan",
                 label: "Plan approval",
                 summary: "big plan (2 steps)".into(),
+                title: String::new(),
                 steps: Vec::new(),
             },
         ];
@@ -449,6 +699,7 @@ mod tests {
         attach_plan_steps(&mut rows, &reqs);
         assert!(rows[0].steps.is_empty());
         assert_eq!(rows[1].steps, vec!["step one", "step two"]);
+        assert_eq!(rows[1].title, "big plan");
     }
 
     #[test]

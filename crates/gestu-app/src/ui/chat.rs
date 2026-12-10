@@ -53,6 +53,8 @@ pub struct ChatCallbacks {
     pub scroll_memo: std::rc::Rc<std::cell::RefCell<(String, usize, bool)>>,
     /// Whether the transcript follows the newest text (the follow-lock).
     pub follow_lock: std::rc::Rc<std::cell::Cell<bool>>,
+    /// S54: shared plan-approval editor (title/steps entities + editing id).
+    pub plan_editor: crate::ui::approvals::PlanEditorInputs,
     /// Opens the help overlay (tip bar "Learn more"; S32).
     pub on_open_help: Arc<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App) + 'static>,
 }
@@ -1643,25 +1645,52 @@ pub fn render_chat(
             let g_allow = ctrl.gates.plan.clone();
             let g_deny = ctrl.gates.plan.clone();
             let req_id = req.id;
-            el.child(approval_banner(
-                "gate-plan",
-                palette,
-                &format!(
-                    "Approve plan: {}{}",
-                    req.title,
-                    approval_depth_suffix(ctrl.gates.plan.pending_count())
-                ),
-                &format_plan_steps(&req.steps),
-                move || {
-                    g_allow.respond(
-                        req_id,
-                        gestu_tools::gates::PlanApprovalDecision::ApproveOnce,
-                    );
-                },
-                move || {
-                    g_deny.respond(req_id, gestu_tools::gates::PlanApprovalDecision::Cancel);
-                },
-            ))
+            if callbacks.plan_editor.editing_id() == Some(req_id) {
+                el.child(crate::ui::approvals::render_plan_edit_card(
+                    ctrl,
+                    palette,
+                    &callbacks.plan_editor,
+                    &req,
+                    "gate-plan",
+                ))
+            } else {
+                let editor_click = callbacks.plan_editor.clone();
+                let req_click = req.clone();
+                let edit_pill = div()
+                    .id(SharedString::from("gate-plan-edit"))
+                    .cursor_pointer()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(GestuRadius::SMALL))
+                    .bg(argb_to_hsla(palette.surface_container_high))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(argb_to_hsla(palette.on_background))
+                    .on_click(move |_, window, app| {
+                        editor_click.begin(window, app, &req_click);
+                    })
+                    .child("Edit");
+                el.child(approval_banner_with_edit(
+                    "gate-plan",
+                    palette,
+                    &format!(
+                        "Approve plan: {}{}",
+                        req.title,
+                        approval_depth_suffix(ctrl.gates.plan.pending_count())
+                    ),
+                    &format_plan_steps(&req.steps),
+                    move || {
+                        g_allow.respond(
+                            req_id,
+                            gestu_tools::gates::PlanApprovalDecision::ApproveOnce,
+                        );
+                    },
+                    move || {
+                        g_deny.respond(req_id, gestu_tools::gates::PlanApprovalDecision::Cancel);
+                    },
+                    Some(edit_pill.into_any_element()),
+                ))
+            }
         })
         .when_some(soul_req, |el, req| {
             let g_allow = ctrl.gates.soul.clone();
@@ -2606,6 +2635,18 @@ fn approval_banner(
     on_allow: impl Fn() + 'static,
     on_deny: impl Fn() + 'static,
 ) -> impl IntoElement {
+    approval_banner_with_edit(id_prefix, palette, title, detail, on_allow, on_deny, None)
+}
+
+fn approval_banner_with_edit(
+    id_prefix: &'static str,
+    palette: &GestuPalette,
+    title: &str,
+    detail: &str,
+    on_allow: impl Fn() + 'static,
+    on_deny: impl Fn() + 'static,
+    extra_button: Option<gpui_kit::AnyElement>,
+) -> impl IntoElement {
     div()
         .w_full()
         .max_w(px(780.0))
@@ -2685,7 +2726,8 @@ fn approval_banner(
                                     cx.refresh_windows();
                                 })
                                 .child("Deny"),
-                        ),
+                        )
+                        .when_some(extra_button, |el, btn| el.child(btn)),
                 ),
         )
 }

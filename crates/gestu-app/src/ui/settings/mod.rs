@@ -5,6 +5,7 @@
 
 pub mod backup_crypto;
 mod components;
+pub(crate) use components::{themed_input_box, themed_textarea_box};
 mod rail;
 pub mod search;
 mod sections_core;

@@ -85,6 +85,7 @@ pub struct GestuShell {
     side_chat_input: Entity<TextareaState>,
     harness_prompt: Entity<TextareaState>,
     preview_editor: Entity<TextareaState>,
+    plan_editor: crate::ui::approvals::PlanEditorInputs,
     harness_terminal: Entity<InputState>,
     projects_state: Arc<Mutex<ProjectsUiState>>,
     settings_inputs: SettingsInputs,
@@ -135,6 +136,7 @@ impl GestuShell {
         // auto_grow, no placeholder) — value synced from the preview
         // content in `render_harness`.
         let preview_editor = cx.new(|cx| TextareaState::new(window, cx));
+let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
         let harness_terminal = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("PowerShell command (Enter to run in workspace)...")
@@ -561,6 +563,7 @@ impl GestuShell {
             side_chat_input,
             harness_prompt,
             preview_editor,
+            plan_editor,
             harness_terminal,
             projects_state,
             settings_inputs,
@@ -896,6 +899,7 @@ impl Render for GestuShell {
             transcript_scroll: self.transcript_scroll.clone(),
             scroll_memo: self.scroll_memo.clone(),
             follow_lock: self.follow_lock.clone(),
+            plan_editor: self.plan_editor.clone(),
             on_open_help: Arc::new(move |window, app| {
                 lock_recover(&help_slot_chat).open = true;
                 let fh = help_search_chat.read(app).focus_handle(app);
@@ -1904,7 +1908,7 @@ impl Render for GestuShell {
         // in state.rs already send UiNotification::Refresh on queue changes,
         // so this re-renders without extra wakeup wiring.
         let approve_center_el = if active_route != AppRoute::Chat {
-            render_approve_center(&ctrl, &palette)
+            render_approve_center(&ctrl, &palette, &self.plan_editor)
         } else {
             None
         };
