@@ -1399,7 +1399,7 @@ fn render_top_bar(
                             px(13.0),
                             argb_to_hsla(palette.on_surface_variant),
                         ))
-                        .child("Open Folder"),
+                        .child("Open"),
                 ),
         )
         // Right: Sandbox Switcher + Plan Mode + Inspector + Exit
@@ -1630,11 +1630,7 @@ fn render_top_bar(
                             px(13.5),
                             argb_to_hsla(palette.on_surface_variant),
                         ))
-                        .child(if inspector_open {
-                            "Hide Inspector"
-                        } else {
-                            "Inspector"
-                        }),
+                        .child("Inspector"),
                 )
                 // Exit button
                 .child(
@@ -1782,7 +1778,7 @@ fn render_left_explorer_pane(
                             .p(px(10.0))
                             .text_size(px(12.0))
                             .text_color(argb_to_hsla(palette.on_surface_variant))
-                            .child("Folder is empty. Pick a project folder with Open Folder above."),
+                            .child("Folder is empty — pick a folder above."),
                     )
                 })
                 .children(entries.into_iter().take(200).enumerate().map(|(i, entry)| {
@@ -2706,9 +2702,9 @@ fn harness_starter_card(
         .p(px(14.0))
         .hover(|s| s.border_color(argb_alpha(palette.primary, 0.45)))
         .flex()
-        .flex_row()
+        .flex_col()
         .items_start()
-        .gap(px(GestuSpacing::MD))
+        .gap(px(GestuSpacing::SM))
         .on_click(move |_, win, cx| {
             on_click(win, cx);
             cx.refresh_windows();
