@@ -150,7 +150,10 @@ never listens on the public internet:
   immediately with an ephemeral "working on it", then posts the
   result back to `response_url` when the job settles), GitHub
   webhook JSON (event + PR/issue title + URL composed into the job
-  prompt), or generic JSON `{text, source?, reply_ref?, project_id?}`.
+  prompt; `issue_comment` events carry the comment body and route
+  the result back as a comment on that issue/PR when
+  `BOT_GITHUB_TOKEN` is set), or generic JSON
+  `{text, source?, reply_ref?, project_id?, preset?}`.
 - The desktop drains the queue on its normal relay poll, starts
   each message as a PM job (named project via `project_id`, else
   the first project), and records a `[Slack]`/`[GitHub]`/`[Bot]`
