@@ -774,7 +774,7 @@ fn render_local_models_card(
                     div()
                         .text_size(px(12.5))
                         .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child("No local models found yet. Add a folder such as E:\\Models â€” GGUF, Basalt (.basalt), and HF SafeTensors folders run directly in place."),
+                        .child("No local models found yet. Add a folder such as E:\\Models — GGUF, Basalt (.basalt), and HF SafeTensors folders run directly in place."),
                 )
             })
             .children(models.into_iter().map(|m| {
@@ -808,7 +808,7 @@ fn render_local_models_card(
                     .architecture
                     .as_deref()
                     .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("basalt"))
-                    .map(|a| format!(" Â· {a}"))
+                    .map(|a| format!(" · {a}"))
                     .unwrap_or_default();
 
                 div()
@@ -874,7 +874,7 @@ fn render_local_models_card(
                                     .font_family("JetBrains Mono")
                                     .text_color(argb_to_hsla(palette.on_surface_variant))
                                     .child(format!(
-                                        "{} Â· {}{arch_suffix}",
+                                        "{} · {}{arch_suffix}",
                                         m.file_name,
                                         format_bytes(m.size_bytes)
                                     )),
@@ -966,7 +966,7 @@ fn render_local_engines_card(
     let timing_suffix = status
         .last_timings
         .as_ref()
-        .map(|t| format!(" Â· {:.1} tok/s", t.tokens_per_second))
+        .map(|t| format!(" · {:.1} tok/s", t.tokens_per_second))
         .unwrap_or_default();
 
     let ctx_presets: &[(i32, &str)] = &[
@@ -1120,7 +1120,7 @@ fn render_local_engines_card(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(argb_to_hsla(palette.on_background))
                                     .child(format!(
-                                        "Active: {} Â· Context: {} tok{timing_suffix}",
+                                        "Active: {} · Context: {} tok{timing_suffix}",
                                         status.active_model_id.as_deref().unwrap_or("None"),
                                         status.context_window_tokens
                                     )),
@@ -1163,7 +1163,7 @@ fn render_local_engines_card(
                             .as_ref()
                             .map(|p| p.display().to_string())
                             .as_deref(),
-                        "Not found on PATH or default folders â€” set path or external loopback URL below.",
+                        "Not found on PATH or default folders — set path or external loopback URL below.",
                         palette,
                     ))
                     .child(field_label("Context Window Size:", palette))
@@ -1269,7 +1269,7 @@ fn render_local_engines_card(
                             "gguf-kv-in-ram",
                             Some(IconName::Cpu),
                             "Keep KV Cache in RAM (-nkvo)",
-                            "Keeps model weights fast on GPU while placing large 64kâ€“128k KV caches into system RAM.",
+                            "Keeps model weights fast on GPU while placing large 64k–128k KV caches into system RAM.",
                             kv_in_ram,
                             palette,
                             move |_, cx| {
@@ -1781,13 +1781,13 @@ fn render_free_and_pro_card(
                     .gap(px(10.0))
                     .child(plan_tile(
                         ProBilling::Yearly,
-                        "Pro Â· Yearly",
+                        "Pro · Yearly",
                         "Two months free compared with monthly.",
                         true,
                     ))
                     .child(plan_tile(
                         ProBilling::Monthly,
-                        "Pro Â· Monthly",
+                        "Pro · Monthly",
                         "Cancel any time.",
                         false,
                     )),
