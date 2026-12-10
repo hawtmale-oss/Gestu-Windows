@@ -1163,6 +1163,8 @@ pub fn render_developer(
 
     let c_stats = ctrl.clone();
     let c_check_upd = ctrl.clone();
+    let upd_auto_enabled = ctrl.settings.update_check_enabled();
+    let c_upd_auto = ctrl.clone();
     let upd_slot = inputs.update_state.clone();
     let c_clear = ctrl.clone();
     let c_export = ctrl.clone();
@@ -1299,7 +1301,12 @@ pub fn render_developer(
                                 c_check_upd.runtime.spawn(async move {
                                     let res = check_for_update(env!("CARGO_PKG_VERSION")).await;
                                     let next_state = match res {
-                                        Ok(info) => UpdateUiState::Checked(info),
+                                        Ok(info) => {
+                                            c_bg.refresh_update_available(
+                                                info.update_available.then_some(info.clone()),
+                                            );
+                                            UpdateUiState::Checked(info)
+                                        }
                                         Err(e) => UpdateUiState::Error(e.to_string()),
                                     };
                                     *slot_bg.write().expect("update") = next_state;
@@ -1308,6 +1315,22 @@ pub fn render_developer(
                             },
                         )),
                 )
+                .child(toggle_row(
+                    "dev-auto-update-toggle",
+                    Some(IconName::RefreshCw),
+                    "Check for updates automatically",
+                    "",
+                    upd_auto_enabled,
+                    palette,
+                    move |_, cx| {
+                        let next = !upd_auto_enabled;
+                        c_upd_auto.settings.set_update_check_enabled(next);
+                        if next {
+                            c_upd_auto.spawn_update_check();
+                        }
+                        cx.refresh_windows();
+                    },
+                ))
                 .child(
                     div()
                         .w_full()

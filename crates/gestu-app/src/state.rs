@@ -58,6 +58,7 @@ use gestu_win::stt::{SttEvent, WindowsStt};
 use gestu_win::tray::{
     SystemTrayController, TrayAction, show_windows_toast_if_unfocused,
 };
+use gestu_win::updater::UpdateCheckResult;
 use gestu_win::tts::WindowsTts;
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{Value, json};
@@ -387,6 +388,20 @@ fn append_feedback_slot(slot: &RwLock<Option<String>>, entry: &str) {
             *guard = Some(s);
         }
     }
+}
+
+/// Silent startup update checks run at most once per 24h.
+pub const UPDATE_CHECK_INTERVAL_MS: i64 = 86_400_000;
+
+/// Whether a silent (startup/toggle-triggered) update check is due.
+/// Pure so the gating table is unit-testable without network/controller.
+pub fn update_check_due(
+    enabled: bool,
+    total_privacy: bool,
+    last_check_ms: i64,
+    now_ms: i64,
+) -> bool {
+    enabled && !total_privacy && now_ms.saturating_sub(last_check_ms) >= UPDATE_CHECK_INTERVAL_MS
 }
 
 pub const GEOMETRY_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -738,6 +753,8 @@ pub struct AppController {
     /// S4: Design Mode armed in the built-in browser pane.
     pub browser_design_mode: AtomicBool,
     /// S8b: phone-pairing window + listener handle for status.
+    /// Latest available-update result from a silent/manual check (badge source).
+    pub update_available: Arc<RwLock<Option<UpdateCheckResult>>>,
     pub mobile_pairing: Arc<crate::mobile_server::MobilePairing>,
     /// S9d: ephemeral side-chat (quick ask, never persisted).
     pub side_chat: Arc<SideChatState>,
@@ -1468,6 +1485,7 @@ impl AppController {
             start_minimized,
             browser_url_by_project: RwLock::new(HashMap::new()),
             browser_design_mode: AtomicBool::new(false),
+            update_available: Arc::new(RwLock::new(None)),
             mobile_pairing: Arc::new(crate::mobile_server::MobilePairing::default()),
             side_chat: Arc::new(SideChatState::default()),
         };
@@ -1524,6 +1542,17 @@ impl AppController {
         arc_ctrl.runtime.spawn(async move {
             spawn_scheduler_with_db(sched_deps, Some(sched_db), shutdown_rx);
         });
+
+        // Silent startup update check (opt-in, privacy-gated, <=1/day;
+        // errors log only and never block startup).
+        if update_check_due(
+            arc_ctrl.settings.update_check_enabled(),
+            arc_ctrl.settings.total_privacy_mode(),
+            arc_ctrl.settings.last_update_check_epoch_ms(),
+            Utc::now().timestamp_millis(),
+        ) {
+            arc_ctrl.spawn_update_check();
+        }
 
         // Pre-warm Windows SAPI TTS voices cache in background so Settings renders without blocking
         let tts_warm = arc_ctrl.tts.clone();
@@ -1609,6 +1638,44 @@ impl AppController {
         }
 
         Ok(Some(arc_ctrl))
+    }
+
+    /// Latest available-update result from a silent/manual check, if any.
+    pub fn update_available(&self) -> Option<UpdateCheckResult> {
+        self.update_available.read().expect("update available").clone()
+    }
+
+    /// Mirror a check result into controller state (badge source). UI calls
+    /// this after manual checks; the silent spawn below writes directly.
+    pub fn refresh_update_available(&self, result: Option<UpdateCheckResult>) {
+        *self.update_available.write().expect("update available") = result;
+    }
+
+    /// Spawn a silent update check on the runtime (shared by the startup
+    /// due-check in `initialize` and the Settings auto-check toggle).
+    /// Writes `last_update_check` immediately to avoid retry storms; on an
+    /// available update stores controller state + Refreshes (badge), on
+    /// error only logs. No-op when auto-check is off or privacy is on.
+    pub fn spawn_update_check(self: &Arc<Self>) {
+        if !self.settings.update_check_enabled() || self.settings.total_privacy_mode() {
+            return;
+        }
+        self.settings
+            .set_last_update_check_epoch_ms(Utc::now().timestamp_millis());
+        let slot = self.update_available.clone();
+        let ui_tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match gestu_win::updater::check_for_update(env!("CARGO_PKG_VERSION")).await {
+                Ok(info) if info.update_available => {
+                    *slot.write().expect("update available") = Some(info);
+                    let _ = ui_tx.send(UiNotification::Refresh);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "silent update check failed");
+                }
+            }
+        });
     }
 
     pub fn current_palette(&self, system_is_dark: bool) -> GestuPalette {
@@ -5436,6 +5503,27 @@ mod tests {
         );
         assert_eq!(AppController::dispatch_path_segment("///"), "task");
         assert_eq!(AppController::dispatch_path_segment(""), "task");
+    }
+
+    #[test]
+    fn update_check_due_table() {
+        let day = UPDATE_CHECK_INTERVAL_MS;
+        let now = 10 * day;
+        // disabled -> false (even when stale)
+        assert!(!update_check_due(false, false, 0, now));
+        // total privacy -> false (even when enabled + stale)
+        assert!(!update_check_due(true, true, 0, now));
+        // fresh (< 24h) -> false
+        assert!(!update_check_due(true, false, now - day + 1, now));
+        assert!(!update_check_due(true, false, now, now));
+        // stale (> 24h) -> true
+        assert!(update_check_due(true, false, 0, now));
+        assert!(update_check_due(true, false, now - day - 1, now));
+        // boundary exactly 24h -> true
+        assert!(update_check_due(true, false, now - day, now));
+        // never checked (0) with enabled -> due once 24h of epoch passed
+        assert!(update_check_due(true, false, 0, day));
+        assert!(!update_check_due(true, false, 0, day - 1));
     }
 
     // -- S3b: Projects UI (PM) glue ------------------------------------------

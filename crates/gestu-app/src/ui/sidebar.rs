@@ -1085,6 +1085,7 @@ pub fn render_sidebar(
                         .min_w_0()
                         .child(settings_footer_button(
                             active_route == AppRoute::Settings,
+                            ctrl_nav_set.update_available().is_some(),
                             palette,
                             move || {
                                 *ctrl_nav_set.active_route.write().expect("r") =
@@ -1227,6 +1228,7 @@ fn workspace_nav_button(
 
 fn settings_footer_button(
     active: bool,
+    show_badge: bool,
     palette: &GestuPalette,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -1237,6 +1239,7 @@ fn settings_footer_button(
     };
     let mut btn = div()
         .id("nav-Settings")
+        .relative()
         .cursor_pointer()
         .w_full()
         .px(px(GestuSpacing::CONTROL))
@@ -1287,6 +1290,18 @@ fn settings_footer_button(
             .text_color(argb_to_hsla(palette.on_surface_variant))
             .child("Ctrl+,"),
     )
+    .when(show_badge, |el| {
+        el.child(
+            div()
+                .absolute()
+                .top(px(4.0))
+                .right(px(4.0))
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded(px(3.0))
+                .bg(argb_to_hsla(palette.primary)),
+        )
+    })
 }
 
 /// Extracts a 1-line last-message snippet preview and compact mono metadata (`HH:MM · model`).

@@ -38,6 +38,8 @@ pub const KEY_SAVED_INTERACTIVE_APPS: &str = "gestu_saved_interactive_apps_v1";
 pub const KEY_RESPONSE_STATS: &str = "response_stats";
 pub const MAX_RESPONSE_STATS: usize = 200;
 pub const KEY_TOTAL_PRIVACY_MODE: &str = "total_privacy_mode";
+pub const KEY_UPDATE_CHECK_ENABLED: &str = "update_check_enabled";
+pub const KEY_LAST_UPDATE_CHECK_EPOCH_MS: &str = "last_update_check_epoch_ms";
 pub const KEY_DRY_RUN_MODE: &str = "dry_run_mode";
 pub const KEY_FIRST_NIGHT_COMPLETED: &str = "first_night_completed";
 pub const KEY_READ_REPLIES_ALOUD: &str = "read_replies_aloud";
@@ -695,6 +697,23 @@ impl AppSettings {
         self.store.put_bool(KEY_TOTAL_PRIVACY_MODE, enabled);
     }
 
+    /// Opt-in silent update checks (default OFF: no network on first run).
+    pub fn update_check_enabled(&self) -> bool {
+        self.store
+            .get_bool(KEY_UPDATE_CHECK_ENABLED)
+            .unwrap_or(false)
+    }
+    pub fn set_update_check_enabled(&self, enabled: bool) {
+        self.store.put_bool(KEY_UPDATE_CHECK_ENABLED, enabled);
+    }
+
+    pub fn last_update_check_epoch_ms(&self) -> i64 {
+        self.store.get_long(KEY_LAST_UPDATE_CHECK_EPOCH_MS).unwrap_or(0)
+    }
+    pub fn set_last_update_check_epoch_ms(&self, epoch_ms: i64) {
+        self.store.put_long(KEY_LAST_UPDATE_CHECK_EPOCH_MS, epoch_ms);
+    }
+
     pub fn dry_run_mode(&self) -> bool {
         self.store.get_bool(KEY_DRY_RUN_MODE).unwrap_or(false)
     }
@@ -929,6 +948,20 @@ mod tests {
         assert_eq!(left[0].token_hash, "hash2");
     }
 
+    #[test]
+    fn update_check_keys_default_off_and_zero_then_round_trip() {
+        let settings = test_settings();
+        assert!(!settings.update_check_enabled());
+        assert_eq!(settings.last_update_check_epoch_ms(), 0);
+        settings.set_update_check_enabled(true);
+        settings.set_last_update_check_epoch_ms(1_700_000_000_123);
+        assert!(settings.update_check_enabled());
+        assert_eq!(settings.last_update_check_epoch_ms(), 1_700_000_000_123);
+        settings.set_update_check_enabled(false);
+        assert!(!settings.update_check_enabled());
+    }
+
+    #[test]
     fn safety_preset_defaults_to_standard_when_unset() {
         assert_eq!(test_settings().safety_preset(), SafetyPreset::Standard);
     }
