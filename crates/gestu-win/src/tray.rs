@@ -217,6 +217,33 @@ pub(crate) fn build_toast_script(title: &str, body: &str) -> String {
     )
 }
 
+/// S9e: true when this process owns the foreground window.
+pub fn own_window_is_foreground() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        pid == std::process::id()
+    }
+}
+
+/// S9e: toast only when our window is NOT in front (Zed pattern:
+/// notify only when the status isn't already on screen). Returns
+/// true when the toast was shown.
+pub fn show_windows_toast_if_unfocused(title: &str, body: &str) -> bool {
+    if own_window_is_foreground() {
+        return false;
+    }
+    show_windows_toast(title, body);
+    true
+}
+
 /// Dispatches a non-blocking Windows toast notification using PowerShell WinRT ToastNotificationManager.
 pub fn show_windows_toast(title: &str, body: &str) {
     let script = build_toast_script(title, body);
@@ -235,4 +262,16 @@ pub fn show_windows_toast(title: &str, body: &str) {
                 .status();
         })
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_check_does_not_panic() {
+        // In the test harness the foreground window is never ours;
+        // the contract is simply: callable, returns a bool.
+        let _ = own_window_is_foreground();
+    }
 }

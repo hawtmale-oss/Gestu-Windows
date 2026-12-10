@@ -55,7 +55,9 @@ use gestu_win::scheduler::{
 };
 use gestu_win::single_instance::{SingleInstanceGuard, SingleInstanceOutcome, acquire_or_activate};
 use gestu_win::stt::{SttEvent, WindowsStt};
-use gestu_win::tray::{SystemTrayController, TrayAction, show_windows_toast};
+use gestu_win::tray::{
+    SystemTrayController, TrayAction, show_windows_toast, show_windows_toast_if_unfocused,
+};
 use gestu_win::tts::WindowsTts;
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{Value, json};
@@ -1236,8 +1238,12 @@ impl AppController {
         let gates = Arc::new(ConsentGates::new(
             settings.clone(),
             Some(Arc::new(move |msg: &str| {
-                show_windows_toast("Gestu Approval Required", msg);
-                let _ = ui_tx_gate.send(UiNotification::WindowActivate);
+                // S9e: only toast (and raise the window) when Gestu
+                // isn't already in front; the Approve Center banner
+                // covers the focused case.
+                if show_windows_toast_if_unfocused("Gestu Approval Required", msg) {
+                    let _ = ui_tx_gate.send(UiNotification::WindowActivate);
+                }
                 let _ = ui_tx_gate.send(UiNotification::Refresh);
             })),
         ));
@@ -4592,14 +4598,14 @@ impl AppController {
 
         match &outcome {
             Ok(()) => {
-                show_windows_toast(
+                show_windows_toast_if_unfocused(
                     "Gestu dispatch finished",
                     &format!("“{}” is ready for your review.", task.title),
                 );
                 Ok(())
             }
             Err(msg) => {
-                show_windows_toast(
+                show_windows_toast_if_unfocused(
                     "Gestu dispatch failed",
                     &format!("{} stopped: see the conversation for details.", task.title),
                 );
