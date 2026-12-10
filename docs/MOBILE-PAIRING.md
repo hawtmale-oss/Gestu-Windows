@@ -98,3 +98,37 @@ using the shapes above; handlers are covered by `test/relay.test.ts`
 - Approving from the phone writes the same ledger entries as a
   desktop approval — there is no separate trust path.
 - Store only the token; on 401, prompt re-pairing.
+
+## Project Manager commands (relay only)
+
+The phone's Project Manager tab (inside its Activity window) drives
+the desktop over the same sealed mailbox. All commands are the
+usual E2E envelopes; replies use the matching `_result` type:
+
+- `pm_snapshot` → snapshot payload: `turbo` (Full Access state),
+  `safety_preset`, `active_model`, `local_model_id`, `models`,
+  `projects[].tasks[]` (id/title/status/prompt/preset/
+  result_preview/timestamps), `finalized[]` (Done/Cancelled jobs
+  for the Activity window), and `conversations[]` (id/title/
+  updated_at/message_count, newest first — the phone's picker).
+- `pm_new_task {project_id?, title, prompt, preset?}` → new job,
+  pinned to the local on-device instance when configured.
+- `pm_retry_task {task_id, preset?}` → re-runs a job as a new task
+  (phone sends preset `standard` for roadblock override).
+- `pm_task_action {task_id, action: cancel|keep|discard}`.
+- `pm_chat {text, conversation_id?}` / `pm_chat_history
+  {conversation_id?}` — no id targets the dedicated Phone Project
+  Manager thread; an id continues that desktop conversation
+  (history reply echoes `conversation_id` + `title`).
+- `pm_set_turbo {enabled}` → sets Full Access bool AND safety
+  preset (FullAccess on, Safe off).
+
+Every phone-originated mutation (approve/deny incl. edited plans,
+job start/retry, keep/discard/cancel incl. async outcomes, Turbo
+flips) is recorded as a `[Phone] …` status note in the PM
+conversation, which is also what the phone's chat history reads.
+
+Quota note: the relay allows 600 sends/device/hour. Poll history
+no faster than ~15s, bound each exchange's inbox attempts, and
+back off for several minutes on a 429 "too many messages" instead
+of retrying in a tight loop. Manual Refresh always retries now.

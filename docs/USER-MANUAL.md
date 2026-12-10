@@ -1009,6 +1009,49 @@ sizes/timing; be honest with yourself about that limit.
 - Never share `mobile.port`, `webhook.port`, or `debug.port`
   while they are live. They are the keys to your running app.
 
+### Project Manager from your phone
+
+Open **Activity** in the phone app, then the **Project Manager** tab.
+This is your desktop's project manager, driven from your pocket
+(relay pairing only — a LAN pairing shows a short note instead):
+
+- **Conversation picker (top bar).** A dropdown at the top of the
+  window chooses which desktop conversation the chat reads and
+  writes. The default is the dedicated **Project Manager** thread;
+  pick any other desktop chat and your messages continue *that*
+  thread instead of starting a new one. Every message carries its
+  date and time.
+- **Start and watch jobs.** Describe a job, pick the project, tap
+  **Start job**. Jobs run on the local on-device model when one is
+  loaded. Each card shows its status, its date and time, and the
+  job's own last words — its summary, or the roadblock it stopped
+  at (for example "no write tool under the Safe preset").
+- **Override roadblocks.** When a job stops, use **Retry with
+  write access** to re-run it under the Standard preset, **Edit
+  prompt** to load its words back into the composer, **Cancel job**
+  while it runs, and **Keep changes** / **Discard changes** when it
+  finishes awaiting review.
+- **Finished decisions.** Kept/discarded/cancelled jobs leave the
+  Jobs list and appear under **Finished decisions** in the phone's
+  Activity window. The **Clear** button in the Jobs header (and
+  Activity's Clear all) dismisses them from both places.
+- **Turbo mode.** The On/Off toggle switches the desktop's Full
+  Access + Full preset together — the same state as the Settings
+  switch and the **Turbo** chip beside the tok/s readout in the
+  desktop compose bar. Approvals are then auto-approved, but
+  snapshot, chat, and job updates keep flowing to the phone.
+- **Audit trail.** Everything the phone does — approvals, job
+  starts and retries, keep/discard/cancel, Turbo flips — is
+  recorded as a `[Phone] …` note in the desktop's Phone Project
+  Manager conversation, so both sides tell the same story.
+- **Files.** Right-click any listed or created file (review diff
+  rows, harness files, chat file cards) to reveal it in Windows
+  Explorer.
+
+If the phone ever says "too many messages", the relay's hourly
+quota is spent — the app backs off automatically; tap **Refresh**
+to retry right away.
+
 ---
 
 ## 12. The command line (`gestu-cli`)

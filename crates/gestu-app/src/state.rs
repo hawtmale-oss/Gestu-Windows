@@ -5907,6 +5907,14 @@ pub fn record_phone_pm_event(ctrl: &AppController, text: String) {
     if let Err(e) = store.upsert_message(&conv_id, count as i64, &msg.to_persisted()) {
         ctrl.report_db_error("record phone PM event", &e);
     }
+    // If the desktop is looking at this very conversation, reload its
+    // messages so the note appears live instead of on next reopen.
+    if read_recover(&ctrl.current_conversation_id).as_str() == conv_id.as_str() {
+        if let Ok(Some(conv)) = store.get_conversation(&conv_id) {
+            *write_recover(&ctrl.chat_messages) =
+                Arc::new(conv.messages.iter().map(|m| m.to_chat_message()).collect());
+        }
+    }
     let _ = ctrl.ui_tx.send(UiNotification::Refresh);
 }
 

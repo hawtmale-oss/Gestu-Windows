@@ -1097,6 +1097,57 @@ sur cette limite.
   tant qu'ils sont actifs. Ce sont les clés de votre application
   en cours d'exécution.
 
+### Le Project Manager depuis votre téléphone
+
+Ouvrez **Activity** dans l'application du téléphone, puis l'onglet
+**Project Manager**. C'est le chef de projet de votre bureau,
+piloté depuis votre poche (voie relay uniquement — un appairage
+LAN affiche un court message à la place) :
+
+- **Sélecteur de conversation (barre supérieure).** Un menu
+  déroulant en haut de la fenêtre choisit la conversation de bureau
+  que le chat lit et écrit. Par défaut, c'est le fil dédié
+  **Project Manager** ; choisissez un autre chat de bureau et vos
+  messages continuent *ce* fil au lieu d'en commencer un nouveau.
+  Chaque message porte sa date et son heure.
+- **Démarrer et suivre les tâches.** Décrivez une tâche, choisissez
+  le projet, touchez **Start job**. Les tâches tournent sur le
+  modèle local de l'appareil lorsqu'un modèle est chargé. Chaque
+  carte indique son statut, sa date et son heure, et les derniers
+  mots de la tâche — son résumé, ou l'obstacle auquel elle s'est
+  arrêtée (par exemple « aucun outil d'écriture sous le preset
+  Safe »).
+- **Surmonter les obstacles.** Lorsqu'une tâche s'arrête, utilisez
+  **Retry with write access** pour la relancer sous le preset
+  Standard, **Edit prompt** pour recharger ses mots dans le
+  compositeur, **Cancel job** pendant qu'elle tourne, et
+  **Keep changes** / **Discard changes** lorsqu'elle attend une
+  relecture.
+- **Décisions terminées.** Les tâches conservées, annulées ou
+  abandonnées quittent la liste des tâches et apparaissent sous
+  **Finished decisions** dans la fenêtre Activity du téléphone. Le
+  bouton **Clear** dans l'en-tête des tâches (et Clear all
+  d'Activity) les retire des deux endroits.
+- **Turbo mode.** Le commutateur On/Off active ensemble le Full
+  Access du bureau et le preset Full — le même état que le
+  commutateur des Settings et la puce **Turbo** à côté du tok/s
+  dans la barre de composition du bureau. Les approbations sont
+  alors automatiques, mais les snapshots, le chat et les statuts
+  des tâches continuent d'arriver sur le téléphone.
+- **Journal d'audit.** Tout ce que le téléphone fait — approbations,
+  démarrages et relances de tâches, Keep/Discard/Cancel, bascules
+  Turbo — est enregistré comme une note `[Phone] …` dans la
+  conversation Phone Project Manager du bureau, pour que les deux
+  côtés racontent la même histoire.
+- **Fichiers.** Cliquez avec le bouton droit sur n'importe quel
+  fichier répertorié ou créé (lignes du diff de relecture, fichiers
+  du harness, cartes de fichiers du chat) pour le révéler dans
+  l'Explorateur Windows.
+
+Si le téléphone affiche un jour « too many messages », le quota
+horaire du relay est épuisé — l'application se met en pause
+automatiquement ; touchez **Refresh** pour réessayer aussitôt.
+
 ---
 
 ## 12. La ligne de commande (`gestu-cli`)
