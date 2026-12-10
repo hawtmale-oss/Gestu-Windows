@@ -188,6 +188,35 @@ impl ToolRegistry {
         }
     }
 
+    /// Shallow clone sharing the builtin tools, MCP tool list, and result store,
+    /// replacing only the dispatch context.
+    ///
+    /// Per-dispatch registries must NOT rebuild the ~52 builtin tools or lose the
+    /// result store (spilled results are addressed by call id across turns), so this
+    /// clones the `Arc` fields and the builtin `Vec<Arc<dyn Tool>>` instead of calling
+    /// [`ToolRegistry::new`].
+    ///
+    /// One deliberate exception: the 8 scoped-fs tools are re-instantiated as thin
+    /// root-bound wrappers confined to `ctx.workspace_dir` (see
+    /// `crate::scoped_fs::reroot_scoped_fs_tools`). They are stateless apart from that
+    /// resolver slot, so this is a cheap rewrap of 8 Arcs — every other builtin `Arc`
+    /// is shared identical. Without it, fs tools would keep resolving relative paths
+    /// against `settings.shared_folders()` while the shell tool runs in
+    /// `ctx.workspace_dir` (the three-roots inconsistency): prompt, shell cwd, and fs
+    /// roots then all agree on the per-dispatch root. The resolver cannot live on
+    /// `ToolContext` instead because adding a field there would break struct literals
+    /// in files outside this change's ownership.
+    pub fn with_context(&self, ctx: ToolContext) -> ToolRegistry {
+        let builtin = crate::scoped_fs::reroot_scoped_fs_tools(&self.builtin, &ctx.workspace_dir);
+        ToolRegistry {
+            context: Arc::new(ctx),
+            builtin,
+            mcp_tools: Arc::clone(&self.mcp_tools),
+            loaded_mcp_names: Arc::clone(&self.loaded_mcp_names),
+            result_store: Arc::clone(&self.result_store),
+        }
+    }
+
     pub fn result_store(&self) -> &ToolResultStore {
         self.result_store.as_ref()
     }
@@ -593,5 +622,100 @@ pub fn resolve_tool_alias(name: &str) -> &str {
         "get_local_time" => "get_current_time",
         "fetch_url" => "web_fetch",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use gestu_crypto::InMemorySettings;
+    use gestu_storage::settings::AppSettings;
+    use serde_json::json;
+
+    use super::*;
+
+    fn test_tool_context(settings: AppSettings, workspace_dir: PathBuf) -> ToolContext {
+        ToolContext {
+            settings: settings.clone(),
+            data_dir: workspace_dir.clone(),
+            workspace_dir,
+            conversation_id: Some("conv-roots".into()),
+            unattended: false,
+            pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(MemoryStore::new(settings.clone())),
+            task_store: Arc::new(TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
+            gates: None,
+            attach_child_pid: None,
+        }
+    }
+
+    fn tempfile_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn builtin_arc<'a>(reg: &'a ToolRegistry, id: &str) -> &'a Arc<dyn Tool> {
+        reg.builtin.iter().find(|t| t.id() == id).expect(id)
+    }
+
+    /// F3a: two registries derived via `with_context` with different workspace dirs each
+    /// resolve fs-relative paths against their own root, while sharing the result store
+    /// and the non-fs builtin tool instances.
+    #[tokio::test]
+    async fn with_context_registries_each_report_their_own_root() {
+        let tmp = tempfile_dir("f3a_roots");
+        let root_a = tmp.join("root_a");
+        let root_b = tmp.join("root_b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::write(root_a.join("alpha_marker.txt"), "a").unwrap();
+        std::fs::write(root_b.join("beta_marker.txt"), "b").unwrap();
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let base_ctx = test_tool_context(settings.clone(), tmp.join("base_ws"));
+        let base = ToolRegistry::new(Arc::new(base_ctx), crate::all_builtin_tools());
+
+        let reg_a = base.with_context(test_tool_context(settings.clone(), root_a.clone()));
+        let reg_b = base.with_context(test_tool_context(settings, root_b.clone()));
+
+        assert_eq!(reg_a.context.workspace_dir, root_a);
+        assert_eq!(reg_b.context.workspace_dir, root_b);
+
+        // Result store and non-fs builtin instances are shared, not rebuilt.
+        assert!(std::ptr::eq(reg_a.result_store(), reg_b.result_store()));
+        assert!(std::ptr::eq(reg_a.result_store(), base.result_store()));
+        assert!(Arc::ptr_eq(
+            builtin_arc(&reg_a, "execute_shell_command"),
+            builtin_arc(&base, "execute_shell_command"),
+        ));
+        // The fs tools are deliberately re-instantiated (root-bound wrappers).
+        assert!(!Arc::ptr_eq(
+            builtin_arc(&reg_a, "fs_list"),
+            builtin_arc(&base, "fs_list"),
+        ));
+
+        let list_a = reg_a.invoke_by_name("fs_list", json!({ "path": "." })).await;
+        assert!(list_a.succeeded, "fs_list A failed: {}", list_a.content);
+        assert!(
+            list_a.content.contains("alpha_marker.txt") && !list_a.content.contains("beta_marker.txt"),
+            "A registry listed the wrong root: {}",
+            list_a.content
+        );
+
+        let list_b = reg_b.invoke_by_name("fs_list", json!({ "path": "." })).await;
+        assert!(list_b.succeeded, "fs_list B failed: {}", list_b.content);
+        assert!(
+            list_b.content.contains("beta_marker.txt") && !list_b.content.contains("alpha_marker.txt"),
+            "B registry listed the wrong root: {}",
+            list_b.content
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

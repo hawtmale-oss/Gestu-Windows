@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::models::{
     CanvasBackground, ConversationFolder, LocalEngineLaunchConfig, McpServerConfig, ResponseStat,
-    ServiceInstance, SharedFolderConfig, ThemeMode,
+    SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode,
 };
 
 // Exact storage contract keys from `AppSettings.kt`
@@ -67,6 +67,8 @@ pub const KEY_UNATTENDED_ROOT_ALLOWED: &str = "unattended_root_allowed";
 pub const KEY_ROOT_ALWAYS_ALLOWED_UNTIL: &str = "root_always_allowed_until";
 pub const KEY_FULL_ACCESS_MODE: &str = "full_access_mode";
 pub const KEY_CONFIRM_DESTRUCTIVE_ACTIONS: &str = "confirm_destructive_actions";
+pub const KEY_SAFETY_PRESET: &str = "safety_preset";
+pub const KEY_DISMISSED_TIPS: &str = "dismissed_tips";
 
 pub const KEY_SHOW_THINKING_IN_CHAT: &str = "show_thinking_in_chat";
 pub const KEY_SHOW_TOOL_RUNS_IN_CHAT: &str = "show_tool_runs_in_chat";
@@ -509,6 +511,52 @@ impl AppSettings {
         self.store.put_bool(KEY_CONFIRM_DESTRUCTIVE_ACTIONS, enabled);
     }
 
+    // --- Language Layer: Safety Preset & Dismissed Tips ---
+    // NOTE: `safety_preset` is the new user-facing contract; the legacy
+    // `full_access_mode` bool above is left untouched for the coordinator
+    // to reconcile in S2.
+    pub fn safety_preset(&self) -> SafetyPreset {
+        self.store
+            .get_string(KEY_SAFETY_PRESET)
+            .map(|s| SafetyPreset::from_name(&s))
+            .unwrap_or(SafetyPreset::Standard)
+    }
+    pub fn set_safety_preset(&self, preset: SafetyPreset) {
+        self.store.put_string(KEY_SAFETY_PRESET, preset.id());
+    }
+
+    pub fn dismissed_tips(&self) -> Vec<String> {
+        let raw = self.store.get_string(KEY_DISMISSED_TIPS).unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Vec::new();
+        }
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn set_dismissed_tips(&self, ids: &[String]) {
+        if let Ok(json) = serde_json::to_string(ids) {
+            self.store.put_string(KEY_DISMISSED_TIPS, &json);
+        }
+    }
+
+    pub fn is_tip_dismissed(&self, tip_id: &str) -> bool {
+        let id = tip_id.trim();
+        !id.is_empty() && self.dismissed_tips().iter().any(|t| t == id)
+    }
+
+    /// Records `tip_id` as dismissed. Idempotent; blank ids are ignored.
+    pub fn dismiss_tip(&self, tip_id: &str) {
+        let id = tip_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let mut tips = self.dismissed_tips();
+        if !tips.iter().any(|t| t == id) {
+            tips.push(id.to_string());
+            self.set_dismissed_tips(&tips);
+        }
+    }
+
     // --- Pro / Licensing ---
     pub fn pro_device_id(&self) -> String {
         if let Some(existing) = self.store.get_string(KEY_PRO_DEVICE_ID)
@@ -802,5 +850,91 @@ impl AppSettings {
 
     pub fn set_safetensors_runtime_cmd(&self, cmd: &str) {
         self.store.put_string(KEY_SAFETENSORS_RUNTIME_CMD, cmd.trim());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gestu_crypto::InMemorySettings;
+
+    fn test_settings() -> AppSettings {
+        AppSettings::new(Arc::new(InMemorySettings::new()))
+    }
+
+    #[test]
+    fn safety_preset_defaults_to_standard_when_unset() {
+        assert_eq!(test_settings().safety_preset(), SafetyPreset::Standard);
+    }
+
+    #[test]
+    fn safety_preset_round_trips_and_stores_snake_case_id() {
+        let settings = test_settings();
+        for preset in SafetyPreset::ALL.iter().copied() {
+            settings.set_safety_preset(preset);
+            assert_eq!(settings.safety_preset(), preset);
+            assert_eq!(
+                settings.get_string(KEY_SAFETY_PRESET).as_deref(),
+                Some(preset.id())
+            );
+        }
+    }
+
+    #[test]
+    fn safety_preset_corrupt_value_falls_back_to_standard() {
+        let settings = test_settings();
+        settings.put_string(KEY_SAFETY_PRESET, "not-a-preset!!");
+        assert_eq!(settings.safety_preset(), SafetyPreset::Standard);
+        settings.put_string(KEY_SAFETY_PRESET, "");
+        assert_eq!(settings.safety_preset(), SafetyPreset::Standard);
+        settings.put_string(KEY_SAFETY_PRESET, "{\"preset\":123}");
+        assert_eq!(settings.safety_preset(), SafetyPreset::Standard);
+    }
+
+    #[test]
+    fn dismissed_tips_default_empty_and_round_trip() {
+        let settings = test_settings();
+        assert!(settings.dismissed_tips().is_empty());
+        assert!(!settings.is_tip_dismissed("tip-1"));
+
+        settings.dismiss_tip("tip-1");
+        settings.dismiss_tip("tip-2");
+        assert_eq!(
+            settings.dismissed_tips(),
+            vec!["tip-1".to_string(), "tip-2".to_string()]
+        );
+        assert!(settings.is_tip_dismissed("tip-1"));
+        assert!(settings.is_tip_dismissed("tip-2"));
+        assert!(!settings.is_tip_dismissed("tip-3"));
+    }
+
+    #[test]
+    fn dismissed_tips_dismiss_is_idempotent_and_ignores_blank() {
+        let settings = test_settings();
+        settings.dismiss_tip("tip-1");
+        settings.dismiss_tip("tip-1");
+        settings.dismiss_tip("  tip-1  ");
+        settings.dismiss_tip("");
+        settings.dismiss_tip("   ");
+        assert_eq!(settings.dismissed_tips(), vec!["tip-1".to_string()]);
+        assert!(!settings.is_tip_dismissed(""));
+    }
+
+    #[test]
+    fn dismissed_tips_corrupt_value_reads_as_empty() {
+        let settings = test_settings();
+        settings.put_string(KEY_DISMISSED_TIPS, "not json!!");
+        assert!(settings.dismissed_tips().is_empty());
+        assert!(!settings.is_tip_dismissed("tip-1"));
+
+        settings.put_string(KEY_DISMISSED_TIPS, "{\"tip\":1}");
+        assert!(settings.dismissed_tips().is_empty());
+
+        settings.put_string(KEY_DISMISSED_TIPS, "[1,2,3]");
+        assert!(settings.dismissed_tips().is_empty());
+
+        // Dismissing after corruption overwrites with a clean list.
+        settings.dismiss_tip("tip-9");
+        assert_eq!(settings.dismissed_tips(), vec!["tip-9".to_string()]);
     }
 }

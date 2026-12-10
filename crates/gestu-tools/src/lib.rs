@@ -4,6 +4,7 @@ pub mod email;
 pub mod gates;
 pub mod harness;
 pub mod mcp;
+pub mod patch_tool;
 pub mod powershell;
 pub mod registry;
 pub mod scoped_fs;
@@ -19,6 +20,7 @@ pub fn all_builtin_tools() -> Vec<Arc<dyn Tool>> {
     let mut tools = Vec::new();
     tools.extend(common::common_tools());
     tools.extend(scoped_fs::scoped_fs_tools());
+    tools.extend(patch_tool::patch_tools());
     tools.extend(powershell::powershell_tools());
     tools.extend(windows_device::windows_device_tools());
     tools.extend(desktop_control::desktop_control_tools());

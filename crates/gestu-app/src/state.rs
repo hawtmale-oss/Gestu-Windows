@@ -220,6 +220,33 @@ fn resolve_gestu_workspace_with_override(override_dir: Option<&std::ffi::OsStr>)
     default_documents_gestu_workspace()
 }
 
+/// Clones a template [`ToolContext`] (the global registry's context) overriding only the
+/// workspace root and conversation id. Every other field — settings, stores, gates,
+/// http client, pinned notes, job attach — is shared with the template, so a registry
+/// built from the result via `ToolRegistry::with_context` shares the global builtin
+/// tools, MCP manager state, and result store instead of rebuilding them.
+fn tool_context_for_root(
+    template: &ToolContext,
+    root: PathBuf,
+    conversation_id: Option<String>,
+) -> ToolContext {
+    ToolContext {
+        settings: template.settings.clone(),
+        data_dir: template.data_dir.clone(),
+        workspace_dir: root,
+        conversation_id,
+        unattended: template.unattended,
+        pinned_notes: Arc::clone(&template.pinned_notes),
+        http_client: template.http_client.clone(),
+        memory_store: Arc::clone(&template.memory_store),
+        task_store: Arc::clone(&template.task_store),
+        commitment_store: Arc::clone(&template.commitment_store),
+        trust_ledger: Arc::clone(&template.trust_ledger),
+        gates: template.gates.clone(),
+        attach_child_pid: template.attach_child_pid.clone(),
+    }
+}
+
 /// Builds a [`ResponseStat`] from a completed turn's aggregated [`TurnStats`].
 pub fn response_stat_from_turn(
     used_service_id: &str,
@@ -739,7 +766,7 @@ impl AppController {
 
         let pinned_notes = Arc::new(std::sync::Mutex::new(String::new()));
         let workspace_dir = resolved_gestu_workspace();
-        let tool_ctx = Arc::new(ToolContext {
+        let base_tool_ctx = ToolContext {
             settings: settings.clone(),
             data_dir: data_dir.clone(),
             workspace_dir: workspace_dir.clone(),
@@ -753,8 +780,17 @@ impl AppController {
             trust_ledger: trust_ledger.clone(),
             gates: Some(gates.clone()),
             attach_child_pid: attach_job.clone(),
-        });
-
+        };
+        // Global registry = build for the global workspace, via the same root-override
+        // helper per-dispatch registries use. Built with `ToolRegistry::new` (not
+        // `with_context`) so the global fs tools keep resolving against
+        // `settings.shared_folders()` exactly as before; `with_context` is only for
+        // per-dispatch clones that must re-root their fs tools (see AppController).
+        let tool_ctx = Arc::new(tool_context_for_root(
+            &base_tool_ctx,
+            workspace_dir.clone(),
+            settings.current_conversation_id(),
+        ));
         let registry = Arc::new(ToolRegistry::new(tool_ctx, all_builtin_tools()));
         let mcp_manager = Arc::new(
             McpServerManager::new(settings.clone())
@@ -2754,6 +2790,23 @@ impl AppController {
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
+    /// Builds a per-dispatch tool registry rooted at `root` (Wave-2 three-roots fix).
+    ///
+    /// Shares the global registry's builtin tools, MCP tools, and result store via
+    /// `ToolRegistry::with_context`; only the context changes. The fs tools in the
+    /// returned registry are confined to `root` (the single `ctx.workspace_dir`), and
+    /// the shell tool runs with cwd `root`, so prompt text, shell cwd, and fs roots
+    /// agree. Normal chat and scheduler turns keep using the global `self.registry`
+    /// unchanged.
+    pub fn build_tool_registry_for_root(
+        &self,
+        root: PathBuf,
+        conversation_id: Option<String>,
+    ) -> ToolRegistry {
+        let ctx = tool_context_for_root(self.registry.context.as_ref(), root, conversation_id);
+        self.registry.with_context(ctx)
+    }
+
     fn run_harness_agent_prompt(self: &Arc<Self>, prompt: String) {
         let candidates = self.build_candidates();
         if candidates.is_empty() {
@@ -2840,6 +2893,14 @@ impl AppController {
             });
         }
 
+        // Per-dispatch registry rooted at the harness workspace: the system prompt above
+        // names `workspace_root`, the shell tool's cwd is `ctx.workspace_dir`, and the fs
+        // tools are confined to that same root — one root for the whole harness turn.
+        let harness_registry = self.build_tool_registry_for_root(
+            workspace_root.clone(),
+            self.settings.current_conversation_id(),
+        );
+
         let this = Arc::clone(self);
         self.runtime.spawn(async move {
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
@@ -2888,7 +2949,7 @@ impl AppController {
                         request_timeout: Some(Duration::from_secs(180)),
                         allow_tools: true,
                     },
-                    Some(this.registry.as_ref()),
+                    Some(&harness_registry),
                     Some(&ev_tx),
                     None,
                     turn_opts,

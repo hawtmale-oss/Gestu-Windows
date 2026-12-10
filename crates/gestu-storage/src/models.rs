@@ -732,6 +732,114 @@ impl CanvasBackground {
     }
 }
 
+/// User-facing safety preset (the "language layer" data contract).
+///
+/// Persisted in settings under `safety_preset` via `AppSettings::safety_preset`
+/// / `set_safety_preset` (see settings.rs); the stored value is the plain
+/// snake_case [`SafetyPreset::id`], like `ThemeMode::as_name`.
+///
+/// Predicate semantics (S1 — coordinator/red-team refine in S2): each
+/// `allows_*` predicate answers "may this proceed *without asking again*",
+/// not "is this capability ceiling reached at all". Read them conjunctively
+/// for unattended work, e.g. unattended shell requires
+/// `allows_unattended() && allows_shell()`:
+///
+/// | preset     | file edits | shell | network | unattended |
+/// |------------|------------|-------|---------|------------|
+/// | Safe       | false      | false | false   | false      |
+/// | Standard   | true       | false | false   | true       |
+/// | FullAccess | true       | true  | true    | true       |
+///
+/// Standard can still run commands / use the network interactively after
+/// asking (see [`SafetyPreset::layman_summary`]); its shell/network predicates
+/// are false only because it may not do so silently. Standard `allow_unattended`
+/// covers only no-ask file edits inside the user-picked root (scope enforced
+/// by callers, not here).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyPreset {
+    Safe,
+    #[default]
+    Standard,
+    FullAccess,
+}
+
+impl SafetyPreset {
+    pub const ALL: &'static [SafetyPreset] = &[Self::Safe, Self::Standard, Self::FullAccess];
+
+    /// Stable persisted id: `"safe"` / `"standard"` / `"full_access"`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Standard => "standard",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    /// Inverse of [`SafetyPreset::id`]; unknown/corrupt values fall back to
+    /// [`SafetyPreset::Standard`] (also tolerates a JSON-quoted string).
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().trim_matches('"') {
+            "safe" => Self::Safe,
+            "full_access" => Self::FullAccess,
+            _ => Self::Standard,
+        }
+    }
+
+    /// User-approved plain-language summary shown in the UI. Exact wording —
+    /// do not paraphrase without product approval.
+    pub fn layman_summary(self) -> &'static str {
+        match self {
+            Self::Safe => "Look and suggest only — never changes your files.",
+            Self::Standard => "Edits only in the folder you picked, and asks before running commands, using the internet, or spending more.",
+            Self::FullAccess => "Can do anything — only pick this if you understand the risks.",
+        }
+    }
+
+    /// May files be edited without asking again?
+    /// Safe: never. Standard: yes, but only within the user-picked root
+    /// (root scoping is the caller's job). FullAccess: yes, anywhere.
+    pub fn allows_file_edits(self) -> bool {
+        match self {
+            Self::Safe => false,
+            Self::Standard | Self::FullAccess => true,
+        }
+    }
+
+    /// May shell commands run without asking again?
+    /// Safe: never. Standard: only after asking interactively (so `false`
+    /// here), never silently/unattended. FullAccess: yes.
+    pub fn allows_shell(self) -> bool {
+        match self {
+            Self::Safe | Self::Standard => false,
+            Self::FullAccess => true,
+        }
+    }
+
+    /// May the network be used without asking again (incl. spending)?
+    /// Safe: never. Standard: only after asking (so `false` here).
+    /// FullAccess: yes.
+    pub fn allows_network(self) -> bool {
+        match self {
+            Self::Safe | Self::Standard => false,
+            Self::FullAccess => true,
+        }
+    }
+
+    /// May work proceed unattended (no human present) for actions that are
+    /// otherwise allowed without asking? Read conjunctively with the other
+    /// predicates. Safe: never (must never write unattended — indeed never
+    /// writes at all). Standard: yes, covering only no-ask file edits inside
+    /// the picked root; unattended shell/network remain gated off by
+    /// `allows_shell`/`allows_network` above. FullAccess: yes.
+    pub fn allows_unattended(self) -> bool {
+        match self {
+            Self::Safe => false,
+            Self::Standard | Self::FullAccess => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MemoryCategory {
@@ -1038,4 +1146,84 @@ pub struct TrustLedgerEntry {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safety_preset_default_is_standard() {
+        assert_eq!(SafetyPreset::default(), SafetyPreset::Standard);
+    }
+
+    #[test]
+    fn safety_preset_ids_and_serde_are_snake_case() {
+        assert_eq!(SafetyPreset::Safe.id(), "safe");
+        assert_eq!(SafetyPreset::Standard.id(), "standard");
+        assert_eq!(SafetyPreset::FullAccess.id(), "full_access");
+        assert_eq!(serde_json::to_string(&SafetyPreset::Safe).unwrap(), "\"safe\"");
+        assert_eq!(
+            serde_json::to_string(&SafetyPreset::Standard).unwrap(),
+            "\"standard\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SafetyPreset::FullAccess).unwrap(),
+            "\"full_access\""
+        );
+        for preset in SafetyPreset::ALL.iter().copied() {
+            assert_eq!(SafetyPreset::from_name(preset.id()), preset);
+            let json = serde_json::to_string(&preset).unwrap();
+            assert_eq!(serde_json::from_str::<SafetyPreset>(&json).unwrap(), preset);
+        }
+    }
+
+    #[test]
+    fn safety_preset_from_name_falls_back_to_standard_on_corrupt() {
+        assert_eq!(SafetyPreset::from_name(""), SafetyPreset::Standard);
+        assert_eq!(SafetyPreset::from_name("garbage!!"), SafetyPreset::Standard);
+        assert_eq!(SafetyPreset::from_name("FULL_ACCESS"), SafetyPreset::Standard);
+    }
+
+    #[test]
+    fn safety_preset_layman_summaries_are_exact() {
+        assert_eq!(
+            SafetyPreset::Safe.layman_summary(),
+            "Look and suggest only — never changes your files."
+        );
+        assert_eq!(
+            SafetyPreset::Standard.layman_summary(),
+            "Edits only in the folder you picked, and asks before running commands, using the internet, or spending more."
+        );
+        assert_eq!(
+            SafetyPreset::FullAccess.layman_summary(),
+            "Can do anything — only pick this if you understand the risks."
+        );
+    }
+
+    #[test]
+    fn safety_preset_predicates_sanity() {
+        let safe = SafetyPreset::Safe;
+        assert!(!safe.allows_file_edits());
+        assert!(!safe.allows_shell());
+        assert!(!safe.allows_network());
+        assert!(!safe.allows_unattended());
+
+        let standard = SafetyPreset::Standard;
+        assert!(standard.allows_file_edits());
+        assert!(!standard.allows_shell());
+        assert!(!standard.allows_network());
+        assert!(standard.allows_unattended());
+        // Conjunctive unattended reading: Standard unattended may edit in
+        // root, but unattended shell/network stay gated off.
+        assert!(standard.allows_unattended() && standard.allows_file_edits());
+        assert!(!(standard.allows_unattended() && standard.allows_shell()));
+        assert!(!(standard.allows_unattended() && standard.allows_network()));
+
+        let full = SafetyPreset::FullAccess;
+        assert!(full.allows_file_edits());
+        assert!(full.allows_shell());
+        assert!(full.allows_network());
+        assert!(full.allows_unattended());
+    }
 }

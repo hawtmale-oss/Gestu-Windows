@@ -1,0 +1,83 @@
+# Gestu Desktop — Ultimate Program Plan
+
+Approved 2026-12-09. Objective: tower over Orca (stablyai/orca) by being the
+easiest, safest, Windows-native project-manager agent IDE. Main selling point:
+**ease of use for newcomers** — tools that just work, obvious navigation,
+layman help tips. No mess, no extra text in UI.
+
+## Evidence basis
+
+Audits (2026-12-09): Gestu feature map, Orca competitive map, quality/security
+audit, browser-pane scout, PM-model scout; 3-architect design panel +
+adversarial review. Baseline: `cargo check` clean, 190/190 tests pass.
+
+Key verified blockers: `AppController` single-stream guard forbids concurrent
+turns (`state.rs` is_streaming/cancel slots); all 5 consent gates are
+single-slot (`gestu-tools/src/gates.rs`); three-roots workspace inconsistency
+(prompt vs shell cwd vs fs roots); `apply_patch` engine has no production
+caller; approval banners render only in Chat route; no CI, committed absolute
+`target-dir`, unsigned MSI, panic-cascade `lock().expect()`, fail-open gate
+seams (`gates: Option` helpers, MCP confirm default false, root race).
+
+## Target experience
+
+Four destinations: **Chat** (home, unchanged) · **Projects** (ex-Harness:
+Needs-you strip, tabs Agent / Review changes / Terminal / Files / Browser,
+Details inspector) · **Ledger** (Activity+Stats) · **Settings**.
+Today → drawer; Studio → Chat panel. Routes deleted only after replacements
+ship. Palette (Ctrl+K) and split panes are power paths underneath, never
+primary navigation.
+
+Safety presets (plain words only): **Safe** — look and suggest only.
+**Standard** (default) — edits only in the picked folder, asks before
+commands/internet/extra spend. **Full access** — can do anything.
+Scope/budget/depth machinery lives under Advanced. Helpers depth ≤1 in v1.
+
+First-run (core slice): pick folder → plain-language goal → watch status →
+Review ("Kept / Undo / Ask for changes"); worktree taught at point of need.
+One-at-a-time dismissible tips (persisted), `?` Help with layman glossary +
+recipes, teaching empty states, progressive disclosure.
+
+Browser: full-pane tab in Projects (slice S4) via generalized
+`inline_widget.rs` owned-WebView2 host (`browser_pane.rs`), per-project
+profile dir, Design Mode picker after.
+
+## Slices (each leaves tree green; falsifiers gate progression)
+
+- **S0 Foundations** — single WorkspaceRoot (ToolContext/resolver/harness/
+  PowerShell/skills); queued Approve Center in gates.rs (fail-closed);
+  `apply_patch` registered as gated tool; preset + tip-dismissal storage;
+  CI workflow; `.cargo/config.toml` target-dir removal; file tracing in
+  release. **F1:** two concurrent approvals independently answerable, flood
+  loses none, timeout denies.
+- **S1 PM core** — storage v5 (`projects/worktrees/dispatches/annotations`
+  + conversation links, `db.rs` ALTER idiom, migration tests); per-conversation
+  turn runtime extraction; registry shallow-clone `with_context`.
+  **F2:** concurrent turns, no cross-talk, cancel isolation. **F3:** two
+  registries, different roots/scopes.
+- **S2 Safe dispatch v0 + worktrees** — `git.rs` shell-out module (serialized
+  ops), scope = root-prefix + allowlists + effect ceiling, engine
+  per-iteration budget, kill switch. **F4 red team** (path escape, shell
+  attempt, non-allowlisted MCP, budget kill, scope widening) must pass.
+- **S3 Guided Projects + Help** — Projects UI, presets UI, tips, `?` Help,
+  first-run flow. **Newcomer falsifier:** 5 first-timers, no docs, each
+  completes a first dispatch and explains folder safety + undo.
+- **S4 Browser + Design Mode picker.**
+- **S5 Diff review + annotate → agent loop; editable preview.**
+- **S6 Palette + Ledger merge; Today drawer / Studio panel moves.**
+- **S7 Scheduler → scoped dispatches (self-hosted bots).**
+- **S8 Mobile pairing (approve/kill only) + agent CLI.**
+
+Quality debts ride along per affected slice: lock-poison recovery in touched
+modules, fail-closed gate seams closed in S0, query-scoped data paths,
+migration/pro/adapter tests backfilled, signed MSI before release claims.
+
+Explicit refusals: plugin marketplace, cloud bot relay, auto-merge,
+bundled Chromium, global skip-permissions, raw jargon in default UI.
+
+## TDD + verification
+
+TDD Route: off → skipped (project mode off; no strict RED mandate).
+Every slice: `cargo test --workspace` green + slice falsifier tests +
+`cargo check`. UI slices also screenshot-verified. No completion claim
+without fresh evidence (verification-before-completion).

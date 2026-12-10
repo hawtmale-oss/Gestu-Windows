@@ -60,23 +60,71 @@ pub struct ResolvedHostPath {
 }
 
 /// Sandboxed path resolver blocking `..`, symlink/junction escapes, dangling links, UNC/device prefixes.
+///
+/// Two modes:
+/// - Settings-backed ([`ScopedHostFileResolver::new`]): roots are the user's configured
+///   `settings.shared_folders()`; relative paths join `roots[0]`. This is the global
+///   registry's historical behavior and is unchanged.
+/// - Explicit-roots ([`ScopedHostFileResolver::new_with_roots`]): roots are supplied by the
+///   caller (a per-dispatch registry binds the single `ToolContext.workspace_dir`), so the
+///   fs tools, the shell cwd, and the system prompt all agree on one root. Relative paths
+///   join the first explicit root; absolute paths must still fall inside an explicit root.
 #[derive(Clone)]
 pub struct ScopedHostFileResolver {
-    settings: AppSettings,
+    settings: Option<AppSettings>,
+    explicit_roots: Option<Vec<PathBuf>>,
 }
 
 impl ScopedHostFileResolver {
     pub fn new(settings: AppSettings) -> Self {
-        Self { settings }
+        Self {
+            settings: Some(settings),
+            explicit_roots: None,
+        }
     }
 
-    pub fn resolve(&self, input: Option<&str>, write: bool) -> Result<ResolvedHostPath, HostFileError> {
-        let roots: Vec<SharedFolderConfig> = self
-            .settings
+    /// Builds a resolver confined to `roots` instead of `settings.shared_folders()`.
+    /// Relative paths resolve against `roots[0]`. An empty `roots` fails closed
+    /// ([`HostFileError::NoFolders`]) rather than falling back to settings.
+    pub fn new_with_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            settings: None,
+            explicit_roots: Some(roots),
+        }
+    }
+
+    /// Alias for [`ScopedHostFileResolver::new_with_roots`] matching the `with_*` builder style.
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self::new_with_roots(roots)
+    }
+
+    /// The explicit roots this resolver is confined to, when it was built with them.
+    pub fn explicit_roots(&self) -> Option<&[PathBuf]> {
+        self.explicit_roots.as_deref()
+    }
+
+    fn configured_roots(&self) -> Vec<SharedFolderConfig> {
+        if let Some(roots) = &self.explicit_roots {
+            return roots
+                .iter()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| SharedFolderConfig {
+                    path: p.display().to_string(),
+                    read_only: false,
+                })
+                .collect();
+        }
+        self.settings
+            .as_ref()
+            .expect("settings-backed resolver must carry settings")
             .shared_folders()
             .into_iter()
             .filter(|f| !f.path.trim().is_empty())
-            .collect();
+            .collect()
+    }
+
+    pub fn resolve(&self, input: Option<&str>, write: bool) -> Result<ResolvedHostPath, HostFileError> {
+        let roots: Vec<SharedFolderConfig> = self.configured_roots();
         if roots.is_empty() {
             return Err(HostFileError::NoFolders);
         }
@@ -309,20 +357,61 @@ async fn confirm_fs_write(
         .await
 }
 
+/// Per-tool-instance resolver binding (Wave-2 three-roots fix).
+///
+/// The fs tools are shared `Arc<dyn Tool>` instances that receive only `&ToolContext` at
+/// dispatch, and `ToolContext` cannot grow a field without breaking struct literals in
+/// non-owned files (`gestu-tools` lib tests, `gestu-win`). So the explicit root is bound
+/// to the tool instance instead: the global registry's tools carry `None` and resolve via
+/// `ctx.settings.shared_folders()` exactly as before, while a per-dispatch registry
+/// (see `ToolRegistry::with_context`) swaps in root-bound instances confined to that
+/// dispatch's `workspace_dir`.
+#[derive(Clone, Default)]
+pub(crate) struct FsResolverSlot {
+    resolver: Option<ScopedHostFileResolver>,
+}
+
+impl FsResolverSlot {
+    fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            resolver: Some(ScopedHostFileResolver::new_with_roots(roots)),
+        }
+    }
+
+    fn resolver(&self, ctx: &ToolContext) -> ScopedHostFileResolver {
+        self.resolver
+            .clone()
+            .unwrap_or_else(|| ScopedHostFileResolver::new(ctx.settings.clone()))
+    }
+}
+
 // --- 8 Scoped FS Tools ---
 
-pub struct FsListTool;
+#[derive(Default)]
+pub struct FsListTool {
+    slot: FsResolverSlot,
+}
+
+impl FsListTool {
+    /// Binds this tool to explicit roots (see [`FsResolverSlot`]); the default
+    /// (unit/`Default`) instance resolves via `settings.shared_folders()`.
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            slot: FsResolverSlot::with_roots(roots),
+        }
+    }
+}
 impl Tool for FsListTool {
     fn id(&self) -> &'static str { "fs_list" }
     fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "List files/folders in a shared folder. Relative paths resolve against the first shared folder.".into(),
+            description: "List files/folders in the active workspace/shared folder. Relative paths resolve against the active root (the dispatch workspace root, or the first shared folder for the global registry).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "folder path (default: first shared folder)" },
+                    "path": { "type": "string", "description": "folder path (default: active root)" },
                     "pattern": { "type": "string", "description": "optional glob filter, e.g. *.rs" },
                     "depth": { "type": "integer", "description": "levels to descend (default 1, or 6 with pattern)" }
                 }
@@ -335,7 +424,7 @@ impl Tool for FsListTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let resolver = ScopedHostFileResolver::new(ctx.settings.clone());
+            let resolver = self.slot.resolver(ctx);
             let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), false) {
                 Ok(r) => r,
                 Err(e) => return json!({ "success": false, "error": e.to_string() }),
@@ -377,7 +466,18 @@ impl Tool for FsListTool {
     }
 }
 
-pub struct FsReadTool;
+#[derive(Default)]
+pub struct FsReadTool {
+    slot: FsResolverSlot,
+}
+
+impl FsReadTool {
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            slot: FsResolverSlot::with_roots(roots),
+        }
+    }
+}
 impl Tool for FsReadTool {
     fn id(&self) -> &'static str { "fs_read" }
     fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
@@ -402,7 +502,7 @@ impl Tool for FsReadTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let resolver = ScopedHostFileResolver::new(ctx.settings.clone());
+            let resolver = self.slot.resolver(ctx);
             let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), false) {
                 Ok(r) => r,
                 Err(e) => return Value::String(format!("Error: {e}")),
@@ -445,7 +545,18 @@ impl Tool for FsReadTool {
     }
 }
 
-pub struct FsSearchTool;
+#[derive(Default)]
+pub struct FsSearchTool {
+    slot: FsResolverSlot,
+}
+
+impl FsSearchTool {
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            slot: FsResolverSlot::with_roots(roots),
+        }
+    }
+}
 impl Tool for FsSearchTool {
     fn id(&self) -> &'static str { "fs_search" }
     fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
@@ -457,7 +568,7 @@ impl Tool for FsSearchTool {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "text to search" },
-                    "path": { "type": "string", "description": "folder (default: first shared folder)" },
+                    "path": { "type": "string", "description": "folder (default: active root)" },
                     "pattern": { "type": "string", "description": "optional glob to limit files" }
                 },
                 "required": ["query"]
@@ -473,7 +584,7 @@ impl Tool for FsSearchTool {
             let Some(query) = args.get("query").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
                 return Value::String("Error: query is required.".into());
             };
-            let resolver = ScopedHostFileResolver::new(ctx.settings.clone());
+            let resolver = self.slot.resolver(ctx);
             let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), false) {
                 Ok(r) => r,
                 Err(e) => return Value::String(format!("Error: {e}")),
@@ -518,7 +629,18 @@ impl Tool for FsSearchTool {
     }
 }
 
-pub struct FsWriteTool;
+#[derive(Default)]
+pub struct FsWriteTool {
+    slot: FsResolverSlot,
+}
+
+impl FsWriteTool {
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            slot: FsResolverSlot::with_roots(roots),
+        }
+    }
+}
 impl Tool for FsWriteTool {
     fn id(&self) -> &'static str { "fs_write" }
     fn effect(&self) -> ToolEffect { ToolEffect::World }
@@ -543,7 +665,7 @@ impl Tool for FsWriteTool {
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let content_arg = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let resolver = ScopedHostFileResolver::new(ctx.settings.clone());
+            let resolver = self.slot.resolver(ctx);
             let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), true) {
                 Ok(r) => r,
                 Err(e) => return Value::String(format!("Error: {e}")),
@@ -607,7 +729,18 @@ impl Tool for FsWriteTool {
     }
 }
 
-pub struct FsEditTool;
+#[derive(Default)]
+pub struct FsEditTool {
+    slot: FsResolverSlot,
+}
+
+impl FsEditTool {
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            slot: FsResolverSlot::with_roots(roots),
+        }
+    }
+}
 impl Tool for FsEditTool {
     fn id(&self) -> &'static str { "fs_edit" }
     fn effect(&self) -> ToolEffect { ToolEffect::World }
@@ -638,7 +771,7 @@ impl Tool for FsEditTool {
             };
             let new_text = args.get("new").and_then(|v| v.as_str()).unwrap_or("");
             let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
-            let resolver = ScopedHostFileResolver::new(ctx.settings.clone());
+            let resolver = self.slot.resolver(ctx);
             let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), true) {
                 Ok(r) => r,
                 Err(e) => return Value::String(format!("Error: {e}")),
@@ -688,7 +821,18 @@ impl Tool for FsEditTool {
     }
 }
 
-pub struct FsMkdirTool;
+#[derive(Default)]
+pub struct FsMkdirTool {
+    slot: FsResolverSlot,
+}
+
+impl FsMkdirTool {
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            slot: FsResolverSlot::with_roots(roots),
+        }
+    }
+}
 impl Tool for FsMkdirTool {
     fn id(&self) -> &'static str { "fs_mkdir" }
     fn effect(&self) -> ToolEffect { ToolEffect::World }
@@ -709,7 +853,7 @@ impl Tool for FsMkdirTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let resolver = ScopedHostFileResolver::new(ctx.settings.clone());
+            let resolver = self.slot.resolver(ctx);
             let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), true) {
                 Ok(r) => r,
                 Err(e) => return Value::String(format!("Error: {e}")),
@@ -735,7 +879,18 @@ impl Tool for FsMkdirTool {
     }
 }
 
-pub struct FsMoveTool;
+#[derive(Default)]
+pub struct FsMoveTool {
+    slot: FsResolverSlot,
+}
+
+impl FsMoveTool {
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            slot: FsResolverSlot::with_roots(roots),
+        }
+    }
+}
 impl Tool for FsMoveTool {
     fn id(&self) -> &'static str { "fs_move" }
     fn effect(&self) -> ToolEffect { ToolEffect::World }
@@ -759,7 +914,7 @@ impl Tool for FsMoveTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let resolver = ScopedHostFileResolver::new(ctx.settings.clone());
+            let resolver = self.slot.resolver(ctx);
             let src = match resolver.resolve(args.get("from").and_then(|v| v.as_str()), true) {
                 Ok(r) => r,
                 Err(e) => return Value::String(format!("Error: {e}")),
@@ -799,7 +954,18 @@ impl Tool for FsMoveTool {
     }
 }
 
-pub struct FsDeleteTool;
+#[derive(Default)]
+pub struct FsDeleteTool {
+    slot: FsResolverSlot,
+}
+
+impl FsDeleteTool {
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            slot: FsResolverSlot::with_roots(roots),
+        }
+    }
+}
 impl Tool for FsDeleteTool {
     fn id(&self) -> &'static str { "fs_delete" }
     fn effect(&self) -> ToolEffect { ToolEffect::World }
@@ -820,7 +986,7 @@ impl Tool for FsDeleteTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let resolver = ScopedHostFileResolver::new(ctx.settings.clone());
+            let resolver = self.slot.resolver(ctx);
             let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), true) {
                 Ok(r) => r,
                 Err(e) => return Value::String(format!("Error: {e}")),
@@ -858,13 +1024,150 @@ impl Tool for FsDeleteTool {
 
 pub fn scoped_fs_tools() -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(FsListTool),
-        Arc::new(FsReadTool),
-        Arc::new(FsSearchTool),
-        Arc::new(FsWriteTool),
-        Arc::new(FsEditTool),
-        Arc::new(FsMkdirTool),
-        Arc::new(FsMoveTool),
-        Arc::new(FsDeleteTool),
+        Arc::new(FsListTool::default()),
+        Arc::new(FsReadTool::default()),
+        Arc::new(FsSearchTool::default()),
+        Arc::new(FsWriteTool::default()),
+        Arc::new(FsEditTool::default()),
+        Arc::new(FsMkdirTool::default()),
+        Arc::new(FsMoveTool::default()),
+        Arc::new(FsDeleteTool::default()),
     ]
+}
+
+/// Builds the 8 fs tools bound to explicit `roots` (see [`ScopedHostFileResolver::new_with_roots`]).
+/// All eight share clones of one resolver (settings-less, so later settings edits do not
+/// silently re-root an already-built per-dispatch registry).
+pub fn scoped_fs_tools_with_roots(roots: Vec<PathBuf>) -> Vec<Arc<dyn Tool>> {
+    let resolver = ScopedHostFileResolver::new_with_roots(roots);
+    let slot = || FsResolverSlot {
+        resolver: Some(resolver.clone()),
+    };
+    vec![
+        Arc::new(FsListTool { slot: slot() }) as Arc<dyn Tool>,
+        Arc::new(FsReadTool { slot: slot() }),
+        Arc::new(FsSearchTool { slot: slot() }),
+        Arc::new(FsWriteTool { slot: slot() }),
+        Arc::new(FsEditTool { slot: slot() }),
+        Arc::new(FsMkdirTool { slot: slot() }),
+        Arc::new(FsMoveTool { slot: slot() }),
+        Arc::new(FsDeleteTool { slot: slot() }),
+    ]
+}
+
+/// Returns `tools` with every scoped-fs tool replaced by a root-bound instance confined
+/// to `root`; all other tool `Arc`s are shared unchanged. Used by
+/// `ToolRegistry::with_context` so a per-dispatch registry's fs tools resolve relative
+/// paths against that dispatch's `workspace_dir` without rebuilding the other tools.
+pub fn reroot_scoped_fs_tools(tools: &[Arc<dyn Tool>], root: &Path) -> Vec<Arc<dyn Tool>> {
+    let resolver = ScopedHostFileResolver::new_with_roots(vec![root.to_path_buf()]);
+    let slot = FsResolverSlot {
+        resolver: Some(resolver),
+    };
+    tools
+        .iter()
+        .map(|tool| -> Arc<dyn Tool> {
+            match tool.id() {
+                "fs_list" => Arc::new(FsListTool { slot: slot.clone() }),
+                "fs_read" => Arc::new(FsReadTool { slot: slot.clone() }),
+                "fs_search" => Arc::new(FsSearchTool { slot: slot.clone() }),
+                "fs_write" => Arc::new(FsWriteTool { slot: slot.clone() }),
+                "fs_edit" => Arc::new(FsEditTool { slot: slot.clone() }),
+                "fs_mkdir" => Arc::new(FsMkdirTool { slot: slot.clone() }),
+                "fs_move" => Arc::new(FsMoveTool { slot: slot.clone() }),
+                "fs_delete" => Arc::new(FsDeleteTool { slot: slot.clone() }),
+                _ => Arc::clone(tool),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempfile_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// F3b: an explicit-roots resolver confines relative read/write resolution to that
+    /// root, and `../` escapes (relative or absolute) stay blocked.
+    #[test]
+    fn explicit_roots_confine_relative_paths_and_block_escapes() {
+        let tmp = tempfile_dir("f3b_roots");
+        let root = tmp.join("root");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+
+        let resolver = ScopedHostFileResolver::new_with_roots(vec![root.clone()]);
+        assert_eq!(
+            resolver.explicit_roots(),
+            Some([root.clone()].as_slice())
+        );
+
+        // Relative write resolves inside the explicit root; parent dirs are created by
+        // the fs tools, the resolver itself just confines.
+        let write_resolved = resolver.resolve(Some("sub/notes.txt"), true).unwrap();
+        assert!(is_within(&write_resolved.path, &root), "{write_resolved:?}");
+        assert!(!write_resolved.is_root);
+        if let Some(parent) = write_resolved.path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&write_resolved.path, "hello").unwrap();
+
+        // Relative read of the file just written lands in the same place.
+        let read_resolved = resolver.resolve(Some("sub/notes.txt"), false).unwrap();
+        assert_eq!(read_resolved.path, write_resolved.path);
+        assert_eq!(std::fs::read_to_string(&read_resolved.path).unwrap(), "hello");
+
+        // Default path (None) is the explicit root itself.
+        let root_resolved = resolver.resolve(None, false).unwrap();
+        assert!(root_resolved.is_root);
+
+        // Escapes stay blocked: `../` relative, absolute outside, and UNC/device.
+        assert!(resolver.resolve(Some("..\\outside\\secret.txt"), false).is_err());
+        assert!(resolver.resolve(Some("../outside/secret.txt"), true).is_err());
+        assert!(
+            resolver
+                .resolve(Some(&outside.join("secret.txt").display().to_string()), false)
+                .is_err()
+        );
+        assert!(resolver.resolve(Some(r"\\?\C:\Windows\win.ini"), false).is_err());
+
+        // The `with_roots` alias builds the same confinement.
+        let alias = ScopedHostFileResolver::with_roots(vec![root.clone()]);
+        assert!(alias.resolve(Some("sub/notes.txt"), false).is_ok());
+        assert!(alias.resolve(Some("..\\outside\\secret.txt"), false).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// F3b (fail-closed): empty explicit roots error instead of falling back to settings.
+    #[test]
+    fn explicit_empty_roots_fail_closed() {
+        let resolver = ScopedHostFileResolver::new_with_roots(Vec::new());
+        assert!(matches!(
+            resolver.resolve(Some("."), false),
+            Err(HostFileError::NoFolders)
+        ));
+    }
+
+    /// Regression: `scoped_fs_tools_with_roots` yields the same 8 tool ids as the
+    /// settings-backed default set.
+    #[test]
+    fn scoped_fs_tools_with_roots_matches_default_ids() {
+        let tmp = tempfile_dir("f3b_tools");
+        let with_roots: Vec<&str> = scoped_fs_tools_with_roots(vec![tmp.clone()])
+            .iter()
+            .map(|t| t.id())
+            .collect();
+        let defaults: Vec<&str> = scoped_fs_tools().iter().map(|t| t.id()).collect();
+        assert_eq!(with_roots, defaults);
+        assert_eq!(with_roots.len(), 8);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

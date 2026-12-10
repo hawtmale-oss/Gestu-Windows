@@ -13,7 +13,9 @@ mod state;
 mod theme;
 mod ui;
 
-use std::sync::Arc;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use gestu_win::diagnostics::{DiagnosticsLayer, DiagnosticsLogBuffer};
 use gpui_kit::{
@@ -21,6 +23,7 @@ use gpui_kit::{
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
@@ -38,8 +41,112 @@ fn log_startup_error(msg: &str) {
         .append(true)
         .open(&log_path)
     {
-        use std::io::Write as _;
         let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
+/// Directory holding the persistent (file) tracing logs, next to
+/// `gestu-startup.log` in the same data dir `log_startup_error` uses.
+fn log_dir() -> PathBuf {
+    gestu_win::host::WindowsHost::data_dir().join("logs")
+}
+
+fn today_string() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// Daily-rotated log file: `<data_dir>/logs/gestu-<YYYY-MM-DD>.log`.
+fn daily_log_path(dir: &Path, date: &str) -> PathBuf {
+    dir.join(format!("gestu-{date}.log"))
+}
+
+fn open_daily_log(dir: &Path, date: &str) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(daily_log_path(dir, date))
+        .ok()
+}
+
+/// Append `msg` (plus a trailing newline if missing) to today's log file.
+/// Opens a fresh handle rather than going through the tracing writer, so
+/// the panic hook can call this even if a panic happened mid-write.
+fn append_to_daily_log(msg: &str) {
+    let dir = log_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Some(mut f) = open_daily_log(&dir, &today_string()) {
+        let _ = f.write_all(msg.as_bytes());
+        if !msg.ends_with('\n') {
+            let _ = f.write_all(b"\n");
+        }
+    }
+}
+
+struct DailyLogState {
+    dir: PathBuf,
+    date: String,
+    file: Option<std::fs::File>,
+}
+
+/// `MakeWriter` appending tracing output to today's `gestu-<date>.log`,
+/// rolling to a new file when the local date changes. Hand-rolled on std
+/// only: `tracing-appender` is not in the dependency graph (checked
+/// Cargo.lock), so no new dependency is introduced. Writes go straight to
+/// the `File` (no buffer), so records survive a crash; failures to open
+/// the file degrade to discarding output instead of ever blocking/panicking
+/// the caller.
+#[derive(Clone)]
+struct DailyLogWriter(Arc<Mutex<DailyLogState>>);
+
+impl DailyLogWriter {
+    fn new(dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&dir);
+        let date = today_string();
+        let file = open_daily_log(&dir, &date);
+        Self(Arc::new(Mutex::new(DailyLogState { dir, date, file })))
+    }
+}
+
+struct DailyLogWriterGuard {
+    inner: Arc<Mutex<DailyLogState>>,
+}
+
+impl std::io::Write for DailyLogWriterGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let today = today_string();
+        if today != state.date {
+            state.file = open_daily_log(&state.dir, &today);
+            state.date = today;
+        }
+        match &mut state.file {
+            Some(file) => file.write(buf),
+            None => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &mut state.file {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for DailyLogWriter {
+    type Writer = DailyLogWriterGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        DailyLogWriterGuard {
+            inner: Arc::clone(&self.0),
+        }
     }
 }
 
@@ -47,9 +154,18 @@ fn main() {
     let diagnostics = Arc::new(DiagnosticsLogBuffer::with_capacity(500));
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info"));
+    // The stdout fmt layer is dead text in release (`windows_subsystem`),
+    // so also write to a persistent daily file under the data dir. The
+    // in-memory diagnostics ring remains the live in-app view.
+    let file_writer = DailyLogWriter::new(log_dir());
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer())
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(file_writer)
+                .with_ansi(false),
+        )
         .with(DiagnosticsLayer::new((*diagnostics).clone()))
         .try_init();
 
@@ -58,9 +174,19 @@ fn main() {
     let start_minimized = args.iter().any(|a| a == "--minimized");
 
     let prev_hook = std::panic::take_hook();
+    let diagnostics_for_panic = Arc::clone(&diagnostics);
     std::panic::set_hook(Box::new(move |info| {
         let msg = format!("Gestu encountered an unexpected panic:\n{info}");
         log_startup_error(&msg);
+        // Flush the in-memory ring into the persistent log so the events
+        // leading up to the panic survive process exit. The buffer API
+        // (`export_text`) is already public in gestu-win.
+        let dump = diagnostics_for_panic.export_text();
+        if !dump.is_empty() {
+            append_to_daily_log(&format!(
+                "--- diagnostics ring buffer flush on panic ---\n{dump}"
+            ));
+        }
         if !enable_debug {
             gestu_win::show_error_dialog("Gestu Crash", &msg);
         }
