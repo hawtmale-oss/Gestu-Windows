@@ -1039,6 +1039,10 @@ impl Render for GestuShell {
                 Arc::new(move |mouse_x: f32, app: &mut App| {
                     let mut g = lock_recover(&slot);
                     g.browser_drag_start = Some((mouse_x, g.browser_pane_width));
+                    drop(g);
+                    // Hide the native pane for the drag so pointer moves
+                    // keep reaching GPUI even over the browser rect.
+                    crate::browser_pane::drag_hide(true);
                     app.refresh_windows();
                 })
             },
@@ -1070,6 +1074,7 @@ impl Render for GestuShell {
                 Arc::new(move |app: &mut App| {
                     let was = lock_recover(&slot).browser_drag_start.take().is_some();
                     if was {
+                        crate::browser_pane::drag_hide(false);
                         app.refresh_windows();
                     }
                 })

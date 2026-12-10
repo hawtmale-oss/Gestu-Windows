@@ -425,6 +425,11 @@ enum HostCmd {
     /// S4b: re-dock into the GPUI pane (decorations off; the next
     /// `Frame(Some)` re-places geometry + region via `place()`).
     Dock,
+    /// Divider drag in progress: hide the native window WITHOUT
+    /// touching the GPUI-side suppression latch, so pointer moves
+    /// keep reaching GPUI; shadow rect/clip keep tracking underneath
+    /// and `false` re-places/shows at the new width on release.
+    DragHide(bool),
 }
 
 static FRAME: Mutex<Option<Placement>> = Mutex::new(None);
@@ -717,6 +722,13 @@ pub fn dock() {
     send_host(HostCmd::Dock);
 }
 
+/// Divider drag in flight: hide/show the native window without the
+/// suppression latch (see `HostCmd::DragHide`). Release re-places at
+/// the dragged width.
+pub fn drag_hide(hidden: bool) {
+    send_host(HostCmd::DragHide(hidden));
+}
+
 /// Arm/disarm Design Mode in the page (the picker script itself is
 /// always installed but inert until armed here).
 pub fn set_design_mode(on: bool) {
@@ -756,6 +768,9 @@ struct Live {
     /// must not run (Frame(Some) still refreshes the shadow
     /// rect/clip/owner above so a later Dock lands correctly).
     popped: bool,
+    /// Divider drag in flight: shadow rect/clip keep tracking from
+    /// Frames, but the native window stays hidden until release.
+    drag_hidden: bool,
 }
 
 fn owner_visible(owner: isize) -> bool {
@@ -794,6 +809,19 @@ fn show_noactivate(hwnd: isize) {
     }
 }
 
+/// Raw `SW_HIDE`. This MUST bypass tao's `set_visible`: `place()`
+/// shows the window with raw `ShowWindow(SW_SHOWNOACTIVATE)`, so
+/// tao's cached visible flag stays false and `set_visible(false)`
+/// no-ops — the window stays on screen after `hide()` (live-caught:
+/// host logged `after=false` while the HWND remained visible).
+fn hide_window(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as _), SW_HIDE);
+    }
+}
+
 fn set_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
@@ -804,7 +832,24 @@ fn set_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
 }
 
 impl Live {
+    fn set_drag_hidden(&mut self, hidden: bool) {
+        use tao::platform::windows::WindowExtWindows;
+        self.drag_hidden = hidden;
+        if hidden {
+            if self.visible {
+                hide_window(self.window.hwnd());
+                self.visible = false;
+                self.applied = None;
+            }
+        } else if !self.popped {
+            self.place();
+        }
+    }
+
     fn place(&mut self) {
+        if self.drag_hidden {
+            return;
+        }
         use tao::platform::windows::WindowExtWindows;
         let Some(origin) = client_origin(self.owner) else { return };
         let state = (self.rect, self.clip, origin);
@@ -834,8 +879,12 @@ impl Live {
     }
 
     fn hide(&mut self) {
+        use tao::platform::windows::WindowExtWindows;
+        self.drag_hidden = false;
         if self.visible {
-            self.window.set_visible(false);
+            // Raw SW_HIDE (see `hide_window`): tao's set_visible would
+            // no-op here because place() showed us raw.
+            hide_window(self.window.hwnd());
             self.visible = false;
             self.applied = None;
         }
@@ -922,7 +971,7 @@ impl Live {
                 self.visible = true;
             }
         } else if self.visible {
-            self.window.set_visible(false);
+            hide_window(self.window.hwnd());
             self.visible = false;
         }
     }
@@ -1135,6 +1184,11 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                         tracing::info!("browser pop-out pending (no live pane yet)");
                     }
                 },
+                HostCmd::DragHide(hidden) => {
+                    if let Some(l) = live.as_mut() {
+                        l.set_drag_hidden(hidden);
+                    }
+                }
                 HostCmd::Dock => {
                     pending_pop = false;
                     match live.as_mut() {
@@ -1268,6 +1322,7 @@ fn create_pane(
         applied: None,
         visible: false,
         popped: false,
+        drag_hidden: false,
     })
 }
 
