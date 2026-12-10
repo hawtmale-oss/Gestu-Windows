@@ -145,6 +145,9 @@ pub const BROWSER_HINT_TEXT: &str = "This is a mini web browser inside Gestu. Pa
 
 /// S5 review-view strings (UX law: every visible string is listed here).
 pub const REVIEW_BACK_LABEL: &str = "\u{2190} Back to jobs";
+
+/// Review header button: continue this job's conversation in the Harness terminal view.
+pub const OPEN_IN_HARNESS_LABEL: &str = "Open in Harness";
 pub const REVIEW_KEEP_LABEL: &str = "Keep changes";
 pub const REVIEW_PUSH_LABEL: &str = "Push";
 pub const REVIEW_PR_LABEL: &str = "Create PR";
@@ -597,6 +600,9 @@ impl ProjectsUiState {
 pub enum ReviewUiAction {
     Open(String),
     Close,
+    OpenInHarness {
+        conversation_id: String,
+    },
     Line {
         path: String,
         line: i64,
@@ -2021,6 +2027,8 @@ fn review_view(
     let line = hairline(palette);
     let editable = task.status == WorkTaskStatus::AwaitingReview;
     let on_close = callbacks.on_review_action.clone();
+    let on_harness = callbacks.on_review_action.clone();
+    let harness_cid = task.conversation_id.clone();
     let (chip_bg, chip_fg) = status_chip_colors(palette, task.status);
 
     let mut root = div()
@@ -2063,6 +2071,34 @@ fn review_view(
                         })
                         .child(REVIEW_BACK_LABEL),
                 )
+                .when(harness_cid.is_some(), move |el| {
+                    let cid = harness_cid.clone().unwrap_or_default();
+                    el.child(
+                        div()
+                            .id("project-review-harness")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .border_1()
+                            .border_color(line)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
+                            .on_click(move |_, window, app| {
+                                on_harness(
+                                    ReviewUiAction::OpenInHarness {
+                                        conversation_id: cid.clone(),
+                                    },
+                                    window,
+                                    app,
+                                )
+                            })
+                            .child(OPEN_IN_HARNESS_LABEL),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -3632,6 +3668,7 @@ mod tests {
     #[test]
     fn review_strings_are_exact_and_opens_review_gate() {
         assert_eq!(REVIEW_BACK_LABEL, "\u{2190} Back to jobs");
+        assert_eq!(OPEN_IN_HARNESS_LABEL, "Open in Harness");
         assert_eq!(REVIEW_KEEP_LABEL, "Keep changes");
         assert_eq!(REVIEW_ASK_LABEL, "Ask for changes");
         assert_eq!(REVIEW_UNDO_LABEL, "Undo\u{2026}");

@@ -1377,6 +1377,15 @@ impl Render for GestuShell {
                             g.review_error = None;
                             g.annotation_target = None;
                         }
+                        ReviewUiAction::OpenInHarness { conversation_id } => {
+                            // Chat→terminal flip: load the job's conversation, then
+                            // land on Harness (select_conversation alone goes to Chat).
+                            ctrl_r.select_conversation(&conversation_id);
+                            *write_recover(&ctrl_r.active_route) = AppRoute::Harness;
+                            let _ = ctrl_r
+                                .ui_tx
+                                .send(UiNotification::Navigate(AppRoute::Harness));
+                        }
                         ReviewUiAction::Line { path, line, side } => {
                             let existing = {
                                 let g = lock_recover(&slot_r);
