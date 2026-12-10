@@ -3,13 +3,14 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Local};
-use gestu_storage::models::ChatRole;
+use gestu_storage::models::{ChatRole, WorkTaskStatus};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
-    AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, Focusable as _, FontWeight,
-    ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit,
-    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage as _, Window, WindowAppearance, div, img, prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, Focusable as _,
+    FontWeight, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ObjectFit, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage as _, Window, WindowAppearance, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -22,6 +23,11 @@ use crate::ui::harness::render_harness;
 use crate::ui::help::{HELP_SEARCH_PLACEHOLDER, HelpCallbacks, HelpState, render_help_overlay};
 use crate::ui::onboarding::{
     OnboardingCallbacks, OnboardingDraft, OnboardingStep, render_onboarding,
+};
+use crate::ui::palette::{
+    FILE_CHIP, PALETTE_PLACEHOLDER, PaletteAction, PaletteCallbacks, PaletteEntry, PaletteState,
+    REVIEW_CHIP, ROUTE_ENTRIES, join_relative, rank_entries, render_palette_overlay,
+    step_selection, walk_project_files,
 };
 use crate::ui::projects::{
     AnnotationTarget, PROMPT_PLACEHOLDER, ProjectsCallbacks, ProjectsUiState, REVIEW_NOTE_PLACEHOLDER,
@@ -68,6 +74,8 @@ pub struct GestuShell {
     sidebar_search: Entity<InputState>,
     help_search: Entity<InputState>,
     help_state: Arc<Mutex<HelpState>>,
+    palette_search: Entity<InputState>,
+    palette_state: Arc<Mutex<PaletteState>>,
     new_folder_input: Entity<InputState>,
     folders_expanded: Arc<Mutex<bool>>,
     composer: Entity<TextareaState>,
@@ -95,9 +103,12 @@ pub struct GestuShell {
 impl GestuShell {
     pub fn new(ctrl: Arc<AppController>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sidebar_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search chats... (Ctrl+K)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search chats..."));
         let help_search =
             cx.new(|cx| InputState::new(window, cx).placeholder(HELP_SEARCH_PLACEHOLDER));
+        let palette_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(PALETTE_PLACEHOLDER));
+        let palette_state = Arc::new(Mutex::new(PaletteState::new()));
         let new_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New folder..."));
         let composer = cx.new(|cx| {
@@ -218,6 +229,17 @@ impl GestuShell {
         let help_search_sub =
             cx.subscribe_in(&help_search, window, |_this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+
+        // S6b: palette typing re-ranks the list and resets the selection
+        // to the first row.
+        let palette_sub_state = palette_state.clone();
+        let palette_search_sub =
+            cx.subscribe_in(&palette_search, window, move |_this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    palette_sub_state.lock().expect("palette").selected = 0;
                     cx.notify();
                 }
             });
@@ -490,6 +512,8 @@ impl GestuShell {
             sidebar_search,
             help_search,
             help_state: Arc::new(Mutex::new(HelpState::new())),
+            palette_search,
+            palette_state,
             new_folder_input,
             folders_expanded: Arc::new(Mutex::new(false)),
             composer,
@@ -517,6 +541,7 @@ impl GestuShell {
                 ht_sub,
                 search_sub,
                 help_search_sub,
+                palette_search_sub,
                 s_search_sub,
                 pj_sub,
                 ba_sub,
@@ -529,6 +554,97 @@ impl Drop for GestuShell {
     fn drop(&mut self) {
         self.ctrl.flush_pending_geometry();
     }
+}
+
+/// S6b: palette entries, captured when Ctrl+K opens the palette (the
+/// shell stores them in `PaletteState`). Order: routes (with chord
+/// chips), quick actions, projects, awaiting-review tasks (boosted),
+/// conversations (first 200), then files per project (walker-capped).
+fn build_palette_entries(ctrl: &AppController) -> Vec<PaletteEntry> {
+    /// Per-project file cap for the palette walk (UI-thread bound).
+    const FILES_PER_PROJECT_CAP: usize = 200;
+    /// Conversation rows offered in the palette.
+    const MAX_CONVERSATIONS: usize = 200;
+
+    let mut out: Vec<PaletteEntry> = Vec::new();
+    for &(route, label, chip) in &ROUTE_ENTRIES {
+        out.push(
+            PaletteEntry::new(label, PaletteAction::GotoRoute(route)).with_chip(chip),
+        );
+    }
+    out.push(PaletteEntry::new("New project", PaletteAction::NewProject));
+    out.push(PaletteEntry::new(
+        "New job\u{2026}",
+        PaletteAction::NewJob,
+    ));
+    out.push(PaletteEntry::new("Help", PaletteAction::OpenHelp));
+
+    let projects = ctrl.projects_snapshot();
+    let mut awaiting_review: Vec<PaletteEntry> = Vec::new();
+    for project in &projects {
+        for task in ctrl.project_tasks_snapshot(&project.id) {
+            if task.status == WorkTaskStatus::AwaitingReview {
+                awaiting_review.push(PaletteEntry {
+                    label: task.title.clone(),
+                    chip: Some(REVIEW_CHIP.to_string()),
+                    boost: true,
+                    action: PaletteAction::OpenReviewTask {
+                        project_id: project.id.clone(),
+                        task_id: task.id.clone(),
+                    },
+                });
+            }
+        }
+    }
+    // "Review jobs" boosts to the top of the empty-query list only while
+    // something is actually awaiting review.
+    out.push(
+        PaletteEntry::new(
+            "Review jobs",
+            PaletteAction::GotoRoute(AppRoute::Projects),
+        )
+        .with_boost(!awaiting_review.is_empty()),
+    );
+
+    for project in &projects {
+        out.push(PaletteEntry::new(
+            project.name.clone(),
+            PaletteAction::OpenProject(project.id.clone()),
+        ));
+    }
+    out.extend(awaiting_review);
+
+    let conversations = Arc::clone(&*ctrl.saved_conversations.read().expect("convs"));
+    for conv in conversations.iter().take(MAX_CONVERSATIONS) {
+        let label = if conv.title.trim().is_empty() {
+            "Untitled chat".to_string()
+        } else {
+            conv.title.clone()
+        };
+        out.push(PaletteEntry::new(
+            label,
+            PaletteAction::OpenConversation(conv.id.clone()),
+        ));
+    }
+
+    for project in &projects {
+        let rel_paths = walk_project_files(
+            std::path::Path::new(&project.root_path),
+            FILES_PER_PROJECT_CAP,
+        );
+        for rel in rel_paths {
+            out.push(PaletteEntry {
+                label: rel.clone(),
+                chip: Some(FILE_CHIP.to_string()),
+                boost: false,
+                action: PaletteAction::OpenFile {
+                    project_id: project.id.clone(),
+                    path: rel,
+                },
+            });
+        }
+    }
+    out
 }
 
 fn sync_dwm_to_window(ctrl: &AppController, window: &Window) -> GestuPalette {
@@ -582,6 +698,26 @@ impl Render for GestuShell {
         let lightbox_snapshot = self.lightbox_image.lock().expect("lb").clone();
         let help_open_snapshot = self.help_state.lock().expect("help").open;
         let help_query = self.help_search.read(cx).value().to_string();
+        let palette_open_snapshot = self.palette_state.lock().expect("palette").open;
+        let palette_query = self.palette_search.read(cx).value().to_string();
+        let palette_ranked = rank_entries(
+            &palette_query,
+            self.palette_state.lock().expect("palette").entries.clone(),
+        );
+        let palette_selected = if palette_ranked.is_empty() {
+            0
+        } else {
+            self.palette_state
+                .lock()
+                .expect("palette")
+                .selected
+                .min(palette_ranked.len() - 1)
+        };
+        if palette_open_snapshot
+            && self.palette_state.lock().expect("palette").selected != palette_selected
+        {
+            self.palette_state.lock().expect("palette").selected = palette_selected;
+        }
         let ctx_menu_snapshot = self.context_menu.lock().expect("ctx").clone();
         let quota_lockout = self.ctrl.quota_lockout.read().expect("ql").clone();
 
@@ -1032,6 +1168,79 @@ impl Render for GestuShell {
             },
         };
 
+        // S6b: palette activation — every action closes the palette
+        // first, then runs through the same callbacks/state the screens
+        // themselves use (ProjectsCallbacks for new/select project).
+        let palette_on_activate: Arc<
+            dyn Fn(PaletteAction, &mut Window, &mut App) + 'static,
+        > = {
+            let slot_a = self.palette_state.clone();
+            let ctrl_a = ctrl.clone();
+            let pj_slot_a = self.projects_state.clone();
+            let help_slot_a = self.help_state.clone();
+            let help_search_a = self.help_search.clone();
+            let on_new_project_a = projects_callbacks.on_new_project.clone();
+            let on_select_project_a = projects_callbacks.on_select_project.clone();
+            Arc::new(move |action, window, app| {
+                slot_a.lock().expect("palette").open = false;
+                match action {
+                    PaletteAction::GotoRoute(route) => {
+                        *ctrl_a.active_route.write().expect("r") = route;
+                    }
+                    PaletteAction::NewProject => {
+                        on_new_project_a(app);
+                    }
+                    PaletteAction::NewJob => {
+                        *ctrl_a.active_route.write().expect("r") = AppRoute::Projects;
+                        let fh = {
+                            let g = pj_slot_a.lock().expect("projects");
+                            g.prompt.read(app).focus_handle(app)
+                        };
+                        fh.focus(window, app);
+                    }
+                    PaletteAction::OpenHelp => {
+                        help_slot_a.lock().expect("help").open = true;
+                        let fh = help_search_a.read(app).focus_handle(app);
+                        fh.focus(window, app);
+                    }
+                    PaletteAction::OpenProject(pid) => {
+                        *ctrl_a.active_route.write().expect("r") = AppRoute::Projects;
+                        on_select_project_a(pid, app);
+                    }
+                    PaletteAction::OpenReviewTask {
+                        project_id,
+                        task_id,
+                    } => {
+                        *ctrl_a.active_route.write().expect("r") = AppRoute::Projects;
+                        on_select_project_a(project_id, app);
+                        let mut g = pj_slot_a.lock().expect("projects");
+                        g.review_task_id = Some(task_id);
+                        g.review_error = None;
+                        g.annotation_target = None;
+                    }
+                    PaletteAction::OpenConversation(cid) => {
+                        ctrl_a.select_conversation(&cid);
+                    }
+                    PaletteAction::OpenFile { project_id, path } => {
+                        let root = ctrl_a
+                            .projects_snapshot()
+                            .into_iter()
+                            .find(|p| p.id == project_id)
+                            .map(|p| p.root_path);
+                        if let Some(root) = root {
+                            let root_path = std::path::PathBuf::from(&root);
+                            ctrl_a.harness.set_workspace_root(root_path.clone());
+                            ctrl_a
+                                .harness
+                                .open_file_preview(&join_relative(&root_path, &path));
+                            *ctrl_a.active_route.write().expect("r") = AppRoute::Harness;
+                        }
+                    }
+                }
+                app.refresh_windows();
+            })
+        };
+
         // Keyboard shortcut handler state clones
         let ctrl_kb = ctrl.clone();
         let search_kb = sidebar_search.clone();
@@ -1048,6 +1257,9 @@ impl Render for GestuShell {
         let ren_kb = self.renaming_conversation.clone();
         let help_kb = self.help_state.clone();
         let help_search_kb = self.help_search.clone();
+        let palette_kb = self.palette_state.clone();
+        let palette_search_kb = self.palette_search.clone();
+        let palette_activate_kb = palette_on_activate.clone();
         let composer_kb = composer.clone();
         let harness_prompt_kb = self.harness_prompt.clone();
         let harness_terminal_kb = self.harness_terminal.clone();
@@ -1415,12 +1627,31 @@ impl Render for GestuShell {
             &help_callbacks,
         );
 
+        // Command palette (S6b): Ctrl+K toggles; shell-owned search input.
+        let palette_slot_close = self.palette_state.clone();
+        let palette_callbacks = PaletteCallbacks {
+            on_close: Arc::new(move |app| {
+                palette_slot_close.lock().expect("palette").open = false;
+                app.refresh_windows();
+            }),
+            on_activate: palette_on_activate.clone(),
+        };
+        let palette_el = render_palette_overlay(
+            palette_open_snapshot,
+            &palette,
+            &self.palette_search,
+            &palette_ranked,
+            palette_selected,
+            &palette_callbacks,
+        );
+
         // Inline widgets are separate windows over the transcript: hide them while anything is
         // drawn over the chat (a menu, drawer or modal) so they never cover it.
         let widgets_covered = ctx_menu_el.is_some()
             || quota_modal_el.is_some()
             || lightbox_el.is_some()
             || help_el.is_some()
+            || palette_el.is_some()
             || onboarding_el.is_some()
             || today_drawer_el.is_some()
             || approve_center_el.is_some()
@@ -1458,6 +1689,10 @@ impl Render for GestuShell {
                         .is_focused(window)
                         || search_kb.read(app).focus_handle(app).is_focused(window)
                         || help_search_kb.read(app).focus_handle(app).is_focused(window)
+                        || palette_search_kb
+                            .read(app)
+                            .focus_handle(app)
+                            .is_focused(window)
                         || harness_prompt_kb
                             .read(app)
                             .focus_handle(app)
@@ -1486,6 +1721,60 @@ impl Render for GestuShell {
                         app.refresh_windows();
                         app.stop_propagation();
                         return;
+                    }
+                }
+
+                // S6b palette keys: while the palette is open it consumes
+                // only ↑/↓ (move), Enter (activate), Esc (close, in the Esc
+                // chain below, order lightbox -> palette -> help) and
+                // Ctrl+K (toggle, below). Every other key falls through:
+                // typing reaches the palette search input and the route
+                // chords still fire while the palette is open.
+                if palette_kb.lock().expect("palette").open {
+                    let palette_len = {
+                        let q = palette_search_kb.read(app).value().to_string();
+                        rank_entries(
+                            &q,
+                            palette_kb.lock().expect("palette").entries.clone(),
+                        )
+                        .len()
+                    };
+                    match key {
+                        "up" | "arrowup" => {
+                            let mut g = palette_kb.lock().expect("palette");
+                            g.selected = step_selection(g.selected, palette_len, false);
+                            drop(g);
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        "down" | "arrowdown" => {
+                            let mut g = palette_kb.lock().expect("palette");
+                            g.selected = step_selection(g.selected, palette_len, true);
+                            drop(g);
+                            app.refresh_windows();
+                            app.stop_propagation();
+                            return;
+                        }
+                        "enter" if !shift_mod && !ctrl_mod && !alt_mod => {
+                            let q = palette_search_kb.read(app).value().to_string();
+                            let ranked = rank_entries(
+                                &q,
+                                palette_kb.lock().expect("palette").entries.clone(),
+                            );
+                            if !ranked.is_empty() {
+                                let idx = palette_kb
+                                    .lock()
+                                    .expect("palette")
+                                    .selected
+                                    .min(ranked.len() - 1);
+                                let action = ranked[idx].action.clone();
+                                palette_activate_kb(action, window, app);
+                            }
+                            app.stop_propagation();
+                            return;
+                        }
+                        _ => {}
                     }
                 }
 
@@ -1594,15 +1883,26 @@ impl Render for GestuShell {
                             return;
                         }
                         "k" => {
-                            if matches!(
-                                *ctrl_kb.active_route.read().expect("r"),
-                                AppRoute::Settings | AppRoute::Harness
-                            ) {
-                                *ctrl_kb.active_route.write().expect("r") = AppRoute::Chat;
+                            // S6b: Ctrl+K toggles the command palette.
+                            // Opening captures a fresh entry list, clears
+                            // and focuses the palette search, and selects
+                            // the first row; closing just hides it.
+                            let was_open = palette_kb.lock().expect("palette").open;
+                            if was_open {
+                                palette_kb.lock().expect("palette").open = false;
+                            } else {
+                                let entries = build_palette_entries(&ctrl_kb);
+                                {
+                                    let mut g = palette_kb.lock().expect("palette");
+                                    g.entries = entries;
+                                    g.open = true;
+                                    g.selected = 0;
+                                }
+                                palette_search_kb
+                                    .update(app, |st, c| st.set_value("", window, c));
+                                let fh = palette_search_kb.read(app).focus_handle(app);
+                                fh.focus(window, app);
                             }
-                            ctrl_kb.sidebar_collapsed.store(false, Ordering::SeqCst);
-                            let fh = search_kb.read(app).focus_handle(app);
-                            fh.focus(window, app);
                             app.refresh_windows();
                             app.stop_propagation();
                             return;
@@ -1683,7 +1983,18 @@ impl Render for GestuShell {
                         app.refresh_windows();
                         app.stop_propagation();
                     } else if {
-                        // Esc order: lightbox, then help, then menus/edits.
+                        // Esc order: lightbox, then palette, then help,
+                        // then menus/edits.
+                        let mut p = palette_kb.lock().expect("palette");
+                        let was_open = p.open;
+                        if was_open {
+                            p.open = false;
+                        }
+                        was_open
+                    } {
+                        app.refresh_windows();
+                        app.stop_propagation();
+                    } else if {
                         let mut h = help_kb.lock().expect("help");
                         let was_open = h.open;
                         if was_open {
@@ -1739,6 +2050,7 @@ impl Render for GestuShell {
             .when_some(quota_modal_el, |el, modal| el.child(modal))
             .when_some(lightbox_el, |el, modal| el.child(modal))
             .when_some(help_el, |el, modal| el.child(modal))
+            .when_some(palette_el, |el, modal| el.child(modal))
             .when_some(onboarding_el, |el, modal| el.child(modal))
             // Last in the frame: tells the inline-widget host which widgets were drawn and where.
             // S4: the browser pane flushes alongside it, under the same

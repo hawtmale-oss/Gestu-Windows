@@ -9,6 +9,7 @@ pub mod horizon;
 pub mod ledger;
 pub mod markdown;
 pub mod onboarding;
+pub mod palette;
 pub mod projects;
 pub mod settings;
 pub mod shell;
