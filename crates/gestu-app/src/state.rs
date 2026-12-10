@@ -3265,6 +3265,31 @@ impl AppController {
                 let svc = service_by_id(&inst.service_id);
                 let raw_base = self.settings.instance_base_url(&inst.instance_id);
 
+                if svc.protocol == gestu_llm::catalog::ApiProtocol::CliAgent {
+                    // Local CLI agent: the instance Base URL setting carries the
+                    // command template (e.g. `claude -p {prompt}`); the adapter
+                    // runs it as a subprocess per turn. No API key, no managed route.
+                    let m = self.settings.instance_effective_model_id(&inst.instance_id);
+                    let model_id = if m.is_empty() {
+                        svc.default_model.unwrap_or("cli").to_string()
+                    } else {
+                        m
+                    };
+                    return ProviderCandidate {
+                        instance_id: inst.instance_id.clone(),
+                        service: svc,
+                        credentials: ServiceCredentials {
+                            api_key: String::new(),
+                            model_id,
+                            base_url: raw_base,
+                            thinking_effort: String::new(),
+                            is_managed_route: false,
+                            is_free_managed_route: false,
+                        },
+                        fallback_display_name: Some("Local CLI agent".to_string()),
+                    };
+                }
+
                 if svc.is_on_device {
                     // The global selection wins over the instance's own model id: an older build
                     // stored `custom-<stem>` ids there that no longer resolve once a file lives in

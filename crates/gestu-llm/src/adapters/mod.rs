@@ -1,5 +1,6 @@
 pub mod anthropic;
 pub mod chat_completions;
+pub mod cli_agent;
 pub mod gemini;
 pub mod responses;
 
@@ -98,6 +99,7 @@ where
     }
 
     match req.service.protocol {
+        ApiProtocol::CliAgent => cli_agent::stream_cli_agent(req, cancel_rx, on_event).await,
         ApiProtocol::AnthropicMessages => anthropic::stream_anthropic(client, req, on_event).await,
         ApiProtocol::GeminiGenerateContent => gemini::stream_gemini(client, req, on_event).await,
         ApiProtocol::Responses | ApiProtocol::ChatCompletions => {

@@ -14,6 +14,9 @@ pub enum ApiProtocol {
     AnthropicMessages,
     GeminiGenerateContent,
     OnDevice,
+    /// A local CLI agent binary (Claude Code, Codex, …) run as a subprocess
+    /// per turn; the instance's base_url setting holds the command template.
+    CliAgent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -524,7 +527,7 @@ static META_DEFAULTS: &[ModelDefinition] = &[
     },
 ];
 
-/// Returns all 31 supported providers in exact `Service.all` catalog order.
+/// Returns all 32 supported providers in exact `Service.all` catalog order.
 pub fn all_services() -> Vec<ServiceDef> {
     vec![
         // 1. AtlasCloud
@@ -935,6 +938,19 @@ pub fn all_services() -> Vec<ServiceDef> {
             is_on_device: true,
             supports_streaming: true,
             base_url_editable: false
+        ),
+        // 32. Local CLI agent (bring your own Claude Code / Codex / … binary;
+        // the instance Base URL field holds the command template, e.g.
+        // `claude -p {prompt}` — without {prompt} the transcript goes to stdin)
+        service_row!(
+            id: "cli-agent",
+            display_name: "Local CLI agent",
+            prefix: "cliagent",
+            requires_api_key: false,
+            protocol: ApiProtocol::CliAgent,
+            default_model: Some("cli"),
+            supports_images: false,
+            supports_streaming: true
         ),
     ]
 }

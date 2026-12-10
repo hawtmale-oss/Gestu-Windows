@@ -74,9 +74,9 @@ mod tests {
     }
 
     #[test]
-    fn catalog_contains_all_31_providers_and_resolves_urls() {
+    fn catalog_contains_all_32_providers_and_resolves_urls() {
         let services = all_services();
-        assert_eq!(services.len(), 31);
+        assert_eq!(services.len(), 32);
         assert_eq!(services[0].id, "atlascloud");
         assert_eq!(services[30].id, "litert");
 
