@@ -365,11 +365,18 @@ fn handle_relay_command(ctrl: &Arc<AppController>, payload: &Value) -> Option<Va
         })),
         Some("pm_chat_history") => Some(json!({
             "type": "pm_chat_history_result",
-            "payload": pm_chat_history_value(ctrl),
+            "payload": pm_chat_history_value(
+                ctrl,
+                payload.get("conversation_id").and_then(|x| x.as_str()),
+            ),
         })),
         Some("pm_chat") => {
             let text = payload.get("text").and_then(|x| x.as_str()).unwrap_or("");
-            match send_pm_chat_message(ctrl, text.to_string()) {
+            let conversation_id = payload
+                .get("conversation_id")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+            match send_pm_chat_message(ctrl, conversation_id, text.to_string()) {
                 Ok(()) => Some(json!({ "type": "pm_chat_result", "ok": true })),
                 Err(e) => Some(json!({ "type": "pm_chat_result", "error": e })),
             }
