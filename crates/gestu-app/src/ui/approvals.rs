@@ -16,7 +16,7 @@ use gestu_tools::gates::{
 };
 use gpui_kit::{
     AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::icons::{IconName, icon};
@@ -71,6 +71,8 @@ pub struct Row {
     pub kind: &'static str,
     pub label: &'static str,
     pub summary: String,
+    /// S12: plan steps for plan-gate rows (empty for other kinds).
+    pub steps: Vec<String>,
 }
 
 /// Flatten per-gate queues into display rows. Order is preserved exactly:
@@ -87,21 +89,39 @@ pub fn flatten_pending(queues: &[Vec<PendingQueueEntry>]) -> Vec<Row> {
                 kind: entry.kind,
                 label: kind_label(entry.kind),
                 summary: truncate_summary(&entry.summary, SUMMARY_MAX_CHARS),
+                steps: Vec::new(),
             });
         }
     }
     rows
 }
 
+/// Attach plan steps to plan rows by request id (S12 plan artifact).
+pub fn attach_plan_steps(
+    rows: &mut [Row],
+    plan_reqs: &[gestu_tools::gates::PlanApprovalRequest],
+) {
+    for row in rows.iter_mut() {
+        if row.kind == "plan" {
+            if let Some(req) = plan_reqs.iter().find(|r| r.id == row.id) {
+                row.steps = req.steps.clone();
+            }
+        }
+    }
+}
+
 /// Rows for all five gates, in canonical gate order.
 pub fn rows_for_gates(gates: &ConsentGates) -> Vec<Row> {
-    flatten_pending(&[
+    let mut rows = flatten_pending(&[
         gates.action.pending_queue(),
         gates.root.pending_queue(),
         gates.memory.pending_queue(),
         gates.plan.pending_queue(),
         gates.soul.pending_queue(),
-    ])
+    ]);
+    let plan_reqs = gates.plan.pending_requests();
+    attach_plan_steps(&mut rows, &plan_reqs);
+    rows
 }
 
 /// Memory approve outcome: Keep for a remember request, Forget for a
@@ -289,7 +309,35 @@ fn approve_card(
                         .text_size(px(12.5))
                         .text_color(argb_to_hsla(palette.on_primary_container))
                         .child(row.summary.clone()),
-                ),
+                )
+                // S12: plan artifact — numbered steps under the summary.
+                .when(!row.steps.is_empty(), |col| {
+                    let mut steps_col = col
+                        .mt(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+                    for (i, step) in row.steps.iter().take(8).enumerate() {
+                        let one_line: String =
+                            step.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let shown: String = one_line.chars().take(160).collect();
+                        steps_col = steps_col.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(argb_to_hsla(palette.on_primary_container))
+                                .child(format!("{}. {shown}", i + 1)),
+                        );
+                    }
+                    if row.steps.len() > 8 {
+                        steps_col = steps_col.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(argb_to_hsla(palette.on_primary_container))
+                                .child("…"),
+                        );
+                    }
+                    steps_col
+                }),
         )
         .child(
             div()
@@ -373,6 +421,34 @@ mod tests {
             }
         }
         assert_eq!(kind_icon("bogus"), IconName::Info);
+    }
+
+    #[test]
+    fn attach_plan_steps_maps_by_id_only_for_plan_rows() {
+        let mut rows = vec![
+            Row {
+                id: 3,
+                kind: "action",
+                label: "Permission needed",
+                summary: "run cmd".into(),
+                steps: Vec::new(),
+            },
+            Row {
+                id: 7,
+                kind: "plan",
+                label: "Plan approval",
+                summary: "big plan (2 steps)".into(),
+                steps: Vec::new(),
+            },
+        ];
+        let reqs = vec![gestu_tools::gates::PlanApprovalRequest {
+            id: 7,
+            title: "big plan".into(),
+            steps: vec!["step one".into(), "step two".into()],
+        }];
+        attach_plan_steps(&mut rows, &reqs);
+        assert!(rows[0].steps.is_empty());
+        assert_eq!(rows[1].steps, vec!["step one", "step two"]);
     }
 
     #[test]

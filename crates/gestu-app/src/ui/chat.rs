@@ -163,6 +163,19 @@ mod mention_tests {
     }
 
     #[test]
+    fn plan_steps_format_numbered_and_capped() {
+        assert_eq!(
+            format_plan_steps(&["  do   a ".into(), "then b".into()]),
+            "1. do a\n2. then b"
+        );
+        let many: Vec<String> = (0..10).map(|i| format!("s{i}")).collect();
+        let out = format_plan_steps(&many);
+        assert_eq!(out.lines().count(), 9);
+        assert!(out.ends_with('…'));
+        assert_eq!(format_plan_steps(&[]), "");
+    }
+
+    #[test]
     fn filter_mentions_case_insensitive_and_capped() {
         let files = vec!["src/Main.rs".to_string(), "docs/readme.md".into(), "src/util.rs".into()];
         assert_eq!(filter_mentions(&files, "MAIN", 6), vec!["src/Main.rs"]);
@@ -1541,7 +1554,7 @@ pub fn render_chat(
                 "gate-plan",
                 palette,
                 &format!("Approve plan: {}", req.title),
-                &req.steps.join(" -> "),
+                &format_plan_steps(&req.steps),
                 move || {
                     g_allow.respond(
                         req_id,
@@ -2460,6 +2473,20 @@ fn horizon_shortcut(
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(label),
         )
+}
+
+/// S12: numbered plan steps for the plan banner detail (max 8 + …).
+fn format_plan_steps(steps: &[String]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for (i, s) in steps.iter().take(8).enumerate() {
+        let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let shown: String = one_line.chars().take(160).collect();
+        out.push(format!("{}. {shown}", i + 1));
+    }
+    if steps.len() > 8 {
+        out.push("…".into());
+    }
+    out.join("\n")
 }
 
 fn approval_banner(
