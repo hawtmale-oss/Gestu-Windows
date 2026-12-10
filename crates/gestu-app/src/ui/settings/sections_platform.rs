@@ -1187,7 +1187,7 @@ pub fn render_developer(
                         .child(card_header(
                             IconName::ChartColumn,
                             "Usage & Cost Telemetry",
-                            Some("Full token volume, cache savings, per-model breakdown, and response history live in Usage & Telemetry."),
+                            Some("Token volume, cost & history"),
                             palette,
                         ))
                         .child(action_pill_icon(
@@ -1268,7 +1268,7 @@ pub fn render_developer(
                         .child(card_header(
                             IconName::Download,
                             "App Updates",
-                            Some("Check GitHub Releases for newer Gestu Windows builds and MSI installers."),
+                            Some("Check GitHub for new versions"),
                             palette,
                         ))
                         .child(action_pill_icon(
@@ -1452,7 +1452,7 @@ pub fn render_developer(
                     .child(card_header(
                         IconName::Key,
                         "Pair phone",
-                        Some("Show a code, then enter it in Gestu mobile on the same network."),
+                        Some("Enter the code in Gestu mobile."),
                         palette,
                     ))
                     .child(action_pill_icon(
