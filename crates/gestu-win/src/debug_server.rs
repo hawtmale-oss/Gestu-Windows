@@ -396,6 +396,13 @@ fn write_http(stream: &mut std::net::TcpStream, status: u16, json_body: &str) {
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(bytes);
     let _ = stream.flush();
+    // Half-close + brief drain: dropping the socket with unread client
+    // bytes in flight can RST-clobber this response (scheduler webhook
+    // precedent). The read timeout bounds the drain.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut sink = [0u8; 1024];
+    let _ = stream.read(&mut sink);
 }
 
 #[cfg(test)]
