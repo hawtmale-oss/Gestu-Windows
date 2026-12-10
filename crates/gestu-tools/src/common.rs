@@ -1224,7 +1224,7 @@ impl Tool for UpdateNotesTool {
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let notes = args.get("notes").and_then(|v| v.as_str()).unwrap_or("");
-            let mut guard = ctx.pinned_notes.lock().expect("notes lock poisoned");
+            let mut guard = ctx.pinned_notes.lock().unwrap_or_else(|e| e.into_inner());
             *guard = notes.to_string();
             json!({ "success": true })
         })

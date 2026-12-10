@@ -13,6 +13,30 @@ pub mod prompt_ui;
 pub mod sse;
 pub mod stream;
 
+/// Recover-on-poison lock (mirror of gestu-storage `db::lock_recover`): a
+/// panicking holder must not permanently wedge later callers — `into_inner()`
+/// hands the next caller the guard instead.
+pub(crate) fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+pub(crate) fn read_recover<T>(r: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    match r.read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+pub(crate) fn write_recover<T>(r: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    match r.write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::Future;

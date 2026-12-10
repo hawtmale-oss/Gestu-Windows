@@ -14,6 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 
 use crate::catalog::{ServiceDef, service_by_id};
+use crate::{read_recover, write_recover};
 use crate::stream::{FREE_MONTHLY_OUTPUT_TOKENS, QuotaStatus};
 
 pub const FREE_MANAGED_INSTANCE_ID: &str = "gestu-free-managed-cloud";
@@ -1117,7 +1118,7 @@ impl FreeManagedCloudManager {
     }
 
     pub fn state(&self) -> FreeManagedCloudState {
-        self.inner.state.read().expect("free cloud state").clone()
+        read_recover(&self.inner.state).clone()
     }
 
     pub fn is_managed_instance(&self, instance_id: &str) -> bool {
@@ -1583,7 +1584,7 @@ impl FreeManagedCloudManager {
         if let Ok(json) = serde_json::to_string(next) {
             self.inner.settings.put_string(KEY_FREE_MANAGED_QUOTA, &json);
         }
-        self.inner.state.write().expect("free cloud state").quota = next.clone();
+        write_recover(&self.inner.state).quota = next.clone();
     }
 
     fn derive_default_phase(&self, now_epoch_ms: i64) -> FreeManagedCloudPhase {
@@ -1624,7 +1625,7 @@ impl FreeManagedCloudManager {
             .settings
             .get_string(KEY_FREE_MANAGED_LAST_ERROR)
             .filter(|s| !s.trim().is_empty());
-        let mut st = self.inner.state.write().expect("free cloud state");
+        let mut st = write_recover(&self.inner.state);
         st.phase = phase;
         st.has_credential = self.has_usable_credential(now);
         st.provisioned_at_epoch_ms = self

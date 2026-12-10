@@ -46,6 +46,7 @@ use crate::stream::{
     LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkingDepth, TokenUsage,
     ToolSchema,
 };
+use crate::{lock_recover, read_recover, write_recover};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -625,7 +626,7 @@ where
             let trimmed = line.trim();
             if !trimmed.is_empty() {
                 debug!(target = target_name, "{trimmed}");
-                let mut guard = tail.lock().expect("tail lock");
+                let mut guard = lock_recover(&tail);
                 if guard.len() >= 40 {
                     guard.remove(0);
                 }
@@ -1219,38 +1220,35 @@ impl LocalBasaltEngine {
     }
 
     pub fn set_child_pid_callback(&self, cb: Option<ChildPidCallback>) {
-        *self.inner.on_child_spawned.write().expect("pid cb lock") = cb;
+        *write_recover(&self.inner.on_child_spawned) = cb;
     }
 
     pub fn config(&self) -> BasaltLaunchConfig {
-        self.inner.config.read().expect("basalt cfg lock").clone()
+        read_recover(&self.inner.config).clone()
     }
 
     pub fn update_config(&self, config: BasaltLaunchConfig) {
-        *self.inner.config.write().expect("basalt cfg lock") = config;
+        *write_recover(&self.inner.config) = config;
     }
 
     pub fn set_basalt_exe_path(&self, path: String) {
-        self.inner
-            .config
-            .write()
-            .expect("basalt cfg lock")
+        write_recover(&self.inner.config)
             .basalt_exe_path = path.trim().to_string();
     }
 
     pub fn with_extra_search_dirs(self, dirs: Vec<PathBuf>) -> Self {
-        *self.inner.extra_search_dirs.write().expect("dirs lock") = dirs;
+        *write_recover(&self.inner.extra_search_dirs) = dirs;
         self
     }
 
     pub fn status_snapshot(&self) -> LocalEngineStatusSnapshot {
-        self.inner.status.read().expect("status lock").clone()
+        read_recover(&self.inner.status).clone()
     }
 
     pub async fn shutdown(&self) {
         let mut st = self.inner.lifecycle.lock().await;
         Self::shutdown_locked(&mut st).await;
-        *self.inner.status.write().expect("status lock") = LocalEngineStatusSnapshot::default();
+        *write_recover(&self.inner.status) = LocalEngineStatusSnapshot::default();
     }
 
     async fn shutdown_locked(st: &mut ManagedExternalChild) {
@@ -1298,17 +1296,13 @@ impl LocalBasaltEngine {
 
         Self::shutdown_locked(&mut st).await;
         {
-            let mut snap = self.inner.status.write().expect("status lock");
+            let mut snap = write_recover(&self.inner.status);
             snap.state = LocalEngineState::Initializing;
             snap.active_model_path = Some(canonical.clone());
             snap.last_error = None;
         }
 
-        let extra_dirs = self
-            .inner
-            .extra_search_dirs
-            .read()
-            .expect("dirs lock")
+        let extra_dirs = read_recover(&self.inner.extra_search_dirs)
             .clone();
         let basalt_exe = find_basalt_executable(
             (!cfg.basalt_exe_path.trim().is_empty()).then_some(cfg.basalt_exe_path.as_str()),
@@ -1319,7 +1313,7 @@ impl LocalBasaltEngine {
                 "basalt.exe not found. Install Adamant/Basalt (e.g. {}) or set Basalt Executable Path in Settings -> Services & Local AI.",
                 DEFAULT_ADAMANT_BASALT_EXE
             );
-            let mut snap = self.inner.status.write().expect("status lock");
+            let mut snap = write_recover(&self.inner.status);
             snap.state = LocalEngineState::Error;
             snap.last_error = Some(msg.clone());
             LocalLlamaError::ServerStartFailed(msg)
@@ -1358,14 +1352,14 @@ impl LocalBasaltEngine {
 
         let mut child = cmd.spawn().map_err(|e| {
             let msg = format!("Failed to spawn {}: {e}", program.display());
-            let mut snap = self.inner.status.write().expect("status lock");
+            let mut snap = write_recover(&self.inner.status);
             snap.state = LocalEngineState::Error;
             snap.last_error = Some(msg.clone());
             LocalLlamaError::ServerStartFailed(msg)
         })?;
 
         if let Some(pid) = child.id()
-            && let Some(cb) = self.inner.on_child_spawned.read().expect("pid cb").as_ref()
+            && let Some(cb) = read_recover(&self.inner.on_child_spawned).as_ref()
         {
             cb(pid);
         }
@@ -1410,7 +1404,7 @@ impl LocalBasaltEngine {
                 st.vision_enabled = vision;
                 st.context_window_tokens = max_ctx;
 
-                let mut snap = self.inner.status.write().expect("status lock");
+                let mut snap = write_recover(&self.inner.status);
                 snap.state = LocalEngineState::Ready;
                 snap.active_model_id = Some(resolved_name);
                 snap.active_model_path = Some(canonical);
@@ -1426,16 +1420,16 @@ impl LocalBasaltEngine {
             Ok(None) => {
                 let exit = child.try_wait().ok().flatten();
                 terminate_managed_child(child, stdout_task, stderr_task).await;
-                let logs_tail = tail.lock().expect("tail").join(" | ");
+                let logs_tail = lock_recover(&tail).join(" | ");
                 let msg = format_basalt_startup_error(exit, port, &logs_tail);
-                let mut snap = self.inner.status.write().expect("status lock");
+                let mut snap = write_recover(&self.inner.status);
                 snap.state = LocalEngineState::Error;
                 snap.last_error = Some(msg.clone());
                 Err(LocalLlamaError::ServerStartFailed(msg))
             }
             Err(err) => {
                 terminate_managed_child(child, stdout_task, stderr_task).await;
-                let mut snap = self.inner.status.write().expect("status lock");
+                let mut snap = write_recover(&self.inner.status);
                 snap.state = LocalEngineState::Uninitialized;
                 Err(err)
             }
@@ -1884,47 +1878,40 @@ impl LocalSafeTensorsEngine {
     }
 
     pub fn set_child_pid_callback(&self, cb: Option<ChildPidCallback>) {
-        *self.inner.on_child_spawned.write().expect("pid cb lock") = cb;
+        *write_recover(&self.inner.on_child_spawned) = cb;
     }
 
     pub fn config(&self) -> SafeTensorsLaunchConfig {
-        self.inner.config.read().expect("st cfg lock").clone()
+        read_recover(&self.inner.config).clone()
     }
 
     pub fn update_config(&self, config: SafeTensorsLaunchConfig) {
-        *self.inner.config.write().expect("st cfg lock") = config;
+        *write_recover(&self.inner.config) = config;
     }
 
     pub fn set_runtime_cmd(&self, cmd: String) {
-        self.inner.config.write().expect("st cfg lock").runtime_cmd = cmd.trim().to_string();
+        write_recover(&self.inner.config).runtime_cmd = cmd.trim().to_string();
     }
 
     pub fn with_extra_search_dirs(self, dirs: Vec<PathBuf>) -> Self {
-        *self.inner.extra_search_dirs.write().expect("dirs lock") = dirs;
+        *write_recover(&self.inner.extra_search_dirs) = dirs;
         self
     }
 
     pub fn status_snapshot(&self) -> LocalEngineStatusSnapshot {
-        self.inner.status.read().expect("status lock").clone()
+        read_recover(&self.inner.status).clone()
     }
 
     pub fn delegated_basalt_path(&self) -> Option<PathBuf> {
-        self.inner
-            .delegated_to_basalt
-            .read()
-            .expect("delegated lock")
+        read_recover(&self.inner.delegated_to_basalt)
             .clone()
     }
 
     pub async fn shutdown(&self) {
         let mut st = self.inner.lifecycle.lock().await;
         Self::shutdown_locked(&mut st).await;
-        *self
-            .inner
-            .delegated_to_basalt
-            .write()
-            .expect("delegated lock") = None;
-        *self.inner.status.write().expect("status lock") = LocalEngineStatusSnapshot::default();
+        *write_recover(&self.inner.delegated_to_basalt) = None;
+        *write_recover(&self.inner.status) = LocalEngineStatusSnapshot::default();
     }
 
     async fn shutdown_locked(st: &mut ManagedExternalChild) {
@@ -1971,12 +1958,8 @@ impl LocalSafeTensorsEngine {
                     let snap = basalt_engine
                         .ensure_started(&sibling_basalt, cancel_rx)
                         .await?;
-                    *self
-                        .inner
-                        .delegated_to_basalt
-                        .write()
-                        .expect("delegated lock") = Some(sibling_basalt);
-                    *self.inner.status.write().expect("status lock") = snap.clone();
+                    *write_recover(&self.inner.delegated_to_basalt) = Some(sibling_basalt);
+                    *write_recover(&self.inner.status) = snap.clone();
                     return Ok(snap);
                 }
                 let msg = format!(
@@ -1995,11 +1978,7 @@ impl LocalSafeTensorsEngine {
             return Err(LocalLlamaError::ServerStartFailed(msg));
         }
 
-        *self
-            .inner
-            .delegated_to_basalt
-            .write()
-            .expect("delegated lock") = None;
+        *write_recover(&self.inner.delegated_to_basalt) = None;
 
         let canonical = crate::local_llama::strip_windows_verbatim_prefix(
             &std::fs::canonicalize(model_dir).unwrap_or_else(|_| model_dir.to_path_buf()),
@@ -2016,17 +1995,13 @@ impl LocalSafeTensorsEngine {
 
         Self::shutdown_locked(&mut st).await;
         {
-            let mut snap = self.inner.status.write().expect("status lock");
+            let mut snap = write_recover(&self.inner.status);
             snap.state = LocalEngineState::Initializing;
             snap.active_model_path = Some(canonical.clone());
             snap.last_error = None;
         }
 
-        let extra_dirs = self
-            .inner
-            .extra_search_dirs
-            .read()
-            .expect("dirs lock")
+        let extra_dirs = read_recover(&self.inner.extra_search_dirs)
             .clone();
         let runtime = discover_safetensors_runtime(
             (!cfg.runtime_cmd.trim().is_empty()).then_some(cfg.runtime_cmd.as_str()),
@@ -2034,7 +2009,7 @@ impl LocalSafeTensorsEngine {
         )
         .ok_or_else(|| {
             let msg = "No SafeTensors inference runtime found. Drop mistralrs-server.exe into the Gestu app folder or %LOCALAPPDATA%\\Gestu (or PATH), or configure a custom SafeTensors runner command (e.g. mistralrs-server / vllm / sglang) in Settings -> Services & Local AI.".to_string();
-            let mut snap = self.inner.status.write().expect("status lock");
+            let mut snap = write_recover(&self.inner.status);
             snap.state = LocalEngineState::Error;
             snap.last_error = Some(msg.clone());
             LocalLlamaError::ServerStartFailed(msg)
@@ -2076,14 +2051,14 @@ impl LocalSafeTensorsEngine {
 
         let mut child = cmd.spawn().map_err(|e| {
             let msg = format!("Failed to spawn SafeTensors runtime {}: {e}", program.display());
-            let mut snap = self.inner.status.write().expect("status lock");
+            let mut snap = write_recover(&self.inner.status);
             snap.state = LocalEngineState::Error;
             snap.last_error = Some(msg.clone());
             LocalLlamaError::ServerStartFailed(msg)
         })?;
 
         if let Some(pid) = child.id()
-            && let Some(cb) = self.inner.on_child_spawned.read().expect("pid cb").as_ref()
+            && let Some(cb) = read_recover(&self.inner.on_child_spawned).as_ref()
         {
             cb(pid);
         }
@@ -2131,7 +2106,7 @@ impl LocalSafeTensorsEngine {
                 st.vision_enabled = meta.supports_vision;
                 st.context_window_tokens = ctx_tokens;
 
-                let mut snap = self.inner.status.write().expect("status lock");
+                let mut snap = write_recover(&self.inner.status);
                 snap.state = LocalEngineState::Ready;
                 snap.active_model_id = Some(model_name);
                 snap.active_model_path = Some(canonical);
@@ -2147,7 +2122,7 @@ impl LocalSafeTensorsEngine {
             Ok(None) => {
                 let exit = child.try_wait().ok().flatten();
                 terminate_managed_child(child, stdout_task, stderr_task).await;
-                let logs_tail = tail.lock().expect("tail").join(" | ");
+                let logs_tail = lock_recover(&tail).join(" | ");
                 let msg = match exit {
                     Some(code) if !logs_tail.is_empty() => {
                         format!("SafeTensors server exited ({code}) on port {port}: {logs_tail}")
@@ -2158,14 +2133,14 @@ impl LocalSafeTensorsEngine {
                     }
                     None => format!("SafeTensors server timed out on port {port}"),
                 };
-                let mut snap = self.inner.status.write().expect("status lock");
+                let mut snap = write_recover(&self.inner.status);
                 snap.state = LocalEngineState::Error;
                 snap.last_error = Some(msg.clone());
                 Err(LocalLlamaError::ServerStartFailed(msg))
             }
             Err(err) => {
                 terminate_managed_child(child, stdout_task, stderr_task).await;
-                let mut snap = self.inner.status.write().expect("status lock");
+                let mut snap = write_recover(&self.inner.status);
                 snap.state = LocalEngineState::Uninitialized;
                 Err(err)
             }
@@ -2342,7 +2317,7 @@ impl LocalModelManager {
     }
 
     pub fn active_format(&self) -> Option<LocalModelFormat> {
-        *self.active_format.read().expect("fmt lock")
+        *read_recover(&self.active_format)
     }
 
     pub fn discover_models(&self) -> Vec<DiscoveredLocalModel> {
@@ -2417,7 +2392,7 @@ impl LocalModelManager {
                     .await?
             }
         };
-        *self.active_format.write().expect("fmt lock") = Some(target_format);
+        *write_recover(&self.active_format) = Some(target_format);
         Ok(snap)
     }
 
@@ -2441,7 +2416,7 @@ impl LocalModelManager {
                 if self.active_format() == Some(LocalModelFormat::Gguf) {
                     self.llama.shutdown().await;
                 }
-                *self.active_format.write().expect("fmt lock") = Some(LocalModelFormat::Basalt);
+                *write_recover(&self.active_format) = Some(LocalModelFormat::Basalt);
                 self.basalt.stream_chat(path, req, cancel_rx, on_event).await
             }
             Some(LocalModelFormat::SafeTensors) => {
@@ -2449,7 +2424,7 @@ impl LocalModelManager {
                 if self.active_format() == Some(LocalModelFormat::Gguf) {
                     self.llama.shutdown().await;
                 }
-                *self.active_format.write().expect("fmt lock") =
+                *write_recover(&self.active_format) =
                     Some(LocalModelFormat::SafeTensors);
                 self.safetensors
                     .stream_chat(path, Some(&self.basalt), req, cancel_rx, on_event)
@@ -2463,7 +2438,7 @@ impl LocalModelManager {
                     self.basalt.shutdown().await;
                     self.safetensors.shutdown().await;
                 }
-                *self.active_format.write().expect("fmt lock") = Some(LocalModelFormat::Gguf);
+                *write_recover(&self.active_format) = Some(LocalModelFormat::Gguf);
                 self.llama.stream_chat(req, cancel_rx, on_event).await
             }
         }
@@ -2473,7 +2448,7 @@ impl LocalModelManager {
         self.llama.shutdown().await;
         self.basalt.shutdown().await;
         self.safetensors.shutdown().await;
-        *self.active_format.write().expect("fmt lock") = None;
+        *write_recover(&self.active_format) = None;
     }
 }
 

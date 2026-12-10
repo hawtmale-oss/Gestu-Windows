@@ -67,6 +67,25 @@ fn lock_queue<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Recover-on-poison `RwLock` read (mirror of `lock_queue` above; cf.
+/// gestu-storage `read_recover`): a panicking holder must not permanently
+/// wedge later readers.
+pub(crate) fn read_recover<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    match lock.read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+/// Recover-on-poison `RwLock` write (mirror of `lock_queue` above; cf.
+/// gestu-storage `write_recover`).
+pub(crate) fn write_recover<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    match lock.write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
 fn bump_notify(notify: &watch::Sender<u64>) {
     notify.send_modify(|v| *v = v.wrapping_add(1));
 }

@@ -36,6 +36,7 @@ use crate::stream::{
     LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkingDepth, TokenUsage,
     ToolSchema,
 };
+use crate::{lock_recover, read_recover, write_recover};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1468,7 +1469,7 @@ impl LocalLlamaEngine {
     pub fn set_child_pid_callback(&self, cb: Option<ChildPidCallback>) {
         self.inner.basalt.set_child_pid_callback(cb.clone());
         self.inner.safetensors.set_child_pid_callback(cb.clone());
-        *self.inner.on_child_spawned.write().expect("pid cb lock") = cb;
+        *write_recover(&self.inner.on_child_spawned) = cb;
     }
 
     pub fn set_basalt_exe_path(&self, path: String) {
@@ -1480,7 +1481,7 @@ impl LocalLlamaEngine {
     }
 
     pub fn active_format(&self) -> LocalModelFormat {
-        *self.inner.active_format.read().expect("fmt lock")
+        *read_recover(&self.inner.active_format)
     }
 
     pub fn basalt_engine(&self) -> &LocalBasaltEngine {
@@ -1492,7 +1493,7 @@ impl LocalLlamaEngine {
     }
 
     pub fn with_extra_search_dirs(self, dirs: Vec<PathBuf>) -> Self {
-        *self.inner.extra_search_dirs.write().expect("dirs lock") = dirs;
+        *write_recover(&self.inner.extra_search_dirs) = dirs;
         self
     }
 
@@ -1531,18 +1532,18 @@ impl LocalLlamaEngine {
     }
 
     pub fn config(&self) -> LlamaLaunchConfig {
-        self.inner.config.read().expect("config lock").clone()
+        read_recover(&self.inner.config).clone()
     }
 
     pub fn update_config(&self, config: LlamaLaunchConfig) {
-        *self.inner.config.write().expect("config lock") = config.normalized();
+        *write_recover(&self.inner.config) = config.normalized();
     }
 
     pub fn status_snapshot(&self) -> LocalEngineStatusSnapshot {
         match self.active_format() {
             LocalModelFormat::Basalt => self.inner.basalt.status_snapshot(),
             LocalModelFormat::SafeTensors => self.inner.safetensors.status_snapshot(),
-            LocalModelFormat::Gguf => self.inner.status.read().expect("status lock").clone(),
+            LocalModelFormat::Gguf => read_recover(&self.inner.status).clone(),
         }
     }
 
@@ -1574,7 +1575,7 @@ impl LocalLlamaEngine {
 
     /// Thread-safe snapshot of the newest captured log lines (oldest first, bounded to 400 lines).
     pub fn snapshot_logs(&self, limit: usize) -> Vec<LocalEngineLogLine> {
-        let guard = self.inner.logs.lock().expect("logs lock");
+        let guard = lock_recover(&self.inner.logs);
         let len = guard.len();
         let skip = if limit > 0 && limit < len {
             len - limit
@@ -1594,7 +1595,7 @@ impl LocalLlamaEngine {
         text: &str,
     ) {
         let now = Utc::now().timestamp_millis();
-        let mut guard = logs.lock().expect("logs lock");
+        let mut guard = lock_recover(&logs);
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -1618,7 +1619,7 @@ impl LocalLlamaEngine {
     }
 
     fn update_status_from_state(&self, state: &ManagedServerState, engine_state: LocalEngineState, last_error: Option<String>, redacted_args: Option<Vec<String>>) {
-        let mut s = self.inner.status.write().expect("status lock");
+        let mut s = write_recover(&self.inner.status);
         s.state = engine_state;
         s.active_model_id = state.active_model_id.clone();
         s.active_model_path = state.active_model_path.clone();
@@ -1669,7 +1670,7 @@ impl LocalLlamaEngine {
             return match resolved.format {
                 LocalModelFormat::Basalt => {
                     self.inner.safetensors.shutdown().await;
-                    *self.inner.active_format.write().expect("fmt lock") =
+                    *write_recover(&self.inner.active_format) =
                         LocalModelFormat::Basalt;
                     self.inner
                         .basalt
@@ -1677,7 +1678,7 @@ impl LocalLlamaEngine {
                         .await
                 }
                 LocalModelFormat::SafeTensors => {
-                    *self.inner.active_format.write().expect("fmt lock") =
+                    *write_recover(&self.inner.active_format) =
                         LocalModelFormat::SafeTensors;
                     self.inner
                         .safetensors
@@ -1692,7 +1693,7 @@ impl LocalLlamaEngine {
         if self.active_format() != LocalModelFormat::Gguf {
             self.inner.basalt.shutdown().await;
             self.inner.safetensors.shutdown().await;
-            *self.inner.active_format.write().expect("fmt lock") = LocalModelFormat::Gguf;
+            *write_recover(&self.inner.active_format) = LocalModelFormat::Gguf;
         }
 
         let mut state = self.inner.lifecycle.lock().await;
@@ -1807,7 +1808,7 @@ impl LocalLlamaEngine {
 
         // 3. Optionally reuse an already-running loopback llama-server serving the exact file.
         if cfg.reuse_existing_server {
-            let ports = self.inner.reuse_probe_ports.read().expect("ports lock").clone();
+            let ports = read_recover(&self.inner.reuse_probe_ports).clone();
             if let Some(reused_url) =
                 find_healthy_matching_server(&self.inner.client, &model_path, &ports, cancel_rx)
                     .await?
@@ -1840,11 +1841,7 @@ impl LocalLlamaEngine {
         }
 
         // 4. Locate llama-server binary and spawn managed child with GPU -> CPU fallback.
-        let extra_dirs = self
-            .inner
-            .extra_search_dirs
-            .read()
-            .expect("dirs lock")
+        let extra_dirs = read_recover(&self.inner.extra_search_dirs)
             .clone();
         let exe = find_llama_server_executable(
             Some(cfg.server_executable_path.as_str()),
@@ -1877,11 +1874,7 @@ impl LocalLlamaEngine {
         let poll_interval = Duration::from_millis(
             self.inner.health_poll_interval_ms.load(Ordering::SeqCst) as u64,
         );
-        let pid_cb = self
-            .inner
-            .on_child_spawned
-            .read()
-            .expect("pid cb lock")
+        let pid_cb = read_recover(&self.inner.on_child_spawned)
             .clone();
 
         let mut mmproj_failed = false;
@@ -2195,7 +2188,7 @@ impl LocalLlamaEngine {
     pub async fn shutdown(&self) {
         self.inner.basalt.shutdown().await;
         self.inner.safetensors.shutdown().await;
-        *self.inner.active_format.write().expect("fmt lock") = LocalModelFormat::Gguf;
+        *write_recover(&self.inner.active_format) = LocalModelFormat::Gguf;
         let mut state = self.inner.lifecycle.lock().await;
         Self::shutdown_state_locked(&mut state, &self.inner.logs, true).await;
         self.update_status_from_state(&state, LocalEngineState::Uninitialized, None, Some(Vec::new()));
@@ -2285,7 +2278,7 @@ impl LocalLlamaEngine {
             .await?;
             if let Some(t) = &resp.timings {
                 self.inner.timings_tx.send_replace(Some(t.clone()));
-                self.inner.status.write().expect("status lock").last_timings = Some(t.clone());
+                write_recover(&self.inner.status).last_timings = Some(t.clone());
             }
             return Ok(resp);
         }
@@ -2304,7 +2297,7 @@ impl LocalLlamaEngine {
         {
             return match resolved.format {
                 LocalModelFormat::Basalt => {
-                    *self.inner.active_format.write().expect("fmt lock") =
+                    *write_recover(&self.inner.active_format) =
                         LocalModelFormat::Basalt;
                     self.inner
                         .basalt
@@ -2312,7 +2305,7 @@ impl LocalLlamaEngine {
                         .await
                 }
                 LocalModelFormat::SafeTensors => {
-                    *self.inner.active_format.write().expect("fmt lock") =
+                    *write_recover(&self.inner.active_format) =
                         LocalModelFormat::SafeTensors;
                     self.inner
                         .safetensors
@@ -2374,7 +2367,7 @@ impl LocalLlamaEngine {
                 Ok(resp) => {
                     if let Some(t) = &resp.timings {
                         self.inner.timings_tx.send_replace(Some(t.clone()));
-                        self.inner.status.write().expect("status lock").last_timings =
+                        write_recover(&self.inner.status).last_timings =
                             Some(t.clone());
                     }
                     return Ok(resp);

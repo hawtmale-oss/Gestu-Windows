@@ -9,7 +9,7 @@ use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW
 use windows::core::PCWSTR;
 use zeroize::Zeroizing;
 
-use crate::SettingsStore;
+use crate::{SettingsStore, read_recover, write_recover};
 use crate::dpapi::{CryptoError, dpapi_protect, dpapi_unprotect};
 
 pub const MAGIC: [u8; 4] = *b"GSS1";
@@ -150,7 +150,7 @@ impl DpapiSettings {
     }
 
     fn typed(&self, key: &str, tag: &str) -> Option<String> {
-        let guard = self.values.read().expect("dpapi lock poisoned");
+        let guard = read_recover(&self.values);
         let raw = guard.get(key)?;
         let rest = raw.strip_prefix(tag)?.strip_prefix(':')?;
         Some(rest.to_string())
@@ -158,7 +158,7 @@ impl DpapiSettings {
 
     fn put_typed(&self, key: &str, tag: &str, value: &str) {
         let encoded = format!("{tag}:{value}");
-        let mut guard = self.values.write().expect("dpapi lock poisoned");
+        let mut guard = write_recover(&self.values);
         if guard.get(key).is_some_and(|existing| existing == &encoded) {
             return;
         }
@@ -171,30 +171,26 @@ impl DpapiSettings {
 
 impl SettingsStore for DpapiSettings {
     fn keys(&self) -> Vec<String> {
-        self.values
-            .read()
-            .expect("dpapi lock poisoned")
+        read_recover(&self.values)
             .keys()
             .cloned()
             .collect()
     }
 
     fn has_key(&self, key: &str) -> bool {
-        self.values
-            .read()
-            .expect("dpapi lock poisoned")
+        read_recover(&self.values)
             .contains_key(key)
     }
 
     fn remove(&self, key: &str) {
-        let mut guard = self.values.write().expect("dpapi lock poisoned");
+        let mut guard = write_recover(&self.values);
         if guard.shift_remove(key).is_some() {
             let _ = self.persist_locked(&guard);
         }
     }
 
     fn clear(&self) {
-        let mut guard = self.values.write().expect("dpapi lock poisoned");
+        let mut guard = write_recover(&self.values);
         if !guard.is_empty() {
             guard.clear();
             let _ = self.persist_locked(&guard);

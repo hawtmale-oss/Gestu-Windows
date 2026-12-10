@@ -8,6 +8,22 @@ use zeroize::Zeroizing;
 pub use dpapi::{CryptoError, DPAPI_ENTROPY, dpapi_protect, dpapi_unprotect};
 pub use gss1::DpapiSettings;
 
+/// Recover-on-poison `RwLock` read (mirror of gestu-storage `db::read_recover`):
+/// a panicking holder must not permanently wedge later callers.
+pub(crate) fn read_recover<T>(r: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    match r.read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+pub(crate) fn write_recover<T>(r: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    match r.write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
 /// Abstract key-value typed settings backend (backed by `DpapiSettings` in production,
 /// `InMemorySettings` in unit tests).
 pub trait SettingsStore: Send + Sync {
@@ -47,35 +63,33 @@ impl InMemorySettings {
     }
 
     fn typed(&self, key: &str, tag: &str) -> Option<String> {
-        let guard = self.values.read().unwrap();
+        let guard = read_recover(&self.values);
         let raw = guard.get(key)?;
         let rest = raw.strip_prefix(tag)?.strip_prefix(':')?;
         Some(rest.to_string())
     }
 
     fn put_typed(&self, key: &str, tag: &str, value: &str) {
-        self.values
-            .write()
-            .unwrap()
+        write_recover(&self.values)
             .insert(key.to_string(), format!("{tag}:{value}"));
     }
 }
 
 impl SettingsStore for InMemorySettings {
     fn keys(&self) -> Vec<String> {
-        self.values.read().unwrap().keys().cloned().collect()
+        read_recover(&self.values).keys().cloned().collect()
     }
 
     fn has_key(&self, key: &str) -> bool {
-        self.values.read().unwrap().contains_key(key)
+        read_recover(&self.values).contains_key(key)
     }
 
     fn remove(&self, key: &str) {
-        self.values.write().unwrap().shift_remove(key);
+        write_recover(&self.values).shift_remove(key);
     }
 
     fn clear(&self) {
-        self.values.write().unwrap().clear();
+        write_recover(&self.values).clear();
     }
 
     fn get_string(&self, key: &str) -> Option<String> {

@@ -12,7 +12,7 @@ use gestu_storage::settings::AppSettings;
 use gestu_storage::{CommitmentStore, MemoryStore, TaskStore, TrustLedgerStore};
 use serde_json::{Value, json};
 
-use crate::gates::ConsentGates;
+use crate::gates::{ConsentGates, read_recover, write_recover};
 use crate::tool_results::{TOOL_RESULT_SPILL_THRESHOLD_CHARS, ToolResultStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,7 +222,7 @@ impl ToolRegistry {
     }
 
     pub fn set_mcp_tools(&self, tools: Vec<Arc<DynamicTool>>) {
-        let mut guard = self.mcp_tools.write().expect("mcp tools lock poisoned");
+        let mut guard = write_recover(&self.mcp_tools);
         *guard = tools;
     }
 
@@ -235,7 +235,7 @@ impl ToolRegistry {
     }
 
     pub fn load_mcp_tools(&self, names: &[String]) -> usize {
-        let mut loaded = self.loaded_mcp_names.write().expect("loaded mcp lock poisoned");
+        let mut loaded = write_recover(&self.loaded_mcp_names);
         let before = loaded.len();
         for name in names {
             loaded.insert(name.clone());
@@ -244,11 +244,11 @@ impl ToolRegistry {
     }
 
     pub fn catalog_sections(&self) -> (Option<String>, Option<String>) {
-        let tools = self.mcp_tools.read().expect("mcp tools lock poisoned");
+        let tools = read_recover(&self.mcp_tools);
         if tools.is_empty() {
             return (None, None);
         }
-        let loaded = self.loaded_mcp_names.read().expect("loaded mcp lock poisoned");
+        let loaded = read_recover(&self.loaded_mcp_names);
         let mut unloaded_lines = Vec::new();
         let mut loaded_names = Vec::new();
         for t in tools.iter() {
@@ -295,11 +295,8 @@ impl ToolRegistry {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            let mcp = self.mcp_tools.read().expect("mcp tools lock poisoned");
-            let loaded = self
-                .loaded_mcp_names
-                .read()
-                .expect("loaded mcp lock poisoned");
+            let mcp = read_recover(&self.mcp_tools);
+            let loaded = read_recover(&self.loaded_mcp_names);
             let mut matches: Vec<Value> = mcp
                 .iter()
                 .filter(|t| {
@@ -425,7 +422,7 @@ impl ToolRegistry {
         }
 
         let dyn_tool = {
-            let guard = self.mcp_tools.read().expect("mcp tools lock poisoned");
+            let guard = read_recover(&self.mcp_tools);
             guard.iter().find(|t| t.id == resolved_name).cloned()
         };
 
@@ -538,7 +535,7 @@ impl ToolExecutor for ToolRegistry {
             .map(|t| t.schema())
             .collect();
 
-        let mcp = self.mcp_tools.read().expect("mcp tools lock poisoned");
+        let mcp = read_recover(&self.mcp_tools);
         let allowed_mcp: Vec<&Arc<DynamicTool>> = mcp
             .iter()
             .filter(|t| {
@@ -546,7 +543,7 @@ impl ToolExecutor for ToolRegistry {
                     .is_allowed()
             })
             .collect();
-        let loaded = self.loaded_mcp_names.read().expect("loaded mcp lock poisoned");
+        let loaded = read_recover(&self.loaded_mcp_names);
         if allowed_mcp.len() > 8 {
             schemas.push(ToolSchema {
                 name: "find_tools".into(),
@@ -599,7 +596,7 @@ impl ToolExecutor for ToolRegistry {
         if let Some(t) = self.builtin.iter().find(|t| t.id() == resolved) {
             return t.effect() == ToolEffect::World;
         }
-        let mcp = self.mcp_tools.read().expect("mcp tools lock poisoned");
+        let mcp = read_recover(&self.mcp_tools);
         mcp.iter()
             .find(|t| t.id == resolved)
             .is_some_and(|t| t.require_confirmation)

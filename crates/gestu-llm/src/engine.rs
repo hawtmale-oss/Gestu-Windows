@@ -21,6 +21,7 @@ use crate::compaction::{PromptBudgetArbitrator, ToolResultPruner};
 use crate::local_llama::LocalLlamaEngine;
 use crate::pricing::estimate_cost_usd;
 use crate::pro::{FreeManagedCloudManager, ProManager};
+use crate::lock_recover;
 use crate::stream::{
     LlmError, ServiceCredentials, StreamEvent, StreamingChatResponse, ToolSchema,
 };
@@ -219,23 +220,21 @@ impl SteeringQueue {
         if msg.trim().is_empty() {
             return;
         }
-        self.pending
-            .lock()
-            .expect("steering queue lock")
+        lock_recover(&self.pending)
             .push_back(msg);
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.pending.lock().expect("steering queue lock").is_empty()
+        !lock_recover(&self.pending).is_empty()
     }
 
     pub fn drain(&self) -> Vec<String> {
-        let mut guard = self.pending.lock().expect("steering queue lock");
+        let mut guard = lock_recover(&self.pending);
         guard.drain(..).collect()
     }
 
     pub fn clear(&self) {
-        self.pending.lock().expect("steering queue lock").clear();
+        lock_recover(&self.pending).clear();
     }
 
     /// S9b: snapshot without draining (composer queue chips).

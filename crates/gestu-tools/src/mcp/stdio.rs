@@ -226,14 +226,14 @@ impl StdioMcpSession {
 
         let (tx, rx) = oneshot::channel();
         {
-            let mut map = self.pending.lock().expect("stdio pending poisoned");
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(id, tx);
         }
 
         {
             let mut stdin = self.stdin.lock().await;
             if let Err(e) = stdin.write_all(line.as_bytes()).await {
-                let mut map = self.pending.lock().expect("stdio pending poisoned");
+                let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
                 map.remove(&id);
                 return Err(format!("Failed writing MCP request: {e}"));
             }
@@ -243,7 +243,7 @@ impl StdioMcpSession {
         tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| {
-                let mut map = self.pending.lock().expect("stdio pending poisoned");
+                let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
                 map.remove(&id);
                 format!("MCP request '{method}' timed out")
             })?

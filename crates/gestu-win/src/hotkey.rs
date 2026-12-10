@@ -30,7 +30,7 @@ impl GlobalHotkey {
         std::thread::Builder::new()
             .name("gestu-hotkey".into())
             .spawn(move || unsafe {
-                *tid_ref.lock().expect("tid lock") = Some(GetCurrentThreadId());
+                *tid_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(GetCurrentThreadId());
                 let ok = RegisterHotKey(
                     None,
                     HOTKEY_ID,
@@ -69,7 +69,7 @@ impl GlobalHotkey {
 impl Drop for GlobalHotkey {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        if let Some(tid) = *self.thread_id.lock().expect("tid lock") {
+        if let Some(tid) = *self.thread_id.lock().unwrap_or_else(|e| e.into_inner()) {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_QUIT, Default::default(), Default::default());
             }
