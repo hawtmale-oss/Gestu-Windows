@@ -282,6 +282,23 @@ impl DailyMemoryLogStore {
         self.read_entries()
     }
 
+    /// Replace only `content` of the entry with stable UUID `id`, preserving
+    /// its date, timestamp and tags. Content is trimmed and capped like
+    /// [`Self::append`]; empty content is a no-op (`None`).
+    pub fn update_daily_entry(&self, id: &str, content: &str) -> Option<DailyMemoryEntry> {
+        let trimmed: String = content.trim().chars().take(MAX_DAILY_LOG_ENTRY_CHARS).collect();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let _g = lock_recover(&self.lock);
+        let mut all = self.read_entries();
+        let entry = all.iter_mut().find(|e| e.id == id)?;
+        entry.content = trimmed;
+        let out = entry.clone();
+        self.write_entries(&all);
+        Some(out)
+    }
+
     pub fn recent(&self, days: i32, limit: usize, now_ms: Option<i64>) -> Vec<DailyMemoryEntry> {
         let _g = lock_recover(&self.lock);
         let safe_days = i64::from(days.clamp(1, 365));
@@ -722,5 +739,34 @@ mod tests {
             settings.get_string(backup).as_deref(),
             Some("corrupt-memories!!")
         );
+    }
+
+    #[test]
+    fn update_daily_entry_preserves_metadata_and_only_changes_content() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let log = DailyMemoryLogStore::new(settings);
+        let created = log.append(
+            "original daily note",
+            &["Work".to_string()],
+            Some(1_700_000_000_000),
+        );
+        let updated = log
+            .update_daily_entry(&created.id, "  edited daily note  ")
+            .expect("known id");
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.date, created.date);
+        assert_eq!(updated.timestamp_ms, created.timestamp_ms);
+        assert_eq!(updated.tags, created.tags);
+        assert_eq!(updated.content, "edited daily note");
+
+        let all = log.get_all();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].content, "edited daily note");
+        assert_eq!(all[0].timestamp_ms, created.timestamp_ms);
+
+        // Unknown id / empty content are no-ops.
+        assert!(log.update_daily_entry("no-such-id", "x").is_none());
+        assert!(log.update_daily_entry(&created.id, "   ").is_none());
+        assert_eq!(log.get_all()[0].content, "edited daily note");
     }
 }

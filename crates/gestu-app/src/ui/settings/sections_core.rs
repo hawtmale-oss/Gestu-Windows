@@ -1126,7 +1126,11 @@ pub fn render_agent(
     let memories = ctrl.memory_store.get_all_memories();
     let evicted = ctrl.memory_store.get_evicted_memories();
     let mem_enabled = ctrl.settings.is_memory_enabled();
-    let daily_count = DailyMemoryLogStore::new(ctrl.settings.clone()).get_all().len();
+    let daily_entries = DailyMemoryLogStore::new(ctrl.settings.clone()).get_all();
+    let daily_count = daily_entries.len();
+    let editing_memory = read_recover(&inputs.editing_memory).clone();
+    let memory_edit_in = inputs.memory_edit_input.clone();
+    let editing_slot = inputs.editing_memory.clone();
     let consent_queue = MemoryConsentQueueStore::new(ctrl.settings.clone()).list();
     let hb = ctrl.heartbeat_store.config();
     let tasks = ctrl.task_store.list_tasks();
@@ -1273,7 +1277,80 @@ pub fn render_agent(
                 )
                 .children(memories.into_iter().take(25).map(|m| {
                     let key = m.key.clone();
+                    let label = format!(
+                        "[{:?}] {}: {} (x{})",
+                        m.category, m.key, m.content, m.hit_count
+                    );
+                    let content = m.content.clone();
                     let c_del = ctrl.clone();
+                    if editing_memory.as_deref() == Some(key.as_str()) {
+                        let c_save = ctrl.clone();
+                        let save_key = key.clone();
+                        let save_in = memory_edit_in.clone();
+                        let save_slot = editing_slot.clone();
+                        let c_cancel = editing_slot.clone();
+                        return div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .p(px(10.0))
+                            .rounded(px(GestuRadius::CONTROL))
+                            .border_1()
+                            .border_color(line)
+                            .bg(argb_to_hsla(palette.surface_container))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(argb_to_hsla(palette.on_background))
+                                    .child(label),
+                            )
+                            .child(themed_textarea_box(
+                                palette,
+                                Textarea::new(&memory_edit_in),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .child(action_pill(
+                                        format!("mem-save-{}", save_key),
+                                        "Save",
+                                        true,
+                                        false,
+                                        palette,
+                                        move |_, cx| {
+                                            let val =
+                                                save_in.read(cx).value().trim().to_string();
+                                            if !val.is_empty() {
+                                                c_save.memory_store.update_content(
+                                                    &save_key, &val,
+                                                );
+                                            }
+                                            *write_recover(&save_slot) = None;
+                                            cx.refresh_windows();
+                                        },
+                                    ))
+                                    .child(action_pill(
+                                        format!("mem-cancel-{}", key),
+                                        "Cancel",
+                                        false,
+                                        false,
+                                        palette,
+                                        move |_, cx| {
+                                            *write_recover(&c_cancel) = None;
+                                            cx.refresh_windows();
+                                        },
+                                    )),
+                            );
+                    }
+                    let edit_key = key.clone();
+                    let edit_content = content.clone();
+                    let edit_in = memory_edit_in.clone();
+                    let edit_slot = editing_slot.clone();
+                    let del_key = key.clone();
                     div()
                         .w_full()
                         .min_w_0()
@@ -1293,20 +1370,151 @@ pub fn render_agent(
                                 .min_w_0()
                                 .text_size(px(12.5))
                                 .text_color(argb_to_hsla(palette.on_background))
-                                .child(format!(
-                                    "[{:?}] {}: {} (x{})",
-                                    m.category, m.key, m.content, m.hit_count
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.0))
+                                .child(action_pill_icon(
+                                    format!("mem-edit-{}", edit_key),
+                                    Some(IconName::Pencil),
+                                    "Edit",
+                                    false,
+                                    false,
+                                    palette,
+                                    move |window, cx| {
+                                        edit_in.update(cx, |s, c| {
+                                            s.set_value(edit_content.clone(), window, c)
+                                        });
+                                        *write_recover(&edit_slot) = Some(edit_key.clone());
+                                        cx.refresh_windows();
+                                    },
+                                ))
+                                .child(action_pill_icon(
+                                    format!("mem-del-{}", del_key),
+                                    Some(IconName::Trash),
+                                    "Delete",
+                                    false,
+                                    true,
+                                    palette,
+                                    move |_, cx| {
+                                        c_del.memory_store.forget(&del_key);
+                                        cx.refresh_windows();
+                                    },
                                 )),
                         )
+                }))
+                .children(daily_entries.into_iter().rev().take(25).map(|e| {
+                    let daily_key = format!("daily:{}", e.id);
+                    let mut label = format!("{}: {}", e.date, e.content);
+                    if !e.tags.is_empty() {
+                        label.push_str(&format!(" [{}]", e.tags.join(", ")));
+                    }
+                    let content = e.content.clone();
+                    let daily_id = e.id.clone();
+                    if editing_memory.as_deref() == Some(daily_key.as_str()) {
+                        let c_save = ctrl.clone();
+                        let save_id = daily_id.clone();
+                        let save_in = memory_edit_in.clone();
+                        let save_slot = editing_slot.clone();
+                        let c_cancel = editing_slot.clone();
+                        return div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .p(px(10.0))
+                            .rounded(px(GestuRadius::CONTROL))
+                            .border_1()
+                            .border_color(line)
+                            .bg(argb_to_hsla(palette.surface_container))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(argb_to_hsla(palette.on_background))
+                                    .child(label),
+                            )
+                            .child(themed_textarea_box(
+                                palette,
+                                Textarea::new(&memory_edit_in),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .child(action_pill(
+                                        format!("daily-save-{}", save_id),
+                                        "Save",
+                                        true,
+                                        false,
+                                        palette,
+                                        move |_, cx| {
+                                            let val =
+                                                save_in.read(cx).value().trim().to_string();
+                                            if !val.is_empty() {
+                                                DailyMemoryLogStore::new(
+                                                    c_save.settings.clone(),
+                                                )
+                                                .update_daily_entry(&save_id, &val);
+                                            }
+                                            *write_recover(&save_slot) = None;
+                                            cx.refresh_windows();
+                                        },
+                                    ))
+                                    .child(action_pill(
+                                        format!("daily-cancel-{}", daily_id),
+                                        "Cancel",
+                                        false,
+                                        false,
+                                        palette,
+                                        move |_, cx| {
+                                            *write_recover(&c_cancel) = None;
+                                            cx.refresh_windows();
+                                        },
+                                    )),
+                            );
+                    }
+                    let edit_key = daily_key.clone();
+                    let edit_content = content.clone();
+                    let edit_in = memory_edit_in.clone();
+                    let edit_slot = editing_slot.clone();
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .p(px(10.0))
+                        .rounded(px(GestuRadius::CONTROL))
+                        .border_1()
+                        .border_color(line)
+                        .bg(argb_to_hsla(palette.surface_container))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .text_color(argb_to_hsla(palette.on_background))
+                                .child(label),
+                        )
                         .child(action_pill_icon(
-                            format!("mem-del-{}", m.key),
-                            Some(IconName::Trash),
-                            "Delete",
+                            format!("daily-edit-{}", daily_id),
+                            Some(IconName::Pencil),
+                            "Edit",
                             false,
-                            true,
+                            false,
                             palette,
-                            move |_, cx| {
-                                c_del.memory_store.forget(&key);
+                            move |window, cx| {
+                                edit_in.update(cx, |s, c| {
+                                    s.set_value(edit_content.clone(), window, c)
+                                });
+                                *write_recover(&edit_slot) = Some(edit_key.clone());
                                 cx.refresh_windows();
                             },
                         ))
