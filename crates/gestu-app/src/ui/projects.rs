@@ -130,6 +130,9 @@ pub const BROWSER_HINT_TEXT: &str = "This is a mini web browser inside Gestu. Pa
 /// S5 review-view strings (UX law: every visible string is listed here).
 pub const REVIEW_BACK_LABEL: &str = "\u{2039} Jobs";
 pub const REVIEW_KEEP_LABEL: &str = "Keep changes";
+pub const REVIEW_PUSH_LABEL: &str = "Push";
+pub const REVIEW_PR_LABEL: &str = "Create PR";
+pub const REVIEW_PUSHED_LABEL: &str = "Pushed";
 pub const REVIEW_ASK_LABEL: &str = "Ask for changes";
 pub const REVIEW_UNDO_LABEL: &str = "Undo\u{2026}";
 pub const REVIEW_NEW_LABEL: &str = "New";
@@ -536,6 +539,12 @@ pub enum ReviewUiAction {
         task_id: String,
     },
     Undo {
+        task_id: String,
+    },
+    Push {
+        task_id: String,
+    },
+    CreatePr {
         task_id: String,
     },
 }
@@ -2251,6 +2260,122 @@ fn review_view(
         );
     }
 
+    // S13: publish flow for kept (Done) jobs — Push, then Create PR.
+    if task.status == WorkTaskStatus::Done {
+        let mut bar = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(GestuSpacing::XL))
+            .py(px(GestuSpacing::MD))
+            .border_t_1()
+            .border_color(line)
+            .bg(argb_to_hsla(palette.surface_container_low))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(GestuSpacing::SM));
+
+        if task.pushed_at.is_none() {
+            let on_push = callbacks.on_review_action.clone();
+            let tid_push = task.id.clone();
+            bar = bar.child(
+                div()
+                    .id("project-review-push")
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .bg(argb_to_hsla(palette.primary))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb_to_hsla(palette.on_primary))
+                    .hover(|s| s.opacity(0.90))
+                    .on_click(move |_, window, app| {
+                        on_push(
+                            ReviewUiAction::Push {
+                                task_id: tid_push.clone(),
+                            },
+                            window,
+                            app,
+                        )
+                    })
+                    .child(REVIEW_PUSH_LABEL),
+            );
+        } else {
+            bar = bar.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .bg(argb_to_hsla(palette.surface_container))
+                    .border_1()
+                    .border_color(line)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child(REVIEW_PUSHED_LABEL),
+            );
+            if let Some(url) = &task.pr_url {
+                bar = bar.child(
+                    div()
+                        .id("project-review-pr-link")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.primary))
+                        .hover(|s| s.opacity(0.85))
+                        .on_click({
+                            let u = url.clone();
+                            move |_, _, cx| {
+                                cx.open_url(&u);
+                            }
+                        })
+                        .child(REVIEW_PR_LABEL),
+                );
+            } else {
+                let on_pr = callbacks.on_review_action.clone();
+                let tid_pr = task.id.clone();
+                bar = bar.child(
+                    div()
+                        .id("project-review-create-pr")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(argb_to_hsla(palette.surface_container))
+                        .border_1()
+                        .border_color(line)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                        .on_click(move |_, window, app| {
+                            on_pr(
+                                ReviewUiAction::CreatePr {
+                                    task_id: tid_pr.clone(),
+                                },
+                                window,
+                                app,
+                            )
+                        })
+                        .child(REVIEW_PR_LABEL),
+                );
+            }
+        }
+        root = root.child(bar);
+    }
+
     root.into_any_element()
 }
 
@@ -2935,6 +3060,7 @@ mod tests {
             base_sha: None,
             pr_url: None,
             pr_number: None,
+            pushed_at: None,
             created_at: updated_at,
             updated_at,
         }
@@ -3102,6 +3228,9 @@ mod tests {
         assert_eq!(REVIEW_KEEP_LABEL, "Keep changes");
         assert_eq!(REVIEW_ASK_LABEL, "Ask for changes");
         assert_eq!(REVIEW_UNDO_LABEL, "Undo\u{2026}");
+        assert_eq!(REVIEW_PUSH_LABEL, "Push");
+        assert_eq!(REVIEW_PR_LABEL, "Create PR");
+        assert_eq!(REVIEW_PUSHED_LABEL, "Pushed");
         assert_eq!(REVIEW_NEW_LABEL, "New");
         assert_eq!(REVIEW_BINARY_LABEL, "Binary file");
         assert_eq!(REVIEW_ADD_NOTE_LABEL, "Add note");

@@ -496,6 +496,7 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             baseSha TEXT,
             prUrl TEXT,
             prNumber INTEGER,
+            pushedAt INTEGER,
             createdAt INTEGER NOT NULL,
             updatedAt INTEGER NOT NULL
         );
@@ -573,6 +574,17 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
         conn.execute("ALTER TABLE conversationEntity ADD COLUMN workTaskId TEXT", [])?;
     }
 
+    // S13 (v6): pushedAt on workTaskEntity (fresh DBs already have it
+    // from the CREATE above; v5 DBs gain it here).
+    let task_cols: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(workTaskEntity)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if !task_cols.iter().any(|c| c.eq_ignore_ascii_case("pushedAt")) {
+        conn.execute("ALTER TABLE workTaskEntity ADD COLUMN pushedAt INTEGER", [])?;
+    }
+
     // Conversation binding indexes must come after the ALTERs above: on an
     // upgraded DB the columns do not exist yet during the initial batch.
     conn.execute_batch(
@@ -581,7 +593,7 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
          CREATE INDEX IF NOT EXISTS idx_conversationEntity_workTaskId ON conversationEntity (workTaskId);",
     )?;
 
-    conn.execute_batch("PRAGMA user_version = 5;")?;
+    conn.execute_batch("PRAGMA user_version = 6;")?;
     Ok(())
 }
 

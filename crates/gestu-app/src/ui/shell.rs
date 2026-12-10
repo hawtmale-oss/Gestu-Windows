@@ -1276,6 +1276,32 @@ impl Render for GestuShell {
                                 }
                             });
                         }
+                        ReviewUiAction::Push { task_id } => {
+                            let ctrl_p = ctrl_r.clone();
+                            let slot_p = slot_r.clone();
+                            slot_r.lock().expect("projects").review_error = None;
+                            ctrl_p.clone().runtime.spawn(async move {
+                                let res = ctrl_p.push_work_task(&task_id).await;
+                                let mut g = slot_p.lock().expect("projects");
+                                match res {
+                                    Ok(()) => g.review_error = None,
+                                    Err(e) => g.review_error = Some(e),
+                                }
+                            });
+                        }
+                        ReviewUiAction::CreatePr { task_id } => {
+                            let ctrl_p = ctrl_r.clone();
+                            let slot_p = slot_r.clone();
+                            slot_r.lock().expect("projects").review_error = None;
+                            ctrl_p.clone().runtime.spawn(async move {
+                                let res = ctrl_p.create_pr_for_task(&task_id).await;
+                                let mut g = slot_p.lock().expect("projects");
+                                match res {
+                                    Ok(_) => g.review_error = None,
+                                    Err(e) => g.review_error = Some(e),
+                                }
+                            });
+                        }
                     }
                     app.refresh_windows();
                 })

@@ -856,6 +856,7 @@ pub fn build_dispatch_work_task(
         base_sha: None,
         pr_url: None,
         pr_number: None,
+        pushed_at: None,
         created_at: now,
         updated_at: now,
     }
@@ -1133,6 +1134,7 @@ pub fn request_changes_in(
         base_sha: prev.base_sha.clone(),
         pr_url: None,
         pr_number: None,
+        pushed_at: None,
         created_at: now,
         updated_at: now,
     };
@@ -4120,6 +4122,91 @@ impl AppController {
             .update_work_task_status(task_id, WorkTaskStatus::ChangesRequested);
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(new_id)
+    }
+
+    /// S13: publish a kept job's branch (`git push -u origin <branch>`).
+    /// Consent-gate first (mirrors `keep_changes`); stamps `pushed_at`
+    /// on success. Requires the job to be on a real branch (kept work).
+    pub async fn push_work_task(&self, task_id: &str) -> Result<(), String> {
+        let (task, project, worktree_path) =
+            resolve_review_worktree_in(&self.conversations_db, task_id)?;
+        if task.pushed_at.is_some() {
+            return Err("Already pushed.".to_string());
+        }
+        let branch = git::current_branch(&worktree_path)
+            .map_err(|_| "Gestu couldn't check this job's branch. Please try again.".to_string())?
+            .ok_or_else(|| {
+                "This job isn't on a branch yet — keep its changes first.".to_string()
+            })?;
+        let folder = project_name_for_folder(Path::new(&project.root_path));
+        let confirmed = self
+            .gates
+            .action
+            .confirm_action(
+                DestructiveActionType::HostFileWrite,
+                "Publish changes to GitHub?",
+                folder,
+                vec![
+                    ("Job".into(), task.title.clone()),
+                    ("Branch".into(), branch.clone()),
+                ],
+                worktree_path.display().to_string(),
+                task.conversation_id.clone(),
+            )
+            .await;
+        if !confirmed {
+            return Err("Nothing was changed.".to_string());
+        }
+        git::push(&worktree_path, None, Some(&branch))
+            .map_err(|_| "Push failed. Please try again.".to_string())?;
+        let _ = self.conversations_db.mark_work_task_pushed(
+            task_id,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(())
+    }
+
+    /// S13: open a pull request for a pushed job via `gh`. Gate-first;
+    /// stores the returned PR URL/number on the task. Returns the URL.
+    pub async fn create_pr_for_task(&self, task_id: &str) -> Result<String, String> {
+        let (task, project, worktree_path) =
+            resolve_review_worktree_in(&self.conversations_db, task_id)?;
+        if task.pushed_at.is_none() {
+            return Err("Push first, then open a pull request.".to_string());
+        }
+        if task.pr_url.is_some() {
+            return Err("This job already has a pull request.".to_string());
+        }
+        let folder = project_name_for_folder(Path::new(&project.root_path));
+        let confirmed = self
+            .gates
+            .action
+            .confirm_action(
+                DestructiveActionType::HostFileWrite,
+                "Open a pull request?",
+                folder,
+                vec![("Job".into(), task.title.clone())],
+                worktree_path.display().to_string(),
+                task.conversation_id.clone(),
+            )
+            .await;
+        if !confirmed {
+            return Err("Nothing was changed.".to_string());
+        }
+        let url = git::create_pr(&worktree_path, &task.title, &task.prompt)
+            .map_err(|_| "Pull request creation failed. Please try again.".to_string())?;
+        let number = url.rsplit('/').next().and_then(|s| s.parse::<i64>().ok());
+        let _ = self.conversations_db.update_work_task_links(
+            task_id,
+            task.conversation_id.as_deref(),
+            task.worktree_id.as_deref(),
+            Some(&url),
+            number.or(task.pr_number),
+            task.base_sha.as_deref(),
+        );
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(url)
     }
 
     /// "Keep changes": consent-gate FIRST (mirrors the `fs_write`

@@ -72,7 +72,17 @@ fn spawn_capped_reader<R: Read + Send + 'static>(
 }
 
 fn run_git(cwd: &Path, args: &[OsString], stdout_cap: usize) -> Result<GitOutput, String> {
-    let mut cmd = Command::new("git");
+    run_program("git", cwd, args, stdout_cap)
+}
+
+/// S13: same capped/timeout spawn for other CLIs (`gh`).
+fn run_program(
+    program: &str,
+    cwd: &Path,
+    args: &[OsString],
+    stdout_cap: usize,
+) -> Result<GitOutput, String> {
+    let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -87,7 +97,7 @@ fn run_git(cwd: &Path, args: &[OsString], stdout_cap: usize) -> Result<GitOutput
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to run `git {}`: {e}", args_display(args)))?;
+        .map_err(|e| format!("failed to run `{program} {}`: {e}", args_display(args)))?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -109,7 +119,7 @@ fn run_git(cwd: &Path, args: &[OsString], stdout_cap: usize) -> Result<GitOutput
                         let _ = h.join();
                     }
                     return Err(format!(
-                        "`git {}` timed out after {}s",
+                        "`{program} {}` timed out after {}s",
                         args_display(args),
                         GIT_TIMEOUT.as_secs()
                     ));
@@ -120,7 +130,7 @@ fn run_git(cwd: &Path, args: &[OsString], stdout_cap: usize) -> Result<GitOutput
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "failed waiting for `git {}`: {e}",
+                    "failed waiting for `{program} {}`: {e}",
                     args_display(args)
                 ));
             }
@@ -457,6 +467,64 @@ pub fn restore_worktree(repo: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Push `branch` (default: current branch) to `remote` (default
+/// `origin`) with upstream tracking (`git push -u`, S13).
+pub fn push(repo: &Path, remote: Option<&str>, branch: Option<&str>) -> Result<(), String> {
+    let remote = remote.unwrap_or("origin");
+    validate_ref_arg("remote", remote)?;
+    let branch_owned;
+    let branch: &str = match branch {
+        Some(b) => b,
+        None => {
+            branch_owned = current_branch(repo)?
+                .ok_or_else(|| "detached HEAD: no branch to push".to_string())?;
+            &branch_owned
+        }
+    };
+    validate_ref_arg("branch", branch)?;
+    let args = vec![
+        OsString::from("push"),
+        OsString::from("-u"),
+        OsString::from(remote),
+        OsString::from(branch),
+    ];
+    let out = run_git(repo, &args, MAX_STDOUT_BYTES)?;
+    if out.success {
+        Ok(())
+    } else {
+        Err(error_from_output(&out, &args))
+    }
+}
+
+/// Create a pull request for the current (already-pushed) branch via
+/// the GitHub CLI (`gh pr create`, S13). Returns the PR URL parsed
+/// from gh's stdout.
+pub fn create_pr(repo: &Path, title: &str, body: &str) -> Result<String, String> {
+    if title.trim().is_empty() {
+        return Err("pull request title must not be empty".to_string());
+    }
+    let args = vec![
+        OsString::from("pr"),
+        OsString::from("create"),
+        OsString::from("--title"),
+        OsString::from(title),
+        OsString::from("--body"),
+        OsString::from(body),
+    ];
+    let out = run_program("gh", repo, &args, MAX_STDOUT_BYTES)?;
+    if !out.success {
+        return Err(error_from_output(&out, &args));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("https://") {
+            return Ok(line.to_string());
+        }
+    }
+    Err("gh did not return a pull request URL".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -764,6 +832,40 @@ mod tests {
             .unwrap()
             .contains("+KEPT"));
 
+        cleanup(&base);
+    }
+
+    #[test]
+    fn push_to_bare_remote_sets_upstream_and_branch() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_push");
+        let bare = base.join("remote.git");
+        run_git_ok(&base, &["init", "--bare", &bare.to_string_lossy()]);
+        run_git_ok(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        push(&repo, None, None).expect("push current branch");
+        assert!(run_git_ok(&bare, &["rev-parse", "--verify", "refs/heads/main"]).len() >= 7);
+        // Second commit pushes as an update.
+        std::fs::write(repo.join("hello.txt"), "line1\nline2\nline3\n").unwrap();
+        run_git_ok(&repo, &["add", "hello.txt"]);
+        run_git_ok(&repo, &["commit", "-m", "more"]);
+        push(&repo, Some("origin"), Some("main")).expect("push update");
+        assert_eq!(run_git_ok(&bare, &["rev-parse", "main"]), head_sha(&repo).unwrap());
+        // Invalid branch names are rejected before spawning git.
+        assert!(push(&repo, None, Some("-bad")).is_err());
+        cleanup(&base);
+    }
+
+    #[test]
+    fn create_pr_validates_title() {
+        if !git_available() {
+            return;
+        }
+        let (base, repo) = make_repo("git_pr_valid");
+        assert!(create_pr(&repo, "  ", "body").is_err());
+        // No GitHub remote (and usually no gh at all): must error, never Ok.
+        assert!(create_pr(&repo, "title", "body").is_err());
         cleanup(&base);
     }
 

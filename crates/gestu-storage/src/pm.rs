@@ -17,7 +17,7 @@ use crate::models::{
 const PROJECT_COLS: &str =
     "id, name, rootPath, remoteUrl, defaultBranch, createdAt, updatedAt, archived";
 const WORKTREE_COLS: &str = "id, projectId, path, branch, baseRef, status, createdAt";
-const WORK_TASK_COLS: &str = "id, projectId, worktreeId, title, prompt, status, conversationId, safetyPreset, modelInstanceId, modelId, thinkingDepth, baseSha, prUrl, prNumber, createdAt, updatedAt";
+const WORK_TASK_COLS: &str = "id, projectId, worktreeId, title, prompt, status, conversationId, safetyPreset, modelInstanceId, modelId, thinkingDepth, baseSha, prUrl, prNumber, createdAt, updatedAt, pushedAt";
 const ANNOTATION_COLS: &str = "id, workTaskId, path, line, side, body, resolved, createdAt";
 
 fn now_epoch_ms() -> i64 {
@@ -85,6 +85,7 @@ fn work_task_from_row(row: &Row<'_>) -> Result<WorkTask, rusqlite::Error> {
         pr_number: row.get(13)?,
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
+        pushed_at: row.get(16)?,
     })
 }
 
@@ -317,6 +318,16 @@ impl ConversationStore {
 
     // -- Review annotations ---------------------------------------------------
 
+    /// S13: record a successful git push timestamp (and bump `updatedAt`).
+    pub fn mark_work_task_pushed(&self, id: &str, pushed_at: i64) -> Result<bool, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let n = conn.execute(
+            "UPDATE workTaskEntity SET pushedAt = ?1, updatedAt = ?2 WHERE id = ?3",
+            params![pushed_at, now_epoch_ms(), id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn insert_annotation(
         &self,
         annotation: &ReviewAnnotation,
@@ -394,8 +405,8 @@ fn insert_project(conn: &Connection, project: &Project) -> Result<(), DbError> {
 
 fn insert_work_task(conn: &Connection, task: &WorkTask) -> Result<(), DbError> {
     conn.execute(
-        "INSERT INTO workTaskEntity (id, projectId, worktreeId, title, prompt, status, conversationId, safetyPreset, modelInstanceId, modelId, thinkingDepth, baseSha, prUrl, prNumber, createdAt, updatedAt)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        "INSERT INTO workTaskEntity (id, projectId, worktreeId, title, prompt, status, conversationId, safetyPreset, modelInstanceId, modelId, thinkingDepth, baseSha, prUrl, prNumber, createdAt, updatedAt, pushedAt)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             task.id,
             task.project_id,
@@ -413,6 +424,7 @@ fn insert_work_task(conn: &Connection, task: &WorkTask) -> Result<(), DbError> {
             task.pr_number,
             task.created_at,
             task.updated_at,
+            task.pushed_at,
         ],
     )?;
     Ok(())
@@ -508,6 +520,7 @@ mod tests {
             base_sha: None,
             pr_url: None,
             pr_number: None,
+            pushed_at: None,
             created_at,
             updated_at: created_at,
         }
@@ -516,7 +529,7 @@ mod tests {
     #[test]
     fn fresh_db_creates_v5_schema() {
         let (dir, store) = fresh_store("gestu-pm-fresh-v5");
-        assert_eq!(user_version(&store), 5);
+        assert_eq!(user_version(&store), 6);
         for table in [
             "conversationEntity",
             "messageEntity",
@@ -532,6 +545,32 @@ mod tests {
             assert!(cols.iter().any(|c| c == col), "missing column {col}");
         }
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5_db_upgrades_to_v6_preserving_task_and_adding_pushed_at() {
+        let (dir, store) = fresh_store("gestu-pm-v5-to-v6");
+        let project = sample_project("p1", 100);
+        store.create_project(&project).unwrap();
+        let task = sample_task("t1", "p1", 200);
+        store.create_work_task(&task).unwrap();
+        assert!(store.mark_work_task_pushed("t1", 999).unwrap());
+        // Downgrade to the v5 shape, then reopen through the store.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("ALTER TABLE workTaskEntity DROP COLUMN pushedAt", []).unwrap();
+            conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+        }
+        drop(store);
+        let db_path = dir.join("conversations.db");
+        let store = ConversationStore::open(&db_path, HEX_KEY).expect("open & migrate v5->v6");
+        assert_eq!(user_version(&store), 6);
+        let reopened = store.get_work_task("t1").unwrap().expect("task preserved");
+        assert_eq!(reopened.pushed_at, None);
+        assert!(store.mark_work_task_pushed("t1", 1234).unwrap());
+        let again = store.get_work_task("t1").unwrap().expect("task after push");
+        assert_eq!(again.pushed_at, Some(1234));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -577,7 +616,7 @@ mod tests {
         }
 
         let store = ConversationStore::open(&db_path, hex_key).expect("open & migrate v4->v5");
-        assert_eq!(user_version(&store), 5);
+        assert_eq!(user_version(&store), 6);
         assert!(table_exists(&store, "projectEntity"));
         assert!(table_exists(&store, "workTaskEntity"));
 
@@ -590,10 +629,10 @@ mod tests {
         assert_eq!(c1.worktree_id, None);
         assert_eq!(c1.work_task_id, None);
 
-        // Idempotent reopen stays v5 and intact.
+        // Idempotent reopen stays v6 and intact.
         drop(store);
-        let reopened = ConversationStore::open(&db_path, hex_key).expect("reopen v5");
-        assert_eq!(user_version(&reopened), 5);
+        let reopened = ConversationStore::open(&db_path, hex_key).expect("reopen v6");
+        assert_eq!(user_version(&reopened), 6);
         assert_eq!(
             reopened.get_conversation("c1").unwrap().unwrap().title,
             "V4 Chat"
