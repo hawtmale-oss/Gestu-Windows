@@ -1439,7 +1439,8 @@ pub fn render_projects(
             // caught by browser_pane's stale-report detection.
             let mut browser_col = div()
                 .w(px(state.browser_pane_width))
-                .flex_shrink_0()
+                .flex_shrink_1()
+                .min_w(px(BROWSER_PANE_MIN_WIDTH))
                 .min_h_0()
                 .flex()
                 .flex_col();
@@ -1455,6 +1456,7 @@ pub fn render_projects(
             let hover_line = argb_alpha(palette.secondary, 0.35);
             right = right.child(
                 div()
+                    .id("project-browser-split")
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -1472,7 +1474,7 @@ pub fn render_projects(
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(240.0))
                             .flex()
                             .flex_col()
                             .child(main_content),
@@ -1480,7 +1482,7 @@ pub fn render_projects(
                     .child(
                         div()
                             .id("project-browser-divider")
-                            .w(px(9.0))
+                            .w(px(16.0))
                             .flex_shrink_0()
                             .h_full()
                             .flex()
@@ -1489,6 +1491,7 @@ pub fn render_projects(
                             .cursor_col_resize()
                             .hover(move |s| s.bg(hover_line))
                             .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                tracing::info!(x = f32::from(ev.position.x), "browser divider mousedown");
                                 drag_start(f32::from(ev.position.x), cx);
                                 cx.stop_propagation();
                             })

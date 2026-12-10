@@ -1040,6 +1040,7 @@ impl Render for GestuShell {
                     let mut g = lock_recover(&slot);
                     g.browser_drag_start = Some((mouse_x, g.browser_pane_width));
                     drop(g);
+                    tracing::info!(mouse_x, "browser divider drag start");
                     // Hide the native pane for the drag so pointer moves
                     // keep reaching GPUI even over the browser rect.
                     crate::browser_pane::drag_hide(true);
@@ -1073,6 +1074,7 @@ impl Render for GestuShell {
                 let slot = self.projects_state.clone();
                 Arc::new(move |app: &mut App| {
                     let was = lock_recover(&slot).browser_drag_start.take().is_some();
+                    tracing::info!(was, "browser divider drag end");
                     if was {
                         crate::browser_pane::drag_hide(false);
                         app.refresh_windows();
