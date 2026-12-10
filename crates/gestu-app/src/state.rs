@@ -729,6 +729,9 @@ pub struct AppController {
     pub is_speaking_msg_id: RwLock<Option<String>>,
     /// Parse/validation issues from the previous assistant `gestu-ui` layout (consumed next turn).
     pub last_ui_issues: RwLock<Option<String>>,
+    /// S30: latest conversation-store failure, rendered as a Chat banner.
+    /// Separate from last_ui_issues (which feeds the LLM prompt).
+    pub last_db_issue: RwLock<Option<String>>,
     /// Sanitizer findings or runtime script errors from the previous live widget (consumed next turn).
     pub last_widget_report: RwLock<Option<String>>,
     tts_voices_cache: Arc<RwLock<Vec<String>>>,
@@ -1520,6 +1523,7 @@ impl AppController {
             dictation_partial: RwLock::new(String::new()),
             is_speaking_msg_id: RwLock::new(None),
             last_ui_issues: RwLock::new(None),
+        last_db_issue: RwLock::new(None),
             last_widget_report: RwLock::new(None),
             tts_voices_cache: Arc::new(RwLock::new(Vec::new())),
             fetched_models_cache: RwLock::new(HashMap::new()),
@@ -1928,7 +1932,17 @@ impl AppController {
     /// refresh logic (no rollback) — only visibility changes.
     fn report_db_error(&self, what: &str, err: &dyn std::fmt::Display) {
         tracing::warn!(what = %what, error = %err, "conversation store error");
-        self.record_ui_issue("Couldn't save your changes. Please try again.");
+        *write_recover(&self.last_db_issue) =
+            Some("Couldn't save your changes. Please try again.".to_string());
+    }
+
+    /// S30: current DB-failure banner text (Chat), if any.
+    pub fn db_issue(&self) -> Option<String> {
+        read_recover(&self.last_db_issue).clone()
+    }
+
+    pub fn clear_db_issue(&self) {
+        *write_recover(&self.last_db_issue) = None;
     }
 
     pub fn record_widget_report(&self, report: impl Into<String>) {

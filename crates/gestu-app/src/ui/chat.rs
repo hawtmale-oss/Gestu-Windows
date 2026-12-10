@@ -1494,6 +1494,60 @@ pub fn render_chat(
                 )
                 .child(bar_hairline(palette)),
         )
+        // S30: conversation-store failure banner (dismissible).
+        .when_some(ctrl.db_issue(), |el, issue| {
+            let c_clear = ctrl.clone();
+            el.child(
+                div()
+                    .w_full()
+                    .max_w(px(780.0))
+                    .mx_auto()
+                    .px(px(24.0))
+                    .pt(px(12.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(12.0))
+                            .rounded(px(GestuRadius::CARD))
+                            .border_1()
+                            .border_color(argb_alpha(palette.error, 0.45))
+                            .bg(argb_to_hsla(palette.error_container))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .text_color(argb_to_hsla(palette.on_error_container))
+                                    .child(issue),
+                            )
+                            .child(
+                                div()
+                                    .id("chat-db-issue-dismiss")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(argb_to_hsla(palette.on_error_container))
+                                    .on_click(move |_, _, cx| {
+                                        c_clear.clear_db_issue();
+                                        let _ = c_clear
+                                            .ui_tx
+                                            .send(crate::state::UiNotification::Refresh);
+                                        cx.refresh_windows();
+                                    })
+                                    .child("Dismiss"),
+                            ),
+                    ),
+            )
+        })
         // Global 5-Gate Approval Banner Area
         .when_some(action_req, |el, req| {
             let g_allow = ctrl.gates.action.clone();
