@@ -4646,7 +4646,6 @@ impl DebugBridge for ControllerDebugBridge {
     fn needs_you(&self) -> Value {
         self.with_ctrl(|c| {
             json!({
-                "ok": true,
                 "approvals": c.pending_approvals_count(),
                 "awaiting_review": c.awaiting_review_count(),
                 "pending": c
@@ -4672,10 +4671,14 @@ impl DebugBridge for ControllerDebugBridge {
             Some(raw) => Some(parse_preset_arg(raw)?),
         };
         let title = if title.trim().is_empty() {
-            // Mirror ui/projects.rs title derivation (first line, 80 chars).
-            let first = prompt.lines().next().unwrap_or("").trim();
-            let capped: String = first.chars().take(80).collect();
-            if capped.is_empty() { "Dispatch".to_string() } else { capped }
+            // Reuse the Projects screen's derivation (first non-empty line,
+            // whitespace collapsed, capped at 80 chars + "…").
+            let derived = crate::ui::projects::title_from_prompt(prompt);
+            if derived.is_empty() {
+                "Dispatch".to_string()
+            } else {
+                derived
+            }
         } else {
             title.to_string()
         };
@@ -4687,10 +4690,11 @@ impl DebugBridge for ControllerDebugBridge {
     }
 
     fn approve(&self, gate: &str, id: u64, approved: bool) -> Result<bool, String> {
+        let kind = approve_gate_kind(gate)?;
         let ctrl = self
             .with_ctrl(|c| c.clone())
             .ok_or_else(|| "Controller unavailable".to_string())?;
-        // Decision mapping mirrors ui/approvals.rs (the canonical UI path):
+        // Decision mapping reuses ui/approvals.rs (the canonical UI path):
         // memory deny is always Dismiss (never destructive Forget); plan
         // approve is one-shot ApproveOnce.
         let is_forget = ctrl
@@ -4701,23 +4705,18 @@ impl DebugBridge for ControllerDebugBridge {
             .find(|r| r.id == id)
             .map(|r| r.is_forget)
             .unwrap_or(false);
-        let resolved = match gate {
-            "action" => ctrl.gates.action.resolve(id, approved),
-            "root" => ctrl.gates.root.resolve(id, approved),
-            "memory" => ctrl
+        let resolved = match kind {
+            ApproveGateKind::Action => ctrl.gates.action.resolve(id, approved),
+            ApproveGateKind::Root => ctrl.gates.root.resolve(id, approved),
+            ApproveGateKind::Memory => ctrl
                 .gates
                 .memory
                 .resolve(id, crate::ui::approvals::memory_outcome(approved, is_forget)),
-            "plan" => ctrl
+            ApproveGateKind::Plan => ctrl
                 .gates
                 .plan
                 .resolve(id, crate::ui::approvals::plan_decision(approved)),
-            "soul" => ctrl.gates.soul.resolve(id, approved),
-            other => {
-                return Err(format!(
-                    "Unknown gate '{other}'. Use action, root, memory, plan or soul."
-                ))
-            }
+            ApproveGateKind::Soul => ctrl.gates.soul.resolve(id, approved),
         };
         Ok(resolved)
     }
@@ -4737,6 +4736,32 @@ fn parse_preset_arg(raw: &str) -> Result<SafetyPreset, String> {
     }
 }
 
+/// Which consent gate an `/approve` call targets. Parsed strictly (after
+/// trimming, case-insensitive) so a typo'd gate name errors instead of
+/// silently answering nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApproveGateKind {
+    Action,
+    Root,
+    Memory,
+    Plan,
+    Soul,
+}
+
+fn approve_gate_kind(raw: &str) -> Result<ApproveGateKind, String> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "action" => Ok(ApproveGateKind::Action),
+        "root" => Ok(ApproveGateKind::Root),
+        "memory" => Ok(ApproveGateKind::Memory),
+        "plan" => Ok(ApproveGateKind::Plan),
+        "soul" => Ok(ApproveGateKind::Soul),
+        _ => Err(format!(
+            "Unknown gate '{trimmed}'. Use action, root, memory, plan or soul."
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4751,6 +4776,22 @@ mod tests {
         assert_eq!(err, "Unknown preset 'yolo'. Use safe, standard or full_access.");
         assert!(parse_preset_arg("").is_err());
         assert!(parse_preset_arg("FULL_ACCESS").is_err());
+    }
+
+    #[test]
+    fn approve_gate_kind_is_strict_but_forgiving_on_case_and_space() {
+        assert_eq!(approve_gate_kind("action").unwrap(), ApproveGateKind::Action);
+        assert_eq!(approve_gate_kind("root").unwrap(), ApproveGateKind::Root);
+        assert_eq!(approve_gate_kind("memory").unwrap(), ApproveGateKind::Memory);
+        assert_eq!(approve_gate_kind("plan").unwrap(), ApproveGateKind::Plan);
+        assert_eq!(approve_gate_kind("soul").unwrap(), ApproveGateKind::Soul);
+        assert_eq!(approve_gate_kind(" Action ").unwrap(), ApproveGateKind::Action);
+        let err = approve_gate_kind("bogus").unwrap_err();
+        assert_eq!(
+            err,
+            "Unknown gate 'bogus'. Use action, root, memory, plan or soul."
+        );
+        assert!(approve_gate_kind("").is_err());
     }
 
     fn geom(x: f32, y: f32, w: f32, h: f32) -> WindowGeometry {

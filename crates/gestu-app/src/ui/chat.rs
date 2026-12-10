@@ -26,7 +26,9 @@ use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::composer::ComposerMenu;
 use crate::ui::dynamic_ui::DynamicUiContext;
 use crate::ui::markdown::render_markdown_with_ui;
-use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing, GestuStroke, bar_hairline};
+use crate::ui::tokens::{
+    GestuRadius, GestuSemantics, GestuSpacing, GestuStroke, GestuTypeScale, bar_hairline,
+};
 
 pub type StartEditFn = Arc<dyn Fn(usize, String, &mut Window, &mut gpui_kit::App) + 'static>;
 pub type OpenImagePreviewFn =
@@ -820,19 +822,19 @@ pub fn render_chat(
                                 })
                         }),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .text_size(px(10.5))
-                        .text_color(argb_alpha(palette.on_surface_variant, 0.62))
-                        .child(if is_streaming {
-                            "Enter steers the reply · Esc stops"
-                        } else {
-                            "/ for skills · Ctrl+V pastes images · Ctrl+Shift+T opens Today"
-                        }),
-                ),
+                // S9a: idle hint line removed (extra text); the streaming
+                // variant stays — it teaches steering exactly when relevant.
+                .when(is_streaming, |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .text_size(px(crate::ui::tokens::GestuTypeScale::CAPTION))
+                            .text_color(argb_alpha(palette.on_surface_variant, 0.62))
+                            .child("Enter steers the reply · Esc stops"),
+                    )
+                }),
         );
 
     let show_horizon = messages.is_empty() && !is_streaming;
@@ -3590,8 +3592,8 @@ fn msg_icon_action_btn(
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .text_size(px(11.0))
-        .text_color(argb_alpha(palette.on_surface_variant, 0.72))
+        .text_size(px(GestuTypeScale::SMALL))
+        .text_color(argb_to_hsla(palette.on_surface_variant))
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(icon(
             glyph,

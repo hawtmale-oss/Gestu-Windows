@@ -78,6 +78,26 @@ impl GestuSpacing {
     pub const GIANT: f32 = 48.0;
 }
 
+/// Named type scale (px font sizes) ported from Android `GestuTypography.kt`.
+/// S9a foundation: replace ad-hoc `text_size(px(..))` literals with these.
+pub struct GestuTypeScale;
+
+impl GestuTypeScale {
+    /// 11 px — meta lines (date · model), count badges, key hints.
+    pub const CAPTION: f32 = 11.0;
+    /// 12 px — secondary text: previews, chips, meta, placeholders.
+    pub const SMALL: f32 = 12.0;
+    /// 13 px — body text: nav labels, conversation/card titles.
+    pub const BODY: f32 = 13.0;
+    /// 15 px — section headers.
+    pub const TITLE: f32 = 15.0;
+    /// 20 px — page/project headlines.
+    pub const HEADLINE: f32 = 20.0;
+}
+
+/// Short alias matching the S9a spec name (`TypeScale::BODY`, …).
+pub type TypeScale = GestuTypeScale;
+
 /// WCAG-AA verified semantic status colors per canvas polarity (dark / light),
 /// ported from Android `GestuSemantics.kt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -568,6 +588,24 @@ mod tests {
         }
         assert_eq!(GestuSemantics::for_palette(&DARK_PALETTE), GestuSemantics::DARK);
         assert_eq!(GestuSemantics::for_palette(&LIGHT_PALETTE), GestuSemantics::LIGHT);
+    }
+
+    #[test]
+    fn type_scale_values_exact_and_monotonic() {
+        assert_eq!(GestuTypeScale::CAPTION, 11.0);
+        assert_eq!(GestuTypeScale::SMALL, 12.0);
+        assert_eq!(GestuTypeScale::BODY, 13.0);
+        assert_eq!(GestuTypeScale::TITLE, 15.0);
+        assert_eq!(GestuTypeScale::HEADLINE, 20.0);
+        // Spec alias resolves to the same scale.
+        assert_eq!(TypeScale::BODY, GestuTypeScale::BODY);
+        assert!(
+            GestuTypeScale::CAPTION
+                < GestuTypeScale::SMALL
+                && GestuTypeScale::SMALL < GestuTypeScale::BODY
+                && GestuTypeScale::BODY < GestuTypeScale::TITLE
+                && GestuTypeScale::TITLE < GestuTypeScale::HEADLINE
+        );
     }
 
     #[test]

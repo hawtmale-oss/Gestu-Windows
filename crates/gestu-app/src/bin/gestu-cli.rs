@@ -36,14 +36,28 @@ Gestu Desktop must be running with --debug-server for these to work.";
 
 /// Locate `<data_dir>/debug.port` the same way the app resolves its
 /// data dir: `$GESTU_HOME`, else `%LOCALAPPDATA%\Gestu Data`.
-fn debug_port_file() -> Option<PathBuf> {
-    if let Ok(home) = std::env::var("GESTU_HOME") {
-        if !home.is_empty() {
-            return Some(PathBuf::from(home).join("debug.port"));
-        }
+fn port_file_in(
+    gestu_home: Option<&str>,
+    local_appdata: Option<&str>,
+    user_profile: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(home) = gestu_home.filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(home).join("debug.port"));
     }
-    let local = std::env::var("LOCALAPPDATA").ok()?;
-    Some(PathBuf::from(local).join("Gestu Data").join("debug.port"))
+    if let Some(local) = local_appdata.filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(local).join("Gestu Data").join("debug.port"));
+    }
+    user_profile
+        .filter(|s| !s.is_empty())
+        .map(|p| PathBuf::from(p).join("AppData").join("Local").join("Gestu Data").join("debug.port"))
+}
+
+fn debug_port_file() -> Option<PathBuf> {
+    port_file_in(
+        std::env::var("GESTU_HOME").ok().as_deref(),
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+        std::env::var("USERPROFILE").ok().as_deref(),
+    )
 }
 
 fn read_port_file(path: &std::path::Path) -> Result<(u16, String), String> {
@@ -470,6 +484,25 @@ mod tests {
         assert_eq!(server_error(r#"{"ok":false,"error":"nope"}"#).as_deref(), Some("nope"));
         assert_eq!(server_error(r#"{"ok":true}"#), None);
         assert_eq!(server_error("not json"), None);
+    }
+
+    #[test]
+    fn port_file_resolution_prefers_home_then_localappdata_then_profile() {
+        let joined = |parts: &[&str]| parts.iter().collect::<PathBuf>();
+        assert_eq!(
+            port_file_in(Some("C:\\home"), Some("C:\\local"), Some("C:\\users\\u")),
+            Some(joined(&["C:\\home", "debug.port"]))
+        );
+        assert_eq!(
+            port_file_in(None, Some("C:\\local"), Some("C:\\users\\u")),
+            Some(joined(&["C:\\local", "Gestu Data", "debug.port"]))
+        );
+        assert_eq!(
+            port_file_in(None, None, Some("C:\\users\\u")),
+            Some(joined(&["C:\\users\\u", "AppData", "Local", "Gestu Data", "debug.port"]))
+        );
+        assert_eq!(port_file_in(Some(""), None, None), None);
+        assert_eq!(port_file_in(None, None, None), None);
     }
 
     #[test]

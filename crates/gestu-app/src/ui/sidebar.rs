@@ -14,7 +14,9 @@ use uuid::Uuid;
 use crate::icons::{IconName, icon};
 use crate::state::{AppController, AppRoute};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
-use crate::ui::tokens::{GestuFolderColor, GestuRadius, GestuSemantics, GestuSpacing};
+use crate::ui::tokens::{
+    GestuFolderColor, GestuRadius, GestuSemantics, GestuSpacing, GestuTypeScale,
+};
 
 pub type StartRenameFn = Arc<dyn Fn(String, String, &mut Window, &mut gpui_kit::App) + 'static>;
 pub type OpenSidebarContextMenuFn =
@@ -328,7 +330,7 @@ pub fn render_sidebar(
                                         .flex_row()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .text_size(px(12.0))
+                                        .text_size(px(GestuTypeScale::SMALL))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(argb_to_hsla(palette.on_background))
                                         .on_click(move |_, _, cx| {
@@ -530,7 +532,7 @@ pub fn render_sidebar(
                                         .cursor_pointer()
                                         .flex_1()
                                         .min_w_0()
-                                        .px(px(8.0))
+                                        .px(px(GestuSpacing::SM))
                                         .py(px(5.0))
                                         .rounded(px(GestuRadius::SMALL))
                                         .when(is_act, |d| {
@@ -569,7 +571,7 @@ pub fn render_sidebar(
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(px(12.0))
+                                                        .text_size(px(GestuTypeScale::SMALL))
                                                         .text_color(argb_to_hsla(if is_act {
                                                             palette.on_secondary_container
                                                         } else {
@@ -580,7 +582,7 @@ pub fn render_sidebar(
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(px(GestuTypeScale::CAPTION))
                                                 .text_color(argb_to_hsla(
                                                     palette.on_surface_variant,
                                                 ))
@@ -810,9 +812,9 @@ pub fn render_sidebar(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap(px(4.0))
-                        .px(px(10.0))
-                        .py(px(8.0))
+                        .gap(px(GestuSpacing::XS))
+                        .px(px(GestuSpacing::CONTROL))
+                        .py(px(GestuSpacing::SM))
                         .rounded(px(GestuRadius::CONTROL))
                         .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                             on_ctx_menu(
@@ -870,7 +872,7 @@ pub fn render_sidebar(
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(GestuSpacing::XXS))
                             .on_click(move |_, _, cx| {
                                 ctrl_sel.select_conversation(&cid_sel);
                                 cx.refresh_windows();
@@ -915,11 +917,11 @@ pub fn render_sidebar(
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(13.0))
+                                            .text_size(px(GestuTypeScale::BODY))
                                             .font_weight(if is_selected {
                                                 FontWeight::SEMIBOLD
                                             } else {
-                                                FontWeight::NORMAL
+                                                FontWeight::MEDIUM
                                             })
                                             .text_color(title_color)
                                             .child(title_text),
@@ -930,7 +932,7 @@ pub fn render_sidebar(
                                     .w_full()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(11.5))
+                                    .text_size(px(GestuTypeScale::SMALL))
                                     .text_color(sub_color)
                                     .child(snippet_text),
                             )
@@ -941,7 +943,7 @@ pub fn render_sidebar(
                                         .min_w_0()
                                         .truncate()
                                         .font_family("JetBrains Mono")
-                                        .text_size(px(10.0))
+                                        .text_size(px(GestuTypeScale::CAPTION))
                                         .text_color(argb_alpha(palette.on_surface_variant, 0.78))
                                         .child(meta),
                                 )
@@ -1170,14 +1172,14 @@ fn workspace_nav_button(
         .cursor_pointer()
         .flex_1()
         .min_w_0()
-        .px(px(8.0))
-        .py(px(6.0))
+        .px(px(GestuSpacing::SM))
+        .py(px(GestuSpacing::COMPACT))
         .rounded(px(GestuRadius::SMALL))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
-        .text_size(px(12.0))
+        .gap(px(GestuSpacing::COMPACT))
+        .text_size(px(GestuTypeScale::BODY))
         .on_click(move |_, _, cx| {
             on_press();
             cx.refresh_windows();
@@ -1217,14 +1219,14 @@ fn settings_footer_button(
         .id("nav-Settings")
         .cursor_pointer()
         .w_full()
-        .px(px(10.0))
-        .py(px(8.0))
+        .px(px(GestuSpacing::CONTROL))
+        .py(px(GestuSpacing::SM))
         .rounded(px(GestuRadius::CONTROL))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(GestuSpacing::SM))
         .on_click(move |_, _, cx| {
             on_press();
             cx.refresh_windows();
@@ -1252,7 +1254,7 @@ fn settings_footer_button(
             .child(icon(IconName::Settings2, px(15.0), fg))
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(GestuTypeScale::BODY))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(fg)
                     .child("Settings"),
@@ -1261,7 +1263,7 @@ fn settings_footer_button(
     .child(
         div()
             .font_family("JetBrains Mono")
-            .text_size(px(10.0))
+            .text_size(px(GestuTypeScale::CAPTION))
             .text_color(argb_to_hsla(palette.on_surface_variant))
             .child("Ctrl+,"),
     )

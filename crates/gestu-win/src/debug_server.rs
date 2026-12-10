@@ -388,3 +388,303 @@ fn write_http(stream: &mut std::net::TcpStream, status: u16, json_body: &str) {
     let _ = stream.write_all(bytes);
     let _ = stream.flush();
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Mutex;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// Bridge implementing only the required methods (S8 defaults apply).
+    struct MinimalBridge;
+    impl DebugBridge for MinimalBridge {
+        fn snapshot_state(&self) -> Value {
+            json!({ "ok": true })
+        }
+        fn active_route(&self) -> String {
+            "chat".into()
+        }
+        fn navigate(&self, _route: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_theme(&self, _theme: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn list_conversations(&self) -> Value {
+            json!([])
+        }
+        fn invoke_tool(&self, _name: &str, _args: Value) -> Value {
+            json!({})
+        }
+        fn request_quit(&self) {}
+    }
+
+    /// Bridge overriding every S8 method; records dispatch/approve calls.
+    #[derive(Default)]
+    struct FullBridge {
+        dispatched: Mutex<Vec<(String, String, String, Option<String>)>>,
+        approved: Mutex<Vec<(String, u64, bool)>>,
+    }
+    impl DebugBridge for FullBridge {
+        fn snapshot_state(&self) -> Value {
+            json!({ "ok": true })
+        }
+        fn active_route(&self) -> String {
+            "chat".into()
+        }
+        fn navigate(&self, _route: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_theme(&self, _theme: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn list_conversations(&self) -> Value {
+            json!([])
+        }
+        fn invoke_tool(&self, _name: &str, _args: Value) -> Value {
+            json!({})
+        }
+        fn request_quit(&self) {}
+        fn projects(&self) -> Value {
+            json!([{ "id": "p1", "name": "Alpha", "root_path": "C:\\alpha" }])
+        }
+        fn tasks(&self, project_id: &str) -> Value {
+            json!([{
+                "id": "t1",
+                "title": "Fix it",
+                "status": "awaiting_review",
+                "safety_preset": "standard",
+                "conversation_id": Value::Null,
+                "project_id_seen": project_id,
+            }])
+        }
+        fn needs_you(&self) -> Value {
+            json!({
+                "approvals": 1,
+                "awaiting_review": 2,
+                "pending": [{ "gate": "action", "id": 7, "summary": "Run it" }],
+            })
+        }
+        fn start_dispatch(
+            &self,
+            project_id: &str,
+            title: &str,
+            prompt: &str,
+            preset: Option<String>,
+        ) -> Result<String, String> {
+            if preset.as_deref() == Some("bogus") {
+                return Err("Unknown preset 'bogus'. Use safe, standard or full_access.".into());
+            }
+            self.dispatched.lock().unwrap().push((
+                project_id.to_string(),
+                title.to_string(),
+                prompt.to_string(),
+                preset,
+            ));
+            Ok("task-123".into())
+        }
+        fn approve(&self, gate: &str, id: u64, approved: bool) -> Result<bool, String> {
+            if gate == "bogus" {
+                return Err("Unknown gate 'bogus'. Use action, root, memory, plan or soul.".into());
+            }
+            self.approved.lock().unwrap().push((gate.to_string(), id, approved));
+            Ok(id == 7)
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gestu-dbg-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn raw(
+        port: u16,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, Value) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}");
+        if let Some(b) = body {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                b.len()
+            ));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        if let Some(b) = body {
+            req.push_str(b);
+        }
+        s.write_all(req.as_bytes()).expect("write");
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).expect("read");
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let status: u16 = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|x| x.parse().ok())
+            .expect("status line");
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        (status, v)
+    }
+
+    #[test]
+    fn s8_routes_require_auth_and_return_shapes() {
+        let dir = temp_dir("full");
+        let bridge = Arc::new(FullBridge::default());
+        let srv = DesktopDebugServer::start(&dir, bridge.clone()).expect("start");
+        let tok = srv.token.clone();
+
+        // Every new route rejects missing AND wrong auth (same bearer
+        // check that runs before routing for all endpoints).
+        for (method, path, body) in [
+            ("GET", "/projects", None),
+            ("GET", "/tasks?project_id=p1", None),
+            ("GET", "/needs-you", None),
+            ("POST", "/dispatch", Some(r#"{"project_id":"p1","prompt":"hi"}"#)),
+            ("POST", "/approve", Some(r#"{"gate":"action","id":7,"approve":true}"#)),
+        ] {
+            let (status, _) = raw(srv.port, None, method, path, body);
+            assert_eq!(status, 401, "{method} {path} without token");
+            let (status, _) = raw(srv.port, Some("wrong-token"), method, path, body);
+            assert_eq!(status, 401, "{method} {path} with wrong token");
+        }
+
+        let (status, v) = raw(srv.port, Some(&tok), "GET", "/projects", None);
+        assert_eq!(status, 200);
+        assert_eq!(v["projects"][0]["id"], "p1");
+        assert_eq!(v["projects"][0]["root_path"], "C:\\alpha");
+
+        // Query param parsed off raw_target like the existing '?' split.
+        let (status, v) = raw(srv.port, Some(&tok), "GET", "/tasks?project_id=p1", None);
+        assert_eq!(status, 200);
+        assert_eq!(v["tasks"][0]["status"], "awaiting_review");
+        assert_eq!(v["tasks"][0]["project_id_seen"], "p1");
+
+        let (status, v) = raw(srv.port, Some(&tok), "GET", "/needs-you", None);
+        assert_eq!(status, 200);
+        assert_eq!(v["approvals"], 1);
+        assert_eq!(v["awaiting_review"], 2);
+        assert_eq!(v["pending"][0]["gate"], "action");
+        assert_eq!(v["pending"][0]["id"], 7);
+
+        let (status, v) = raw(
+            srv.port,
+            Some(&tok),
+            "POST",
+            "/dispatch",
+            Some(r#"{"project_id":"p1","prompt":"Fix it","preset":"safe"}"#),
+        );
+        assert_eq!(status, 202);
+        assert_eq!(v["task_id"], "task-123");
+        assert_eq!(
+            bridge.dispatched.lock().unwrap().as_slice(),
+            [("p1".into(), "".into(), "Fix it".into(), Some("safe".into()))]
+        );
+
+        // Bridge validation errors surface as 400 {error}.
+        let (status, v) = raw(
+            srv.port,
+            Some(&tok),
+            "POST",
+            "/dispatch",
+            Some(r#"{"project_id":"p1","prompt":"Fix it","preset":"bogus"}"#),
+        );
+        assert_eq!(status, 400);
+        assert!(v["error"].as_str().unwrap_or("").contains("Unknown preset"));
+
+        let (status, v) = raw(
+            srv.port,
+            Some(&tok),
+            "POST",
+            "/approve",
+            Some(r#"{"gate":"action","id":7,"approve":true}"#),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(v["resolved"], true);
+
+        let (status, v) = raw(
+            srv.port,
+            Some(&tok),
+            "POST",
+            "/approve",
+            Some(r#"{"gate":"bogus","id":7,"approve":true}"#),
+        );
+        assert_eq!(status, 400);
+        assert!(v["error"].as_str().unwrap_or("").contains("Unknown gate"));
+
+        drop(srv);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s8_defaults_answer_not_implemented() {
+        let dir = temp_dir("minimal");
+        let srv = DesktopDebugServer::start(&dir, Arc::new(MinimalBridge)).expect("start");
+        let tok = srv.token.clone();
+
+        let (status, v) = raw(
+            srv.port,
+            Some(&tok),
+            "POST",
+            "/dispatch",
+            Some(r#"{"project_id":"p1","prompt":"hi"}"#),
+        );
+        assert_eq!(status, 400);
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("not implemented"),
+            "{v}"
+        );
+
+        let (status, v) = raw(
+            srv.port,
+            Some(&tok),
+            "POST",
+            "/approve",
+            Some(r#"{"gate":"action","id":1,"approve":true}"#),
+        );
+        assert_eq!(status, 400);
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("not implemented"),
+            "{v}"
+        );
+
+        // Value-returning defaults keep routes answering (empty/error body).
+        let (status, v) = raw(srv.port, Some(&tok), "GET", "/projects", None);
+        assert_eq!(status, 200);
+        assert!(
+            v["projects"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not implemented"),
+            "{v}"
+        );
+        let (status, v) = raw(srv.port, Some(&tok), "GET", "/needs-you", None);
+        assert_eq!(status, 200);
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("not implemented"),
+            "{v}"
+        );
+
+        drop(srv);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

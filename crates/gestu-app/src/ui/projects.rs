@@ -26,7 +26,7 @@ use gpui_kit::{
 use crate::icons::{IconName, icon};
 use crate::state::AppController;
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
-use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing};
+use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing, GestuTypeScale};
 
 /// Empty-state teaching sentence (the only one on this screen besides the
 /// preset summaries). Locked by test — do not paraphrase.
@@ -905,7 +905,7 @@ pub fn render_projects(
                         .py(px(4.0))
                         .rounded(px(GestuRadius::PILL))
                         .bg(argb_to_hsla(sem.status_warn_container))
-                        .text_size(px(12.0))
+                        .text_size(px(GestuTypeScale::SMALL))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb_to_hsla(sem.on_status_warn_container))
                         .child(needs_you_chip_text(needs_you)),
@@ -975,7 +975,7 @@ pub fn render_projects(
             .gap(px(GestuSpacing::SM))
             .child(
                 div()
-                    .text_size(px(13.5))
+                    .text_size(px(GestuTypeScale::TITLE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(argb_to_hsla(palette.on_background))
                     .child("Projects"),
@@ -992,7 +992,7 @@ pub fn render_projects(
                     .flex_row()
                     .items_center()
                     .gap(px(5.0))
-                    .text_size(px(12.0))
+                    .text_size(px(GestuTypeScale::SMALL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(argb_to_hsla(palette.on_primary))
                     .hover(|s| s.opacity(0.90))
@@ -1010,7 +1010,7 @@ pub fn render_projects(
             div()
                 .px(px(GestuSpacing::MD))
                 .py(px(GestuSpacing::SM))
-                .text_size(px(11.5))
+                .text_size(px(GestuTypeScale::SMALL))
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(err.clone()),
         );
@@ -1066,7 +1066,7 @@ pub fn render_projects(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(13.0))
+                    .text_size(px(GestuTypeScale::BODY))
                     .font_weight(if is_selected {
                         FontWeight::SEMIBOLD
                     } else {
@@ -1091,7 +1091,7 @@ pub fn render_projects(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.0))
+                    .text_size(px(GestuTypeScale::CAPTION))
                     .font_weight(FontWeight::BOLD)
                     .text_color(argb_to_hsla(palette.on_secondary_container))
                     .child(count.to_string()),
@@ -1129,7 +1129,7 @@ pub fn render_projects(
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(18.0))
+                        .text_size(px(GestuTypeScale::HEADLINE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb_to_hsla(palette.on_background))
                         .child(project.name.clone()),
@@ -1138,7 +1138,7 @@ pub fn render_projects(
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.5))
+                        .text_size(px(GestuTypeScale::SMALL))
                         .text_color(argb_to_hsla(palette.on_surface_variant))
                         // Display strip: rows stored before the
                         // storage-side normalize still carry `\\?\`.
@@ -1177,7 +1177,7 @@ pub fn render_projects(
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .text_size(px(11.5))
+                .text_size(px(GestuTypeScale::SMALL))
                 .font_weight(FontWeight::SEMIBOLD)
                 .on_click(move |_, _, app| on_toggle_finished(app))
                 .child(FINISHED_TOGGLE_LABEL);
@@ -1209,7 +1209,7 @@ pub fn render_projects(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(10.0))
+                        .text_size(px(GestuTypeScale::CAPTION))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if show_finished {
                             argb_to_hsla(palette.on_primary)
@@ -1231,14 +1231,14 @@ pub fn render_projects(
         if tasks.is_empty() {
             task_list = task_list.child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(GestuTypeScale::SMALL))
                     .text_color(argb_to_hsla(palette.on_surface_variant))
                     .child(EMPTY_TASKS_TEXT),
             );
         } else if visible_tasks.is_empty() {
             task_list = task_list.child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(GestuTypeScale::SMALL))
                     .text_color(argb_to_hsla(palette.on_surface_variant))
                     .child(NO_CURRENT_JOBS_TEXT),
             );
@@ -1303,7 +1303,7 @@ fn browser_toolbar(
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .text_size(px(12.0))
+        .text_size(px(GestuTypeScale::SMALL))
         .font_weight(FontWeight::SEMIBOLD)
         .hover(|s| s.opacity(0.90))
         .on_click(move |_, window, app| on_toggle(window, app))
@@ -1362,7 +1362,7 @@ fn browser_hint(ctrl: &Arc<AppController>, palette: &GestuPalette) -> AnyElement
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(12.5))
+                .text_size(px(GestuTypeScale::SMALL))
                 .line_height(px(17.0))
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(BROWSER_HINT_TEXT),
@@ -1442,7 +1442,7 @@ fn browser_view(
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .text_size(px(12.0))
+        .text_size(px(GestuTypeScale::SMALL))
         .font_weight(FontWeight::SEMIBOLD)
         .hover(|s| s.opacity(0.90))
         .on_click(move |_, _, app| {
@@ -1491,7 +1491,7 @@ fn browser_view(
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .text_size(px(12.0))
+        .text_size(px(GestuTypeScale::SMALL))
         .font_weight(FontWeight::SEMIBOLD)
         .hover(|s| s.opacity(0.90))
         .on_click(move |_, window, app| on_pop_toggle(window, app))
@@ -1806,7 +1806,7 @@ fn review_view(
         Err(e) => {
             body = body.child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(GestuTypeScale::SMALL))
                     .text_color(argb_to_hsla(palette.on_surface_variant))
                     .child(e),
             );
@@ -2368,7 +2368,7 @@ fn task_card(
             .flex_1()
             .min_w_0()
             .truncate()
-            .text_size(px(13.5))
+            .text_size(px(GestuTypeScale::BODY))
             .font_weight(FontWeight::MEDIUM)
             .text_color(argb_to_hsla(palette.on_background))
             .child(task.title.clone()),
@@ -2378,7 +2378,7 @@ fn task_card(
             div()
                 .flex_shrink_0()
                 .font_family("JetBrains Mono")
-                .text_size(px(11.0))
+                .text_size(px(GestuTypeScale::CAPTION))
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(date),
         )
@@ -2395,13 +2395,13 @@ fn task_card(
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .text_size(px(11.0))
+            .text_size(px(GestuTypeScale::SMALL))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(argb_to_hsla(chip_fg))
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(11.0))
+                    .text_size(px(GestuTypeScale::SMALL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(argb_to_hsla(glyph_fg))
                     .child(glyph),
@@ -2429,7 +2429,7 @@ fn form_chip(
         .flex()
         .flex_row()
         .items_center()
-        .text_size(px(12.0))
+        .text_size(px(GestuTypeScale::SMALL))
         .font_weight(if selected {
             FontWeight::SEMIBOLD
         } else {
@@ -2485,7 +2485,7 @@ fn scheduled_section(
         .gap(px(GestuSpacing::SM))
         .child(
             div()
-                .text_size(px(13.5))
+                .text_size(px(GestuTypeScale::TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(argb_to_hsla(palette.on_background))
                 .child(SCHEDULED_SECTION_HEADER),
@@ -2494,7 +2494,7 @@ fn scheduled_section(
     if scheduled.is_empty() {
         section = section.child(
             div()
-                .text_size(px(12.5))
+                .text_size(px(GestuTypeScale::SMALL))
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(SCHEDULED_EMPTY_TEXT),
         );
@@ -2519,7 +2519,7 @@ fn scheduled_section(
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(12.5))
+                    .text_size(px(GestuTypeScale::SMALL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(argb_to_hsla(palette.on_background))
                     .child(schedule_label(task)),
@@ -2529,7 +2529,7 @@ fn scheduled_section(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.5))
+                    .text_size(px(GestuTypeScale::SMALL))
                     .text_color(argb_to_hsla(palette.on_surface_variant))
                     .child(task.prompt.clone()),
             );
@@ -2545,7 +2545,7 @@ fn scheduled_section(
                     .py(px(2.0))
                     .rounded(px(GestuRadius::PILL))
                     .bg(argb_to_hsla(palette.secondary_container))
-                    .text_size(px(11.0))
+                    .text_size(px(GestuTypeScale::SMALL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(argb_to_hsla(palette.on_secondary_container))
                     .child(preset),
@@ -2685,7 +2685,7 @@ fn scheduled_form(
         .child(
             div()
                 .min_w_0()
-                .text_size(px(11.5))
+                .text_size(px(GestuTypeScale::SMALL))
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(state.scheduled_preset.layman_summary()),
         );
@@ -2701,7 +2701,7 @@ fn scheduled_form(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(11.5))
+                .text_size(px(GestuTypeScale::SMALL))
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(err.clone()),
         );
@@ -2717,7 +2717,7 @@ fn scheduled_form(
             .py(px(7.0))
             .rounded(px(GestuRadius::PILL))
             .bg(argb_to_hsla(palette.primary))
-            .text_size(px(12.5))
+            .text_size(px(GestuTypeScale::SMALL))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(argb_to_hsla(palette.on_primary))
             .hover(|s| s.opacity(0.90))
@@ -2750,7 +2750,7 @@ fn preset_chips(
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .text_size(px(12.0))
+            .text_size(px(GestuTypeScale::SMALL))
             .font_weight(if is_selected {
                 FontWeight::SEMIBOLD
             } else {
@@ -2836,7 +2836,7 @@ fn new_job_form(
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .text_size(px(12.5))
+                        .text_size(px(GestuTypeScale::SMALL))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb_to_hsla(palette.on_primary))
                         .hover(|s| s.opacity(0.90))
@@ -2852,14 +2852,14 @@ fn new_job_form(
         .child(
             div()
                 .min_w_0()
-                .text_size(px(11.5))
+                .text_size(px(GestuTypeScale::SMALL))
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(state.preset.layman_summary()),
         )
         .when_some(state.form_error.clone(), |el, err| {
             el.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(GestuTypeScale::SMALL))
                     .text_color(argb_to_hsla(palette.on_surface_variant))
                     .child(err),
             )
