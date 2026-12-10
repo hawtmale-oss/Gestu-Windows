@@ -1483,7 +1483,7 @@ pub fn render_developer(
                         .w_full()
                         .mt(px(8.0))
                         .text_size(px(12.5))
-                        .text_color(argb_to_hsla(palette.on_surface))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
                         .child(info),
                 )
             })
