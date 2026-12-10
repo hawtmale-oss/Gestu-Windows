@@ -10,6 +10,7 @@
 //! sealed JSON commands through their relay inboxes — the relay only
 //! ever sees ciphertext and metadata.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -310,6 +311,20 @@ fn handle_relay_command(ctrl: &AppController, payload: &Value) -> Option<Value> 
     }
 }
 
+/// Pending-queue keys present in `current` but not in `prev`, sorted for
+/// determinism. The poller fires a phone push exactly when this is
+/// non-empty (edge-triggered: a persisting approval must not re-notify
+/// every poll cycle). Keys are `(kind, id)` — kind copied out of
+/// `PendingQueueEntry.kind: &'static str`.
+fn new_pending_keys(
+    prev: &HashSet<(String, u64)>,
+    current: &HashSet<(String, u64)>,
+) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = current.difference(prev).cloned().collect();
+    out.sort();
+    out
+}
+
 /// Start the relay inbox poller (idempotent per controller).
 pub fn start_relay_poller(ctrl: &Arc<AppController>) {
     use std::sync::atomic::Ordering;
@@ -322,6 +337,7 @@ pub fn start_relay_poller(ctrl: &Arc<AppController>) {
     let ctrl_poll = ctrl.clone();
     ctrl.runtime.spawn(async move {
         let client = relay_client();
+        let mut prev_pending: HashSet<(String, u64)> = HashSet::new();
         loop {
             tokio::time::sleep(Duration::from_secs(INBOX_POLL_SECS)).await;
             let Some(pairing) = ctrl_poll.settings.relay_pairing() else {
@@ -336,61 +352,98 @@ pub fn start_relay_poller(ctrl: &Arc<AppController>) {
                 .bearer_auth(&pairing.secret)
                 .send()
                 .await;
-            let Ok(resp) = inbox else { continue };
-            if resp.status().as_u16() == 401 {
-                // Revoked server-side: forget the pairing locally and stop.
-                tracing::warn!("relay: device revoked server-side; clearing local pairing");
-                ctrl_poll.settings.clear_relay_pairing();
-                break;
-            }
-            if !resp.status().is_success() {
-                continue;
-            }
-            let Ok(v) = resp.json::<Value>().await else { continue };
-            let Some(messages) = v.get("messages").and_then(|m| m.as_array()) else { continue };
-            let mut ack_ids: Vec<String> = Vec::new();
-            for msg in messages {
-                let Some(id) = msg.get("id").and_then(|x| x.as_str()) else { continue };
-                let Some(envelope) = msg.get("envelope_b64").and_then(|x| x.as_str()) else { continue };
-                match open_from(&priv_bytes, envelope) {
-                    Ok(opened) => {
-                        if let Ok(payload) = serde_json::from_slice::<Value>(&opened) {
-                            if let Some(reply) = handle_relay_command(&ctrl_poll, &payload) {
-                                if let Ok(reply_bytes) =
-                                    serde_json::to_vec(&reply)
-                                {
-                                    if let Ok(sealed) =
-                                        seal_to(&pairing.phone_pubkey_b64, &reply_bytes)
-                                    {
-                                        let _ = relay_send(
-                                            &client,
-                                            &pairing.secret,
-                                            &pairing.device_id,
-                                            "phone",
-                                            &sealed,
-                                        )
-                                        .await;
+            // Inbox handling is best-effort per cycle: a failed fetch/parse falls
+            // through to the push-notify check below (pending_queue() is local and
+            // infallible) instead of skipping it. The one exception is 401, which
+            // breaks out before notify, exactly as before.
+            if let Ok(resp) = inbox {
+                if resp.status().as_u16() == 401 {
+                    // Revoked server-side: forget the pairing locally and stop.
+                    tracing::warn!("relay: device revoked server-side; clearing local pairing");
+                    ctrl_poll.settings.clear_relay_pairing();
+                    break;
+                }
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(messages) = v.get("messages").and_then(|m| m.as_array()) {
+                            let mut ack_ids: Vec<String> = Vec::new();
+                            for msg in messages {
+                                let Some(id) = msg.get("id").and_then(|x| x.as_str()) else { continue };
+                                let Some(envelope) = msg.get("envelope_b64").and_then(|x| x.as_str()) else { continue };
+                                match open_from(&priv_bytes, envelope) {
+                                    Ok(opened) => {
+                                        if let Ok(payload) = serde_json::from_slice::<Value>(&opened) {
+                                            if let Some(reply) = handle_relay_command(&ctrl_poll, &payload) {
+                                                if let Ok(reply_bytes) =
+                                                    serde_json::to_vec(&reply)
+                                                {
+                                                    if let Ok(sealed) =
+                                                        seal_to(&pairing.phone_pubkey_b64, &reply_bytes)
+                                                    {
+                                                        let _ = relay_send(
+                                                            &client,
+                                                            &pairing.secret,
+                                                            &pairing.device_id,
+                                                            "phone",
+                                                            &sealed,
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        ack_ids.push(id.to_string());
+                                    }
+                                    Err(e) => {
+                                        // Poison envelope: ack it away so it cannot loop forever.
+                                        tracing::warn!("relay: undecryptable message dropped: {e}");
+                                        ack_ids.push(id.to_string());
                                     }
                                 }
                             }
+                            if !ack_ids.is_empty() {
+                                let _ = client
+                                    .post(format!("{RELAY_BASE_URL}/relay/ack"))
+                                    .bearer_auth(&pairing.secret)
+                                    .json(&json!({ "device_id": pairing.device_id, "ids": ack_ids }))
+                                    .send()
+                                    .await;
+                            }
                         }
-                        ack_ids.push(id.to_string());
-                    }
-                    Err(e) => {
-                        // Poison envelope: ack it away so it cannot loop forever.
-                        tracing::warn!("relay: undecryptable message dropped: {e}");
-                        ack_ids.push(id.to_string());
                     }
                 }
             }
-            if !ack_ids.is_empty() {
-                let _ = client
-                    .post(format!("{RELAY_BASE_URL}/relay/ack"))
+            // Edge-triggered phone push: notify only when a pending approval
+            // appears that was not in last cycle's snapshot. Best-effort and
+            // inline — a failed notify (including a non-configured relay, which
+            // answers 200 delivered:false) must never break the poll loop.
+            // prev_pending updates every cycle this point is reached, so a
+            // persisting approval notifies once, and a resolved-then-reappearing
+            // one (new id) notifies again.
+            let current_pending: HashSet<(String, u64)> = ctrl_poll
+                .gates
+                .pending_queue()
+                .iter()
+                .map(|entry| (entry.kind.to_string(), entry.id))
+                .collect();
+            if !new_pending_keys(&prev_pending, &current_pending).is_empty() {
+                match client
+                    .post(format!("{RELAY_BASE_URL}/relay/push/notify"))
                     .bearer_auth(&pairing.secret)
-                    .json(&json!({ "device_id": pairing.device_id, "ids": ack_ids }))
+                    .json(&json!({ "device_id": pairing.device_id }))
                     .send()
-                    .await;
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {}
+                    Ok(resp) => {
+                        tracing::warn!("relay: push notify HTTP {}", resp.status());
+                    }
+                    Err(e) => {
+                        tracing::warn!("relay: push notify failed: {e}");
+                    }
+                }
             }
+            prev_pending = current_pending;
         }
         ctrl_poll
             .relay_poller_running
@@ -490,5 +543,43 @@ mod tests {
         assert!(open_from(&priv_bytes, &B64.encode(b"short")).is_err());
         assert!(seal_to("not-base64!!", b"x").is_err());
         assert!(seal_to(&B64.encode(b"short"), b"x").is_err());
+    }
+
+    fn keys(items: &[(&str, u64)]) -> HashSet<(String, u64)> {
+        items.iter().map(|(k, id)| (k.to_string(), *id)).collect()
+    }
+
+    #[test]
+    fn new_pending_keys_empty_prev_returns_all_current_sorted() {
+        let prev = HashSet::new();
+        let current = keys(&[("plan", 2), ("action", 1), ("plan", 1)]);
+        assert_eq!(
+            new_pending_keys(&prev, &current),
+            vec![
+                ("action".to_string(), 1),
+                ("plan".to_string(), 1),
+                ("plan".to_string(), 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn new_pending_keys_unchanged_is_empty() {
+        let set = keys(&[("plan", 1), ("root", 7)]);
+        assert!(new_pending_keys(&set, &set).is_empty());
+        assert!(new_pending_keys(&HashSet::new(), &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn new_pending_keys_resolved_items_drop_and_only_new_surface() {
+        let prev = keys(&[("plan", 1), ("action", 3)]);
+        // ("plan",1) resolved, ("action",3) persists, ("root",9) is new.
+        let current = keys(&[("action", 3), ("root", 9)]);
+        assert_eq!(
+            new_pending_keys(&prev, &current),
+            vec![("root".to_string(), 9)]
+        );
+        // Everything resolved: nothing new, prev will simply be replaced.
+        assert!(new_pending_keys(&prev, &HashSet::new()).is_empty());
     }
 }
