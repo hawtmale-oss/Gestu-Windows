@@ -5918,10 +5918,20 @@ pub fn record_phone_pm_event(ctrl: &AppController, text: String) {
     let _ = ctrl.ui_tx.send(UiNotification::Refresh);
 }
 
-/// The existing PM conversation id without creating one: persisted id first
-/// (survives renames), then the legacy title match.
+/// The existing PM conversation id without creating one. Exact-title match
+/// wins (oldest thread — self-heals if a duplicate was ever created), then
+/// the persisted id (survives renaming the PM thread itself).
 fn pm_existing_conversation_id(ctrl: &AppController) -> Option<String> {
     let store = &ctrl.conversations_db;
+    let all = store.list_conversations().unwrap_or_default();
+    if let Some(found) = all
+        .iter()
+        .filter(|c| c.title == PM_CHAT_CONVERSATION_TITLE && !c.archived)
+        .min_by_key(|c| c.created_at)
+    {
+        ctrl.settings.set_pm_conversation_id(&found.id);
+        return Some(found.id.clone());
+    }
     if let Some(id) = ctrl.settings.pm_conversation_id() {
         if let Ok(Some(conv)) = store.get_conversation(&id) {
             if !conv.archived {
@@ -5929,12 +5939,7 @@ fn pm_existing_conversation_id(ctrl: &AppController) -> Option<String> {
             }
         }
     }
-    store
-        .list_conversations()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|c| c.title == PM_CHAT_CONVERSATION_TITLE && !c.archived)
-        .map(|c| c.id)
+    None
 }
 
 /// Find-or-create the dedicated phone PM conversation.
@@ -5978,13 +5983,15 @@ pub fn rename_pm_conversation(
         .filter(|c| !c.archived)
         .ok_or_else(|| "That conversation couldn't be found.".to_string())?;
     let old_title = conv.title.clone();
-    store
-        .rename_conversation(conversation_id, new_title)
-        .map_err(|e| format!("Couldn't rename the conversation. Please try again. ({e})"))?;
+    // Record BEFORE applying: the note resolves the PM thread by title/id, and
+    // renaming the PM thread itself first would orphan the note's lookup.
     record_phone_pm_event(
         ctrl,
         format!("[Phone] Renamed conversation '{old_title}' to '{new_title}'."),
     );
+    store
+        .rename_conversation(conversation_id, new_title)
+        .map_err(|e| format!("Couldn't rename the conversation. Please try again. ({e})"))?;
     Ok(new_title.to_string())
 }
 
