@@ -71,6 +71,37 @@ fn mark_receipt_reverted(id: String) {
     guard.get_or_insert_with(HashSet::new).insert(id);
 }
 
+/// S9b: human-readable one-liner for a stored run summary. Provider
+/// failures arrive as `Provider error: HTTP 402: {json}` blobs — show
+/// the provider's `message` in plain words; the raw text stays
+/// available in the expanded row. Fallback: first line, collapsed.
+pub fn plain_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(start) = trimmed.find('{') {
+        if let Some(value) = serde_json::Deserializer::from_str(&trimmed[start..])
+            .into_iter::<serde_json::Value>()
+            .next()
+            .map(|r| r.ok())
+            .flatten()
+        {
+            let msg = value
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .or_else(|| value.get("message").and_then(|m| m.as_str()))
+                .or_else(|| value.get("error").and_then(|e| e.as_str()));
+            if let Some(m) = msg {
+                let collapsed = m.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !collapsed.is_empty() {
+                    return collapsed;
+                }
+            }
+        }
+    }
+    let first_line = trimmed.lines().next().unwrap_or("").trim();
+    first_line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn render_activity(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
@@ -129,7 +160,7 @@ pub fn render_activity(
     let latest_summary = recent_24h
         .first()
         .map(|r| {
-            let head: String = r.summary.chars().take(160).collect();
+            let head: String = plain_summary(&r.summary).chars().take(200).collect();
             format!("{}: {}", r.task_description, head)
         })
         .unwrap_or_else(|| "All quiet in the last 24 hours.".into());
@@ -451,13 +482,18 @@ pub fn render_activity(
                                             palette.on_surface_variant
                                         }
                                     };
-                                    let preview_text =
-                                        if is_expanded || r.summary.chars().count() <= 220 {
-                                            r.summary.clone()
+                                    let preview_text = if is_expanded {
+                                        r.summary.clone()
+                                    } else {
+                                        let plain = plain_summary(&r.summary);
+                                        if plain.chars().count() <= 220 {
+                                            plain
                                         } else {
-                                            let head: String = r.summary.chars().take(220).collect();
+                                            let head: String =
+                                                plain.chars().take(220).collect();
                                             format!("{head}…")
-                                        };
+                                        }
+                                    };
                                     div()
                                         .id(SharedString::from(format!("run-row-{}", r.id)))
                                         .cursor_pointer()
@@ -1232,5 +1268,27 @@ mod tests {
         assert_eq!(format_duration_ms(420), "420ms");
         assert_eq!(format_duration_ms(1420), "1.4s");
         assert_eq!(format_duration_ms(125_000), "2m 5s");
+    }
+
+    #[test]
+    fn plain_summary_extracts_provider_message() {
+        let raw = "Provider error: HTTP 402: {\n  \"error\": {\n    \"code\": 402,\n    \"message\": \"Your prepayment credits are depleted. Please go to AI Studio\"\n  }\n}";
+        assert_eq!(
+            plain_summary(raw),
+            "Your prepayment credits are depleted. Please go to AI Studio"
+        );
+        assert_eq!(plain_summary("{\"message\": \"hi  there\"}"), "hi there");
+        assert_eq!(plain_summary("{\"error\": \"boom\"}"), "boom");
+    }
+
+    #[test]
+    fn plain_summary_falls_back_to_first_line() {
+        assert_eq!(plain_summary("  plain text  "), "plain text");
+        assert_eq!(
+            plain_summary("first line\nsecond line ignored"),
+            "first line"
+        );
+        assert_eq!(plain_summary(""), "");
+        assert_eq!(plain_summary("{not json"), "{not json");
     }
 }

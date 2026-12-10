@@ -237,6 +237,24 @@ impl SteeringQueue {
     pub fn clear(&self) {
         self.pending.lock().expect("steering queue lock").clear();
     }
+
+    /// S9b: snapshot without draining (composer queue chips).
+    pub fn snapshot(&self) -> Vec<String> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// S9b: remove the queued message at `index` (0 = oldest).
+    pub fn remove_at(&self, index: usize) -> Option<String> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(index)
+    }
 }
 
 /// How a mid-turn user steering correction should be delivered.

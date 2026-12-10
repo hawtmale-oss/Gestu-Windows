@@ -120,6 +120,21 @@ impl TurnRuntime {
         self.is_streaming.load(Ordering::SeqCst)
     }
 
+    /// S9b: queued steering messages, oldest first (composer chips).
+    pub fn queued_steering(&self) -> Vec<String> {
+        self.steering_queue.snapshot()
+    }
+
+    /// S9b: remove one queued steering message; keeps the legacy
+    /// pending counter in step best-effort (engine drain is truth).
+    pub fn remove_queued_steering(&self, index: usize) -> Option<String> {
+        let removed = self.steering_queue.remove_at(index)?;
+        self.pending_steering_count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(1)))
+            .ok();
+        Some(removed)
+    }
+
     /// Install this turn's cancel sender, replacing any stale one
     /// (mirrors `*turn_cancel_tx.lock() = Some(cancel_tx)`).
     pub fn set_cancel(&self, tx: watch::Sender<bool>) {

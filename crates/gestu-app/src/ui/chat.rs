@@ -140,6 +140,14 @@ pub fn render_chat(
     let pending_attachment_count = pending_views.len();
     let is_streaming = ctrl.is_streaming.load(Ordering::SeqCst);
     let pending_steer_count = ctrl.pending_steering_count.load(Ordering::SeqCst);
+    // S9b: queued steering messages for the active conversation (chips).
+    let queued_steering: Vec<String> = if is_streaming {
+        ctrl.active_runtime().queued_steering()
+    } else {
+        Vec::new()
+    };
+    let ctrl_chip = ctrl.clone();
+    let comp_chip = composer.clone();
     let stream_elapsed = ctrl.stream_elapsed_secs();
     let (stream_text, stream_reasoning, stream_status) = if is_streaming {
         (
@@ -292,6 +300,79 @@ pub fn render_chat(
         .flex_shrink_0()
         .flex()
         .flex_col()
+        // S9b: queued steering chips — click loads back into the composer
+        // for editing, × discards. No labels; the chips are the messages.
+        .when(!queued_steering.is_empty(), |el| {
+            let mut row = el
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .pb(px(8.0)),
+                );
+            for (i, msg) in queued_steering.iter().enumerate() {
+                let label: String = msg.chars().take(40).collect();
+                let label = if msg.chars().count() > 40 {
+                    format!("{label}…")
+                } else {
+                    label
+                };
+                let ctrl_i = ctrl_chip.clone();
+                let ctrl_x = ctrl_chip.clone();
+                let comp_i = comp_chip.clone();
+                let full = msg.clone();
+                row = row.child(
+                    div()
+                        .id(format!("steer-chip-{i}"))
+                        .cursor_pointer()
+                        .rounded(px(GestuRadius::PILL))
+                        .border_1()
+                        .border_color(argb_alpha(palette.secondary, 0.45))
+                        .bg(argb_to_hsla(palette.secondary_container))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .hover(|s| s.opacity(0.92))
+                        .on_click(move |_, window, cx| {
+                            let rt = ctrl_i.active_runtime();
+                            if rt.remove_queued_steering(i).is_some() {
+                                comp_i.update(cx, |st, cx_in| {
+                                    st.set_value(&full, window, cx_in);
+                                });
+                                comp_i.read(cx).focus_handle(cx).focus(window, cx);
+                            }
+                            cx.refresh_windows();
+                        })
+                        .child(
+                            div()
+                                .text_size(px(crate::ui::tokens::GestuTypeScale::SMALL))
+                                .text_color(argb_to_hsla(palette.on_secondary_container))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .id(format!("steer-chip-x-{i}"))
+                                .cursor_pointer()
+                                .px(px(2.0))
+                                .text_size(px(crate::ui::tokens::GestuTypeScale::SMALL))
+                                .text_color(argb_to_hsla(palette.on_secondary_container))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = ctrl_x.active_runtime().remove_queued_steering(i);
+                                    cx.refresh_windows();
+                                })
+                                .child("×"),
+                        ),
+                );
+            }
+            row
+        })
         // Sleek bottom-right scroll-follow pill above the composer (no lonely padlock!).
         .when(show_jump || show_following_pill, |el| {
             el.child(
