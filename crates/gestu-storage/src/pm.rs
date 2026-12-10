@@ -260,6 +260,30 @@ impl ConversationStore {
         Ok(n > 0)
     }
 
+    /// Deletes one task row. Returns `true` if a row matched.
+    pub fn delete_work_task(&self, id: &str) -> Result<bool, DbError> {
+        let conn = lock_recover(&self.conn);
+        let n = conn.execute("DELETE FROM workTaskEntity WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    /// Deletes one worktree row. Returns `true` if a row matched.
+    pub fn delete_worktree(&self, id: &str) -> Result<bool, DbError> {
+        let conn = lock_recover(&self.conn);
+        let n = conn.execute("DELETE FROM worktreeEntity WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    /// Deletes every review annotation for one task.
+    pub fn delete_review_annotations_for_task(&self, task_id: &str) -> Result<(), DbError> {
+        let conn = lock_recover(&self.conn);
+        conn.execute(
+            "DELETE FROM reviewAnnotationEntity WHERE workTaskId = ?1",
+            params![task_id],
+        )?;
+        Ok(())
+    }
+
     /// Overwrites the link fields (`conversationId`, `worktreeId`, `prUrl`,
     /// `prNumber`, `baseSha`); `None` clears the field. Blank strings are
     /// treated as `None`. Bumps `updatedAt`. Returns `true` if a row matched.

@@ -335,6 +335,15 @@ fn parse_worktree_list(text: &str) -> Vec<GitWorktree> {
     worktrees
 }
 
+/// Deletes a local branch (`git branch -D <branch>`). Caller validates the
+/// ref shape implicitly via git; force-delete so merged or not, the branch
+/// goes (clear-finished cleanup of job branches).
+pub fn delete_branch(repo: &Path, branch: &str) -> Result<(), String> {
+    validate_ref_arg(branch, "branch")?;
+    git_stdout(repo, &strings_to_args(&["branch", "-D", branch]))?;
+    Ok(())
+}
+
 pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
     let mut args: Vec<OsString> = strings_to_args(&["worktree", "remove"]);
     if force {

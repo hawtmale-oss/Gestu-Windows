@@ -39,6 +39,9 @@ pub const EMPTY_TASKS_TEXT: &str = "No jobs yet \u{2014} describe one below.";
 /// S6a: finished-filter toggle chip label (tasks header).
 pub const FINISHED_TOGGLE_LABEL: &str = "Finished";
 
+/// Clear-finished button label (tasks header, shown when finished jobs exist).
+pub const CLEAR_FINISHED_LABEL: &str = "Clear finished";
+
 /// S6a: shown when every task is finished and the filter hides them.
 pub const NO_CURRENT_JOBS_TEXT: &str = "No current jobs.";
 
@@ -641,6 +644,7 @@ pub struct ProjectsCallbacks {
     pub on_review_action: Arc<dyn Fn(ReviewUiAction, &mut Window, &mut App) + 'static>,
     /// S6a: flip `ProjectsUiState::show_finished` (shell owns the slot).
     pub on_toggle_finished: Arc<dyn Fn(&mut App) + 'static>,
+    pub on_clear_finished: Arc<dyn Fn(String, &mut App) + 'static>,
     /// S7b: validate the scheduled form and create the task for the
     /// selected project (shell reads the entities, like
     /// `on_start_job`; window needed to clear the prompt).
@@ -1387,14 +1391,35 @@ pub fn render_projects(
                         .child(finished_count.to_string()),
                 );
             }
-            task_list = task_list.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(toggle_chip),
-            );
+            let mut header_row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(toggle_chip);
+            if finished_count > 0 {
+                let on_clear = callbacks.on_clear_finished.clone();
+                let pid_clear = project.id.clone();
+                header_row = header_row
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("project-clear-finished")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .border_1()
+                            .border_color(line)
+                            .text_size(px(GestuTypeScale::SMALL))
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
+                            .on_click(move |_, _, app| on_clear(pid_clear.clone(), app))
+                            .child(CLEAR_FINISHED_LABEL),
+                    );
+            }
+            task_list = task_list.child(header_row);
         }
         if tasks.is_empty() {
             task_list = task_list.child(
@@ -3399,6 +3424,7 @@ mod tests {
         );
         assert_eq!(EMPTY_TASKS_TEXT, "No jobs yet \u{2014} describe one below.");
         assert_eq!(FINISHED_TOGGLE_LABEL, "Finished");
+        assert_eq!(CLEAR_FINISHED_LABEL, "Clear finished");
         assert_eq!(NO_CURRENT_JOBS_TEXT, "No current jobs.");
         assert_eq!(PROMPT_PLACEHOLDER, "What would you like done?");
     }

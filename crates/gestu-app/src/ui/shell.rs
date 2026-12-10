@@ -919,6 +919,8 @@ impl Render for GestuShell {
         let ctrl_pj_start = ctrl.clone();
         let pj_slot_toggle = self.projects_state.clone();
         let pj_slot_finished = self.projects_state.clone();
+        let pj_slot_clear = self.projects_state.clone();
+        let ctrl_pj_clear = ctrl.clone();
         let pj_slot_pop = self.projects_state.clone();
         let ctrl_pj_toggle = ctrl.clone();
         let pj_slot_sched_create = self.projects_state.clone();
@@ -1092,6 +1094,24 @@ impl Render for GestuShell {
                     let mut g = lock_recover(&pj_slot_finished);
                     g.show_finished = !g.show_finished;
                 }
+                app.refresh_windows();
+            }),
+            // Clear finished jobs in the selected project (gate-confirmed).
+            on_clear_finished: Arc::new(move |pid, app| {
+                let ctrl_c = ctrl_pj_clear.clone();
+                let slot_c = pj_slot_clear.clone();
+                {
+                    let mut g = lock_recover(&slot_c);
+                    g.error = None;
+                }
+                ctrl_c.clone().runtime.spawn(async move {
+                    let res = ctrl_c.clear_finished_jobs(&pid).await;
+                    let mut g = lock_recover(&slot_c);
+                    match res {
+                        Ok(_) => g.error = None,
+                        Err(e) => g.error = Some(e),
+                    }
+                });
                 app.refresh_windows();
             }),
             // S7b: validate the scheduled form (pure helper in

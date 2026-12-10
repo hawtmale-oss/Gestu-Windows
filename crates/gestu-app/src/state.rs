@@ -4685,6 +4685,81 @@ impl AppController {
         }
     }
 
+    /// Clear every finished job (Done/Cancelled) in one project: consent-gate
+    /// first, then remove each job's worktree + branch and delete its task,
+    /// worktree, and annotation rows. Jobs still needing an answer
+    /// (AwaitingReview/Running/Queued/Failed) are never touched. Returns the
+    /// number of jobs cleared. Conversation transcripts are kept.
+    pub async fn clear_finished_jobs(&self, project_id: &str) -> Result<usize, String> {
+        let project = self
+            .conversations_db
+            .get_project(project_id)
+            .map_err(|_| "Gestu couldn't load that project.".to_string())?
+            .ok_or_else(|| "That project couldn't be found.".to_string())?;
+        let finished: Vec<WorkTask> = self
+            .conversations_db
+            .list_work_tasks(project_id, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| {
+                matches!(t.status, WorkTaskStatus::Done | WorkTaskStatus::Cancelled)
+            })
+            .collect();
+        if finished.is_empty() {
+            return Ok(0);
+        }
+        let folder = project_name_for_folder(Path::new(&project.root_path));
+        let summary = format!(
+            "Clear {} finished job{} in {folder}? Their worktrees and branches will be removed. Running and awaiting-review jobs stay.",
+            finished.len(),
+            if finished.len() == 1 { "" } else { "s" }
+        );
+        let confirmed = self
+            .gates
+            .action
+            .confirm_action(
+                DestructiveActionType::HostFileWrite,
+                summary,
+                folder,
+                vec![("Finished jobs".into(), finished.len().to_string())],
+                project.root_path.clone(),
+                None,
+            )
+            .await;
+        if !confirmed {
+            return Err("Nothing was cleared.".to_string());
+        }
+        let root = Path::new(&project.root_path);
+        let worktrees = self
+            .conversations_db
+            .list_worktrees(project_id)
+            .unwrap_or_default();
+        let mut cleared = 0usize;
+        for task in &finished {
+            if let Some(wt_id) = task.worktree_id.as_deref() {
+                if let Some(row) = worktrees.iter().find(|w| w.id == wt_id) {
+                    if let Ok(contained) =
+                        contained_worktree_path(root, Path::new(&row.path))
+                    {
+                        let _ = git::remove_worktree(root, &contained, true);
+                    }
+                    let _ = git::delete_branch(root, &row.branch);
+                }
+                let _ = self.conversations_db.delete_worktree(wt_id);
+            }
+            let _ = self
+                .conversations_db
+                .delete_review_annotations_for_task(&task.id);
+            match self.conversations_db.delete_work_task(&task.id) {
+                Ok(true) => cleared += 1,
+                Ok(false) => {}
+                Err(e) => self.report_db_error("clear finished job row", &e),
+            }
+        }
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+        Ok(cleared)
+    }
+
     /// "Undo…": consent-gate first, then discard every uncommitted
     /// worktree change (`git restore` + `git clean -fd`) and land the
     /// task in `Cancelled` (the job is effectively abandoned).
