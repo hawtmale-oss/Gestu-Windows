@@ -534,8 +534,10 @@ pub struct ProjectsUiState {
     /// S5: annotation composer input (created lazily by the shell's
     /// review callback on first line click; `window` is needed there).
     pub annotation_input: Option<Entity<InputState>>,
-    /// S6a: show finished (Done/Cancelled) tasks in the list.
-    pub show_finished: bool,
+    /// Segmented jobs-list filter (default: Needs review).
+    pub filter: ProjectsFilter,
+    /// New-job form expanded (progressive disclosure; collapsed by default).
+    pub show_new_job_form: bool,
     pub clear_finished_pending: bool,
     pub review_focus: Option<FocusHandle>,
     /// S7b: scheduled-task prompt (mirrors the new-job `prompt`
@@ -580,7 +582,8 @@ impl ProjectsUiState {
             review_error: None,
             annotation_target: None,
             annotation_input: None,
-            show_finished: false,
+            filter: ProjectsFilter::default(),
+            show_new_job_form: false,
             clear_finished_pending: false,
             review_focus: None,
             scheduled_prompt,
@@ -658,8 +661,10 @@ pub struct ProjectsCallbacks {
     /// S5: review open/close/annotate/keep/ask/undo (shell owns the
     /// state slot + async gate spawns; see `ReviewUiAction`).
     pub on_review_action: Arc<dyn Fn(ReviewUiAction, &mut Window, &mut App) + 'static>,
-    /// S6a: flip `ProjectsUiState::show_finished` (shell owns the slot).
-    pub on_toggle_finished: Arc<dyn Fn(&mut App) + 'static>,
+    /// Segmented jobs-list filter setter (shell owns the slot).
+    pub on_set_filter: Arc<dyn Fn(ProjectsFilter, &mut App) + 'static>,
+    /// Toggle the collapsed new-job form (shell owns the slot).
+    pub on_toggle_new_job: Arc<dyn Fn(&mut App) + 'static>,
     pub on_clear_finished: Arc<dyn Fn(String, &mut App) + 'static>,
     /// S7b: validate the scheduled form and create the task for the
     /// selected project (shell reads the entities, like
@@ -1010,9 +1015,75 @@ pub fn is_finished(status: WorkTaskStatus) -> bool {
     matches!(status, WorkTaskStatus::Done | WorkTaskStatus::Cancelled)
 }
 
-/// S6a: finished-filter predicate for the task list.
-pub fn task_visible(status: WorkTaskStatus, show_finished: bool) -> bool {
-    show_finished || !is_finished(status)
+/// Jobs-list segment filter (macOS-style segmented control; default
+/// surfaces what needs the user, everything else is one click away).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectsFilter {
+    #[default]
+    NeedsReview,
+    Working,
+    Failed,
+    Finished,
+    All,
+}
+
+impl ProjectsFilter {
+    pub const ALL: [Self; 5] = [
+        Self::NeedsReview,
+        Self::Working,
+        Self::Failed,
+        Self::Finished,
+        Self::All,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NeedsReview => "Needs review",
+            Self::Working => "Working",
+            Self::Failed => "Failed",
+            Self::Finished => "Finished",
+            Self::All => "All",
+        }
+    }
+
+    pub fn includes(self, status: WorkTaskStatus) -> bool {
+        match self {
+            Self::NeedsReview => matches!(
+                status,
+                WorkTaskStatus::AwaitingReview | WorkTaskStatus::ChangesRequested
+            ),
+            Self::Working => matches!(status, WorkTaskStatus::Running | WorkTaskStatus::Queued),
+            Self::Failed => status == WorkTaskStatus::Failed,
+            Self::Finished => is_finished(status),
+            Self::All => true,
+        }
+    }
+}
+
+/// Segment-filter predicate for the task list.
+pub fn task_visible(status: WorkTaskStatus, filter: ProjectsFilter) -> bool {
+    filter.includes(status)
+}
+
+/// Partitions visible tasks into display groups (Needs review → Working →
+/// Failed → Finished), preserving the incoming sorted order within each
+/// group; empty groups are omitted.
+pub fn project_task_groups<'a>(
+    tasks: &[&'a WorkTask],
+) -> Vec<(&'static str, Vec<&'a WorkTask>)> {
+    [
+        ("Needs review", ProjectsFilter::NeedsReview),
+        ("Working", ProjectsFilter::Working),
+        ("Failed", ProjectsFilter::Failed),
+        ("Finished", ProjectsFilter::Finished),
+    ]
+    .into_iter()
+    .filter_map(|(label, f)| {
+        let items: Vec<&WorkTask> =
+            tasks.iter().filter(|t| f.includes(t.status)).copied().collect();
+        (!items.is_empty()).then_some((label, items))
+    })
+    .collect()
 }
 
 /// Display ordering rank: things waiting on the user first, then active,
@@ -1080,6 +1151,8 @@ pub fn render_projects(
         root = root.child(
             div()
                 .w_full()
+                .flex()
+                .flex_row()
                 .px(px(GestuSpacing::XL))
                 .pt(px(GestuSpacing::MD))
                 .child(
@@ -1304,6 +1377,8 @@ pub fn render_projects(
 
         right = right.child(browser_toolbar(palette, state, callbacks));
 
+        let on_new_job_btn = callbacks.on_toggle_new_job.clone();
+        let form_open = state.show_new_job_form;
         right = right.child(
             div()
                 .w_full()
@@ -1311,33 +1386,81 @@ pub fn render_projects(
                 .pt(px(GestuSpacing::LG))
                 .pb(px(GestuSpacing::MD))
                 .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .flex_row()
+                .items_start()
+                .gap(px(GestuSpacing::MD))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(GestuTypeScale::HEADLINE))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .child(project.name.clone()),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(GestuTypeScale::HEADLINE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_background))
+                                .child(project.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(GestuTypeScale::SMALL))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                // Display strip: rows stored before the
+                                // storage-side normalize still carry `\\?\`.
+                                .child(crate::state::strip_verbatim_prefix(&project.root_path)),
+                        ),
                 )
                 .child(
                     div()
-                        .min_w_0()
-                        .truncate()
+                        .id("project-new-job-toggle")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
                         .text_size(px(GestuTypeScale::SMALL))
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        // Display strip: rows stored before the
-                        // storage-side normalize still carry `\\?\`.
-                        .child(crate::state::strip_verbatim_prefix(&project.root_path)),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .hover(|s| s.opacity(0.90))
+                        .on_click(move |_, _, app| on_new_job_btn(app))
+                        .child(
+                            icon(
+                                IconName::Plus,
+                                px(13.0),
+                                argb_to_hsla(if form_open {
+                                    palette.on_primary
+                                } else {
+                                    palette.on_secondary_container
+                                }),
+                            ),
+                        )
+                        .child("New job")
+                        .bg(argb_to_hsla(if form_open {
+                            palette.primary
+                        } else {
+                            palette.secondary_container
+                        }))
+                        .text_color(argb_to_hsla(if form_open {
+                            palette.on_primary
+                        } else {
+                            palette.on_secondary_container
+                        })),
                 ),
         );
 
         let finished_count = tasks.iter().filter(|t| is_finished(t.status)).count();
         let visible_tasks: Vec<&WorkTask> = tasks
             .iter()
-            .filter(|t| task_visible(t.status, state.show_finished))
+            .filter(|t| task_visible(t.status, state.filter))
             .collect();
 
         let mut task_list = div()
@@ -1351,68 +1474,60 @@ pub fn render_projects(
             .flex_col()
             .gap(px(GestuSpacing::SM));
         if !tasks.is_empty() {
-            // S6a: finished-filter toggle at the tasks header (count
-            // badge only when there are finished tasks to show).
-            let on_toggle_finished = callbacks.on_toggle_finished.clone();
-            let show_finished = state.show_finished;
-            let mut toggle_chip = div()
-                .id("project-finished-toggle")
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(GestuRadius::PILL))
+            // Segmented status filter (macOS-style): one quiet control with
+            // counts; only the selected segment carries emphasis.
+            let on_set_filter = callbacks.on_set_filter.clone();
+            let active_filter = state.filter;
+            let mut segmented = div()
+                .id("project-filter-segments")
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(5.0))
-                .text_size(px(GestuTypeScale::SMALL))
-                .font_weight(FontWeight::SEMIBOLD)
-                .on_click(move |_, _, app| on_toggle_finished(app))
-                .child(FINISHED_TOGGLE_LABEL);
-            toggle_chip = if show_finished {
-                toggle_chip
-                    .bg(argb_to_hsla(palette.primary))
-                    .text_color(argb_to_hsla(palette.on_primary))
-            } else {
-                toggle_chip
-                    .bg(argb_to_hsla(palette.surface_container))
-                    .border_1()
-                    .border_color(line)
-                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                    .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-            };
-            if finished_count > 0 {
-                toggle_chip = toggle_chip.child(
-                    div()
-                        .flex_shrink_0()
-                        .min_w(px(19.0))
-                        .h(px(19.0))
-                        .px(px(5.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(if show_finished {
-                            argb_alpha(palette.on_primary, 0.25)
-                        } else {
-                            argb_to_hsla(palette.secondary_container)
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(GestuTypeScale::CAPTION))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(if show_finished {
-                            argb_to_hsla(palette.on_primary)
-                        } else {
-                            argb_to_hsla(palette.on_secondary_container)
-                        })
-                        .child(finished_count.to_string()),
-                );
+                .gap(px(2.0))
+                .p(px(2.0))
+                .rounded(px(GestuRadius::PILL))
+                .bg(argb_to_hsla(palette.surface_container))
+                .border_1()
+                .border_color(line);
+            for f in ProjectsFilter::ALL {
+                let count = tasks.iter().filter(|t| f.includes(t.status)).count();
+                let label = if count > 0 {
+                    format!("{} {count}", f.label())
+                } else {
+                    f.label().to_string()
+                };
+                let selected = f == active_filter;
+                let on_click_filter = on_set_filter.clone();
+                let mut seg = div()
+                    .id(SharedString::from(format!(
+                        "project-filter-{}",
+                        f.label().to_ascii_lowercase().replace(' ', "-")
+                    )))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .text_size(px(GestuTypeScale::SMALL))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .on_click(move |_, _, app| on_click_filter(f, app))
+                    .child(label);
+                seg = if selected {
+                    seg.bg(argb_to_hsla(palette.primary_container))
+                        .text_color(argb_to_hsla(palette.on_primary_container))
+                } else {
+                    seg.text_color(argb_to_hsla(palette.on_surface_variant))
+                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                };
+                segmented = segmented.child(seg);
             }
             let mut header_row = div()
                 .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
-                .child(toggle_chip);
+                .child(segmented);
             if finished_count > 0 {
                 let on_clear = callbacks.on_clear_finished.clone();
                 let pid_clear = project.id.clone();
@@ -1454,15 +1569,38 @@ pub fn render_projects(
                     .child(EMPTY_TASKS_TEXT),
             );
         } else if visible_tasks.is_empty() {
+            let empty_text = match state.filter {
+                ProjectsFilter::NeedsReview => NO_CURRENT_JOBS_TEXT,
+                ProjectsFilter::Working => "Nothing working right now.",
+                ProjectsFilter::Failed => "No failed jobs.",
+                ProjectsFilter::Finished => "No finished jobs yet.",
+                ProjectsFilter::All => NO_CURRENT_JOBS_TEXT,
+            };
             task_list = task_list.child(
                 div()
                     .text_size(px(GestuTypeScale::SMALL))
                     .text_color(argb_to_hsla(palette.on_surface_variant))
-                    .child(NO_CURRENT_JOBS_TEXT),
+                    .child(empty_text),
             );
         }
-        for task in &visible_tasks {
-            task_list = task_list.child(task_card(ctrl, palette, task, callbacks));
+        if state.filter == ProjectsFilter::All {
+            for (label, group) in project_task_groups(&visible_tasks) {
+                task_list = task_list.child(
+                    div()
+                        .pt(px(GestuSpacing::SM))
+                        .text_size(px(GestuTypeScale::SMALL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(label),
+                );
+                for task in &group {
+                    task_list = task_list.child(task_card(ctrl, palette, task, callbacks));
+                }
+            }
+        } else {
+            for task in &visible_tasks {
+                task_list = task_list.child(task_card(ctrl, palette, task, callbacks));
+            }
         }
         // S7b: Scheduled section below the task list (same scroll
         // column; hidden with the list in Browser/Review views).
@@ -1475,7 +1613,7 @@ pub fn render_projects(
         // task list + new-job form.
         let main_content: AnyElement = if let Some(task) = review_task {
             review_view(ctrl, palette, state, callbacks, task).into_any_element()
-        } else {
+        } else if state.show_new_job_form {
             div()
                 .flex_1()
                 .min_h_0()
@@ -1483,6 +1621,14 @@ pub fn render_projects(
                 .flex_col()
                 .child(task_list)
                 .child(new_job_form(palette, state, callbacks))
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(task_list)
                 .into_any_element()
         };
         if state.browser_open {
@@ -1613,6 +1759,8 @@ fn browser_toolbar(
     };
     div()
         .w_full()
+        .flex()
+        .flex_row()
         .flex_shrink_0()
         .px(px(GestuSpacing::XL))
         .pt(px(GestuSpacing::MD))
@@ -3644,14 +3792,65 @@ mod tests {
             WorkTaskStatus::Failed,
         ] {
             assert!(!is_finished(status), "{status:?} is not finished");
-            assert!(task_visible(status, false), "{status:?} visible by default");
-            assert!(task_visible(status, true), "{status:?} visible when shown");
         }
         for status in [WorkTaskStatus::Done, WorkTaskStatus::Cancelled] {
             assert!(is_finished(status), "{status:?} is finished");
-            assert!(!task_visible(status, false), "{status:?} hidden by default");
-            assert!(task_visible(status, true), "{status:?} visible when shown");
         }
+        // Segment filter: each status lands in exactly one non-All segment,
+        // and All shows everything.
+        use WorkTaskStatus as S;
+        let cases: [(S, ProjectsFilter); 7] = [
+            (S::AwaitingReview, ProjectsFilter::NeedsReview),
+            (S::ChangesRequested, ProjectsFilter::NeedsReview),
+            (S::Running, ProjectsFilter::Working),
+            (S::Queued, ProjectsFilter::Working),
+            (S::Failed, ProjectsFilter::Failed),
+            (S::Done, ProjectsFilter::Finished),
+            (S::Cancelled, ProjectsFilter::Finished),
+        ];
+        for (status, home) in cases {
+            for f in ProjectsFilter::ALL {
+                assert_eq!(
+                    task_visible(status, f),
+                    f == ProjectsFilter::All || f == home,
+                    "{status:?} in {f:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn task_groups_partition_in_display_order() {
+        let mk = |status: WorkTaskStatus, created_at: i64| WorkTask {
+            id: format!("t-{created_at}"),
+            project_id: "p1".into(),
+            worktree_id: None,
+            title: format!("job {created_at}"),
+            prompt: String::new(),
+            status,
+            conversation_id: None,
+            safety_preset: Some("safe".to_string()),
+            model_instance_id: None,
+            model_id: None,
+            thinking_depth: None,
+            base_sha: None,
+            pr_url: None,
+            pr_number: None,
+            pushed_at: None,
+            created_at,
+            updated_at: created_at,
+        };
+        let tasks = vec![
+            mk(WorkTaskStatus::Done, 1),
+            mk(WorkTaskStatus::AwaitingReview, 2),
+            mk(WorkTaskStatus::Running, 3),
+            mk(WorkTaskStatus::Failed, 4),
+        ];
+        let refs: Vec<&WorkTask> = tasks.iter().collect();
+        let groups = project_task_groups(&refs);
+        let labels: Vec<&str> = groups.iter().map(|(l, _)| *l).collect();
+        assert_eq!(labels, ["Needs review", "Working", "Failed", "Finished"]);
+        assert!(groups.iter().all(|(_, g)| g.len() == 1));
     }
 
     #[test]

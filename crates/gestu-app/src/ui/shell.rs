@@ -934,6 +934,7 @@ impl Render for GestuShell {
         let ctrl_pj_sched_edit = ctrl.clone();
         let pj_slot_sched_cancel = self.projects_state.clone();
 
+        let pj_slot_filter = pj_slot_finished.clone();
         let projects_callbacks = ProjectsCallbacks {
             on_select_project: Arc::new(move |pid, app| {
                 let (browser_open, was_popped) = {
@@ -941,6 +942,7 @@ impl Render for GestuShell {
                     g.selected_project_id = Some(pid.clone());
                     g.error = None;
                     g.form_error = None;
+                    g.show_new_job_form = false;
                     // Landing on a project always shows its job list —
                     // re-clicking the current project exits any open review.
                     g.review_task_id = None;
@@ -1088,11 +1090,19 @@ impl Render for GestuShell {
                     }
                 })
             },
-            // S6a: finished-filter toggle (Done/Cancelled visibility).
-            on_toggle_finished: Arc::new(move |app| {
+            // Segmented jobs-list filter (Needs review/Working/Failed/Finished/All).
+            on_set_filter: Arc::new(move |filter, app| {
+                {
+                    let mut g = lock_recover(&pj_slot_filter);
+                    g.filter = filter;
+                }
+                app.refresh_windows();
+            }),
+            // Progressive disclosure: expand/collapse the new-job form.
+            on_toggle_new_job: Arc::new(move |app| {
                 {
                     let mut g = lock_recover(&pj_slot_finished);
-                    g.show_finished = !g.show_finished;
+                    g.show_new_job_form = !g.show_new_job_form;
                 }
                 app.refresh_windows();
             }),
@@ -1329,6 +1339,7 @@ impl Render for GestuShell {
                 match result {
                     Ok(_) => {
                         g.form_error = None;
+                        g.show_new_job_form = false;
                         drop(g);
                         prompt_ent.update(app, |st, c| st.set_value("", window, c));
                     }
