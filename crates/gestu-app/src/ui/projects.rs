@@ -34,10 +34,7 @@ use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing, GestuTypeScal
 pub const EMPTY_PROJECTS_TEXT: &str = "Projects are folders Gestu works in. Pick a folder to start \u{2014} Gestu makes a safe copy for each job, so your original only changes when you choose Keep.";
 
 /// Empty-tasks line, shown above the new-job form.
-pub const EMPTY_TASKS_TEXT: &str = "No jobs yet \u{2014} describe one below.";
-
-/// S6a: finished-filter toggle chip label (tasks header).
-pub const FINISHED_TOGGLE_LABEL: &str = "Finished";
+pub const EMPTY_TASKS_TEXT: &str = "No jobs yet \u{2014} use New job to describe one.";
 
 /// Clear-finished button label (tasks header, shown when finished jobs exist).
 pub const CLEAR_FINISHED_LABEL: &str = "Clear finished";
@@ -3678,8 +3675,7 @@ mod tests {
             EMPTY_PROJECTS_TEXT,
             "Projects are folders Gestu works in. Pick a folder to start \u{2014} Gestu makes a safe copy for each job, so your original only changes when you choose Keep."
         );
-        assert_eq!(EMPTY_TASKS_TEXT, "No jobs yet \u{2014} describe one below.");
-        assert_eq!(FINISHED_TOGGLE_LABEL, "Finished");
+        assert_eq!(EMPTY_TASKS_TEXT, "No jobs yet \u{2014} use New job to describe one.");
         assert_eq!(CLEAR_FINISHED_LABEL, "Clear finished");
         assert_eq!(NO_CURRENT_JOBS_TEXT, "No current jobs.");
         assert_eq!(PROMPT_PLACEHOLDER, "What would you like done?");
