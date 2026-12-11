@@ -2822,9 +2822,8 @@ fn task_card(
         .border_color(hairline(palette))
         .bg(argb_to_hsla(palette.surface_container_low))
         .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(GestuSpacing::MD));
+        .flex_col()
+        .gap(px(GestuSpacing::SM));
 
     if opens_review(task.status) {
         // S5: AwaitingReview / ChangesRequested / Done open the Review
@@ -2859,52 +2858,58 @@ fn task_card(
     let on_discard_job = callbacks.on_review_action.clone();
     let tid_discard_job = task.id.clone();
 
-    card.child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_size(px(GestuTypeScale::BODY))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(argb_to_hsla(palette.on_background))
-            .child(task.title.clone()),
-    )
-    .when(!date.is_empty(), |el| {
-        el.child(
-            div()
-                .flex_shrink_0()
-                .font_family("JetBrains Mono")
-                .text_size(px(GestuTypeScale::CAPTION))
-                .text_color(argb_to_hsla(palette.on_surface_variant))
-                .child(date),
-        )
-    })
-    .child(
-        div()
-            .id(SharedString::from(format!("project-task-status-{}", task.id)))
-            .flex_shrink_0()
-            .px(px(8.0))
-            .py(px(3.0))
-            .rounded(px(GestuRadius::PILL))
-            .bg(argb_to_hsla(chip_bg))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .text_size(px(GestuTypeScale::SMALL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(argb_to_hsla(chip_fg))
-            .child(
+    // Two-row card: the title wraps full-width on its own row (real job titles
+    // are long; single-line truncation made near-identical test jobs
+    // indistinguishable), with date/status/actions subordinated to a meta row.
+    let show_discard = matches!(
+        task.status,
+        WorkTaskStatus::AwaitingReview
+            | WorkTaskStatus::Failed
+            | WorkTaskStatus::ChangesRequested
+    );
+    let mut meta = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(GestuSpacing::SM))
+        .when(!date.is_empty(), |el| {
+            el.child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(GestuTypeScale::SMALL))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(argb_to_hsla(glyph_fg))
-                    .child(glyph),
+                    .font_family("JetBrains Mono")
+                    .text_size(px(GestuTypeScale::CAPTION))
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child(date),
             )
-            .child(AppController::dispatch_status_label(&task.status)),
-    )
-    .when(task.status == WorkTaskStatus::Running, move |el| {
+        })
+        .child(
+            div()
+                .id(SharedString::from(format!("project-task-status-{}", task.id)))
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(GestuRadius::PILL))
+                .bg(argb_to_hsla(chip_bg))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(GestuTypeScale::SMALL))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb_to_hsla(chip_fg))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(GestuTypeScale::SMALL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(glyph_fg))
+                        .child(glyph),
+                )
+                .child(AppController::dispatch_status_label(&task.status)),
+        )
+        .child(div().flex_1());
+    meta = meta.when(task.status == WorkTaskStatus::Running, move |el| {
         el.child(
             div()
                 .id(SharedString::from(format!(
@@ -2932,8 +2937,8 @@ fn task_card(
                 })
                 .child(STOP_JOB_LABEL),
         )
-    })
-    .when(task.status == WorkTaskStatus::AwaitingReview, move |el| {
+    });
+    meta = meta.when(show_discard, move |el| {
         el.child(
             div()
                 .id(SharedString::from(format!(
@@ -2961,7 +2966,18 @@ fn task_card(
                 })
                 .child(DISCARD_JOB_LABEL),
         )
-    })
+    });
+
+    card.child(
+        div()
+            .w_full()
+            .min_w_0()
+            .text_size(px(GestuTypeScale::BODY))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(argb_to_hsla(palette.on_background))
+            .child(task.title.clone()),
+    )
+    .child(meta)
     .into_any_element()
 }
 
