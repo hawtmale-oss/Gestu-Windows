@@ -20,6 +20,12 @@ everything below still works, just with a SmartScreen warning (see
 
 ---
 
+## Project memory and pairing checks
+
+The development branch adds [project memory review and Relay job updates](MOBILE-PAIRING.md#review-project-memory-on-windows). The C++ Project Manager host is a separate development tool. The standard Windows app builds without the `project-lab` feature. Keep the separate-profile Desktop Lab executable out of the standard installer.
+
+On December 12, 2026, the Windows app suite passed 233 tests. The persistent peer test was skipped because it requires a disposable host and profile. Automated coverage includes memory replacement, storage limits and job changes. Before release, test an upgrade with a disposable existing profile, compare a published fact, confirm that saving requires review, clear the project cache and check that saved memories remain. Pair with a phone on Relay and check both a changed job and manual refresh.
+
 ## 1. Version truth
 
 There is exactly **one version number** for a release:

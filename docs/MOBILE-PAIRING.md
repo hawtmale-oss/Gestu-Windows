@@ -99,6 +99,17 @@ using the shapes above; handlers are covered by `test/relay.test.ts`
   desktop approval — there is no separate trust path.
 - Store only the token; on 401, prompt re-pairing.
 
+## Review project memory on Windows
+
+The desktop **Project memory** card connects to a separate local Project Manager host. The Relay commands below work independently. A normal Windows installation uses its existing profile. A build with the `project-lab` feature uses a separate Desktop Lab profile.
+
+1. In the local Project Manager, open **Devices** and create a Windows code for the project.
+2. In Windows Settings, find **Project memory**, enter the code and choose **Connect and cache**. The code expires when the host stops.
+3. Review a published fact with **Review and save**. If an existing fact differs, choose **Compare versions**. Confirm **Save on Windows** or **Replace on Windows** only after checking the proposed text and category.
+4. To send a Windows memory in the other direction, choose **Offer a Windows fact**, review it and select **Send for review**. Publishing it requires a separate decision in the project inbox.
+
+While connected, the card refreshes the published project view. The last view is cached in encrypted settings. A refresh leaves saved Windows memories unchanged. **Clear cached project** removes that view and keeps the memories you saved.
+
 ## Project Manager commands (relay only)
 
 The phone's Project Manager tab (inside its Activity window) drives
