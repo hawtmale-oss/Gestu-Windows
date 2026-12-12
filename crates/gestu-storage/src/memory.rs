@@ -112,6 +112,70 @@ impl MemoryStore {
         stored
     }
 
+    /// Apply one foreground choice from the project comparison. Never evict, merge a
+    /// second key, override a queued decision, or update an entry edited during review.
+    pub fn keep_project_fact(
+        &self,
+        expected: Option<&MemoryEntry>,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        source: &str,
+    ) -> Result<MemoryEntry, &'static str> {
+        let _guard = lock_recover(&self.lock);
+        if !self.settings.is_memory_enabled() || self.settings.total_privacy_mode() {
+            return Err("Project memory is disabled.");
+        }
+        let valid = |s: &str, max| {
+            !s.trim().is_empty() && s.encode_utf16().count() <= max && !s.chars().any(char::is_control)
+        };
+        if !valid(key, 80) || !valid(content, 200) || !valid(source, 120) || key.trim() != key {
+            return Err("Invalid project memory.");
+        }
+        let raw = self.settings.get_string(KEY_AGENT_MEMORIES);
+        let mut rows: Vec<MemoryEntry> = serde_json::from_str(raw.as_deref().unwrap_or("[]"))
+            .map_err(|_| "The saved memory list is unavailable.")?;
+        let queued = self.settings.get_string(KEY_PENDING_MEMORY_CONSENT_QUEUE);
+        let pending: Vec<QueuedMemoryProposal> = serde_json::from_str(queued.as_deref().unwrap_or("[]"))
+            .map_err(|_| "The memory queue is unavailable.")?;
+        if pending.iter().any(|item| item.key == key || item.content.trim() == content.trim()) {
+            return Err("A pending memory needs review first.");
+        }
+        let old = rows.iter().find(|item| item.key == key);
+        if old != expected || rows.iter().filter(|item| item.key == key).count() > 1 {
+            return Err("The local memory changed. Review the current version.");
+        }
+        if rows.iter().any(|item| item.key != key && item.content.trim() == content.trim()) {
+            return Err("Already saved under another name.");
+        }
+        if old.is_none() && rows.len() + pending.len() >= MAX_MEMORY_ENTRIES {
+            return Err("No free memory slot. Existing memories were kept.");
+        }
+        let now = now_epoch_ms();
+        let entry = MemoryEntry {
+            key: key.into(),
+            content: content.into(),
+            category,
+            created_at: old.map_or(now, |x| x.created_at),
+            updated_at: now,
+            hit_count: old.map_or(1, |x| x.hit_count),
+            source: Some(source.into()),
+        };
+        if let Some(index) = rows.iter().position(|item| item.key == key) {
+            rows[index] = entry.clone();
+        } else {
+            rows.push(entry.clone());
+        }
+        let next = serde_json::to_string(&rows).map_err(|_| "Cannot encode this memory.")?;
+        if !self.settings.is_memory_enabled() || self.settings.total_privacy_mode()
+            || self.settings.get_string(KEY_PENDING_MEMORY_CONSENT_QUEUE) != queued
+            || !self.settings.raw().compare_and_set_string(KEY_AGENT_MEMORIES, raw.as_deref(), &next)
+        {
+            return Err("The local memory was not saved. Check the current version.");
+        }
+        Ok(entry)
+    }
+
     pub fn update_content(&self, key: &str, content: &str) -> Option<MemoryEntry> {
         let _g = lock_recover(&self.lock);
         let now = now_epoch_ms();

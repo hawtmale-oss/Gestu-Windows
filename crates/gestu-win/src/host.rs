@@ -28,7 +28,8 @@ impl WindowsHost {
     /// When using the default folder and `%LOCALAPPDATA%\Gestu Data` does not yet exist
     /// while legacy `%LOCALAPPDATA%\Gestu` does, performs a one-time directory copy/migration.
     pub fn data_dir() -> PathBuf {
-        if let Ok(override_dir) = std::env::var("GESTU_HOME")
+        if !cfg!(feature = "project-lab")
+            && let Ok(override_dir) = std::env::var("GESTU_HOME")
             && !override_dir.trim().is_empty()
         {
             let p = PathBuf::from(override_dir.trim());
@@ -42,6 +43,12 @@ impl WindowsHost {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
 
+        // Never migrate a personal profile into the separately distributed lab.
+        if cfg!(feature = "project-lab") {
+            let lab = local.join("Gestu Project Manager").join("Desktop Lab");
+            let _ = fs::create_dir_all(&lab);
+            return lab;
+        }
         let target = local.join("Gestu Data");
         let legacy = local.join("Gestu");
         if !target.exists() && legacy.is_dir() {

@@ -9,6 +9,7 @@ mod inline_widget;
 mod live_widget;
 mod model_picker;
 mod pro_checkout;
+mod project_memory;
 mod svg_art;
 mod voice;
 mod widget_spec;
@@ -242,7 +243,11 @@ fn main() {
                 size(px(geom.width), px(geom.height)),
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Gestu".into()),
+                title: Some(if cfg!(feature = "project-lab") {
+                    "Gestu Desktop Lab"
+                } else {
+                    "Gestu"
+                }.into()),
                 ..Default::default()
             }),
             focus: !ctrl_run.start_minimized,

@@ -39,6 +39,7 @@ pub mod card_ids {
     pub const SERVICES_PRO: &str = "services.free_pro";
 
     pub const AGENT_SOUL: &str = "agent.soul";
+    pub const AGENT_PROJECT_MEMORY: &str = "agent.project_memory";
     pub const AGENT_MEMORY: &str = "agent.memory";
     pub const AGENT_HEARTBEAT: &str = "agent.heartbeat_tasks";
 
@@ -220,6 +221,14 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             "System Soul & Persona",
             "Core identity, tone, and behavioral instructions injected into every turn",
             "soul persona system prompt instructions identity tone",
+        ),
+        (
+            "agent-project-memory",
+            card_ids::AGENT_PROJECT_MEMORY,
+            SettingsSection::Agent,
+            "Project memory",
+            "Compare and share selected facts with the local Project Manager",
+            "project memory android windows sync compare offer cache code",
         ),
         (
             "agent-memory",

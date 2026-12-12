@@ -35,6 +35,12 @@ pub trait SettingsStore: Send + Sync {
     fn get_string(&self, key: &str) -> Option<String>;
     fn put_string(&self, key: &str, value: &str);
 
+    /// Replace a reviewed value only if its previous contents still match.
+    /// Backends without a checked commit cannot accept project writes.
+    fn compare_and_set_string(&self, _key: &str, _expected: Option<&str>, _value: &str) -> bool {
+        false
+    }
+
     fn get_int(&self, key: &str) -> Option<i32>;
     fn put_int(&self, key: &str, value: i32);
 
@@ -98,6 +104,15 @@ impl SettingsStore for InMemorySettings {
 
     fn put_string(&self, key: &str, value: &str) {
         self.put_typed(key, "s", value);
+    }
+
+    fn compare_and_set_string(&self, key: &str, expected: Option<&str>, value: &str) -> bool {
+        let mut values = write_recover(&self.values);
+        if values.get(key) != expected.map(|raw| format!("s:{raw}")).as_ref() {
+            return false;
+        }
+        values.insert(key.to_owned(), format!("s:{value}"));
+        true
     }
 
     fn get_int(&self, key: &str) -> Option<i32> {
@@ -208,6 +223,25 @@ mod tests {
         assert!(!raw_bin.windows(11).any(|w| w == b"hello gestu"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_project_writes_roll_back_if_windows_cannot_replace_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("gestu-crypto-project-{}", uuid_stub()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = DpapiSettings::open(&dir).unwrap();
+        assert!(store.compare_and_set_string("view", None, "first"));
+        assert!(!store.compare_and_set_string("view", None, "stale"));
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0)
+            .open(dir.join("secure.bin")).unwrap();
+        assert!(!store.compare_and_set_string("view", Some("first"), "second"));
+        assert_eq!(store.get_string("view").as_deref(), Some("first"));
+        drop(held);
+        assert_eq!(DpapiSettings::open(&dir).unwrap().get_string("view").as_deref(), Some("first"));
+        assert!(store.compare_and_set_string("view", Some("first"), "third"));
+        assert_eq!(DpapiSettings::open(&dir).unwrap().get_string("view").as_deref(), Some("third"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

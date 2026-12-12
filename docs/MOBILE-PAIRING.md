@@ -128,7 +128,17 @@ job start/retry, keep/discard/cancel incl. async outcomes, Turbo
 flips) is recorded as a `[Phone] …` status note in the PM
 conversation, which is also what the phone's chat history reads.
 
-Quota note: the relay allows 600 sends/device/hour. Poll history
+### Automatic job updates in the Android and Windows development builds
+
+A phone can request `pm_snapshot` with `job_sync: 1`. A compatible desktop returns a 16-character hex `job_cursor` in the snapshot. If it is absent, use **Refresh**. The original command still accepts requests without the flag. An explicitly selected project that disappears cannot silently redirect a new task to another project.
+
+A reply above 12,000 bytes of JSON uses the first page of a bounded snapshot. Read the remaining zero-based parts with `pm_snapshot_page {cursor, part}`. Each part carries the same cursor and count, with up to 8,192 bytes encoded as Base64 in the sealed message. Assemble at most 64 parts (512 KiB) before decoding UTF-8. A page expires after four minutes or when the desktop releases the snapshot. Missing or mixed pages leave the previous list intact.
+
+The existing `needs_you` check can carry `jobs` with the last accepted cursor. It returns approvals as usual. A changed list adds `jobs {base, next, put, remove}` to the reply. Entries are scoped to both project ID and task ID. A matching prompt can be reused. If nothing changed, the reply omits `jobs`. The previous baseline survives a dropped reply. Approval data takes priority when the envelope is full.
+
+The phone replaces rows together only when the base matches. A stale cursor, changed project list or oversized update can require a new snapshot. Android attempts one reload without rereading chat. On failure the user can tap **Refresh**. No extra periodic Relay call is needed. The separate local browser link receives only the job fields approved on Android.
+
+The relay allows 600 sends/device/hour. Poll history
 no faster than ~15s, bound each exchange's inbox attempts, and
 back off for several minutes on a 429 "too many messages" instead
 of retrying in a tight loop. Manual Refresh always retries now.

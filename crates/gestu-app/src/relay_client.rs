@@ -10,6 +10,8 @@
 //! sealed JSON commands through their relay inboxes — the relay only
 //! ever sees ciphertext and metadata.
 
+mod job_sync;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -279,19 +281,21 @@ fn pm_task_title(title: &str, prompt: &str) -> String {
     }
 }
 
-/// Which project a phone job lands in: the requested one when it
-/// still exists, else the first project. `None` when there are none.
+/// Only an unspecified destination may default to the first project. A stale
+/// explicit selection must never redirect a reviewed draft to a different project.
 fn pick_pm_project_id(projects: &[Project], requested: Option<&str>) -> Option<String> {
-    if let Some(req) = requested {
-        if let Some(found) = projects.iter().find(|p| p.id == req) {
-            return Some(found.id.clone());
-        }
-    }
-    projects.first().map(|p| p.id.clone())
+    match requested {
+        Some(id) => projects.iter().find(|p| p.id == id),
+        None => projects.first(),
+    }.map(|p| p.id.clone())
 }
 
 /// Handle one decrypted relay command; returns an optional reply payload.
-fn handle_relay_command(ctrl: &Arc<AppController>, payload: &Value) -> Option<Value> {
+fn handle_relay_command(
+    ctrl: &Arc<AppController>,
+    payload: &Value,
+    sync: &mut job_sync::JobSync,
+) -> Option<Value> {
     match payload.get("type").and_then(|t| t.as_str()) {
         Some("approve") => {
             let gate = payload.get("gate").and_then(|x| x.as_str()).unwrap_or("");
@@ -356,10 +360,20 @@ fn handle_relay_command(ctrl: &Arc<AppController>, payload: &Value) -> Option<Va
                 Err(e) => Some(json!({ "type": "approve_result", "error": e })),
             }
         }
-        Some("needs_you") => Some(json!({
-            "type": "needs_you_result",
-            "payload": needs_you_value(ctrl),
-        })),
+        Some("needs_you") => {
+            let mut reply = json!({
+                "type": "needs_you_result",
+                "payload": needs_you_value(ctrl),
+            });
+            if let Some(base) = payload.get("jobs").and_then(Value::as_str) {
+                sync.append(ctrl, base, &mut reply);
+            }
+            Some(reply)
+        }
+        Some("pm_snapshot") if payload.get("job_sync") == Some(&json!(1)) => {
+            Some(sync.open(pm_snapshot_value(ctrl)))
+        }
+        Some("pm_snapshot_page") => Some(sync.page(payload)),
         Some("pm_snapshot") => Some(json!({
             "type": "pm_snapshot_result",
             "payload": pm_snapshot_value(ctrl),
@@ -396,6 +410,10 @@ fn handle_relay_command(ctrl: &Arc<AppController>, payload: &Value) -> Option<Va
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty());
                     match pick_pm_project_id(&projects, requested) {
+                        None if requested.is_some() => Some(json!({
+                            "type": "pm_new_task_result",
+                            "error": "The selected project is no longer available. Refresh and choose a project.",
+                        })),
                         None => Some(json!({
                             "type": "pm_new_task_result",
                             "error": "No projects on your computer yet. Create one in Gestu on the PC first, then try again.",
@@ -559,11 +577,13 @@ pub fn start_relay_poller(ctrl: &Arc<AppController>) {
     ctrl.runtime.spawn(async move {
         let client = relay_client();
         let mut prev_pending: HashSet<(String, u64)> = HashSet::new();
+        let mut jobs = job_sync::JobSync::default();
         loop {
             tokio::time::sleep(Duration::from_secs(INBOX_POLL_SECS)).await;
             let Some(pairing) = ctrl_poll.settings.relay_pairing() else {
                 break;
             };
+            jobs.bind(&pairing.device_id);
             let Ok((priv_bytes, _)) = identity_keys(&ctrl_poll) else { break };
             let inbox = client
                 .get(format!(
@@ -594,7 +614,7 @@ pub fn start_relay_poller(ctrl: &Arc<AppController>) {
                                 match open_from(&priv_bytes, envelope) {
                                     Ok(opened) => {
                                         if let Ok(payload) = serde_json::from_slice::<Value>(&opened) {
-                                            if let Some(reply) = handle_relay_command(&ctrl_poll, &payload) {
+                                            if let Some(reply) = handle_relay_command(&ctrl_poll, &payload, &mut jobs) {
                                                 if let Ok(reply_bytes) =
                                                     serde_json::to_vec(&reply)
                                                 {
@@ -1028,17 +1048,13 @@ mod tests {
     }
 
     #[test]
-    fn pick_pm_project_id_requested_then_first_then_none() {
+    fn project_defaults_only_when_unspecified() {
         let projects = vec![pm_project("p1"), pm_project("p2")];
         assert_eq!(
             pick_pm_project_id(&projects, Some("p2")).as_deref(),
             Some("p2")
         );
-        // Requested id gone (deleted project): fall back to the first.
-        assert_eq!(
-            pick_pm_project_id(&projects, Some("gone")).as_deref(),
-            Some("p1")
-        );
+        assert_eq!(pick_pm_project_id(&projects, Some("gone")), None);
         assert_eq!(pick_pm_project_id(&projects, None).as_deref(), Some("p1"));
         assert_eq!(pick_pm_project_id(&[], Some("p1")), None);
         assert_eq!(pick_pm_project_id(&[], None), None);

@@ -1217,6 +1217,7 @@ pub fn render_agent(
                 )
             },
         ))
+        .child(super::project_card::render(ctrl, palette, inputs, &memories))
         // Memory Card
         .child(settings_card_with(
             palette,

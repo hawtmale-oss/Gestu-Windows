@@ -205,6 +205,27 @@ impl SettingsStore for DpapiSettings {
         self.put_typed(key, "s", value);
     }
 
+    fn compare_and_set_string(&self, key: &str, expected: Option<&str>, value: &str) -> bool {
+        let mut values = write_recover(&self.values);
+        if values.get(key) != expected.map(|raw| format!("s:{raw}")).as_ref() {
+            return false;
+        }
+        if expected == Some(value) {
+            return true;
+        }
+        let previous = values.insert(key.to_owned(), format!("s:{value}"));
+        if self.persist_locked(&values).is_ok() {
+            return true;
+        }
+        // Roll back the in-process view if the atomic file replacement failed.
+        if let Some(old) = previous {
+            values.insert(key.to_owned(), old);
+        } else {
+            values.shift_remove(key);
+        }
+        false
+    }
+
     fn get_int(&self, key: &str) -> Option<i32> {
         self.typed(key, "i")?.parse::<i32>().ok()
     }

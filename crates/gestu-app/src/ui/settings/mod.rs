@@ -6,6 +6,7 @@
 pub mod backup_crypto;
 mod components;
 pub(crate) use components::{themed_input_box, themed_textarea_box};
+mod project_card;
 mod rail;
 pub mod search;
 mod sections_core;
@@ -44,6 +45,8 @@ pub use search::{
 const HIGHLIGHT_RING_DURATION: Duration = Duration::from_secs(4);
 
 pub struct SettingsInputs {
+    project_link: Entity<InputState>,
+    project_panel: Arc<RwLock<project_card::Panel>>,
     pub search: Entity<InputState>,
     pub shared_folder_path: Entity<InputState>,
     pub provider_api_key: Entity<InputState>,
@@ -141,6 +144,8 @@ impl SettingsInputs {
         let all_backup: BTreeSet<ImportSection> = ImportSection::ALL.iter().copied().collect();
 
         Self {
+            project_link: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Windows project code")),
+            project_panel: Arc::default(),
             search: cx.new(|cx| InputState::new(window, cx).placeholder("Search all settings...")),
             shared_folder_path: cx.new(|cx| {
                 InputState::new(window, cx)

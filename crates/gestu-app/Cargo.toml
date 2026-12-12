@@ -12,6 +12,9 @@ path = "src/main.rs"
 name = "gestu-cli"
 path = "src/bin/gestu-cli.rs"
 
+[features]
+project-lab = ["gestu-win/project-lab"]
+
 [dependencies]
 base64.workspace = true
 chrono.workspace = true

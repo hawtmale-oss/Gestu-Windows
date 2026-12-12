@@ -5851,23 +5851,32 @@ pub fn pm_snapshot_value(ctrl: &AppController) -> Value {
                     "root_path": p.root_path,
                     "tasks": tasks
                         .iter()
-                        .map(|t| json!({
-                            "id": t.id,
-                            "title": t.title,
-                            "status": t.status.as_name(),
-                            "prompt_preview": pm_preview(&t.prompt, 160),
-                            "prompt": pm_preview(&t.prompt, 2000),
-                            "preset": t.safety_preset,
-                            "result_preview": pm_task_result_preview(ctrl, t),
-                            "created_at": t.created_at,
-                            "updated_at": t.updated_at,
-                        }))
+                        .map(|t| {
+                            let mut row = pm_task_header(t);
+                            row["result_preview"] = json!(pm_task_result_preview(ctrl, t));
+                            row
+                        })
                         .collect::<Vec<_>>(),
                 })
             })
             .collect::<Vec<_>>(),
         "finalized": finalized,
         "conversations": conversations,
+    })
+}
+
+/// The lightweight part of a phone job. Approval polls need no chat lookup
+/// until the task actually changes.
+pub(crate) fn pm_task_header(t: &WorkTask) -> Value {
+    json!({
+        "id": t.id,
+        "title": t.title,
+        "status": t.status.as_name(),
+        "prompt_preview": pm_preview(&t.prompt, 160),
+        "prompt": pm_preview(&t.prompt, 2000),
+        "preset": t.safety_preset,
+        "created_at": t.created_at,
+        "updated_at": t.updated_at,
     })
 }
 
