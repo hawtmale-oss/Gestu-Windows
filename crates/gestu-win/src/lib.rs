@@ -10,6 +10,7 @@ pub mod registry;
 pub mod scheduler;
 pub mod single_instance;
 pub mod stt;
+pub use gestu_voice as speech;
 pub mod tray;
 pub mod tts;
 pub mod updater;
@@ -360,6 +361,28 @@ fn main() { println!(\"no code\"); }
             ""
         );
 
+        // Conversational normalizer fixes bullets, tildes, em/en dashes, tables, units, paths & code
+        let choppy_report = "\
+### Benchmark Results
+- Qwen4 — ~55 tok/s (~$0.027), 29ms latency
+- Tested 8–12 iterations via `crates/gestu-app/src/browser_pane.rs` and `Input.dispatchMouseEvent`
+| Model | Speed |
+| :--- | :--- |
+| Bonsai | 70 tok/s |
+See https://example.com/raw-url for details.";
+        let smooth = crate::tts::prepare_conversational_speech(choppy_report);
+        assert!(smooth.contains("Benchmark Results."), "got: {smooth}");
+        assert!(smooth.contains("about 55 tokens per second"), "got: {smooth}");
+        assert!(smooth.contains("about $0.027"), "got: {smooth}");
+        assert!(smooth.contains("29 milliseconds"), "got: {smooth}");
+        assert!(smooth.contains("8 to 12"), "got: {smooth}");
+        assert!(smooth.contains("browser pane"), "got: {smooth}");
+        assert!(smooth.contains("Input dispatch Mouse Event"), "got: {smooth}");
+        assert!(!smooth.contains('~'), "no raw tildes: {smooth}");
+        assert!(!smooth.contains('—'), "no raw em dashes: {smooth}");
+        assert!(!smooth.contains("| :---"), "no markdown table rules: {smooth}");
+        assert!(!smooth.contains("https://example.com"), "no raw URLs: {smooth}");
+
         let tts = WindowsTts::new();
         assert!(!tts.is_speaking());
         tts.stop();
@@ -554,6 +577,31 @@ fn main() { println!(\"no code\"); }
         assert!(!policy.is_tool_allowed("execute_shell_command"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unattended_free_never_spends_trial_even_with_cached_credential() {
+        use gestu_crypto::InMemorySettings;
+        use gestu_llm::pro::{FREE_MANAGED_INSTANCE_ID, ProKeyProvisioner, ProManager};
+        use gestu_storage::settings::{AppSettings, KEY_FREE_MANAGED_VIRTUAL_KEY};
+        use crate::scheduler::build_unattended_candidates_from_settings;
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let prov = ProKeyProvisioner::new(reqwest::Client::new());
+        let pro = ProManager::new(settings.clone(), prov.clone());
+        settings.set_configured_service_instances(&[gestu_storage::models::ServiceInstance {
+            instance_id: FREE_MANAGED_INSTANCE_ID.into(), service_id: "openai-compatible".into(),
+        }]);
+        settings.set_current_service_id(FREE_MANAGED_INSTANCE_ID);
+        let candidates = || build_unattended_candidates_from_settings(&settings, &pro);
+        assert!(candidates().is_empty());
+        settings.put_string(KEY_FREE_MANAGED_VIRTUAL_KEY, "mock");
+        assert!(candidates().is_empty());
+        settings.set_total_privacy_mode(true);
+        assert!(candidates().is_empty());
+        settings.set_total_privacy_mode(false);
+        settings.set_current_service_id("other");
+        assert!(candidates().is_empty());
     }
 
     #[test]

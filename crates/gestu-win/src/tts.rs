@@ -26,7 +26,9 @@ struct ActiveSpeech {
 pub struct WindowsTts {
     active: Arc<Mutex<Option<ActiveSpeech>>>,
     speaking: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
     next_id: AtomicU64,
+    stop_generation: Arc<AtomicU64>,
     attach_child_pid: Option<AttachToJobFn>,
 }
 
@@ -36,12 +38,26 @@ impl Default for WindowsTts {
     }
 }
 
+/// Synthesis request for any Sherpa-ONNX neural voice (VITS, Kokoro, Matcha) with full
+/// speaker and sampling adjustments.
+#[derive(Debug, Clone)]
+pub struct SherpaSpeakRequest {
+    pub data_dir: std::path::PathBuf,
+    pub selection_key: String,
+    pub speed: f32,
+    pub noise_scale: f32,
+    pub noise_scale_w: f32,
+    pub silence_scale: f32,
+}
+
 impl WindowsTts {
     pub fn new() -> Self {
         Self {
             active: Arc::new(Mutex::new(None)),
             speaking: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
             next_id: AtomicU64::new(1),
+            stop_generation: Arc::new(AtomicU64::new(0)),
             attach_child_pid: None,
         }
     }
@@ -60,11 +76,22 @@ impl WindowsTts {
         self.speaking.load(Ordering::SeqCst)
     }
 
-    /// Stops any in-flight speech synthesis immediately.
+    pub fn take_failure(&self) -> bool {
+        self.failed.swap(false, Ordering::SeqCst)
+    }
+
+    /// Stops any in-flight speech synthesis immediately, preventing any racing `speak_with_model`
+    /// call from installing a stale process and ensuring a user-initiated stop is never misread as
+    /// a playback failure.
     pub fn stop(&self) {
+        self.stop_generation.fetch_add(1, Ordering::SeqCst);
         self.speaking.store(false, Ordering::SeqCst);
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut speech) = guard.take() {
+        self.failed.store(false, Ordering::SeqCst);
+        let speech = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(mut speech) = speech {
             let _ = speech.child.start_kill();
         }
     }
@@ -78,21 +105,70 @@ impl WindowsTts {
         rate: f32,
         pitch: f32,
     ) -> Result<(), String> {
+        self.speak_with_model(text, voice, rate, pitch, None).await
+    }
+
+    pub async fn speak_with_model(
+        &self, text: &str, voice: Option<&str>, rate: f32, pitch: f32,
+        model: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        let sherpa = model.map(|root| SherpaSpeakRequest {
+            data_dir: root.to_path_buf(),
+            selection_key: gestu_voice::catalog::default_voice().selection_key(0),
+            speed: rate,
+            noise_scale: gestu_voice::catalog::SherpaTuning::DEFAULT_NOISE_SCALE,
+            noise_scale_w: gestu_voice::catalog::SherpaTuning::DEFAULT_NOISE_SCALE_W,
+            silence_scale: gestu_voice::catalog::SherpaTuning::DEFAULT_SILENCE_SCALE,
+        });
+        self.speak_inner(text, voice, rate, pitch, sherpa.as_ref())
+            .await
+    }
+
+    pub async fn speak_with_sherpa(
+        &self,
+        text: &str,
+        req: &SherpaSpeakRequest,
+    ) -> Result<(), String> {
+        self.speak_inner(text, None, req.speed, 1.0, Some(req))
+            .await
+    }
+
+    async fn speak_inner(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        rate: f32,
+        pitch: f32,
+        sherpa: Option<&SherpaSpeakRequest>,
+    ) -> Result<(), String> {
         let sanitized = sanitize_for_speech(text);
         if sanitized.is_empty() {
             return Err("Text to speak is empty".to_string());
         }
 
-        // Stop any previous speech before starting the new utterance.
+        // Stop any previous speech before starting the new utterance, then snapshot the stop
+        // generation so a concurrent `stop()` while spawning kills this child cleanly.
         self.stop();
+        let epoch = self.stop_generation.load(Ordering::SeqCst);
 
-        let payload = build_tts_stdin_payload(&sanitized, pitch);
-        let script = build_tts_speak_script(voice, rate, pitch);
-        let encoded = encode_powershell_utf16le(&script);
-
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-            .kill_on_drop(true)
+        let (mut cmd, payload) = if let Some(req) = sherpa {
+            let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+            cmd.arg(gestu_voice::WORKER_ARG)
+                .arg("speak")
+                .arg(&req.data_dir)
+                .arg(req.speed.to_string())
+                .arg(&req.selection_key)
+                .arg(req.noise_scale.to_string())
+                .arg(req.noise_scale_w.to_string())
+                .arg(req.silence_scale.to_string());
+            (cmd, sanitized)
+        } else {
+            let encoded = encode_powershell_utf16le(&build_tts_speak_script(voice, rate, pitch));
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+            (cmd, build_tts_stdin_payload(&sanitized, pitch))
+        };
+        cmd.kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -120,17 +196,24 @@ impl WindowsTts {
         let speech_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         {
             let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if self.stop_generation.load(Ordering::SeqCst) != epoch {
+                let _ = child.start_kill();
+                return Ok(());
+            }
             *guard = Some(ActiveSpeech {
                 id: speech_id,
                 child,
             });
+            self.failed.store(false, Ordering::SeqCst);
+            self.speaking.store(true, Ordering::SeqCst);
         }
-        self.speaking.store(true, Ordering::SeqCst);
+        let failed = self.failed.clone();
 
         // Background exit watcher: polls `try_wait` briefly without holding the mutex across `.await`
         // so `stop()` and `Drop` can terminate immediately with zero lock contention.
         let active_ref = self.active.clone();
         let speaking_ref = self.speaking.clone();
+        let stop_gen_ref = self.stop_generation.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(40)).await;
@@ -141,8 +224,16 @@ impl WindowsTts {
                 if slot.id != speech_id {
                     break;
                 }
-                match slot.child.try_wait() {
+                let result = slot.child.try_wait();
+                match result {
                     Ok(Some(_)) | Err(_) => {
+                        let user_stopped = stop_gen_ref.load(Ordering::SeqCst) != epoch;
+                        if !user_stopped {
+                            failed.store(
+                                !matches!(result, Ok(Some(status)) if status.success()),
+                                Ordering::SeqCst,
+                            );
+                        }
                         guard.take();
                         speaking_ref.store(false, Ordering::SeqCst);
                         break;
@@ -211,10 +302,23 @@ impl Drop for WindowsTts {
 }
 
 /// Strips interactive UI/widget/art fences (`gestu-ui`, `gestu-widget`, `gestu-art`), generic
-/// fenced code blocks, markdown link URLs, emphasis/heading/list markers, and collapses whitespace
-/// so Windows SAPI speaks clean natural prose.
+/// fenced code blocks, markdown link URLs, tables, emphasis/heading/list markers, and normalizes
+/// choppy punctuation (`~`, `—`, `–`, `→`, `·`, bullet boundaries, common units) so TTS engines
+/// (Windows SAPI and Sherpa-ONNX Jenny) speak clean natural prose.
 pub fn sanitize_for_speech(text: &str) -> String {
-    let mut kept_lines = Vec::new();
+    sanitize_internal(text, false)
+}
+
+/// Conversational speech cleaner tailored for on-device neural TTS (Sherpa-ONNX Jenny).
+/// Runs everything in [`sanitize_for_speech`] plus humanizes inline code identifiers
+/// (`snake_case`, `camelCase`, `::`), condenses Windows/Unix file paths to readable basenames,
+/// and strips raw JSON/regex blobs so technical chat reports sound smooth and natural aloud.
+pub fn prepare_conversational_speech(text: &str) -> String {
+    sanitize_internal(text, true)
+}
+
+fn sanitize_internal(text: &str, humanize_code: bool) -> String {
+    let mut kept_lines: Vec<String> = Vec::new();
     let mut in_fence: Option<(char, usize)> = None;
 
     for raw_line in text.lines() {
@@ -226,7 +330,13 @@ pub fn sanitize_for_speech(text: &str) -> String {
             continue;
         }
         if let Some((fence_ch, fence_len)) = detect_opening_fence(trimmed) {
-            // Single-line fenced block (e.g. ```gestu-ui {...} ```): skip line without entering block.
+            // Convert any dangling intro colon right before a skipped code block into a period.
+            if let Some(prev) = kept_lines.last_mut()
+                && prev.ends_with(':')
+            {
+                prev.pop();
+                prev.push('.');
+            }
             let after_open = &trimmed[fence_len..];
             let closing_seq: String = std::iter::repeat_n(fence_ch, fence_len).collect();
             if after_open.trim_end().ends_with(&closing_seq)
@@ -238,18 +348,61 @@ pub fn sanitize_for_speech(text: &str) -> String {
             continue;
         }
 
-        if is_horizontal_rule(trimmed) {
+        if trimmed.is_empty() || is_horizontal_rule(trimmed) || is_table_separator(trimmed) {
             continue;
         }
 
-        let cleaned = clean_markdown_line(trimmed);
+        let is_structured_line = is_heading_or_list_line(trimmed) || is_table_row(trimmed);
+        let cleaned = clean_markdown_line(trimmed, humanize_code);
         if !cleaned.is_empty() {
-            kept_lines.push(cleaned);
+            let mut line_out = cleaned;
+            if is_structured_line && !ends_with_speech_pause(&line_out) {
+                line_out.push('.');
+            }
+            kept_lines.push(line_out);
         }
     }
 
     let joined = kept_lines.join(" ");
-    joined.split_whitespace().collect::<Vec<_>>().join(" ")
+    let normalized = normalize_spoken_punctuation(&joined, humanize_code);
+    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn ends_with_speech_pause(s: &str) -> bool {
+    s.trim_end()
+        .ends_with(['.', '!', '?', ':', ';', ','])
+}
+
+fn is_heading_or_list_line(trimmed: &str) -> bool {
+    if trimmed.starts_with('#')
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed.starts_with("• ")
+    {
+        return true;
+    }
+    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && digits <= 3 {
+        let rest = &trimmed[digits..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_table_separator(trimmed: &str) -> bool {
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
+    }
+    trimmed
+        .chars()
+        .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+fn is_table_row(trimmed: &str) -> bool {
+    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 2
 }
 
 fn detect_opening_fence(trimmed: &str) -> Option<(char, usize)> {
@@ -282,11 +435,22 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     matches!(first, '-' | '*' | '_') && non_ws.iter().all(|&c| c == first)
 }
 
-fn clean_markdown_line(line: &str) -> String {
+fn clean_markdown_line(line: &str, humanize_code: bool) -> String {
     // Strip leading blockquote '>' markers
     let mut s = line;
     while let Some(rest) = s.strip_prefix('>') {
         s = rest.trim_start();
+    }
+
+    // Markdown table row: `| Model | Speed | VRAM |` -> `Model, Speed, VRAM`
+    if is_table_row(s) {
+        let cells: Vec<String> = s
+            .trim_matches('|')
+            .split('|')
+            .map(|cell| clean_inline_markdown(cell.trim(), humanize_code))
+            .filter(|c| !c.is_empty())
+            .collect();
+        return cells.join(", ");
     }
 
     // Strip ATX headings (# .. ###### followed by space or end)
@@ -298,21 +462,365 @@ fn clean_markdown_line(line: &str) -> String {
         }
     }
 
-    // Strip unordered list bullets (-, *, +)
+    // Strip unordered list bullets (-, *, +, •) and checkbox prefixes ([ ], [x])
     if let Some(rest) = s
         .strip_prefix("- ")
         .or_else(|| s.strip_prefix("* "))
         .or_else(|| s.strip_prefix("+ "))
+        .or_else(|| s.strip_prefix("• "))
     {
         s = rest.trim_start();
+        if let Some(after_box) = s
+            .strip_prefix("[ ] ")
+            .or_else(|| s.strip_prefix("[x] "))
+            .or_else(|| s.strip_prefix("[X] "))
+        {
+            s = after_box.trim_start();
+        }
+    } else {
+        // Strip leading numbered list prefixes (`1. `, `2) `) so speech flows naturally
+        let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 && digits <= 3 {
+            let rest = &s[digits..];
+            if let Some(after_num) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+                s = after_num.trim_start();
+            }
+        }
     }
 
-    // Strip markdown images ![alt](url) and links [label](url) -> keep label/alt only
+    clean_inline_markdown(s, humanize_code)
+}
+
+fn clean_inline_markdown(s: &str, humanize_code: bool) -> String {
     let no_links = strip_markdown_links(s);
-    // Strip inline code backticks while preserving readable text inside
-    let no_ticks = no_links.replace('`', "");
-    // Strip emphasis/strikethrough markers
+    let no_ticks = if humanize_code {
+        transform_inline_code_spans(&no_links)
+    } else {
+        no_links.replace('`', "")
+    };
     strip_emphasis_markers(&no_ticks)
+}
+
+fn transform_inline_code_spans(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('`') {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 1..];
+        if let Some(end) = after_open.find('`') {
+            let code = after_open[..end].trim();
+            let spoken = humanize_code_token(code);
+            if !spoken.is_empty() {
+                out.push_str(&spoken);
+            }
+            rest = &after_open[end + 1..];
+        } else {
+            out.push_str(after_open);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn humanize_code_token(code: &str) -> String {
+    if code.is_empty() {
+        return String::new();
+    }
+    // Skip raw JSON/object/array snippets or dense punctuation expressions.
+    if (code.starts_with('{') && code.ends_with('}'))
+        || (code.starts_with('[') && code.ends_with(']'))
+        || code.starts_with("http://")
+        || code.starts_with("https://")
+        || code.starts_with("file://")
+    {
+        return String::new();
+    }
+    let sym_count = code
+        .chars()
+        .filter(|c| matches!(c, '{' | '}' | '[' | ']' | '<' | '>' | ';' | '=' | '\\' | '|' | '$'))
+        .count();
+    if sym_count >= 4 && code.len() > 24 {
+        return String::new();
+    }
+    // Windows/Unix file paths -> keep readable basename without extension noise.
+    if (code.contains('\\') || code.contains('/')) && !code.contains(' ') {
+        let base = code
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(code)
+            .split('#')
+            .next()
+            .unwrap_or(code);
+        let stem = base
+            .rsplit_once('.')
+            .map(|(s, ext)| {
+                if matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "json" | "toml" | "md" | "html"
+                        | "css" | "exe" | "ps1" | "sh" | "yaml" | "yml" | "gguf"
+                ) {
+                    s
+                } else {
+                    base
+                }
+            })
+            .unwrap_or(base);
+        return split_identifier_words(stem);
+    }
+    split_identifier_words(code)
+}
+
+fn split_identifier_words(raw: &str) -> String {
+    let cleaned = raw
+        .replace("::", " ")
+        .replace("->", " to ")
+        .replace("=>", " to ");
+    let mut out = String::with_capacity(cleaned.len() + 8);
+    let chars: Vec<char> = cleaned.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '_' {
+            out.push(' ');
+            continue;
+        }
+        if ch == '.'
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_alphabetic()
+            && chars[i + 1].is_ascii_alphabetic()
+        {
+            out.push(' ');
+            continue;
+        }
+        if ch.is_ascii_uppercase()
+            && i > 0
+            && chars[i - 1].is_ascii_lowercase()
+        {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_spoken_punctuation(input: &str, humanize_code: bool) -> String {
+    // 1. Replace Unicode/typographic punctuation that makes Sherpa-ONNX / espeak-ng stutter.
+    let mut s = input
+        .replace("—", ", ")
+        .replace(" — ", ", ")
+        .replace(" - ", ", ")
+        .replace("→", " to ")
+        .replace("->", " to ")
+        .replace("=>", " to ")
+        .replace('·', ", ")
+        .replace('•', ", ")
+        .replace('…', "...")
+        .replace(['“', '”'], "\"")
+        .replace(['‘', '’'], "'")
+        .replace('×', " by ");
+
+    // 2. Replace en dashes `–` and `..` ranges between digits (`8–12`, `0..10000`) with " to ".
+    s = replace_numeric_ranges(&s);
+
+    // 3. Convert leading approximation tildes (`~$0.027`, `~55`, `~12 GB`) into "about ...".
+    s = replace_tildes(&s);
+
+    // 4. Token-level cleanup: drop bare URLs, expand technical units/abbreviations, optionally
+    //    humanize bare file paths and snake_case/camelCase identifiers.
+    let mut words_out: Vec<String> = Vec::new();
+    for raw_tok in s.split_whitespace() {
+        let lower = raw_tok.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("file://")
+        {
+            continue;
+        }
+        let cleaned_tok = normalize_spoken_token(raw_tok, humanize_code);
+        if !cleaned_tok.is_empty() {
+            words_out.push(cleaned_tok);
+        }
+    }
+
+    let mut joined = words_out.join(" ");
+    // Tidy punctuation spacing (e.g. " , " -> ", ", ".." -> ".").
+    for (pat, rep) in [
+        (" ,", ","),
+        (" .", "."),
+        (" ;", ";"),
+        (" :", ":"),
+        (" !", "!"),
+        (" ?", "?"),
+        (",,", ","),
+        (",.", "."),
+        (".,", "."),
+        ("..", "."),
+    ] {
+        while joined.contains(pat) {
+            joined = joined.replace(pat, rep);
+        }
+    }
+    joined.trim().to_string()
+}
+
+fn replace_numeric_ranges(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut i = 0;
+    while i < n {
+        if chars[i] == '–' {
+            let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_digit = i + 1 < n && chars[i + 1].is_ascii_digit();
+            if prev_digit && next_digit {
+                out.push_str(" to ");
+            } else {
+                out.push_str(", ");
+            }
+            i += 1;
+            continue;
+        }
+        if chars[i] == '.' && i + 1 < n && chars[i + 1] == '.' && (i + 2 >= n || chars[i + 2] != '.')
+        {
+            let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_digit = i + 2 < n && chars[i + 2].is_ascii_digit();
+            if prev_digit && next_digit {
+                out.push_str(" to ");
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn replace_tildes(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len() + 16);
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '~' {
+            let next_num_or_curr = i + 1 < n
+                && (chars[i + 1].is_ascii_digit()
+                    || matches!(chars[i + 1], '$' | '€' | '£' | '<' | '>'));
+            if next_num_or_curr {
+                if !out.is_empty() && !out.ends_with([' ', '(', '[']) {
+                    out.push(' ');
+                }
+                out.push_str("about ");
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn normalize_spoken_token(raw: &str, humanize_code: bool) -> String {
+    // Strip decorative emoji / box-drawing symbols that confuse neural TTS phonemizers.
+    let stripped: String = raw
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '✅' | '❌' | '⚠' | '⚡' | '🔥' | '🎯' | '🚀' | '✨' | '💡' | '📌' | '📋' | '🔧'
+                    | '🔒' | '🟢' | '🔴' | '🟡' | '\u{fe0f}'
+            )
+        })
+        .collect();
+    if stripped.is_empty() {
+        return String::new();
+    }
+
+    let (lead, core, trail) = split_wrapping_punct(&stripped);
+    if core.is_empty() {
+        return String::new();
+    }
+
+    let expanded = match core.to_ascii_lowercase().as_str() {
+        "tok/s" | "t/s" => "tokens per second".to_string(),
+        "e.g." | "e.g" => "for example".to_string(),
+        "i.e." | "i.e" => "that is".to_string(),
+        "vs." => "versus".to_string(),
+        "etc." => "and so on".to_string(),
+        "gbps" => "gigabits per second".to_string(),
+        "mbps" => "megabits per second".to_string(),
+        _ => {
+            if let Some(num_unit) = expand_compact_unit(core) {
+                num_unit
+            } else if humanize_code
+                && ((core.contains('\\') || core.contains('/'))
+                    || core.contains("::")
+                    || core.contains('_'))
+            {
+                humanize_code_token(core)
+            } else {
+                core.to_string()
+            }
+        }
+    };
+
+    if expanded.is_empty() {
+        String::new()
+    } else {
+        format!("{lead}{expanded}{trail}")
+    }
+}
+
+fn split_wrapping_punct(s: &str) -> (&str, &str, &str) {
+    let lead_len = s
+        .bytes()
+        .take_while(|&b| matches!(b, b'(' | b'[' | b'"' | b'\''))
+        .count();
+    let rest = &s[lead_len..];
+    let trail_len = rest
+        .bytes()
+        .rev()
+        .take_while(|&b| matches!(b, b',' | b';' | b':' | b'!' | b'?' | b')' | b']' | b'"' | b'\''))
+        .count();
+    let core_end = rest.len().saturating_sub(trail_len);
+    let mut core = &rest[..core_end];
+    let mut trail = &rest[core_end..];
+    // Preserve trailing '.' for abbreviations like `e.g.`, `i.e.`, `vs.`, `etc.`; otherwise split it off.
+    if core.ends_with('.')
+        && !matches!(
+            core.to_ascii_lowercase().as_str(),
+            "e.g." | "i.e." | "vs." | "etc." | "dr." | "mr." | "ms." | "mrs."
+        )
+    {
+        let dot_pos = core.len() - 1;
+        core = &rest[..dot_pos];
+        trail = &rest[dot_pos..];
+    }
+    (&s[..lead_len], core, trail)
+}
+
+fn expand_compact_unit(core: &str) -> Option<String> {
+    let num_len = core
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.' || *b == b',')
+        .count();
+    if num_len == 0 || num_len >= core.len() {
+        return None;
+    }
+    let num = &core[..num_len];
+    if !num.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let suffix = &core[num_len..];
+    let unit = match suffix {
+        "ms" => "milliseconds",
+        "tok/s" => "tokens per second",
+        "GB" | "GiB" => "gigabytes",
+        "MB" | "MiB" => "megabytes",
+        "KB" | "KiB" => "kilobytes",
+        "Gbps" => "gigabits per second",
+        "Mbps" => "megabits per second",
+        _ => return None,
+    };
+    Some(format!("{num} {unit}"))
 }
 
 fn strip_markdown_links(input: &str) -> String {

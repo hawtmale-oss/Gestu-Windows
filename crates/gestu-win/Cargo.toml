@@ -6,10 +6,12 @@ license.workspace = true
 
 [features]
 project-lab = []
+portable-preview = []
 
 [dependencies]
 chrono.workspace = true
 gestu-llm = { path = "../gestu-llm" }
+gestu-voice = { path = "../gestu-voice" }
 gestu-storage = { path = "../gestu-storage" }
 gestu-tools = { path = "../gestu-tools" }
 hex.workspace = true
