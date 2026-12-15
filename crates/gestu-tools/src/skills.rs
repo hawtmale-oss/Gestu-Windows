@@ -10,6 +10,7 @@ use gestu_storage::settings::AppSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::gates::DestructiveActionType;
 use crate::registry::{Tool, ToolContext, ToolEffect};
 
 pub const MAX_SKILL_ID_LEN: usize = 64;
@@ -73,6 +74,106 @@ pub fn is_valid_skill_id(id: &str) -> bool {
     true
 }
 
+/// Normalizes a free-form skill name (e.g. `"Blackjack Coach"` or `"code_audit"`) into a valid
+/// lowercase single-hyphen skill id (`"blackjack-coach"`, `"code-audit"`).
+pub fn slugify_skill_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_hyphen = true;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            prev_hyphen = false;
+        } else if !prev_hyphen {
+            out.push('-');
+            prev_hyphen = true;
+        }
+        if out.len() >= MAX_SKILL_ID_LEN {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn yaml_scalar(value: &str) -> String {
+    let clean = value.replace(['\r', '\n'], " ").trim().to_string();
+    let needs_quotes = clean.is_empty()
+        || clean.contains(':')
+        || clean.contains('#')
+        || clean.contains('"')
+        || clean.contains('\'')
+        || clean.contains('[')
+        || clean.contains(']')
+        || clean.contains(',');
+    if needs_quotes {
+        format!("\"{}\"", clean.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        clean
+    }
+}
+
+/// Builds a validated `SKILL.md` document from structured fields and verifies it parses back
+/// cleanly via [`parse_skill_frontmatter`].
+pub fn render_skill_markdown(
+    raw_name: &str,
+    description: &str,
+    triggers: &[String],
+    instructions: &str,
+) -> Result<String, String> {
+    let id = slugify_skill_id(raw_name);
+    if !is_valid_skill_id(&id) {
+        return Err(format!(
+            "Invalid skill name '{raw_name}' (could not derive a lowercase kebab-case id)."
+        ));
+    }
+    let desc = description.replace(['\r', '\n'], " ").trim().to_string();
+    if desc.is_empty() {
+        return Err("'description' must be non-empty.".into());
+    }
+    if desc.chars().count() > MAX_SKILL_DESCRIPTION_LEN {
+        return Err(format!(
+            "'description' must be <= {MAX_SKILL_DESCRIPTION_LEN} characters."
+        ));
+    }
+    let body = instructions.trim();
+    if body.is_empty() {
+        return Err("'instructions' must be non-empty.".into());
+    }
+
+    let mut clean_triggers: Vec<String> = Vec::new();
+    for t in triggers {
+        let trimmed = t.replace(['\r', '\n'], " ").trim().to_string();
+        if !trimmed.is_empty()
+            && !clean_triggers
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&trimmed))
+        {
+            clean_triggers.push(trimmed);
+        }
+    }
+
+    let mut md = format!(
+        "---\nname: {id}\ndescription: {}\n",
+        yaml_scalar(&desc)
+    );
+    if !clean_triggers.is_empty() {
+        md.push_str("triggers:\n");
+        for t in &clean_triggers {
+            md.push_str(&format!("  - {}\n", yaml_scalar(t)));
+        }
+    }
+    md.push_str("---\n\n");
+    md.push_str(body);
+    md.push('\n');
+
+    // Guarantee generated SKILL.md passes strict parser validation before writing.
+    parse_skill_frontmatter(&md)?;
+    Ok(md)
+}
+
 pub fn skill_display_name(id: &str) -> String {
     id.split('-')
         .filter(|p| !p.is_empty())
@@ -117,10 +218,14 @@ pub fn parse_skill_frontmatter(source: &str) -> Result<SkillFrontmatter, String>
     let mut triggers: Vec<String> = Vec::new();
     let mut in_triggers_list = false;
 
-    for raw_line in frontmatter.lines() {
+    let fm_lines: Vec<&str> = frontmatter.lines().collect();
+    let mut idx = 0usize;
+    while idx < fm_lines.len() {
+        let raw_line = fm_lines[idx];
         let line = raw_line.trim_end();
         let trimmed_line = line.trim();
         if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
+            idx += 1;
             continue;
         }
         if in_triggers_list {
@@ -129,22 +234,35 @@ pub fn parse_skill_frontmatter(source: &str) -> Result<SkillFrontmatter, String>
                 if !val.is_empty() && !triggers.iter().any(|t| t.eq_ignore_ascii_case(&val)) {
                     triggers.push(val);
                 }
+                idx += 1;
                 continue;
             } else {
                 in_triggers_list = false;
             }
         }
         let Some(sep_idx) = line.find(':') else {
+            idx += 1;
             continue;
         };
         if sep_idx == 0 {
+            idx += 1;
             continue;
         }
         let key = line[..sep_idx].trim();
         let raw_val = line[sep_idx + 1..].trim();
         match key {
             "name" => name = Some(strip_quotes(raw_val)),
-            "description" => description = Some(strip_quotes(raw_val)),
+            "description" => {
+                if let Some(block_style) = parse_yaml_block_scalar_header(raw_val) {
+                    let (collected, next_idx) =
+                        collect_yaml_block_scalar(&fm_lines, idx + 1, block_style);
+                    description = Some(collected);
+                    idx = next_idx;
+                    continue;
+                } else {
+                    description = Some(strip_quotes(raw_val));
+                }
+            }
             "triggers" => {
                 triggers.clear();
                 if raw_val.is_empty() {
@@ -166,6 +284,7 @@ pub fn parse_skill_frontmatter(source: &str) -> Result<SkillFrontmatter, String>
             }
             _ => {}
         }
+        idx += 1;
     }
 
     let id = name.ok_or_else(|| "Missing 'name' in frontmatter.".to_string())?;
@@ -196,6 +315,90 @@ pub fn parse_skill_frontmatter(source: &str) -> Result<SkillFrontmatter, String>
     })
 }
 
+#[derive(Clone, Copy)]
+enum YamlBlockStyle {
+    Folded,
+    Literal,
+}
+
+fn parse_yaml_block_scalar_header(raw_val: &str) -> Option<YamlBlockStyle> {
+    let val = raw_val.split('#').next().unwrap_or("").trim();
+    let mut chars = val.chars();
+    let style = match chars.next()? {
+        '>' => YamlBlockStyle::Folded,
+        '|' => YamlBlockStyle::Literal,
+        _ => return None,
+    };
+    let rest: String = chars.collect();
+    // Valid YAML block scalar modifiers are optional digits (1..9) and chomp indicator ('-' or '+').
+    if rest
+        .chars()
+        .all(|c| matches!(c, '-' | '+' | '1'..='9'))
+    {
+        Some(style)
+    } else {
+        None
+    }
+}
+
+fn collect_yaml_block_scalar(
+    lines: &[&str],
+    start: usize,
+    style: YamlBlockStyle,
+) -> (String, usize) {
+    let mut idx = start;
+    let mut block_lines: Vec<&str> = Vec::new();
+    let mut base_indent: Option<usize> = None;
+
+    while idx < lines.len() {
+        let raw = lines[idx].trim_end();
+        if raw.trim().is_empty() {
+            block_lines.push("");
+            idx += 1;
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start_matches(' ').len();
+        if indent == 0 {
+            break;
+        }
+        let min_indent = *base_indent.get_or_insert(indent);
+        if indent < min_indent {
+            break;
+        }
+        block_lines.push(&raw[min_indent.min(raw.len())..]);
+        idx += 1;
+    }
+
+    while block_lines.last().is_some_and(|l| l.is_empty()) {
+        block_lines.pop();
+    }
+
+    let text = match style {
+        YamlBlockStyle::Literal => block_lines.join("\n"),
+        YamlBlockStyle::Folded => {
+            let mut out = String::new();
+            let mut prev_empty = false;
+            for l in block_lines {
+                let t = l.trim();
+                if t.is_empty() {
+                    if !out.is_empty() && !prev_empty {
+                        out.push(' ');
+                    }
+                    prev_empty = true;
+                } else {
+                    if !out.is_empty() && !prev_empty {
+                        out.push(' ');
+                    }
+                    out.push_str(t);
+                    prev_empty = false;
+                }
+            }
+            out
+        }
+    };
+    (text.trim().to_string(), idx)
+}
+
 fn strip_quotes(raw: &str) -> String {
     if raw.len() >= 2
         && ((raw.starts_with('"') && raw.ends_with('"'))
@@ -212,6 +415,7 @@ pub fn bundled_skills() -> Vec<SkillFrontmatter> {
         "---\nname: code-review\ndescription: Structured code review focusing on correctness, security, edge cases, and tests.\ntriggers: [review, audit, pr review]\n---\nWhen reviewing code:\n1. Check correctness, ownership/concurrency bugs, and error handling.\n2. Check security boundaries (injection, SSRF, path traversal, auth).\n3. Cite exact file paths and line numbers for every finding.\n",
         "---\nname: plan-execute\ndescription: Break down complex multi-step engineering tasks into a concise plan before editing.\ntriggers: [plan, architecture, refactor]\n---\nBefore making multi-file edits:\n1. Inspect affected files and public API contracts.\n2. List ordered implementation steps and verification tests.\n3. Execute step by step, verifying with tests after changes.\n",
         "---\nname: research-brief\ndescription: Synthesize multi-source findings into a concise, cited executive brief.\ntriggers: [research, compare, brief]\n---\nProduce a crisp summary with:\n- Bottom-line recommendation\n- Key findings with sources\n- Tradeoffs and open risks\n",
+        "---\nname: skill-creator\ndescription: Create or update reusable Gestu SKILL.md workflows cleanly in Harness or Chat using the built-in skill_create tool.\ntriggers: [create a skill, create skill, make a skill, new skill, build a skill, write a skill, add a skill, custom skill, own skill, into a skill, as a skill, author a skill, update skill, update a skill]\n---\nWhen the user asks you to create or update a Gestu skill:\n1. ALWAYS call `skill_create(name, description, instructions, triggers?, scope?)` — do NOT guess arbitrary folders or write malformed SKILL.md files manually.\n2. Choose a short lowercase kebab-case `name` (e.g. `release-check`), a clear 1-sentence `description`, 2-5 concise `triggers` phrases, and actionable step-by-step markdown `instructions`.\n3. Choose `scope=\"workspace\"` for project-specific skills inside the current Harness repo (`.gestu-harness/skills/<name>/SKILL.md`), or `scope=\"global\"` (default) so the skill works across all chats, projects, and Harness (`<data_dir>/skills/<name>/SKILL.md`).\n4. After `skill_create` succeeds, report the skill's `/<name>` slash trigger, scope, and saved file path.\n",
     ];
     raw_docs
         .iter()
@@ -261,9 +465,18 @@ impl SkillManager {
             );
         }
 
-        let mut scan_roots: Vec<(PathBuf, SkillSource)> =
-            vec![(self.local_skills_dir(), SkillSource::LocalData)];
+        let mut scan_roots: Vec<(PathBuf, SkillSource)> = Vec::new();
+        if self.settings.include_external_skills()
+            && let Ok(profile) = std::env::var("USERPROFILE")
+        {
+            let home = PathBuf::from(profile);
+            scan_roots.push((home.join(".claude").join("skills"), SkillSource::LocalData));
+            scan_roots.push((home.join(".agents").join("skills"), SkillSource::LocalData));
+        }
+        scan_roots.push((self.local_skills_dir(), SkillSource::LocalData));
         if let Some(ws) = &self.workspace_dir {
+            scan_roots.push((ws.join(".claude").join("skills"), SkillSource::Workspace));
+            scan_roots.push((ws.join(".claude").join("commands"), SkillSource::Workspace));
             scan_roots.push((ws.join(".gestu-harness").join("skills"), SkillSource::Workspace));
             scan_roots.push((ws.join(".agents").join("skills"), SkillSource::Workspace));
         }
@@ -302,6 +515,116 @@ impl SkillManager {
         self.settings.set_skill_enabled(id, enabled);
     }
 
+    pub fn is_external_home_skill(&self, skill: &SkillEntry) -> bool {
+        skill.source == SkillSource::LocalData
+            && skill
+                .path
+                .as_ref()
+                .is_some_and(|p| !p.starts_with(self.local_skills_dir()))
+    }
+
+    pub fn enabled_skill_ids(&self) -> Vec<String> {
+        self.list_skills()
+            .into_iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id)
+            .collect()
+    }
+
+    pub fn active_skill_ids_for(&self, user_prompt: Option<&str>, is_local: bool) -> Vec<String> {
+        let Some(prompt) = user_prompt.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        let cap = if is_local { 1 } else { 2 };
+        self.match_triggers(prompt)
+            .into_iter()
+            .take(cap)
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// Builds a compact system-prompt section listing enabled skills (and auto-attaching full
+    /// instructions for triggered skills).
+    pub fn render_prompt_section(&self, user_prompt: Option<&str>) -> Option<String> {
+        self.render_prompt_section_for(user_prompt, false)
+    }
+
+    /// Cache-friendly, priority-sorted skills section:
+    /// Workspace → Gestu LocalData → Bundled → External home skills, with tighter caps for local
+    /// models to eliminate context bloat.
+    pub fn render_prompt_section_for(
+        &self,
+        user_prompt: Option<&str>,
+        is_local: bool,
+    ) -> Option<String> {
+        let mut enabled: Vec<SkillEntry> = self
+            .list_skills()
+            .into_iter()
+            .filter(|s| s.enabled)
+            .collect();
+        if enabled.is_empty() {
+            return None;
+        }
+        let local_root = self.local_skills_dir();
+        enabled.sort_by(|a, b| {
+            let rank = |s: &SkillEntry| -> u8 {
+                match s.source {
+                    SkillSource::Workspace => 0,
+                    SkillSource::LocalData
+                        if s.path.as_ref().is_some_and(|p| p.starts_with(&local_root)) =>
+                    {
+                        1
+                    }
+                    SkillSource::Bundled => 2,
+                    SkillSource::LocalData => 3,
+                }
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.id.cmp(&b.id))
+        });
+
+        let max_index = if is_local { 10 } else { 16 };
+        let max_desc = if is_local { 64 } else { 84 };
+        let max_auto = if is_local { 1 } else { 2 };
+        let max_body = if is_local { 1_500 } else { 2_200 };
+
+        let mut out = String::from(
+            "## Available Skills\nSkills hold on-demand multi-step workflows (0 body tokens until loaded). Call `skill_load(id)` when relevant, or `skill_create(name, description, instructions, triggers?, scope?)` for reusable workflows (`scope=\"global\"` or `scope=\"workspace\"`) instead of bloating `memory_store`:\n",
+        );
+        for s in enabled.iter().take(max_index) {
+            let one_line = s
+                .description
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let desc: String = if one_line.chars().count() > max_desc {
+                let mut d: String = one_line.chars().take(max_desc.saturating_sub(1)).collect();
+                d.push('…');
+                d
+            } else {
+                one_line
+            };
+            out.push_str(&format!("- `{}`: {desc}\n", s.id));
+        }
+        if enabled.len() > max_index {
+            out.push_str(&format!(
+                "- *(+{} more — call `skill_list` to inspect)*\n",
+                enabled.len() - max_index
+            ));
+        }
+        if let Some(prompt) = user_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            let triggered = self.match_triggers(prompt);
+            for skill in triggered.into_iter().take(max_auto) {
+                let body: String = skill.body.chars().take(max_body).collect();
+                out.push_str(&format!(
+                    "\n### Auto-Activated Skill: `{}`\n{}\n",
+                    skill.id,
+                    body.trim()
+                ));
+            }
+        }
+        Some(out.trim_end().to_string())
+    }
+
     pub fn install_skill(&self, raw_skill_md: &str) -> Result<SkillEntry, String> {
         let fm = parse_skill_frontmatter(raw_skill_md)?;
         let skill_dir = self.local_skills_dir().join(&fm.id);
@@ -324,6 +647,37 @@ impl SkillManager {
         })
     }
 
+    pub fn workspace_skills_dir(&self) -> Option<PathBuf> {
+        self.workspace_dir
+            .as_ref()
+            .map(|ws| ws.join(".gestu-harness").join("skills"))
+    }
+
+    pub fn install_skill_in_workspace(&self, raw_skill_md: &str) -> Result<SkillEntry, String> {
+        let ws_skills = self
+            .workspace_skills_dir()
+            .ok_or_else(|| "No active workspace directory configured for workspace skill.".to_string())?;
+        let fm = parse_skill_frontmatter(raw_skill_md)?;
+        let skill_dir = ws_skills.join(&fm.id);
+        fs::create_dir_all(&skill_dir)
+            .map_err(|e| format!("Failed to create workspace skill directory: {e}"))?;
+        let skill_path = skill_dir.join("SKILL.md");
+        fs::write(&skill_path, raw_skill_md.as_bytes())
+            .map_err(|e| format!("Failed to write workspace SKILL.md: {e}"))?;
+        self.settings.set_skill_enabled(&fm.id, true);
+        let display_name = skill_display_name(&fm.id);
+        Ok(SkillEntry {
+            id: fm.id,
+            display_name,
+            description: fm.description,
+            triggers: fm.triggers,
+            body: fm.body,
+            source: SkillSource::Workspace,
+            path: Some(skill_path),
+            enabled: true,
+        })
+    }
+
     pub fn delete_skill(&self, id: &str) -> Result<bool, String> {
         let norm = id.trim().to_ascii_lowercase();
         if !is_valid_skill_id(&norm) {
@@ -338,28 +692,53 @@ impl SkillManager {
         Ok(true)
     }
 
-    /// Matches enabled skills triggered by `/skill-id` prefix or trigger phrases in `user_text`.
+    pub fn delete_workspace_skill(&self, id: &str) -> Result<bool, String> {
+        let norm = id.trim().to_ascii_lowercase();
+        if !is_valid_skill_id(&norm) {
+            return Err(format!("Invalid skill id '{id}'"));
+        }
+        let Some(ws_skills) = self.workspace_skills_dir() else {
+            return Ok(false);
+        };
+        let skill_dir = ws_skills.join(&norm);
+        if !skill_dir.exists() {
+            return Ok(false);
+        }
+        fs::remove_dir_all(&skill_dir)
+            .map_err(|e| format!("Failed to delete workspace skill '{norm}': {e}"))?;
+        Ok(true)
+    }
+
+    /// Matches enabled skills triggered by `/skill-id` prefix or trigger phrases in `user_text`,
+    /// ranked so explicit `/skill-id` matches come first, followed by longest/most-specific trigger
+    /// phrase matches (so phrases like `"create a skill"` outrank short 4-letter triggers).
     pub fn match_triggers(&self, user_text: &str) -> Vec<SkillEntry> {
         let lower = user_text.trim().to_ascii_lowercase();
         if lower.is_empty() {
             return Vec::new();
         }
-        self.list_skills()
+        let mut ranked: Vec<(u8, usize, SkillEntry)> = self
+            .list_skills()
             .into_iter()
-            .filter(|skill| {
+            .filter_map(|skill| {
                 if !skill.enabled {
-                    return false;
+                    return None;
                 }
                 let slash = format!("/{}", skill.id);
                 if lower == slash || lower.starts_with(&format!("{slash} ")) {
-                    return true;
+                    return Some((2, skill.id.len(), skill));
                 }
-                skill
+                let best_trigger_len = skill
                     .triggers
                     .iter()
-                    .any(|t| !t.is_empty() && lower.contains(&t.to_ascii_lowercase()))
+                    .filter(|t| !t.is_empty() && lower.contains(&t.to_ascii_lowercase()))
+                    .map(|t| t.len())
+                    .max();
+                best_trigger_len.map(|len| (1, len, skill))
             })
-            .collect()
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.id.cmp(&b.2.id)));
+        ranked.into_iter().map(|(_, _, skill)| skill).collect()
     }
 }
 
@@ -501,12 +880,442 @@ impl Tool for SkillLoadTool {
                 "description": skill.description,
                 "triggers": skill.triggers,
                 "source": skill.source,
+                "path": skill.path.as_ref().map(|p| p.display().to_string()),
+                "base_dir": skill.path.as_ref().and_then(|p| p.parent()).map(|p| p.display().to_string()),
                 "instructions": skill.body,
             })
         })
     }
 }
 
+pub struct SkillCreateTool;
+impl Tool for SkillCreateTool {
+    fn id(&self) -> &'static str { "skill_create" }
+    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "Create or update a Gestu SKILL.md skill and immediately enable it. Use scope='global' (default) to install across all chats/projects/Harness, or scope='workspace' to save under `<workspace>/.gestu-harness/skills/<name>/SKILL.md`.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Skill id/name (lowercase kebab-case, e.g. 'release-checklist'; spaces/underscores are auto-slugified)" },
+                    "description": { "type": "string", "description": "Concise 1-sentence summary of what the skill does and when to use it" },
+                    "instructions": { "type": "string", "description": "Markdown body containing clear, reusable step-by-step instructions" },
+                    "triggers": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional trigger phrases that auto-activate this skill in chat/harness (e.g. ['release', 'deploy check'])"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "workspace"],
+                        "description": "'global' (default, available in all chats/Harness/Settings) or 'workspace' (saved inside current repo's .gestu-harness/skills/)"
+                    },
+                    "raw_markdown": {
+                        "type": "string",
+                        "description": "Optional complete SKILL.md document with YAML frontmatter (alternative to passing name/description/instructions separately)"
+                    }
+                }
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            let scope = args
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "global" | "workspace"))
+                .unwrap_or_else(|| "global".to_string());
+
+            let raw_md = if let Some(raw) = args
+                .get("raw_markdown")
+                .or_else(|| args.get("content"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.starts_with("---"))
+            {
+                match parse_skill_frontmatter(raw) {
+                    Ok(_) => raw.to_string(),
+                    Err(e) => return json!({ "success": false, "error": e }),
+                }
+            } else {
+                let name = args
+                    .get("name")
+                    .or_else(|| args.get("id"))
+                    .or_else(|| args.get("skill_name"))
+                    .or_else(|| args.get("title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let description = args
+                    .get("description")
+                    .or_else(|| args.get("summary"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let instructions = args
+                    .get("instructions")
+                    .or_else(|| args.get("body"))
+                    .or_else(|| args.get("prompt"))
+                    .or_else(|| args.get("content"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let mut triggers: Vec<String> = Vec::new();
+                if let Some(arr) = args.get("triggers").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            triggers.push(s.to_string());
+                        }
+                    }
+                } else if let Some(s) = args.get("triggers").and_then(|v| v.as_str()) {
+                    for part in s.split(',') {
+                        triggers.push(part.to_string());
+                    }
+                }
+                match render_skill_markdown(name, description, &triggers, instructions) {
+                    Ok(md) => md,
+                    Err(e) => return json!({ "success": false, "error": e }),
+                }
+            };
+
+            let fm = match parse_skill_frontmatter(&raw_md) {
+                Ok(fm) => fm,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+
+            let mgr = SkillManager::new(
+                ctx.settings.clone(),
+                ctx.data_dir.clone(),
+                Some(ctx.workspace_dir.clone()),
+            );
+            let target_path = if scope == "workspace" {
+                mgr.workspace_skills_dir()
+                    .map(|d| d.join(&fm.id).join("SKILL.md"))
+                    .unwrap_or_else(|| mgr.local_skills_dir().join(&fm.id).join("SKILL.md"))
+            } else {
+                mgr.local_skills_dir().join(&fm.id).join("SKILL.md")
+            };
+
+            if !ctx.unattended
+                && let Some(gates) = &ctx.gates
+                && !gates
+                    .action
+                    .confirm_action(
+                        DestructiveActionType::HostFileWrite,
+                        "Create Gestu skill",
+                        format!("Save skill '/{}' ({scope})", fm.id),
+                        vec![
+                            ("Skill".into(), format!("/{}", fm.id)),
+                            ("Scope".into(), scope.clone()),
+                            ("Path".into(), target_path.display().to_string()),
+                        ],
+                        target_path.display().to_string(),
+                        ctx.conversation_id.clone(),
+                    )
+                    .await
+            {
+                return json!({
+                    "success": false,
+                    "error": "User declined creating the skill.",
+                });
+            }
+
+            let res = if scope == "workspace" {
+                mgr.install_skill_in_workspace(&raw_md)
+            } else {
+                mgr.install_skill(&raw_md)
+            };
+            match res {
+                Ok(entry) => json!({
+                    "success": true,
+                    "id": entry.id,
+                    "display_name": entry.display_name,
+                    "slash_command": format!("/{}", entry.id),
+                    "description": entry.description,
+                    "triggers": entry.triggers,
+                    "scope": scope,
+                    "source": entry.source,
+                    "path": entry.path.as_ref().map(|p| p.display().to_string()),
+                    "enabled": entry.enabled,
+                }),
+                Err(e) => json!({ "success": false, "error": e }),
+            }
+        })
+    }
+}
+
+pub struct SkillDeleteTool;
+impl Tool for SkillDeleteTool {
+    fn id(&self) -> &'static str { "skill_delete" }
+    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "Delete a custom Gestu skill by id from global skills or the active workspace's `.gestu-harness/skills/`.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Skill id (e.g. 'release-checklist')" },
+                    "scope": { "type": "string", "enum": ["global", "workspace"], "description": "Where to remove the skill from (default 'global')" }
+                },
+                "required": ["id"]
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return json!({ "success": false, "error": "id is required" });
+            }
+            let scope = args
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "global" | "workspace"))
+                .unwrap_or_else(|| "global".to_string());
+
+            if !ctx.unattended
+                && let Some(gates) = &ctx.gates
+                && !gates
+                    .action
+                    .confirm_action(
+                        DestructiveActionType::HostFileDelete,
+                        "Delete Gestu skill",
+                        format!("Delete skill '/{id}' ({scope})"),
+                        vec![
+                            ("Skill".into(), format!("/{id}")),
+                            ("Scope".into(), scope.clone()),
+                        ],
+                        id,
+                        ctx.conversation_id.clone(),
+                    )
+                    .await
+            {
+                return json!({
+                    "success": false,
+                    "error": "User declined deleting the skill.",
+                });
+            }
+
+            let mgr = SkillManager::new(
+                ctx.settings.clone(),
+                ctx.data_dir.clone(),
+                Some(ctx.workspace_dir.clone()),
+            );
+            let res = if scope == "workspace" {
+                mgr.delete_workspace_skill(id)
+            } else {
+                mgr.delete_skill(id)
+            };
+            match res {
+                Ok(deleted) => json!({ "success": true, "id": id, "scope": scope, "deleted": deleted }),
+                Err(e) => json!({ "success": false, "error": e }),
+            }
+        })
+    }
+}
+
 pub fn skill_tools() -> Vec<Arc<dyn Tool>> {
-    vec![Arc::new(SkillListTool), Arc::new(SkillLoadTool)]
+    vec![
+        Arc::new(SkillListTool),
+        Arc::new(SkillLoadTool),
+        Arc::new(SkillCreateTool),
+        Arc::new(SkillDeleteTool),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gestu_crypto::InMemorySettings;
+    use gestu_storage::{CommitmentStore, MemoryStore, TaskStore, TrustLedgerStore};
+    use std::sync::Mutex;
+
+    fn make_ctx(data_dir: PathBuf, ws_dir: PathBuf) -> ToolContext {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        ToolContext {
+            settings: settings.clone(),
+            data_dir,
+            workspace_dir: ws_dir,
+            conversation_id: Some("conv-skills".into()),
+            unattended: false,
+            pinned_notes: Arc::new(Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(MemoryStore::new(settings.clone())),
+            task_store: Arc::new(TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
+            gates: None,
+            attach_child_pid: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_create_slugifies_writes_global_and_workspace_and_auto_triggers_creator() {
+        let root = std::env::temp_dir().join(format!("gestu-skill-create-{}", uuid::Uuid::new_v4()));
+        let data = root.join("data");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = make_ctx(data.clone(), ws.clone());
+
+        // Bundled `skill-creator` auto-triggers even when shorter generic triggers ("plan", "review")
+        // also appear in the prompt.
+        let mgr = SkillManager::new(ctx.settings.clone(), data.clone(), Some(ws.clone()));
+        let prompt_sec = mgr
+            .render_prompt_section(Some(
+                "Can you create a skill to plan and review blackjack strategy?",
+            ))
+            .expect("skills section");
+        assert!(prompt_sec.contains("Auto-Activated Skill: `skill-creator`"));
+        assert!(prompt_sec.contains("skill_create("));
+
+        // Workspace-scoped creation in Harness repo (`.gestu-harness/skills/<id>/SKILL.md`).
+        let created_ws = SkillCreateTool
+            .execute(
+                json!({
+                    "name": "Blackjack Strategy",
+                    "description": "Play basic blackjack strategy: check totals and advise hit/stand.",
+                    "triggers": ["blackjack", "deal hand"],
+                    "instructions": "1. Read player & dealer cards.\n2. Apply basic strategy chart.",
+                    "scope": "workspace"
+                }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(created_ws["success"], true, "got {created_ws}");
+        assert_eq!(created_ws["id"], "blackjack-strategy");
+        assert_eq!(created_ws["slash_command"], "/blackjack-strategy");
+        assert!(ws.join(".gestu-harness").join("skills").join("blackjack-strategy").join("SKILL.md").is_file());
+
+        // Immediately loadable via `skill_load`.
+        let loaded = SkillLoadTool
+            .execute(json!({ "id": "blackjack-strategy" }), &ctx)
+            .await;
+        assert_eq!(loaded["success"], true);
+        assert!(loaded["instructions"].as_str().unwrap().contains("basic strategy"));
+
+        // Global creation works too and can be deleted cleanly.
+        let created_global = SkillCreateTool
+            .execute(
+                json!({
+                    "name": "daily_standup",
+                    "description": "Summarize daily engineering progress.",
+                    "instructions": "List completed items, blockers, and next steps."
+                }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(created_global["success"], true);
+        assert_eq!(created_global["id"], "daily-standup");
+        assert!(data.join("skills").join("daily-standup").join("SKILL.md").is_file());
+
+        let del = SkillDeleteTool
+            .execute(json!({ "id": "daily-standup", "scope": "global" }), &ctx)
+            .await;
+        assert_eq!(del["deleted"], true);
+        assert!(!data.join("skills").join("daily-standup").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_skill_frontmatter_handles_yaml_folded_and_literal_block_descriptions() {
+        let folded = "---\nname: power-pairs-blackjack\ndescription: >-\n  Play OLG Power Pairs Aces High Blackjack demo cleanly\n  using basic strategy and ledger tracking.\ntriggers:\n  - blackjack\n  - power pairs\n---\nStep 1: Read cards.\n";
+        let fm = parse_skill_frontmatter(folded).expect("folded YAML should parse");
+        assert_eq!(fm.id, "power-pairs-blackjack");
+        assert_eq!(
+            fm.description,
+            "Play OLG Power Pairs Aces High Blackjack demo cleanly using basic strategy and ledger tracking."
+        );
+        assert_eq!(fm.triggers, vec!["blackjack", "power pairs"]);
+        assert!(fm.body.contains("Step 1: Read cards."));
+
+        let literal = "---\nname: release-check\ndescription: |\n  Line one.\n  Line two.\n---\nBody.\n";
+        let fm2 = parse_skill_frontmatter(literal).expect("literal YAML should parse");
+        assert_eq!(fm2.description, "Line one.\nLine two.");
+    }
+
+    #[tokio::test]
+    async fn memory_tools_enforce_length_cap_and_warn_on_skill_overlap() {
+        use crate::common::{MAX_MEMORY_TOOL_CONTENT_CHARS, MemoryLearnTool, MemoryStoreTool};
+        let root = std::env::temp_dir().join(format!("gestu-mem-hygiene-{}", uuid::Uuid::new_v4()));
+        let data = root.join("data");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = make_ctx(data.clone(), ws.clone());
+
+        // Create a skill first so overlap detection triggers.
+        let created = SkillCreateTool
+            .execute(
+                json!({
+                    "name": "olg-three-card-poker",
+                    "description": "Play OLG three card poker.",
+                    "instructions": "Play Q-6-4 strategy."
+                }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(created["success"], true);
+
+        // Oversized memory is rejected with guidance pointing to skill_create / memory_log.
+        let big = MemoryStoreTool
+            .execute(
+                json!({
+                    "key": "verbose_note",
+                    "content": "a".repeat(MAX_MEMORY_TOOL_CONTENT_CHARS + 30)
+                }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(big["success"], false);
+        assert!(big["error"].as_str().unwrap().contains("skill_create"));
+
+        // Concise memory with optional category succeeds and flags skill overlap.
+        let dup = MemoryStoreTool
+            .execute(
+                json!({
+                    "key": "olg_three_card_poker",
+                    "content": "Uses Q-6-4 strategy in demo.",
+                    "category": "LEARNING"
+                }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(dup["success"], true);
+        assert!(
+            dup["overlap_warning"]
+                .as_str()
+                .unwrap_or("")
+                .contains("olg-three-card-poker")
+        );
+
+        // Oversized MemoryLearnTool call is also rejected cleanly.
+        let big_learn = MemoryLearnTool
+            .execute(
+                json!({
+                    "key": "huge_learning",
+                    "content": "b".repeat(MAX_MEMORY_TOOL_CONTENT_CHARS + 10),
+                    "category": "LEARNING"
+                }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(big_learn["success"], false);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

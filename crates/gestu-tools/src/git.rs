@@ -533,7 +533,7 @@ pub fn restore_worktree(repo: &Path) -> Result<(), String> {
 /// `origin`) with upstream tracking (`git push -u`, S13).
 pub fn push(repo: &Path, remote: Option<&str>, branch: Option<&str>) -> Result<(), String> {
     let remote = remote.unwrap_or("origin");
-    validate_ref_arg("remote", remote)?;
+    validate_ref_arg(remote, "remote")?;
     let branch_owned;
     let branch: &str = match branch {
         Some(b) => b,
@@ -543,7 +543,7 @@ pub fn push(repo: &Path, remote: Option<&str>, branch: Option<&str>) -> Result<(
             &branch_owned
         }
     };
-    validate_ref_arg("branch", branch)?;
+    validate_ref_arg(branch, "branch")?;
     let args = vec![
         OsString::from("push"),
         OsString::from("-u"),
@@ -1084,5 +1084,25 @@ mod tests {
             "detached branch is the short SHA"
         );
         assert_eq!(parsed[1].path, PathBuf::from("C:/tmp/wt-detached"));
+    }
+
+    #[test]
+    fn push_rejects_flag_injection_before_spawning_git() {
+        let base = tempfile_dir("git_push_invalid");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let err_remote = push(&plain, Some("--upload-pack=evil"), Some("main"))
+            .expect_err("flag-like remote must be rejected");
+        assert!(
+            err_remote.contains("must not start with '-'"),
+            "remote validation must fire before spawn, got: {err_remote}"
+        );
+        let err_branch = push(&plain, Some("origin"), Some("-bad-branch"))
+            .expect_err("flag-like branch must be rejected");
+        assert!(
+            err_branch.contains("must not start with '-'"),
+            "branch validation must fire before spawn, got: {err_branch}"
+        );
+        cleanup(&base);
     }
 }

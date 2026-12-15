@@ -17,9 +17,10 @@ use crate::registry::{Tool, ToolContext, ToolEffect};
 
 const MAX_OUTPUT_CHARS: usize = 15_000;
 const MAX_STDERR_CHARS: usize = MAX_OUTPUT_CHARS / 2;
-const MAX_STDOUT_BYTES: usize = MAX_OUTPUT_CHARS * 4;
-const MAX_STDERR_BYTES: usize = MAX_STDERR_CHARS * 4;
-const SHELL_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_STDOUT_BYTES: usize = 256 * 1024;
+const MAX_STDERR_BYTES: usize = 128 * 1024;
+const SHELL_TIMEOUT: Duration = Duration::from_secs(120);
+const SHELL_MAX_TIMEOUT_SECS: u64 = 600;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -54,14 +55,151 @@ pub(crate) async fn read_capped_stream<R: AsyncRead + Unpin>(
     (out, truncated)
 }
 
-async fn read_capped_opt<R: AsyncRead + Unpin>(
+/// Reads from `reader` preserving both the leading head (25%) and trailing tail (75%) up to
+/// `max_bytes` so compiler diagnostics and test-failure summaries at the end of noisy build logs
+/// are never discarded.
+pub(crate) async fn read_head_tail_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> (Vec<u8>, bool, usize) {
+    if max_bytes == 0 {
+        let mut buf = [0u8; 4096];
+        let mut dropped = 0usize;
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => dropped = dropped.saturating_add(n),
+            }
+        }
+        return (Vec::new(), dropped > 0, dropped);
+    }
+
+    let head_budget = (max_bytes / 4).max(1024).min(max_bytes);
+    let tail_budget = max_bytes.saturating_sub(head_budget);
+    let mut head = Vec::with_capacity(head_budget.min(8192));
+    let mut tail: std::collections::VecDeque<u8> =
+        std::collections::VecDeque::with_capacity(tail_budget.min(8192));
+    let mut buf = [0u8; 8192];
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n);
+                let mut slice = &buf[..n];
+                if head.len() < head_budget {
+                    let take = (head_budget - head.len()).min(slice.len());
+                    head.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                }
+                if !slice.is_empty() && tail_budget > 0 {
+                    if slice.len() >= tail_budget {
+                        tail.clear();
+                        tail.extend(&slice[slice.len() - tail_budget..]);
+                        truncated = true;
+                    } else {
+                        let overflow = (tail.len() + slice.len()).saturating_sub(tail_budget);
+                        if overflow > 0 {
+                            tail.drain(..overflow);
+                            truncated = true;
+                        }
+                        tail.extend(slice);
+                    }
+                } else if !slice.is_empty() {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if !truncated {
+        head.extend(tail.into_iter());
+        return (head, false, total_bytes);
+    }
+
+    let omitted = total_bytes.saturating_sub(head.len() + tail.len());
+    let marker = format!(
+        "\n\n... [{omitted} bytes omitted from middle of output; tail preserved below] ...\n\n"
+    );
+    let mut combined = Vec::with_capacity(head.len() + marker.len() + tail.len());
+    combined.extend_from_slice(&head);
+    combined.extend_from_slice(marker.as_bytes());
+    combined.extend(tail.into_iter());
+    (combined, true, total_bytes)
+}
+
+async fn read_head_tail_opt<R: AsyncRead + Unpin>(
     reader: Option<R>,
     max_bytes: usize,
-) -> (Vec<u8>, bool) {
+) -> (Vec<u8>, bool, usize) {
     match reader {
-        Some(r) => read_capped_stream(r, max_bytes).await,
-        None => (Vec::new(), false),
+        Some(r) => read_head_tail_stream(r, max_bytes).await,
+        None => (Vec::new(), false, 0),
     }
+}
+
+fn cap_head_tail_chars(text: &str, max_chars: usize) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return (text.to_string(), false);
+    }
+    let marker_est = "\n... [0000000 chars omitted; tail preserved] ...\n".chars().count();
+    let usable = max_chars.saturating_sub(marker_est);
+    let head_n = (usable / 4).min(usable);
+    let tail_n = usable.saturating_sub(head_n);
+    let omitted = total.saturating_sub(head_n + tail_n);
+    let marker = format!("\n... [{omitted} chars omitted; tail preserved] ...\n");
+    let head: String = text.chars().take(head_n).collect();
+    let tail: String = text
+        .chars()
+        .skip(total.saturating_sub(tail_n))
+        .collect();
+    (format!("{head}{marker}{tail}"), true)
+}
+
+/// Removes the Windows `\\?\` verbatim prefix from a path when safe so Windows PowerShell 5.1
+/// and child CLI tools (which reject `\\?\C:\...` working directories) run cleanly.
+pub(crate) fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(local) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(local);
+    }
+    path
+}
+
+/// Resolves an optional `cwd` relative to `workspace_dir` (or inside an allowed root) without
+/// allowing `..` traversal outside the workspace.
+pub(crate) fn resolve_shell_cwd(workspace_dir: &std::path::Path, raw: Option<&str>) -> Result<PathBuf, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        let _ = std::fs::create_dir_all(workspace_dir);
+        return Ok(strip_windows_verbatim(workspace_dir.to_path_buf()));
+    };
+    let candidate = PathBuf::from(raw);
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        workspace_dir.join(candidate)
+    };
+    let canon_ws = std::fs::canonicalize(workspace_dir)
+        .unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let canon_target = std::fs::canonicalize(&joined)
+        .map_err(|e| format!("Working directory '{raw}' does not exist or cannot be accessed: {e}"))?;
+    if !canon_target.is_dir() {
+        return Err(format!("Working directory '{raw}' is not a directory."));
+    }
+    if !canon_target.starts_with(&canon_ws) {
+        return Err(format!(
+            "Working directory '{raw}' is outside workspace '{}'.",
+            workspace_dir.display()
+        ));
+    }
+    Ok(strip_windows_verbatim(canon_target))
 }
 
 /// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand`.
@@ -90,13 +228,17 @@ impl Tool for WindowsShellCommandTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Execute a PowerShell command in the active workspace directory (the dispatch's workspace root; 60s timeout, 15k output cap). Only for real system or workspace tasks — do NOT use for arithmetic (use `calculate`) or for calculators/charts (emit a `gestu-widget`).".into(),
+            description: "Execute a PowerShell command in the active workspace (or optional workspace subdirectory `cwd`; UTF-8 output with head+tail preservation; up to 600s timeout, default 120s). Runs inside a kernel-enforced Windows sandbox by default (AppContainer workspace-write with network blocked unless FullAccess or `allow_network: true`; or `sandbox: 'read-only'` for Low-Integrity read-only isolation). Supports optional `env` overrides. Use `bg_start` for long-running servers/watchers. Do NOT use for arithmetic (use `calculate`) or charts (emit `gestu-widget`).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "PowerShell command or script" },
+                    "cwd": { "type": "string", "description": "Optional working directory relative to (or inside) the workspace" },
+                    "env": { "type": "object", "description": "Optional environment variables (string values) to set for this command" },
+                    "sandbox": { "type": "string", "enum": ["auto", "workspace-write", "read-only", "off"], "description": "Optional kernel sandbox mode (default: auto — Windows AppContainer workspace-write unless FullAccess)" },
+                    "allow_network": { "type": "boolean", "description": "Allow outbound network inside the AppContainer sandbox (default false — network kernel-blocked)" },
                     "as_root": { "type": "boolean", "description": "Whether elevated/admin privileges are required" },
-                    "timeout_seconds": { "type": "integer", "description": "Optional timeout (1..120s, default 60s)" }
+                    "timeout_seconds": { "type": "integer", "description": "Optional timeout (1..600s, default 120s)" }
                 },
                 "required": ["command"]
             }),
@@ -116,6 +258,14 @@ impl Tool for WindowsShellCommandTool {
                 .filter(|s| !s.is_empty())
             else {
                 return json!({ "success": false, "error": "command is required" });
+            };
+
+            let run_cwd = match resolve_shell_cwd(
+                &ctx.workspace_dir,
+                args.get("cwd").and_then(|v| v.as_str()),
+            ) {
+                Ok(p) => p,
+                Err(e) => return json!({ "success": false, "error": e }),
             };
 
             let as_root = args.get("as_root").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -144,7 +294,7 @@ impl Tool for WindowsShellCommandTool {
                         cmd_str.chars().take(120).collect::<String>(),
                         vec![
                             ("Command".into(), cmd_str.to_string()),
-                            ("Workspace".into(), ctx.workspace_dir.display().to_string()),
+                            ("Workspace".into(), run_cwd.display().to_string()),
                         ],
                         "",
                         ctx.conversation_id.clone(),
@@ -157,19 +307,125 @@ impl Tool for WindowsShellCommandTool {
             let timeout = args
                 .get("timeout_seconds")
                 .and_then(|v| v.as_u64())
-                .map(|s| Duration::from_secs(s.clamp(1, 120)))
+                .map(|s| Duration::from_secs(s.clamp(1, SHELL_MAX_TIMEOUT_SECS)))
                 .unwrap_or(SHELL_TIMEOUT);
 
-            let _ = std::fs::create_dir_all(&ctx.workspace_dir);
-            let encoded = encode_powershell_utf16le(cmd_str);
+            let utf8_script = format!(
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n{cmd_str}"
+            );
+            let encoded = encode_powershell_utf16le(&utf8_script);
+
+            let mut extra_env = std::collections::BTreeMap::new();
+            if let Some(env_map) = args.get("env").and_then(|v| v.as_object()) {
+                for (k, v) in env_map {
+                    if !k.trim().is_empty()
+                        && let Some(val) = v.as_str()
+                    {
+                        extra_env.insert(k.trim().to_string(), val.to_string());
+                    }
+                }
+            }
+
+            let sandbox_mode = crate::win_sandbox::resolve_effective_sandbox_mode(
+                &ctx.settings.shell_sandbox_mode(),
+                ctx.settings.is_full_access_mode(),
+                as_root,
+                args.get("sandbox").and_then(|v| v.as_str()),
+            );
+            let allow_network = args
+                .get("allow_network")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            #[cfg(windows)]
+            if sandbox_mode != crate::win_sandbox::SandboxMode::Off {
+                let enc_clone = encoded.clone();
+                let cwd_clone = run_cwd.clone();
+                let env_clone = extra_env.clone();
+                let attach_clone = ctx.attach_child_pid.clone();
+                let sb_res = tokio::task::spawn_blocking(move || {
+                    crate::win_sandbox::imp::run_sandboxed_powershell_sync(
+                        &enc_clone,
+                        &cwd_clone,
+                        &env_clone,
+                        sandbox_mode,
+                        allow_network,
+                        timeout,
+                        MAX_STDOUT_BYTES,
+                        MAX_STDERR_BYTES,
+                        attach_clone.as_ref(),
+                    )
+                })
+                .await;
+
+                match sb_res {
+                    Ok(Ok(res)) => {
+                        if res.timed_out {
+                            return json!({
+                                "success": false,
+                                "error": format!("Command timed out after {}s", timeout.as_secs()),
+                                "sandbox": {
+                                    "mode": sandbox_mode.id(),
+                                    "backend": res.backend,
+                                    "network_blocked": res.network_blocked,
+                                    "job_limits": res.job_limits_applied,
+                                    "env_secrets_stripped": res.env_secrets_stripped,
+                                }
+                            });
+                        }
+                        let stdout = String::from_utf8_lossy(&res.stdout);
+                        let stderr = String::from_utf8_lossy(&res.stderr);
+                        let (capped_stdout, out_char_trunc) =
+                            cap_head_tail_chars(&stdout, MAX_OUTPUT_CHARS);
+                        let (capped_stderr, err_char_trunc) =
+                            cap_head_tail_chars(&stderr, MAX_STDERR_CHARS);
+                        return json!({
+                            "success": res.exit_code == 0,
+                            "exit_code": res.exit_code,
+                            "stdout": capped_stdout,
+                            "stderr": capped_stderr,
+                            "stdout_truncated": res.stdout_truncated || out_char_trunc,
+                            "stderr_truncated": res.stderr_truncated || err_char_trunc,
+                            "workspace": run_cwd.display().to_string(),
+                            "sandbox": {
+                                "mode": sandbox_mode.id(),
+                                "backend": res.backend,
+                                "network_blocked": res.network_blocked,
+                                "job_limits": res.job_limits_applied,
+                                "env_secrets_stripped": res.env_secrets_stripped,
+                            }
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        return json!({
+                            "success": false,
+                            "error": format!("Windows kernel sandbox ({}) failed to start: {e}", sandbox_mode.id()),
+                            "sandbox": {
+                                "mode": sandbox_mode.id(),
+                                "failed": true,
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        return json!({
+                            "success": false,
+                            "error": format!("Windows kernel sandbox task panicked: {e}"),
+                        });
+                    }
+                }
+            }
 
             let mut proc = Command::new("powershell.exe");
             proc.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-                .current_dir(&ctx.workspace_dir)
+                .current_dir(&run_cwd)
                 .kill_on_drop(true)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+
+            for (k, val) in &extra_env {
+                proc.env(k, val);
+            }
 
             #[cfg(windows)]
             {
@@ -194,23 +450,21 @@ impl Tool for WindowsShellCommandTool {
 
             let wait_res = tokio::time::timeout(timeout, async {
                 let wait_fut = child.wait();
-                let out_fut = read_capped_opt(stdout_pipe, MAX_STDOUT_BYTES);
-                let err_fut = read_capped_opt(stderr_pipe, MAX_STDERR_BYTES);
+                let out_fut = read_head_tail_opt(stdout_pipe, MAX_STDOUT_BYTES);
+                let err_fut = read_head_tail_opt(stderr_pipe, MAX_STDERR_BYTES);
                 tokio::join!(wait_fut, out_fut, err_fut)
             })
             .await;
 
             match wait_res {
-                Ok((Ok(status), (out_bytes, out_byte_trunc), (err_bytes, err_byte_trunc))) => {
+                Ok((Ok(status), (out_bytes, out_byte_trunc, _), (err_bytes, err_byte_trunc, _))) => {
                     let stdout = String::from_utf8_lossy(&out_bytes);
                     let stderr = String::from_utf8_lossy(&err_bytes);
-                    let mut out_chars = stdout.chars();
-                    let capped_stdout: String = out_chars.by_ref().take(MAX_OUTPUT_CHARS).collect();
-                    let stdout_truncated = out_byte_trunc || out_chars.next().is_some();
+                    let (capped_stdout, out_char_trunc) = cap_head_tail_chars(&stdout, MAX_OUTPUT_CHARS);
+                    let stdout_truncated = out_byte_trunc || out_char_trunc;
 
-                    let mut err_chars = stderr.chars();
-                    let capped_stderr: String = err_chars.by_ref().take(MAX_STDERR_CHARS).collect();
-                    let stderr_truncated = err_byte_trunc || err_chars.next().is_some();
+                    let (capped_stderr, err_char_trunc) = cap_head_tail_chars(&stderr, MAX_STDERR_CHARS);
+                    let stderr_truncated = err_byte_trunc || err_char_trunc;
 
                     let exit_code = status.code().unwrap_or(-1);
                     json!({
@@ -220,7 +474,13 @@ impl Tool for WindowsShellCommandTool {
                         "stderr": capped_stderr,
                         "stdout_truncated": stdout_truncated,
                         "stderr_truncated": stderr_truncated,
-                        "workspace": ctx.workspace_dir.display().to_string(),
+                        "workspace": run_cwd.display().to_string(),
+                        "sandbox": {
+                            "mode": "off",
+                            "backend": "unsandboxed_host",
+                            "network_blocked": false,
+                            "job_limits": ctx.attach_child_pid.is_some(),
+                        }
                     })
                 }
                 Ok((Err(e), _, _)) => {
@@ -240,4 +500,34 @@ impl Tool for WindowsShellCommandTool {
 
 pub fn powershell_tools() -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(WindowsShellCommandTool)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn head_tail_stream_preserves_tail_errors() {
+        let mut payload = String::from("HEADER_START\n");
+        payload.push_str(&"filler line for compile progress\n".repeat(400));
+        payload.push_str("error[E0425]: cannot find value `missing_sym` in this scope\n");
+        let (bytes, truncated, total) =
+            read_head_tail_stream(std::io::Cursor::new(payload.as_bytes()), 2048).await;
+        assert!(truncated);
+        assert_eq!(total, payload.len());
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with("HEADER_START"));
+        assert!(text.contains("omitted from middle"));
+        assert!(text.contains("error[E0425]: cannot find value `missing_sym`"));
+    }
+
+    #[test]
+    fn resolve_shell_cwd_blocks_escape() {
+        let ws = std::env::temp_dir().join(format!("gestu-cwd-test-{}", uuid::Uuid::new_v4()));
+        let sub = ws.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(resolve_shell_cwd(&ws, Some("sub")).is_ok());
+        assert!(resolve_shell_cwd(&ws, Some("..")).is_err());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

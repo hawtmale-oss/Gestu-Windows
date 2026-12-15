@@ -64,14 +64,14 @@ impl ToolPolicy {
 
         let canonical = resolve_tool_alias(tool_id);
 
-        // Desktop GUI control & screen automation always require interactive presence unless
-        // full_access_mode is explicitly enabled.
-        if canonical.starts_with("desktop_") {
+        // Desktop GUI control, screen automation, and built-in WebView2 browser automation always
+        // require interactive presence unless full_access_mode is explicitly enabled.
+        if canonical.starts_with("desktop_") || canonical.starts_with("browser_") {
             if settings.is_full_access_mode() {
                 return ToolPolicyDecision::Allow;
             }
             return ToolPolicyDecision::Deny(format!(
-                "Blocked by unattended ToolPolicy: desktop GUI tool '{canonical}' requires interactive approval (or full_access_mode)."
+                "Blocked by unattended ToolPolicy: interactive GUI/browser tool '{canonical}' requires interactive approval (or full_access_mode)."
             ));
         }
 
@@ -212,7 +212,7 @@ impl ToolRegistry {
             context: Arc::new(ctx),
             builtin,
             mcp_tools: Arc::clone(&self.mcp_tools),
-            loaded_mcp_names: Arc::clone(&self.loaded_mcp_names),
+            loaded_mcp_names: Arc::new(RwLock::new(HashSet::new())),
             result_store: Arc::clone(&self.result_store),
         }
     }
@@ -244,25 +244,97 @@ impl ToolRegistry {
     }
 
     pub fn catalog_sections(&self) -> (Option<String>, Option<String>) {
+        self.catalog_sections_for(false)
+    }
+
+    /// Formats deferred and loaded MCP tool catalog sections for the system prompt.
+    ///
+    /// Unloaded MCP descriptions are trimmed to a single compact line (and grouped by server name
+    /// on local models) so verbose multi-paragraph MCP server docs never blow local `n_ctx`.
+    pub fn catalog_sections_for(&self, is_local: bool) -> (Option<String>, Option<String>) {
         let tools = read_recover(&self.mcp_tools);
-        if tools.is_empty() {
-            return (None, None);
-        }
         let loaded = read_recover(&self.loaded_mcp_names);
+        let defer_all = tools.len() > 8 || is_local;
         let mut unloaded_lines = Vec::new();
+        let mut unloaded_by_server: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
         let mut loaded_names = Vec::new();
         for t in tools.iter() {
-            if loaded.contains(&t.id) || tools.len() <= 8 {
+            if loaded.contains(&t.id) || !defer_all {
                 loaded_names.push(t.id.clone());
+            } else if is_local {
+                let server = if t.server_name.trim().is_empty() {
+                    "MCP".to_string()
+                } else {
+                    t.server_name.trim().to_string()
+                };
+                unloaded_by_server
+                    .entry(server)
+                    .or_default()
+                    .push(format!("`{}`", t.id));
             } else {
-                unloaded_lines.push(format!("- `{}`: {}", t.id, t.schema.description));
+                let summary = compact_catalog_summary(&t.schema.description, 120);
+                if summary.is_empty() {
+                    unloaded_lines.push(format!("- `{}`", t.id));
+                } else {
+                    unloaded_lines.push(format!("- `{}`: {summary}", t.id));
+                }
+            }
+        }
+        if is_local {
+            // Surface deferred built-in tools grouped compactly so local models know every
+            // available capability (browser, git, background jobs, subagent, Office/Adobe, UIA)
+            // without guessing tool names.
+            let mut deferred_groups: std::collections::BTreeMap<&'static str, Vec<&'static str>> =
+                std::collections::BTreeMap::new();
+            for b in &self.builtin {
+                let id = b.id();
+                if !self.is_tool_enabled(id)
+                    || LOCAL_CORE_BUILTIN_TOOLS.contains(&id)
+                    || loaded.contains(id)
+                {
+                    continue;
+                }
+                let grp = if id.starts_with("browser_") {
+                    "Browser"
+                } else if id.starts_with("git_") {
+                    "Git"
+                } else if id.starts_with("bg_") {
+                    "Background Jobs"
+                } else if id.starts_with("fs_") {
+                    "Files"
+                } else if id.starts_with("doc_") {
+                    "Office & Adobe Docs"
+                } else if id.starts_with("desktop_") {
+                    "Desktop UI Control"
+                } else if id.contains("email") {
+                    "Email"
+                } else if id.starts_with("lsp_") {
+                    "Code Intelligence (LSP)"
+                } else if id.starts_with("skill_") || id.starts_with("subagent") || id == "submit_plan" {
+                    "Agents & Skills"
+                } else {
+                    "System & Memory"
+                };
+                deferred_groups.entry(grp).or_default().push(id);
+            }
+            for (grp, names) in deferred_groups {
+                let joined = names
+                    .into_iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                unloaded_lines.push(format!("- **{grp}**: {joined}"));
+            }
+            for (server, names) in unloaded_by_server {
+                unloaded_lines.push(format!("- **{server}**: {}", names.join(", ")));
             }
         }
         let cat = if unloaded_lines.is_empty() {
             None
         } else {
             Some(format!(
-                "## Tool Catalog (not loaded yet)\nCall `load_tools` with `names` to load any of these MCP tools:\n{}",
+                "## Tool Catalog (not loaded yet)\nCall `load_tools` with `names` to load any of these tools:\n{}",
                 unloaded_lines.join("\n")
             ))
         };
@@ -315,16 +387,19 @@ impl ToolRegistry {
                 })
                 .collect();
             for b in &self.builtin {
+                if !self.is_tool_enabled(b.id()) {
+                    continue;
+                }
                 let schema = b.schema();
-                if !query.is_empty()
-                    && (b.id().to_ascii_lowercase().contains(&query)
-                        || schema.description.to_ascii_lowercase().contains(&query))
+                if query.is_empty()
+                    || b.id().to_ascii_lowercase().contains(&query)
+                    || schema.description.to_ascii_lowercase().contains(&query)
                 {
                     matches.push(json!({
                         "name": b.id(),
                         "server": "builtin",
                         "description": schema.description,
-                        "loaded": self.is_tool_enabled(b.id()),
+                        "loaded": loaded.contains(b.id()) || LOCAL_CORE_BUILTIN_TOOLS.contains(&b.id()),
                     }));
                 }
             }
@@ -335,7 +410,7 @@ impl ToolRegistry {
                     "success": true,
                     "count": matches.len(),
                     "matches": matches,
-                    "hint": "Call load_tools with names to load any unloaded MCP tools.",
+                    "hint": "Call load_tools with names to load any unloaded built-in or MCP tools.",
                 })
                 .to_string(),
                 succeeded: true,
@@ -393,11 +468,46 @@ impl ToolRegistry {
                     duration_ms: 0,
                 };
             }
-            let out_val = tool.execute(args, &self.context).await;
-            let raw_content = match &out_val {
+            if let crate::hooks::HookOutcome::Block { reason } = crate::hooks::run_hooks(
+                &self.context.workspace_dir,
+                crate::hooks::HookEvent::PreToolUse,
+                resolved_name,
+                &json!({ "tool": resolved_name, "arguments": args }),
+            )
+            .await
+            {
+                self.record_trust(resolved_name, false);
+                return ToolExecutionOutput {
+                    tool_call_id: call_id.to_string(),
+                    tool_name: name.to_string(),
+                    content: json!({
+                        "success": false,
+                        "hook_blocked": true,
+                        "error": reason,
+                    })
+                    .to_string(),
+                    succeeded: false,
+                    duration_ms: start.elapsed().as_millis() as i64,
+                };
+            }
+            let out_val = tool.execute(args.clone(), &self.context).await;
+            let mut raw_content = match &out_val {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
+            if let crate::hooks::HookOutcome::Allow {
+                feedback: Some(hook_note),
+            } = crate::hooks::run_hooks(
+                &self.context.workspace_dir,
+                crate::hooks::HookEvent::PostToolUse,
+                resolved_name,
+                &json!({ "tool": resolved_name, "arguments": args }),
+            )
+            .await
+            {
+                raw_content.push_str("\n\n[PostToolUse hook]\n");
+                raw_content.push_str(&hook_note);
+            }
             let content = if resolved_name == "read_result" {
                 raw_content
             } else {
@@ -409,7 +519,9 @@ impl ToolRegistry {
                 )
             };
             let succeeded = out_val.get("success").and_then(|v| v.as_bool()).unwrap_or_else(|| {
-                !content.starts_with("Error:") && !content.starts_with("User declined")
+                !content.starts_with("Error:")
+                    && !content.starts_with("Error ")
+                    && !content.starts_with("User declined")
             });
             self.record_trust(resolved_name, succeeded);
             return ToolExecutionOutput {
@@ -517,8 +629,48 @@ impl ToolRegistry {
     }
 }
 
+/// Compact core built-in tools preloaded for on-device local models. Keeps message #1 prompt
+/// overhead under ~2K tokens (fitting 4K/8K/16K/32K local contexts cleanly) while leaving all
+/// remaining built-in tools discoverable and loadable on demand via `find_tools` + `load_tools`.
+pub const LOCAL_CORE_BUILTIN_TOOLS: &[&str] = &[
+    "get_current_time",
+    "calculate",
+    "web_search",
+    "web_fetch",
+    "memory_store",
+    "memory_search",
+    "fs_list",
+    "fs_read",
+    "fs_search",
+    "fs_edit",
+    "apply_patch",
+    "execute_shell_command",
+    "git_status",
+    "git_diff",
+    "lsp_diagnostics",
+    "lsp_definition",
+    "subagent_spawn",
+    "subagent_status",
+    "skill_load",
+    "skill_create",
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_scroll",
+    "browser_tabs",
+    "todo_write",
+    "read_result",
+];
+
 impl ToolExecutor for ToolRegistry {
     fn tool_schemas(&self) -> Vec<ToolSchema> {
+        self.tool_schemas_for(false)
+    }
+
+    fn tool_schemas_for(&self, is_local: bool) -> Vec<ToolSchema> {
+        let loaded = read_recover(&self.loaded_mcp_names);
+        let mut has_deferred_builtin = false;
         let mut schemas: Vec<ToolSchema> = self
             .builtin
             .iter()
@@ -532,6 +684,16 @@ impl ToolExecutor for ToolRegistry {
                     )
                     .is_allowed()
             })
+            .filter(|t| {
+                if !is_local {
+                    return true;
+                }
+                let keep = LOCAL_CORE_BUILTIN_TOOLS.contains(&t.id()) || loaded.contains(t.id());
+                if !keep {
+                    has_deferred_builtin = true;
+                }
+                keep
+            })
             .map(|t| t.schema())
             .collect();
 
@@ -543,11 +705,11 @@ impl ToolExecutor for ToolRegistry {
                     .is_allowed()
             })
             .collect();
-        let loaded = read_recover(&self.loaded_mcp_names);
-        if allowed_mcp.len() > 8 {
+        let defer_mcp = allowed_mcp.len() > 8 || (is_local && !allowed_mcp.is_empty());
+        if defer_mcp || has_deferred_builtin {
             schemas.push(ToolSchema {
                 name: "find_tools".into(),
-                description: "Search available MCP and built-in tools by keyword to discover deferred tool names before loading them.".into(),
+                description: "Search available built-in and MCP tools by keyword to discover deferred tool names before loading them.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -557,7 +719,7 @@ impl ToolExecutor for ToolRegistry {
             });
             schemas.push(ToolSchema {
                 name: "load_tools".into(),
-                description: "Load deferred MCP tools from the ## Tool Catalog section so their full schemas become available.".into(),
+                description: "Load deferred built-in or MCP tools by name so their full schemas become available on the next step.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -567,7 +729,7 @@ impl ToolExecutor for ToolRegistry {
                 }),
             });
             for t in allowed_mcp {
-                if loaded.contains(&t.id) {
+                if !defer_mcp || loaded.contains(&t.id) {
                     schemas.push(t.schema.clone());
                 }
             }
@@ -607,9 +769,48 @@ impl ToolExecutor for ToolRegistry {
         call: &'a ToolCallRecord,
     ) -> Pin<Box<dyn Future<Output = ToolExecutionOutput> + Send + 'a>> {
         Box::pin(async move {
-            let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| json!({}));
+            let trimmed = call.arguments.trim();
+            let args = if trimmed.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return ToolExecutionOutput {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            content: json!({
+                                "success": false,
+                                "error": format!("Invalid JSON arguments for tool '{}': {e}. Retry with valid JSON.", call.name),
+                            })
+                            .to_string(),
+                            succeeded: false,
+                            duration_ms: 0,
+                        };
+                    }
+                }
+            };
             self.invoke_by_name_with_id(&call.id, &call.name, args).await
         })
+    }
+}
+
+fn compact_catalog_summary(description: &str, max_chars: usize) -> String {
+    let first_line = description
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let normalized = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = normalized.chars().count();
+    if count <= max_chars {
+        normalized
+    } else {
+        let kept: String = normalized.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", kept.trim_end())
     }
 }
 
@@ -712,6 +913,129 @@ mod tests {
             "B registry listed the wrong root: {}",
             list_b.content
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn local_tool_schemas_defer_non_core_builtins_and_load_on_demand() {
+        let tmp = tempfile_dir("local_schemas");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_tool_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+
+        let remote_schemas = reg.tool_schemas_for(false);
+        let local_schemas = reg.tool_schemas_for(true);
+
+        assert!(
+            remote_schemas.len() > 30,
+            "remote should expose full builtin set, got {}",
+            remote_schemas.len()
+        );
+        assert!(
+            local_schemas.len() <= LOCAL_CORE_BUILTIN_TOOLS.len() + 2,
+            "local should expose compact core + find_tools/load_tools, got {}",
+            local_schemas.len()
+        );
+        assert!(local_schemas.iter().any(|s| s.name == "find_tools"));
+        assert!(local_schemas.iter().any(|s| s.name == "load_tools"));
+        for core_browser in [
+            "browser_navigate",
+            "browser_snapshot",
+            "browser_click",
+            "browser_type",
+            "browser_scroll",
+        ] {
+            assert!(
+                local_schemas.iter().any(|s| s.name == core_browser),
+                "core interactive browser tool `{core_browser}` must be preloaded for local models"
+            );
+        }
+        assert!(!local_schemas.iter().any(|s| s.name == "fs_write"));
+
+        let res = reg
+            .invoke_by_name("load_tools", json!({ "names": ["fs_write"] }))
+            .await;
+        assert!(res.succeeded, "load_tools failed: {}", res.content);
+
+        let local_after = reg.tool_schemas_for(true);
+        assert!(
+            local_after.iter().any(|s| s.name == "fs_write"),
+            "loaded deferred builtin should appear on subsequent local schema lookup"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn catalog_sections_keep_verbose_mcp_descriptions_compact() {
+        let tmp = tempfile_dir("compact_catalog");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_tool_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), Vec::new());
+
+        let huge_desc = format!(
+            "First summary line explaining the tool cleanly.\n\n{}",
+            "Long multi-paragraph API tutorial and examples. ".repeat(80)
+        );
+        let dynamic: Vec<Arc<DynamicTool>> = (0..12)
+            .map(|i| {
+                let id = format!("mcp_demo_tool_{i}");
+                Arc::new(DynamicTool {
+                    id: id.clone(),
+                    server_name: "DemoServer".into(),
+                    schema: ToolSchema {
+                        name: id,
+                        description: huge_desc.clone(),
+                        parameters: json!({ "type": "object" }),
+                    },
+                    require_confirmation: false,
+                    runner: Arc::new(|_| Box::pin(async { json!({ "success": true }) })),
+                })
+            })
+            .collect();
+        reg.set_mcp_tools(dynamic);
+
+        let (remote_cat, _) = reg.catalog_sections_for(false);
+        let remote_cat = remote_cat.expect("remote catalog present");
+        assert!(
+            remote_cat.len() < 2_500,
+            "remote catalog should summarize long descriptions, got {} bytes",
+            remote_cat.len()
+        );
+        assert!(!remote_cat.contains("Long multi-paragraph API tutorial"));
+
+        let (local_cat, local_loaded) = reg.catalog_sections_for(true);
+        let local_cat = local_cat.expect("local catalog present");
+        assert!(local_loaded.is_none());
+        assert!(
+            local_cat.len() < 500,
+            "local catalog should group by server compactly, got {} bytes",
+            local_cat.len()
+        );
+        assert!(local_cat.contains("**DemoServer**"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn execute_tool_rejects_malformed_json_arguments() {
+        let tmp = tempfile_dir("bad_json_args");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_tool_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+
+        let out = reg
+            .execute_tool(&ToolCallRecord {
+                id: "call_bad".into(),
+                name: "calculate".into(),
+                arguments: "{not valid json".into(),
+                thought_signature: None,
+                responses_reasoning_items: None,
+            })
+            .await;
+        assert!(!out.succeeded);
+        assert!(out.content.contains("Invalid JSON arguments"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

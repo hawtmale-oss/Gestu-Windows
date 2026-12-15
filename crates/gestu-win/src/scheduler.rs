@@ -155,9 +155,14 @@ fn is_unattended_safe_world_tool(canonical_name: &str) -> bool {
 
 fn is_unattended_blocked_tool(canonical_name: &str) -> bool {
     canonical_name.starts_with("desktop_")
+        || canonical_name.starts_with("browser_")
         || matches!(
             canonical_name,
             "execute_shell_command"
+                | "bg_start"
+                | "bg_stop"
+                | "git_commit"
+                | "subagent"
                 | "fs_delete"
                 | "fs_move"
                 | "fs_write"
@@ -175,8 +180,12 @@ fn is_unattended_blocked_tool(canonical_name: &str) -> bool {
 
 impl<E: ToolExecutor + ?Sized> ToolExecutor for UnattendedToolPolicy<E> {
     fn tool_schemas(&self) -> Vec<ToolSchema> {
+        self.tool_schemas_for(false)
+    }
+
+    fn tool_schemas_for(&self, is_local: bool) -> Vec<ToolSchema> {
         self.inner
-            .tool_schemas()
+            .tool_schemas_for(is_local)
             .into_iter()
             .filter(|schema| self.is_tool_allowed(&schema.name))
             .collect()
@@ -505,6 +514,7 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
     let policy = UnattendedToolPolicy::new(deps.registry.clone(), deps.settings.clone());
     let options = TurnOptions {
         total_privacy: Some(deps.settings.total_privacy_mode()),
+        wire_tap_agent: Some("main/scheduler".to_string()),
         ..Default::default()
     };
     let res = deps
@@ -603,6 +613,7 @@ async fn execute_heartbeat(deps: &SchedulerDeps, conversations_db: Option<&Conve
     let policy = UnattendedToolPolicy::new(deps.registry.clone(), deps.settings.clone());
     let options = TurnOptions {
         total_privacy: Some(deps.settings.total_privacy_mode()),
+        wire_tap_agent: Some("main/heartbeat".to_string()),
         ..Default::default()
     };
     let res = deps
@@ -1070,8 +1081,19 @@ pub fn build_unattended_candidates_from_settings(
         let managed_url = if total_privacy {
             None
         } else {
-            pro.managed_base_url_for_service(&svc)
+            pro.managed_base_url_for_instance(&inst)
         };
+        if inst.instance_id == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID &&
+            (managed_url.is_none() || inst.instance_id != settings.current_service_id()) {
+            continue;
+        }
+        if inst.instance_id == gestu_llm::pro::FREE_MANAGED_INSTANCE_ID
+            || settings.get_string(gestu_storage::settings::KEY_FREE_MANAGED_INSTANCE_ID)
+                .as_deref() == Some(inst.instance_id.as_str())
+        {
+            // A live user must opt in. Never spend trial replies on background work.
+            continue;
+        }
         let api_key = if managed_url.is_some() {
             pro.virtual_key()
         } else {
@@ -1127,7 +1149,9 @@ fn build_unattended_system_prompt(deps: &SchedulerDeps, active: &ProviderCandida
         .into_iter()
         .map(|f| f.path)
         .collect();
-    let (cat, loaded) = deps.registry.catalog_sections();
+    let (cat, loaded) = deps
+        .registry
+        .catalog_sections_for(active.service.is_on_device);
     let rt = ChatPromptRuntimeContext {
         platform: "Windows".into(),
         model_id: active.credentials.model_id.clone(),

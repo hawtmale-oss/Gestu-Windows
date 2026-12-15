@@ -28,6 +28,14 @@ impl WindowsHost {
     /// When using the default folder and `%LOCALAPPDATA%\Gestu Data` does not yet exist
     /// while legacy `%LOCALAPPDATA%\Gestu` does, performs a one-time directory copy/migration.
     pub fn data_dir() -> PathBuf {
+        // An explicitly built preview owns its profile beside the executable.
+        // Never migrate or fall back to a personal installation from this build.
+        if cfg!(feature = "portable-preview") && !cfg!(feature = "project-lab") {
+            let exe = std::env::current_exe().expect("Cannot locate the portable preview");
+            let dir = exe.with_file_name("Preview Data");
+            let _ = fs::create_dir_all(&dir);
+            return dir;
+        }
         if !cfg!(feature = "project-lab")
             && let Ok(override_dir) = std::env::var("GESTU_HOME")
             && !override_dir.trim().is_empty()

@@ -314,12 +314,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn patch_tool_apply_stage_failure_keeps_earlier_ops() {
-        // Engine quirk (verified, asserted as-is): apply_patch_to_dir applies
-        // operations sequentially with no rollback. A *parse* error writes
-        // nothing, but an *apply-stage* error (here: Update hunk context does
-        // not match) leaves earlier operations already applied.
-        let tmp = tempfile_dir("patch_tool_partial");
+    async fn patch_tool_apply_stage_failure_is_atomic_with_no_partial_writes() {
+        // Two-phase atomic apply_patch_to_dir stages every op in memory before
+        // touching disk: if a later Update hunk fails, earlier Add ops are NOT written.
+        let tmp = tempfile_dir("patch_tool_atomic");
         std::fs::write(tmp.join("target.txt"), "real content\n").unwrap();
         let ctx = test_context(test_settings(), tmp.clone());
         let patch = "*** Begin Patch\n\
@@ -330,8 +328,8 @@ mod tests {
         let text = as_text(&out);
         assert!(text.starts_with("Error:"), "apply-stage failure must error: {text}");
         assert!(
-            tmp.join("added.txt").exists(),
-            "earlier Add op stays applied when a later op fails (no engine rollback)"
+            !tmp.join("added.txt").exists(),
+            "two-phase atomic patch must NOT leave earlier Add files behind on hunk failure"
         );
         assert_eq!(
             std::fs::read_to_string(tmp.join("target.txt")).unwrap(),

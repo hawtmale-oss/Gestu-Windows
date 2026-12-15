@@ -878,32 +878,206 @@ pub(crate) fn encode_url_query_component(input: &str) -> String {
     out
 }
 
+fn decode_basic_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+}
+
+/// Extracts readable plain text from HTML, skipping non-visible elements (`<script>`, `<style>`,
+/// `<noscript>`, `<svg>`, `<template>`, and HTML comments) so `web_fetch` returns real page text
+/// instead of inline JavaScript/CSS/JSON-LD boilerplate.
 fn strip_html_tags(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(32_768));
-    let mut in_tag = false;
-    let mut last_ws = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => {
-                if ch.is_whitespace() {
-                    if !last_ws {
-                        out.push(' ');
-                        last_ws = true;
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(len.min(32_768));
+    let mut last_ws = true;
+
+    let push_space = |out: &mut String, last_ws: &mut bool| {
+        if !*last_ws {
+            out.push(' ');
+            *last_ws = true;
+        }
+    };
+
+    while i < len {
+        if bytes[i] == b'<' {
+            // Skip HTML comments: <!-- ... -->
+            if bytes[i..].starts_with(b"<!--") {
+                if let Some(end) = raw[i + 4..].find("-->") {
+                    i = i + 4 + end + 3;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            // Locate closing '>' of tag.
+            let Some(rel_end) = raw[i + 1..].find('>') else {
+                break;
+            };
+            let tag_inner = raw[i + 1..i + 1 + rel_end].trim();
+            let next_i = i + 1 + rel_end + 1;
+
+            // Extract lowercase tag name (ignoring leading '/' for closing tags).
+            let is_closing = tag_inner.starts_with('/');
+            let name_src = tag_inner.trim_start_matches('/');
+            let tag_name: String = name_src
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+
+            // Skip entire body of non-content elements unless self-closing.
+            let self_closing = tag_inner.ends_with('/');
+            if !is_closing
+                && !self_closing
+                && matches!(
+                    tag_name.as_str(),
+                    "script" | "style" | "noscript" | "svg" | "template" | "head"
+                )
+            {
+                let close_needle = format!("</{tag_name}");
+                let rest = &raw[next_i..];
+                let lower_rest = rest.to_ascii_lowercase();
+                if let Some(pos) = lower_rest.find(&close_needle) {
+                    let after_close = next_i + pos + close_needle.len();
+                    if let Some(gt) = raw[after_close..].find('>') {
+                        i = after_close + gt + 1;
+                    } else {
+                        i = after_close;
                     }
                 } else {
-                    out.push(ch);
-                    last_ws = false;
+                    i = len;
                 }
+                push_space(&mut out, &mut last_ws);
+                continue;
             }
-            _ => {}
+
+            // Insert a space around block/structural tags so adjacent words never glue together.
+            if matches!(
+                tag_name.as_str(),
+                "p" | "br"
+                    | "div"
+                    | "li"
+                    | "ul"
+                    | "ol"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "article"
+                    | "section"
+                    | "header"
+                    | "footer"
+                    | "tr"
+                    | "td"
+                    | "th"
+                    | "blockquote"
+                    | "pre"
+            ) {
+                push_space(&mut out, &mut last_ws);
+            }
+            i = next_i;
+            continue;
+        }
+
+        // Advance one UTF-8 char outside tags.
+        let ch = raw[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch.is_whitespace() {
+            push_space(&mut out, &mut last_ws);
+        } else {
+            out.push(ch);
+            last_ws = false;
         }
     }
-    out.trim().to_string()
+
+    decode_basic_html_entities(out.trim())
 }
 
 // --- Memory Tools ---
+
+/// Hard single-line character cap enforced by `memory_store` and `memory_learn` so always-on
+/// system-prompt memories never balloon into multi-paragraph playbooks (which belong in `skill_create`)
+/// or dated session transcripts (which belong in `memory_log`).
+pub const MAX_MEMORY_TOOL_CONTENT_CHARS: usize = 220;
+
+fn parse_memory_category(raw: Option<&str>) -> MemoryCategory {
+    match raw.unwrap_or("GENERAL").trim().to_ascii_uppercase().as_str() {
+        "PREFERENCE" => MemoryCategory::Preference,
+        "LEARNING" => MemoryCategory::Learning,
+        "ERROR" => MemoryCategory::Error,
+        _ => MemoryCategory::General,
+    }
+}
+
+fn validate_memory_write(key: &str, raw_content: &str) -> Result<String, String> {
+    if key.is_empty() || raw_content.is_empty() {
+        return Err("key and content are required".to_string());
+    }
+    let normalized = raw_content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let char_count = normalized.chars().count();
+    if raw_content.contains('\n') && char_count > MAX_MEMORY_TOOL_CONTENT_CHARS {
+        return Err(format!(
+            "Memory content is multi-line and too long ({char_count} chars; max {MAX_MEMORY_TOOL_CONTENT_CHARS} chars, single concise line). \
+             Use `skill_create(...)` for multi-step workflows/playbooks (0 always-on prompt tokens until triggered), \
+             or `memory_log(...)` for dated session notes/metrics, or shorten to one concise line <= 200 chars."
+        ));
+    }
+    if char_count > MAX_MEMORY_TOOL_CONTENT_CHARS {
+        return Err(format!(
+            "Memory content is too long ({char_count} chars; max {MAX_MEMORY_TOOL_CONTENT_CHARS} chars). \
+             Shorten to a durable 1-line fact (<= 200 chars), OR put multi-step workflows/playbooks in `skill_create(...)` \
+             (loaded on demand), OR record dated session details in `memory_log(...)`."
+        ));
+    }
+    Ok(normalized)
+}
+
+fn detect_skill_overlap_warning(
+    ctx: &ToolContext,
+    key: &str,
+    content: &str,
+    category: MemoryCategory,
+) -> Option<String> {
+    if category == MemoryCategory::Preference {
+        return None;
+    }
+    let mgr = crate::skills::SkillManager::new(
+        ctx.settings.clone(),
+        ctx.data_dir.clone(),
+        Some(ctx.workspace_dir.clone()),
+    );
+    let lower_content = content.to_ascii_lowercase();
+    for skill in mgr.list_skills().into_iter().filter(|s| s.enabled) {
+        if gestu_llm::prompt::memory_key_overlaps_skill(key, &skill.id)
+            || lower_content.contains(&format!("skill {}", skill.id))
+            || lower_content.contains(&format!("/{}", skill.id))
+        {
+            return Some(format!(
+                "Overlap notice: enabled skill '{}' already covers this domain. Keep workflows/playbooks inside that skill via `skill_create` instead of duplicating them in always-on memory (this entry may be suppressed from the prompt while that skill is installed/active).",
+                skill.id
+            ));
+        }
+    }
+    None
+}
 
 pub struct MemoryStoreTool;
 impl Tool for MemoryStoreTool {
@@ -912,12 +1086,13 @@ impl Tool for MemoryStoreTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Store or update a persistent memory under a short descriptive key.".into(),
+            description: "Store or update a concise single-line persistent memory (<= 200 chars, max 220) under a short descriptive key. Use `skill_create` for multi-step workflows/playbooks and `memory_log` for dated session outcomes.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "key": { "type": "string" },
-                    "content": { "type": "string" }
+                    "key": { "type": "string", "description": "Short snake_case key (reuse existing key to update in place)" },
+                    "content": { "type": "string", "description": "Single-line durable fact (<= 200 chars, hard max 220)" },
+                    "category": { "type": "string", "enum": ["GENERAL", "PREFERENCE", "LEARNING", "ERROR"], "description": "Optional memory tier (default GENERAL)" }
                 },
                 "required": ["key", "content"]
             }),
@@ -926,12 +1101,19 @@ impl Tool for MemoryStoreTool {
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if key.is_empty() || content.is_empty() {
-                return json!({ "success": false, "error": "key and content are required" });
+            let raw_content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let cat = parse_memory_category(args.get("category").and_then(|v| v.as_str()));
+            let content = match validate_memory_write(key, raw_content) {
+                Ok(c) => c,
+                Err(e) => return json!({ "success": false, "error": e }),
+            };
+            let overlap_warning = detect_skill_overlap_warning(ctx, key, &content, cat);
+            let entry = ctx.memory_store.store(key, &content, cat, None);
+            let mut out = json!({ "success": true, "entry": entry });
+            if let Some(warn) = overlap_warning {
+                out["overlap_warning"] = json!(warn);
             }
-            let entry = ctx.memory_store.store(key, content, MemoryCategory::General, None);
-            json!({ "success": true, "entry": entry })
+            out
         })
     }
 }
@@ -1004,12 +1186,12 @@ impl Tool for MemoryLearnTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Record categorized learning (PREFERENCE, LEARNING, ERROR, or GENERAL).".into(),
+            description: "Record a concise single-line categorized learning (PREFERENCE, LEARNING, ERROR, or GENERAL; <= 200 chars, hard max 220). Put workflows/playbooks in `skill_create` instead.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "key": { "type": "string" },
-                    "content": { "type": "string" },
+                    "content": { "type": "string", "description": "Single-line fact <= 200 chars (hard max 220)" },
                     "category": { "type": "string", "enum": ["GENERAL", "PREFERENCE", "LEARNING", "ERROR"] }
                 },
                 "required": ["key", "content", "category"]
@@ -1019,18 +1201,19 @@ impl Tool for MemoryLearnTool {
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let cat = match args.get("category").and_then(|v| v.as_str()).unwrap_or("GENERAL").to_ascii_uppercase().as_str() {
-                "PREFERENCE" => MemoryCategory::Preference,
-                "LEARNING" => MemoryCategory::Learning,
-                "ERROR" => MemoryCategory::Error,
-                _ => MemoryCategory::General,
+            let raw_content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let cat = parse_memory_category(args.get("category").and_then(|v| v.as_str()));
+            let content = match validate_memory_write(key, raw_content) {
+                Ok(c) => c,
+                Err(e) => return json!({ "success": false, "error": e }),
             };
-            if key.is_empty() || content.is_empty() {
-                return json!({ "success": false, "error": "key and content are required" });
+            let overlap_warning = detect_skill_overlap_warning(ctx, key, &content, cat);
+            let entry = ctx.memory_store.store(key, &content, cat, None);
+            let mut out = json!({ "success": true, "entry": entry });
+            if let Some(warn) = overlap_warning {
+                out["overlap_warning"] = json!(warn);
             }
-            let entry = ctx.memory_store.store(key, content, cat, None);
-            json!({ "success": true, "entry": entry })
+            out
         })
     }
 }
@@ -1879,5 +2062,34 @@ mod eval_arith_tests {
         assert_eq!(eval_arith("1.5e3 + 2e-1").unwrap(), 1500.2);
         assert!(eval_arith("1/0").is_err());
         assert!(eval_arith("evil()").is_err());
+    }
+
+    #[test]
+    fn strip_html_tags_drops_scripts_styles_jsonld_and_comments() {
+        let html = r#"<!doctype html>
+        <html>
+          <head>
+            <title>Hidden Head</title>
+            <script>function gtag(){dataLayer.push(arguments);}</script>
+            <style>.nav { color: red; }</style>
+          </head>
+          <body>
+            <!-- tracking comment -->
+            <script type="application/ld+json">{"@context":"https://schema.org"}</script>
+            <h1>AI News &amp; Models</h1>
+            <p>First headline</p><p>Second headline&#39;s details</p>
+            <svg><path d="M0 0"/></svg>
+          </body>
+        </html>"#;
+        let text = super::strip_html_tags(html);
+        assert!(!text.contains("gtag"), "script leaked: {text}");
+        assert!(!text.contains("schema.org"), "json-ld leaked: {text}");
+        assert!(!text.contains(".nav"), "style leaked: {text}");
+        assert!(!text.contains("tracking comment"), "comment leaked: {text}");
+        assert!(text.contains("AI News & Models"), "headline missing: {text}");
+        assert!(
+            text.contains("First headline Second headline's details"),
+            "paragraphs glued or unescaped: {text}"
+        );
     }
 }

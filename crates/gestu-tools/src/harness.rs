@@ -430,6 +430,20 @@ pub fn apply_update_hunks(
     }
 }
 
+fn normalize_unicode_punct(s: &str) -> String {
+    s.trim()
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+            | '\u{2212}' => '-',
+            '\u{00A0}' | '\u{2002}' | '\u{2003}' | '\u{2009}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
 fn find_line_sequence(
     haystack: &[String],
     needle: &[String],
@@ -462,7 +476,17 @@ fn find_line_sequence(
         }
     }
     // Pass 3: trim match
-    (start..=max_start).find(|&i| matches_at(haystack, needle, i, |a, b| a.trim() == b.trim()))
+    if let Some(found) =
+        (start..=max_start).find(|&i| matches_at(haystack, needle, i, |a, b| a.trim() == b.trim()))
+    {
+        return Some(found);
+    }
+    // Pass 4: Unicode punctuation / smart-quote / dash normalization (Codex parity)
+    (start..=max_start).find(|&i| {
+        matches_at(haystack, needle, i, |a, b| {
+            normalize_unicode_punct(a) == normalize_unicode_punct(b)
+        })
+    })
 }
 
 fn matches_at<F>(haystack: &[String], needle: &[String], offset: usize, eq: F) -> bool
@@ -477,6 +501,9 @@ where
 
 /// Applies a parsed multi-file patch safely inside `root_dir`, enforcing path containment and
 /// optional read-before-edit SHA-256 verification via `tracker`.
+/// Applies a parsed multi-file patch **atomically** (two-phase: validate and stage every
+/// operation in memory before mutating a single file on disk) safely inside `root_dir`,
+/// enforcing path containment and optional read-before-edit SHA-256 verification via `tracker`.
 pub fn apply_patch_to_dir(
     root_dir: &Path,
     patch: &str,
@@ -489,11 +516,28 @@ pub fn apply_patch_to_dir(
         reason: format!("Invalid workspace root: {e}"),
     })?;
 
+    enum StagedWrite {
+        Write { target: PathBuf, bytes: Vec<u8> },
+        Delete { target: PathBuf },
+    }
+
+    // Virtual filesystem overlay for Phase 1 so sequential ops on the same file work cleanly
+    // while zero disk mutations happen until EVERY hunk and containment check passes.
+    let mut virtual_fs: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut planned: Vec<StagedWrite> = Vec::new();
     let mut summary = PatchSummary {
         added: Vec::new(),
         updated: Vec::new(),
         moved: Vec::new(),
         deleted: Vec::new(),
+    };
+
+    let virtual_exists = |vfs: &HashMap<PathBuf, Option<String>>, p: &PathBuf| -> bool {
+        match vfs.get(p) {
+            Some(Some(_)) => true,
+            Some(None) => false,
+            None => p.is_file(),
+        }
     };
 
     for op in ops {
@@ -504,40 +548,31 @@ pub fn apply_patch_to_dir(
                 content,
             } => {
                 let target = resolve_contained_path(&root_canon, &path, line_number)?;
-                if target.exists() {
+                if virtual_exists(&virtual_fs, &target) || (!virtual_fs.contains_key(&target) && target.exists()) {
                     return Err(PatchError::Apply {
                         path,
                         line_number,
                         reason: "File already exists".into(),
                     });
                 }
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| PatchError::Apply {
-                        path: path.clone(),
-                        line_number,
-                        reason: format!("Failed creating parent dir: {e}"),
-                    })?;
-                }
-                fs::write(&target, content.as_bytes()).map_err(|e| PatchError::Apply {
-                    path: path.clone(),
-                    line_number,
-                    reason: format!("Failed writing file: {e}"),
-                })?;
-                if let Some(t) = tracker {
-                    t.observe_bytes(&target, content.as_bytes());
-                }
+                virtual_fs.insert(target.clone(), Some(content.clone()));
+                planned.push(StagedWrite::Write {
+                    target,
+                    bytes: content.into_bytes(),
+                });
                 summary.added.push(path);
             }
             PatchOperation::Delete { path, line_number } => {
                 let target = resolve_contained_path(&root_canon, &path, line_number)?;
-                if !target.is_file() {
+                if !virtual_exists(&virtual_fs, &target) {
                     return Err(PatchError::Apply {
                         path,
                         line_number,
                         reason: "File does not exist".into(),
                     });
                 }
-                if let Some(t) = tracker
+                if !virtual_fs.contains_key(&target)
+                    && let Some(t) = tracker
                     && let Err(reason) = t.verify_unchanged(&target)
                 {
                     return Err(PatchError::Apply {
@@ -546,14 +581,8 @@ pub fn apply_patch_to_dir(
                         reason,
                     });
                 }
-                fs::remove_file(&target).map_err(|e| PatchError::Apply {
-                    path: path.clone(),
-                    line_number,
-                    reason: format!("Failed deleting file: {e}"),
-                })?;
-                if let Some(t) = tracker {
-                    t.forget(&target);
-                }
+                virtual_fs.insert(target.clone(), None);
+                planned.push(StagedWrite::Delete { target });
                 summary.deleted.push(path);
             }
             PatchOperation::Update {
@@ -563,65 +592,112 @@ pub fn apply_patch_to_dir(
                 hunks,
             } => {
                 let src = resolve_contained_path(&root_canon, &path, line_number)?;
-                if !src.is_file() {
-                    return Err(PatchError::Apply {
-                        path,
+                let original = if let Some(entry) = virtual_fs.get(&src) {
+                    match entry {
+                        Some(s) => s.clone(),
+                        None => {
+                            return Err(PatchError::Apply {
+                                path,
+                                line_number,
+                                reason: "File does not exist".into(),
+                            });
+                        }
+                    }
+                } else {
+                    if !src.is_file() {
+                        return Err(PatchError::Apply {
+                            path,
+                            line_number,
+                            reason: "File does not exist".into(),
+                        });
+                    }
+                    if let Some(t) = tracker
+                        && let Err(reason) = t.verify_unchanged(&src)
+                    {
+                        return Err(PatchError::Apply {
+                            path,
+                            line_number,
+                            reason,
+                        });
+                    }
+                    fs::read_to_string(&src).map_err(|e| PatchError::Apply {
+                        path: path.clone(),
                         line_number,
-                        reason: "File does not exist".into(),
-                    });
-                }
-                if let Some(t) = tracker
-                    && let Err(reason) = t.verify_unchanged(&src)
-                {
-                    return Err(PatchError::Apply {
-                        path,
-                        line_number,
-                        reason,
-                    });
-                }
-                let original = fs::read_to_string(&src).map_err(|e| PatchError::Apply {
-                    path: path.clone(),
-                    line_number,
-                    reason: format!("Failed reading file: {e}"),
-                })?;
+                        reason: format!("Failed reading file: {e}"),
+                    })?
+                };
                 let updated = apply_update_hunks(&path, &original, &hunks)?;
                 if let Some(dest_rel) = move_to {
                     let dst = resolve_contained_path(&root_canon, &dest_rel, line_number)?;
-                    if let Some(parent) = dst.parent() {
-                        fs::create_dir_all(parent).map_err(|e| PatchError::Apply {
-                            path: dest_rel.clone(),
-                            line_number,
-                            reason: format!("Failed creating destination dir: {e}"),
-                        })?;
-                    }
-                    fs::write(&dst, updated.as_bytes()).map_err(|e| PatchError::Apply {
-                        path: dest_rel.clone(),
-                        line_number,
-                        reason: format!("Failed writing destination file: {e}"),
-                    })?;
                     if dst != src {
-                        let _ = fs::remove_file(&src);
-                        if let Some(t) = tracker {
-                            t.forget(&src);
-                        }
+                        virtual_fs.insert(src.clone(), None);
+                        planned.push(StagedWrite::Delete { target: src });
                     }
-                    if let Some(t) = tracker {
-                        t.observe_bytes(&dst, updated.as_bytes());
-                    }
+                    virtual_fs.insert(dst.clone(), Some(updated.clone()));
+                    planned.push(StagedWrite::Write {
+                        target: dst,
+                        bytes: updated.into_bytes(),
+                    });
                     summary.moved.push((path, dest_rel));
                 } else {
-                    fs::write(&src, updated.as_bytes()).map_err(|e| PatchError::Apply {
-                        path: path.clone(),
-                        line_number,
-                        reason: format!("Failed writing updated file: {e}"),
-                    })?;
-                    if let Some(t) = tracker {
-                        t.observe_bytes(&src, updated.as_bytes());
-                    }
+                    virtual_fs.insert(src.clone(), Some(updated.clone()));
+                    planned.push(StagedWrite::Write {
+                        target: src,
+                        bytes: updated.into_bytes(),
+                    });
                     summary.updated.push(path);
                 }
             }
         }
+    }
+
+    // Phase 2: commit staged writes with best-effort rollback if an OS I/O error occurs mid-commit.
+    let mut backups: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    for action in planned {
+        let target_path = match &action {
+            StagedWrite::Write { target, .. } | StagedWrite::Delete { target } => target.clone(),
+        };
+        let prev = fs::read(&target_path).ok();
+        let res = match action {
+            StagedWrite::Write { target, bytes } => (|| -> Result<(), String> {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed creating parent dir: {e}"))?;
+                }
+                fs::write(&target, &bytes).map_err(|e| format!("Failed writing file: {e}"))?;
+                if let Some(t) = tracker {
+                    t.observe_bytes(&target, &bytes);
+                }
+                Ok(())
+            })(),
+            StagedWrite::Delete { target } => (|| -> Result<(), String> {
+                if target.exists() {
+                    fs::remove_file(&target).map_err(|e| format!("Failed deleting file: {e}"))?;
+                }
+                if let Some(t) = tracker {
+                    t.forget(&target);
+                }
+                Ok(())
+            })(),
+        };
+        if let Err(reason) = res {
+            for (orig_path, orig_bytes) in backups.into_iter().rev() {
+                match orig_bytes {
+                    Some(b) => {
+                        let _ = fs::write(&orig_path, &b);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&orig_path);
+                    }
+                }
+            }
+            return Err(PatchError::Apply {
+                path: target_path.display().to_string(),
+                line_number: 1,
+                reason,
+            });
+        }
+        backups.push((target_path, prev));
     }
 
     Ok(summary)
@@ -1479,36 +1555,101 @@ pub struct WorkspaceInstruction {
 }
 
 pub fn discover_workspace_instructions(workspace_dir: &Path) -> Vec<WorkspaceInstruction> {
-    let candidates = [
-        ("GESTU.md", workspace_dir.join("GESTU.md")),
-        (
-            ".gestu-harness/GESTU.md",
-            workspace_dir.join(".gestu-harness").join("GESTU.md"),
-        ),
-        ("AGENTS.md", workspace_dir.join("AGENTS.md")),
-        ("CLAUDE.md", workspace_dir.join("CLAUDE.md")),
-    ];
+    const TOTAL_CAP_BYTES: usize = 48 * 1024;
+    let mut dirs_leaf_to_root: Vec<PathBuf> = Vec::new();
+    let mut cur = Some(workspace_dir.to_path_buf());
+    while let Some(dir) = cur {
+        if dirs_leaf_to_root.len() >= 4 {
+            break;
+        }
+        let is_git_root = dir.join(".git").exists();
+        dirs_leaf_to_root.push(dir.clone());
+        if is_git_root {
+            break;
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
+    // Root-first, leaf-last so deeper directory instructions override/specialize repo defaults.
+    dirs_leaf_to_root.reverse();
 
+    let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for (label, path) in candidates {
+    let mut total_bytes = 0usize;
+
+    let mut try_push = |label: String, path: PathBuf| {
+        if total_bytes >= TOTAL_CAP_BYTES {
+            return;
+        }
         let Ok(meta) = fs::metadata(&path) else {
-            continue;
+            return;
         };
         if !meta.is_file() || meta.len() == 0 {
-            continue;
+            return;
+        }
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen_canon.insert(canon) {
+            return;
         }
         let Ok(bytes) = fs::read(&path) else {
-            continue;
+            return;
         };
-        let cap = MAX_INSTRUCTION_FILE_BYTES as usize;
+        let remaining = TOTAL_CAP_BYTES.saturating_sub(total_bytes);
+        let cap = (MAX_INSTRUCTION_FILE_BYTES as usize).min(remaining);
         let slice = if bytes.len() > cap { &bytes[..cap] } else { &bytes };
         let text = String::from_utf8_lossy(slice).trim().to_string();
         if !text.is_empty() {
+            total_bytes += text.len();
             out.push(WorkspaceInstruction {
-                file_name: label.to_string(),
+                file_name: label,
                 path,
                 content: text,
             });
+        }
+    };
+
+    let multi_dir = dirs_leaf_to_root.len() > 1;
+    for dir in &dirs_leaf_to_root {
+        let is_leaf = dir == workspace_dir;
+        let prefix = if multi_dir && !is_leaf {
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| format!("{s}/"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let candidates = [
+            ("GESTU.md", dir.join("GESTU.md")),
+            (".gestu-harness/GESTU.md", dir.join(".gestu-harness").join("GESTU.md")),
+            ("AGENTS.md", dir.join("AGENTS.md")),
+            ("AGENTS.override.md", dir.join("AGENTS.override.md")),
+            ("CLAUDE.md", dir.join("CLAUDE.md")),
+            ("CLAUDE.local.md", dir.join("CLAUDE.local.md")),
+            (".claude/CLAUDE.md", dir.join(".claude").join("CLAUDE.md")),
+        ];
+        for (label, path) in candidates {
+            try_push(format!("{prefix}{label}"), path);
+        }
+        let rules_dir = dir.join(".claude").join("rules");
+        if let Ok(rd) = fs::read_dir(&rules_dir) {
+            let mut rule_files: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                })
+                .collect();
+            rule_files.sort();
+            for rf in rule_files {
+                let fname = rf
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("rule.md");
+                try_push(format!("{prefix}.claude/rules/{fname}"), rf);
+            }
         }
     }
     out

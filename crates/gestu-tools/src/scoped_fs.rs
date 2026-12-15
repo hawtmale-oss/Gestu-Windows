@@ -24,13 +24,16 @@ const SEARCH_HIT_CAP: usize = 150;
 const SEARCH_MAX_FILE_BYTES: u64 = 2_000_000;
 const READ_LINE_LIMIT_DEFAULT: usize = 400;
 const READ_LINE_LIMIT_MAX: usize = 2_000;
+const READ_MAX_LINE_CHARS: usize = 2_000;
 const READ_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const READ_MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8_000;
 const CRLF_SNIFF_BYTES: usize = 64 * 1024;
 
 const SKIPPED_DIRS: &[&str] = &[
     "node_modules",
     ".git",
+    ".gestu-worktrees",
     "Library",
     "Temp",
     "obj",
@@ -38,6 +41,12 @@ const SKIPPED_DIRS: &[&str] = &[
     ".vs",
     "Logs",
     "build",
+    "dist",
+    ".next",
+    ".venv",
+    "venv",
+    "vendor",
+    ".cargo",
     ".gradle",
     ".idea",
     "target",
@@ -285,65 +294,106 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-fn glob_matches(pattern: &str, rel: &str) -> bool {
-    let norm_pat = pattern.replace('\\', "/").to_ascii_lowercase();
-    let norm_rel = rel.replace('\\', "/").to_ascii_lowercase();
-    let file_name = norm_rel.rsplit('/').next().unwrap_or(&norm_rel);
-    if let Some(ext) = norm_pat.strip_prefix("**/*.") {
-        return file_name.ends_with(&format!(".{ext}"));
+fn compile_glob(pattern: &str) -> Option<globset::GlobMatcher> {
+    let norm = pattern.trim().replace('\\', "/");
+    if norm.is_empty() {
+        return None;
     }
-    if let Some(ext) = norm_pat.strip_prefix("*.") {
-        return file_name.ends_with(&format!(".{ext}"));
-    }
-    norm_rel.contains(&norm_pat.replace('*', ""))
+    globset::GlobBuilder::new(&norm)
+        .case_insensitive(true)
+        .literal_separator(false)
+        .build()
+        .ok()
+        .map(|g| g.compile_matcher())
 }
 
-fn walk_dir<F>(
+fn glob_matches_compiled(matcher: Option<&globset::GlobMatcher>, pattern: &str, rel: &str) -> bool {
+    let norm_rel = rel.replace('\\', "/");
+    let file_name = norm_rel.rsplit('/').next().unwrap_or(&norm_rel);
+    if let Some(m) = matcher {
+        if m.is_match(&norm_rel) {
+            return true;
+        }
+        if !pattern.contains('/') && !pattern.contains('\\') && m.is_match(file_name) {
+            return true;
+        }
+        return false;
+    }
+    let norm_pat = pattern.replace('\\', "/").to_ascii_lowercase();
+    norm_rel
+        .to_ascii_lowercase()
+        .contains(&norm_pat.replace('*', ""))
+}
+
+fn is_raster_image_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+    )
+}
+
+/// Walks `dir` respecting `.gitignore` (unless `include_ignored` is true), skipping noisy build
+/// folders (`.gestu-worktrees`, `target`, `node_modules`, etc.), and strictly enforcing
+/// `is_within(&canon, root_canon)` on every entry so symlink/junction escapes remain blocked.
+fn walk_dir_respecting_ignore<F>(
     dir: &Path,
     root_canon: &Path,
-    depth_left: usize,
+    max_depth: usize,
+    include_ignored: bool,
     cb: &mut F,
 ) -> bool
 where
     F: FnMut(&Path, &str) -> bool,
 {
-    if depth_left == 0 {
-        return true;
-    }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return true;
-    };
-    let mut entries: Vec<_> = rd.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
+    let mut wb = ignore::WalkBuilder::new(dir);
+    wb.hidden(false)
+        .follow_links(false)
+        .max_depth(Some(max_depth))
+        .git_ignore(!include_ignored)
+        .git_exclude(!include_ignored)
+        .git_global(false)
+        .ignore(!include_ignored)
+        .parents(!include_ignored)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                let name = entry.file_name().to_string_lossy();
+                if SKIPPED_DIRS.iter().any(|&s| s.eq_ignore_ascii_case(&name)) {
+                    return false;
+                }
+            }
+            true
+        });
 
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let path = entry.path();
-        if let Ok(canon) = fs::canonicalize(&path)
-            && !is_within(&canon, root_canon)
-        {
+    for entry in wb.build().flatten() {
+        if entry.depth() == 0 {
             continue;
         }
-        let is_dir = path.is_dir();
-        if is_dir && SKIPPED_DIRS.iter().any(|&s| s.eq_ignore_ascii_case(&name)) {
+        let path = entry.path();
+        if let Ok(canon) = fs::canonicalize(path)
+            && !is_within(&canon, root_canon)
+        {
             continue;
         }
         let rel = path
             .strip_prefix(root_canon)
             .ok()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|| name.clone());
-        if !cb(&path, &rel) {
-            return false;
-        }
-        if is_dir && !walk_dir(&path, root_canon, depth_left - 1, cb) {
+            .unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
+        if !cb(path, &rel) {
             return false;
         }
     }
     true
 }
 
-async fn confirm_fs_write(
+pub(crate) async fn confirm_fs_write(
     gate: Option<&ActionConfirmationGate>,
     title: &str,
     target: &str,
@@ -372,13 +422,13 @@ pub(crate) struct FsResolverSlot {
 }
 
 impl FsResolverSlot {
-    fn with_roots(roots: Vec<PathBuf>) -> Self {
+    pub(crate) fn with_roots(roots: Vec<PathBuf>) -> Self {
         Self {
             resolver: Some(ScopedHostFileResolver::new_with_roots(roots)),
         }
     }
 
-    fn resolver(&self, ctx: &ToolContext) -> ScopedHostFileResolver {
+    pub(crate) fn resolver(&self, ctx: &ToolContext) -> ScopedHostFileResolver {
         self.resolver
             .clone()
             .unwrap_or_else(|| ScopedHostFileResolver::new(ctx.settings.clone()))
@@ -407,13 +457,15 @@ impl Tool for FsListTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "List files/folders in the active workspace/shared folder. Relative paths resolve against the active root (the dispatch workspace root, or the first shared folder for the global registry).".into(),
+            description: "List files/folders in the active workspace/shared folder with real glob support (e.g. 'src/**/*.rs', '*.{ts,tsx}'), .gitignore filtering, and optional mtime sorting.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "folder path (default: active root)" },
-                    "pattern": { "type": "string", "description": "optional glob filter, e.g. *.rs" },
-                    "depth": { "type": "integer", "description": "levels to descend (default 1, or 6 with pattern)" }
+                    "pattern": { "type": "string", "description": "optional glob filter, e.g. 'src/**/*.rs' or '*.{ts,tsx}'" },
+                    "depth": { "type": "integer", "description": "levels to descend (default 1, or 6 with pattern)" },
+                    "sort_by": { "type": "string", "enum": ["name", "mtime"], "description": "sort order: 'name' (default) or 'mtime' (newest first)" },
+                    "include_ignored": { "type": "boolean", "description": "include .gitignore-matched files (default false)" }
                 }
             }),
         }
@@ -436,27 +488,52 @@ impl Tool for FsListTool {
                 return json!({ "success": false, "error": format!("{} is not a folder.", resolved.path.display()) });
             }
             let pattern = args.get("pattern").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let compiled = pattern.and_then(compile_glob);
+            let sort_mtime = args
+                .get("sort_by")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("mtime"));
+            let include_ignored = args
+                .get("include_ignored")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let depth = args.get("depth").and_then(|v| v.as_u64()).map(|d| d as usize)
                 .filter(|&d| d > 0)
                 .unwrap_or_else(|| if pattern.is_some() { LIST_DEPTH_WITH_PATTERN } else { LIST_DEPTH_DEFAULT })
                 .clamp(1, LIST_DEPTH_MAX);
 
-            let mut lines = Vec::new();
-            let completed = walk_dir(&resolved.path, &resolved.root_path, depth, &mut |p, rel| {
-                if let Some(pat) = pattern
-                    && !glob_matches(pat, rel)
-                {
-                    return true;
-                }
-                if p.is_dir() {
-                    lines.push(format!("{rel}/"));
-                } else if let Ok(meta) = fs::metadata(p) {
-                    lines.push(format!("{rel} ({})", format_size(meta.len())));
-                } else {
-                    lines.push(rel.to_string());
-                }
-                lines.len() < LIST_ENTRY_CAP
-            });
+            let mut entries: Vec<(String, std::time::SystemTime)> = Vec::new();
+            let cap = if sort_mtime { LIST_ENTRY_CAP * 4 } else { LIST_ENTRY_CAP };
+            let completed = walk_dir_respecting_ignore(
+                &resolved.path,
+                &resolved.root_path,
+                depth,
+                include_ignored,
+                &mut |p, rel| {
+                    if let Some(pat) = pattern
+                        && !glob_matches_compiled(compiled.as_ref(), pat, rel)
+                    {
+                        return true;
+                    }
+                    let mtime = fs::metadata(p)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    let label = if p.is_dir() {
+                        format!("{rel}/")
+                    } else if let Ok(meta) = fs::metadata(p) {
+                        format!("{rel} ({})", format_size(meta.len()))
+                    } else {
+                        rel.to_string()
+                    };
+                    entries.push((label, mtime));
+                    entries.len() < cap
+                },
+            );
+            if sort_mtime {
+                entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                entries.truncate(LIST_ENTRY_CAP);
+            }
+            let lines: Vec<String> = entries.into_iter().map(|(l, _)| l).collect();
             let mut body = format!("{}\n{}", resolved.path.display(), if lines.is_empty() { "(empty / no matches)".to_string() } else { lines.join("\n") });
             if !completed || lines.len() >= LIST_ENTRY_CAP {
                 body.push_str("\n…(limit reached; narrow with pattern)");
@@ -484,7 +561,7 @@ impl Tool for FsReadTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Read a text file with line numbers. Use offset/limit for big files.".into(),
+            description: "Read a text file or extract text/tables from Office (.docx, .xlsx, .xls, .pptx, .rtf, .eml, .msg) and Adobe (.pdf, .ai, .psd, .idml, .svg) files with line numbers. Use offset/limit for big files.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -522,19 +599,54 @@ impl Tool for FsReadTool {
             let Ok(bytes) = fs::read(&resolved.path) else {
                 return Value::String("Error: failed to read file.".into());
             };
-            if is_binary(&bytes) {
-                return Value::String(format!("{} is a binary file ({}).", resolved.path.display(), format_size(bytes.len() as u64)));
-            }
-            let text = String::from_utf8_lossy(&bytes);
+            let file_name = resolved.path.file_name().and_then(|s| s.to_str());
+            let (text, header_suffix) =
+                if gestu_llm::documents::is_supported_document(file_name, "") {
+                    match gestu_llm::documents::extract_document_from_bytes(&bytes, file_name, "", None)
+                    {
+                        Ok(doc) => (doc.text, format!(" · {}", doc.format_label)),
+                        Err(e) => {
+                            return Value::String(format!(
+                                "Error reading {}: {e}",
+                                resolved.path.display()
+                            ));
+                        }
+                    }
+                } else if is_raster_image_path(&resolved.path) && meta.len() <= READ_MAX_IMAGE_BYTES {
+                    return json!({
+                        "success": true,
+                        "path": resolved.path.display().to_string(),
+                        "_inline_image_path": resolved.path.display().to_string(),
+                        "size_bytes": meta.len(),
+                        "note": "Image attached inline for vision inspection.",
+                    });
+                } else if is_binary(&bytes) {
+                    return Value::String(format!(
+                        "{} is a binary file ({}).",
+                        resolved.path.display(),
+                        format_size(bytes.len() as u64)
+                    ));
+                } else {
+                    (String::from_utf8_lossy(&bytes).into_owned(), String::new())
+                };
             let lines: Vec<&str> = text.lines().collect();
             let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(READ_LINE_LIMIT_DEFAULT as u64).clamp(1, READ_LINE_LIMIT_MAX as u64) as usize;
             let start = offset - 1;
             let end = (start + limit).min(lines.len());
-            let mut out = format!("{} ({} lines)\n", resolved.path.display(), lines.len());
+            let mut out = format!(
+                "{} ({} lines{header_suffix})\n",
+                resolved.path.display(),
+                lines.len()
+            );
             if start < lines.len() {
                 for (i, line) in lines[start..end].iter().enumerate() {
-                    out.push_str(&format!("{:>5}| {line}\n", offset + i));
+                    if line.chars().count() > READ_MAX_LINE_CHARS {
+                        let clipped: String = line.chars().take(READ_MAX_LINE_CHARS).collect();
+                        out.push_str(&format!("{:>5}| {clipped}…[line truncated]\n", offset + i));
+                    } else {
+                        out.push_str(&format!("{:>5}| {line}\n", offset + i));
+                    }
                 }
             }
             if end < lines.len() {
@@ -563,13 +675,18 @@ impl Tool for FsSearchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Search file contents (case-insensitive substring) under a shared folder.".into(),
+            description: "Ripgrep-style workspace code search supporting regex (`regex: true`), case sensitivity, `.gitignore` filtering, real globs (`pattern: '*.{rs,toml}'`), surrounding context lines (`context_lines`), and output modes ('content', 'files_with_matches', 'count').".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "text to search" },
+                    "query": { "type": "string", "description": "text or regex pattern to search" },
                     "path": { "type": "string", "description": "folder (default: active root)" },
-                    "pattern": { "type": "string", "description": "optional glob to limit files" }
+                    "pattern": { "type": "string", "description": "optional glob to limit files (e.g. 'src/**/*.rs', '*.{ts,tsx}')" },
+                    "regex": { "type": "boolean", "description": "treat query as a Rust regex (default false = literal substring)" },
+                    "case_sensitive": { "type": "boolean", "description": "case-sensitive match (default false)" },
+                    "context_lines": { "type": "integer", "description": "surrounding context lines before/after each match (0..6, default 0)" },
+                    "mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "output mode (default 'content')" },
+                    "include_ignored": { "type": "boolean", "description": "include .gitignore-matched files (default false)" }
                 },
                 "required": ["query"]
             }),
@@ -593,37 +710,132 @@ impl Tool for FsSearchTool {
                 return Value::String(format!("Error: {} is not a folder.", resolved.path.display()));
             }
             let pattern = args.get("pattern").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
-            let q_lower = query.to_ascii_lowercase();
-            let mut hits = Vec::new();
-            walk_dir(&resolved.path, &resolved.root_path, SEARCH_DEPTH, &mut |p, rel| {
-                if p.is_dir() {
-                    return true;
-                }
-                if let Some(pat) = pattern
-                    && !glob_matches(pat, rel)
+            let compiled_glob = pattern.and_then(compile_glob);
+            let use_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+            let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
+            let context_lines = args
+                .get("context_lines")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).min(6))
+                .unwrap_or(0);
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "content".to_string());
+            let include_ignored = args
+                .get("include_ignored")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let compiled_re = if use_regex {
+                match regex::RegexBuilder::new(query)
+                    .case_insensitive(!case_sensitive)
+                    .size_limit(2 * 1024 * 1024)
+                    .build()
                 {
-                    return true;
+                    Ok(re) => Some(re),
+                    Err(e) => return Value::String(format!("Error: invalid regex '{query}': {e}")),
                 }
-                let Ok(meta) = fs::metadata(p) else { return true; };
-                if meta.len() > SEARCH_MAX_FILE_BYTES { return true; }
-                let Ok(bytes) = fs::read(p) else { return true; };
-                if is_binary(&bytes) { return true; }
-                let text = String::from_utf8_lossy(&bytes);
-                for (idx, line) in text.lines().enumerate() {
-                    if line.to_ascii_lowercase().contains(&q_lower) {
-                        let snippet: String = line.trim().chars().take(200).collect();
-                        hits.push(format!("{rel}:{}: {snippet}", idx + 1));
-                        if hits.len() >= SEARCH_HIT_CAP {
-                            return false;
+            } else {
+                None
+            };
+            let q_lower = query.to_ascii_lowercase();
+            let line_matches = |line: &str| -> bool {
+                if let Some(ref re) = compiled_re {
+                    re.is_match(line)
+                } else if case_sensitive {
+                    line.contains(query)
+                } else {
+                    line.to_ascii_lowercase().contains(&q_lower)
+                }
+            };
+
+            let mut hits = Vec::new();
+            let mut hit_count = 0usize;
+            let mut truncated = false;
+            walk_dir_respecting_ignore(
+                &resolved.path,
+                &resolved.root_path,
+                SEARCH_DEPTH,
+                include_ignored,
+                &mut |p, rel| {
+                    if p.is_dir() {
+                        return true;
+                    }
+                    if let Some(pat) = pattern
+                        && !glob_matches_compiled(compiled_glob.as_ref(), pat, rel)
+                    {
+                        return true;
+                    }
+                    let Ok(meta) = fs::metadata(p) else { return true; };
+                    if meta.len() > SEARCH_MAX_FILE_BYTES { return true; }
+                    let Ok(bytes) = fs::read(p) else { return true; };
+                    if is_binary(&bytes) { return true; }
+                    let text = String::from_utf8_lossy(&bytes);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let mut file_matches = Vec::new();
+                    for (idx, line) in lines.iter().enumerate() {
+                        if line_matches(line) {
+                            file_matches.push(idx);
                         }
                     }
-                }
-                true
-            });
+                    if file_matches.is_empty() {
+                        return true;
+                    }
+                    match mode.as_str() {
+                        "files_with_matches" => {
+                            hits.push(rel.to_string());
+                            hit_count += 1;
+                            if hit_count >= SEARCH_HIT_CAP {
+                                truncated = true;
+                                return false;
+                            }
+                        }
+                        "count" => {
+                            hits.push(format!("{rel}: {}", file_matches.len()));
+                            hit_count += 1;
+                            if hit_count >= SEARCH_HIT_CAP {
+                                truncated = true;
+                                return false;
+                            }
+                        }
+                        _ => {
+                            for m_idx in file_matches {
+                                if context_lines > 0 {
+                                    let lo = m_idx.saturating_sub(context_lines);
+                                    let hi = (m_idx + context_lines).min(lines.len() - 1);
+                                    for j in lo..=hi {
+                                        let sep = if j == m_idx { ':' } else { '-' };
+                                        let snippet: String = lines[j].chars().take(240).collect();
+                                        hits.push(format!("{rel}{sep}{}{sep} {snippet}", j + 1));
+                                    }
+                                    hits.push("--".to_string());
+                                } else {
+                                    let snippet: String = lines[m_idx].trim().chars().take(240).collect();
+                                    hits.push(format!("{rel}:{}: {snippet}", m_idx + 1));
+                                }
+                                hit_count += 1;
+                                if hit_count >= SEARCH_HIT_CAP {
+                                    truncated = true;
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    true
+                },
+            );
             if hits.is_empty() {
                 Value::String("No matches.".into())
             } else {
-                Value::String(hits.join("\n"))
+                let mut body = hits.join("\n");
+                if truncated {
+                    body.push_str(&format!(
+                        "\n…[truncated at {SEARCH_HIT_CAP} hits; narrow with path/pattern or use mode='files_with_matches']"
+                    ));
+                }
+                Value::String(body)
             }
         })
     }
@@ -747,16 +959,29 @@ impl Tool for FsEditTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Replace an exact snippet in a file. Read the file first.".into(),
+            description: "Atomically apply one edit (`old`/`new`) or multiple sequential edits (`edits: [{old, new, replace_all}]`) to a file with trailing-whitespace fallback and CRLF preservation. Read the file first.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "file path" },
-                    "old": { "type": "string", "description": "exact existing text" },
-                    "new": { "type": "string", "description": "replacement text" },
-                    "replace_all": { "type": "boolean", "description": "replace every occurrence" }
+                    "old": { "type": "string", "description": "exact existing text (for single edit)" },
+                    "new": { "type": "string", "description": "replacement text (for single edit)" },
+                    "replace_all": { "type": "boolean", "description": "replace every occurrence" },
+                    "edits": {
+                        "type": "array",
+                        "description": "optional list of atomic edits applied in order (all validated before writing)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old": { "type": "string" },
+                                "new": { "type": "string" },
+                                "replace_all": { "type": "boolean" }
+                            },
+                            "required": ["old", "new"]
+                        }
+                    }
                 },
-                "required": ["path", "old", "new"]
+                "required": ["path"]
             }),
         }
     }
@@ -766,11 +991,28 @@ impl Tool for FsEditTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let Some(old_text) = args.get("old").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-                return Value::String("Error: old is required.".into());
-            };
-            let new_text = args.get("new").and_then(|v| v.as_str()).unwrap_or("");
-            let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut specs: Vec<(String, String, bool)> = Vec::new();
+            if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(o) = item.get("old").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                        return Value::String(format!("Error: edits[{i}].old is required and non-empty."));
+                    };
+                    let n = item.get("new").and_then(|v| v.as_str()).unwrap_or("");
+                    let ra = item.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+                    specs.push((o.to_string(), n.to_string(), ra));
+                }
+            } else {
+                let Some(old_text) = args.get("old").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                    return Value::String("Error: old is required (or pass non-empty edits array).".into());
+                };
+                let new_text = args.get("new").and_then(|v| v.as_str()).unwrap_or("");
+                let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+                specs.push((old_text.to_string(), new_text.to_string(), replace_all));
+            }
+            if specs.is_empty() {
+                return Value::String("Error: no edits provided.".into());
+            }
+
             let resolver = self.slot.resolver(ctx);
             let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), true) {
                 Ok(r) => r,
@@ -787,35 +1029,105 @@ impl Tool for FsEditTool {
             }
             let original = String::from_utf8_lossy(&raw_bytes).to_string();
             let crlf = original.contains("\r\n");
-            let norm = if crlf { original.replace("\r\n", "\n") } else { original };
-            let old_norm = old_text.replace("\r\n", "\n");
-            let new_norm = new_text.replace("\r\n", "\n");
-            let occurrences = norm.matches(&old_norm).count();
-            if occurrences == 0 {
-                return Value::String("Error: \"old\" text not found.".into());
+            let mut working = if crlf { original.replace("\r\n", "\n") } else { original };
+            let mut total_replacements = 0usize;
+            let mut first_changed_line: Option<usize> = None;
+
+            for (idx, (old_raw, new_raw, replace_all)) in specs.iter().enumerate() {
+                let old_norm = old_raw.replace("\r\n", "\n");
+                let new_norm = new_raw.replace("\r\n", "\n");
+                let occurrences = working.matches(&old_norm).count();
+                if occurrences > 0 {
+                    if occurrences > 1 && !replace_all {
+                        return Value::String(format!(
+                            "Error: edit #{} \"old\" occurs {occurrences} times; add surrounding context or set replace_all.",
+                            idx + 1
+                        ));
+                    }
+                    if first_changed_line.is_none()
+                        && let Some(byte_pos) = working.find(&old_norm)
+                    {
+                        first_changed_line = Some(working[..byte_pos].bytes().filter(|&b| b == b'\n').count() + 1);
+                    }
+                    working = if *replace_all {
+                        total_replacements += occurrences;
+                        working.replace(&old_norm, &new_norm)
+                    } else {
+                        total_replacements += 1;
+                        working.replacen(&old_norm, &new_norm, 1)
+                    };
+                } else if !replace_all {
+                    // Trailing-whitespace-tolerant line-block fallback (only if uniquely matched).
+                    let doc_lines: Vec<&str> = working.split('\n').collect();
+                    let old_lines: Vec<&str> = old_norm.split('\n').collect();
+                    if old_lines.len() <= doc_lines.len() {
+                        let matches: Vec<usize> = (0..=doc_lines.len() - old_lines.len())
+                            .filter(|&i| {
+                                old_lines.iter().enumerate().all(|(j, o)| {
+                                    doc_lines[i + j].trim_end() == o.trim_end()
+                                })
+                            })
+                            .collect();
+                        if matches.len() == 1 {
+                            let start_line = matches[0];
+                            if first_changed_line.is_none() {
+                                first_changed_line = Some(start_line + 1);
+                            }
+                            let mut rebuilt = Vec::with_capacity(doc_lines.len());
+                            rebuilt.extend_from_slice(&doc_lines[..start_line]);
+                            rebuilt.extend(new_norm.split('\n'));
+                            rebuilt.extend_from_slice(&doc_lines[start_line + old_lines.len()..]);
+                            working = rebuilt.join("\n");
+                            total_replacements += 1;
+                            continue;
+                        }
+                    }
+                    let first_trimmed = old_norm
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("");
+                    let hint = if !first_trimmed.is_empty() {
+                        working
+                            .lines()
+                            .enumerate()
+                            .find(|(_, l)| l.contains(first_trimmed))
+                            .map(|(ln, _)| format!(" (nearest partial line match near line {})", ln + 1))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    return Value::String(format!(
+                        "Error: edit #{} \"old\" text not found{hint}. Re-read the file with fs_read.",
+                        idx + 1
+                    ));
+                } else {
+                    return Value::String(format!("Error: edit #{} \"old\" text not found.", idx + 1));
+                }
             }
-            if occurrences > 1 && !replace_all {
-                return Value::String(format!("Error: \"old\" occurs {occurrences} times; add context or set replace_all."));
-            }
+
             let target_str = resolved.path.display().to_string();
             if !confirm_fs_write(
                 ctx.gates.as_ref().map(|g| g.action.as_ref()),
                 "Edit file",
                 &target_str,
-                vec![("Replacements".into(), if replace_all { occurrences.to_string() } else { "1".into() })],
+                vec![("Replacements".into(), total_replacements.to_string())],
                 DestructiveActionType::HostFileWrite,
             ).await {
                 return Value::String("User declined fs_edit.".into());
             }
-            let edited = if replace_all {
-                norm.replace(&old_norm, &new_norm)
-            } else {
-                norm.replacen(&old_norm, &new_norm, 1)
-            };
-            let to_write = if crlf { edited.replace('\n', "\r\n") } else { edited };
+            let to_write = if crlf { working.replace('\n', "\r\n") } else { working };
             match fs::write(&resolved.path, to_write.as_bytes()) {
-                Ok(()) => Value::String(format!("Edited {} ({} replacement(s)).", resolved.path.display(), if replace_all { occurrences } else { 1 })),
-                Err(e) => Value::String(format!("Error writing file: {e}")),
+                Ok(()) => {
+                    let loc = first_changed_line
+                        .map(|l| format!(" near line {l}"))
+                        .unwrap_or_default();
+                    Value::String(format!(
+                        "Edited {} ({total_replacements} replacement(s){loc}).",
+                        resolved.path.display()
+                    ))
+                }
+                Err(e) => Value::String(format!("Error: writing file: {e}")),
             }
         })
     }
@@ -1076,7 +1388,8 @@ pub fn reroot_scoped_fs_tools(tools: &[Arc<dyn Tool>], root: &Path) -> Vec<Arc<d
                 "fs_mkdir" => Arc::new(FsMkdirTool { slot: slot.clone() }),
                 "fs_move" => Arc::new(FsMoveTool { slot: slot.clone() }),
                 "fs_delete" => Arc::new(FsDeleteTool { slot: slot.clone() }),
-                _ => Arc::clone(tool),
+                other => crate::documents::reroot_document_tool(other, &slot)
+                    .unwrap_or_else(|| Arc::clone(tool)),
             }
         })
         .collect()
@@ -1168,6 +1481,104 @@ mod tests {
         let defaults: Vec<&str> = scoped_fs_tools().iter().map(|t| t.id()).collect();
         assert_eq!(with_roots, defaults);
         assert_eq!(with_roots.len(), 8);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn fs_search_supports_regex_gitignore_context_and_modes_and_fs_edit_multiedit_is_atomic() {
+        use gestu_crypto::InMemorySettings;
+        use gestu_storage::settings::AppSettings;
+        use gestu_storage::{CommitmentStore, MemoryStore, TaskStore, TrustLedgerStore};
+
+        let tmp = tempfile_dir("fs_search_edit_pro");
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::create_dir_all(tmp.join(".gestu-worktrees/wt1")).unwrap();
+        std::fs::write(tmp.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(tmp.join("ignored.log"), "fn secret_token_123() {}\n").unwrap();
+        std::fs::write(tmp.join(".gestu-worktrees/wt1/dup.rs"), "fn token_999() {}\n").unwrap();
+        std::fs::write(
+            tmp.join("src/main.rs"),
+            "line1\nfn compute_42() {\n    let x = 1;\n}\nfn compute_99() {\n    let y = 2;\n}\n",
+        )
+        .unwrap();
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = ToolContext {
+            settings: settings.clone(),
+            data_dir: tmp.clone(),
+            workspace_dir: tmp.clone(),
+            conversation_id: Some("conv-fs".into()),
+            unattended: false,
+            pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(MemoryStore::new(settings.clone())),
+            task_store: Arc::new(TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
+            gates: None,
+            attach_child_pid: None,
+        };
+
+        let search = FsSearchTool::with_roots(vec![tmp.clone()]);
+        let out = search
+            .execute(
+                json!({
+                    "query": r"fn compute_\d+\(",
+                    "regex": true,
+                    "pattern": "src/**/*.rs",
+                    "context_lines": 1
+                }),
+                &ctx,
+            )
+            .await;
+        let text = out.as_str().unwrap();
+        assert!(text.contains("compute_42"), "regex hit missing: {text}");
+        assert!(text.contains("compute_99"), "second regex hit missing: {text}");
+        assert!(!text.contains("ignored.log"), "gitignore must exclude ignored.log");
+        assert!(!text.contains(".gestu-worktrees"), "worktrees must be skipped");
+
+        let files_mode = search
+            .execute(
+                json!({ "query": "compute_", "mode": "files_with_matches" }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(files_mode.as_str().unwrap().trim(), "src/main.rs");
+
+        // Atomic multi-edit: if edit #2 fails, edit #1 must NOT touch disk.
+        let edit = FsEditTool::with_roots(vec![tmp.clone()]);
+        let bad_multi = edit
+            .execute(
+                json!({
+                    "path": "src/main.rs",
+                    "edits": [
+                        { "old": "let x = 1;", "new": "let x = 10;" },
+                        { "old": "DOES_NOT_EXIST", "new": "boom" }
+                    ]
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(bad_multi.as_str().unwrap().starts_with("Error:"));
+        assert!(std::fs::read_to_string(tmp.join("src/main.rs")).unwrap().contains("let x = 1;"));
+
+        let ok_multi = edit
+            .execute(
+                json!({
+                    "path": "src/main.rs",
+                    "edits": [
+                        { "old": "let x = 1;", "new": "let x = 10;" },
+                        { "old": "let y = 2;", "new": "let y = 20;" }
+                    ]
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(ok_multi.as_str().unwrap().contains("2 replacement(s)"));
+        let final_src = std::fs::read_to_string(tmp.join("src/main.rs")).unwrap();
+        assert!(final_src.contains("let x = 10;") && final_src.contains("let y = 20;"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

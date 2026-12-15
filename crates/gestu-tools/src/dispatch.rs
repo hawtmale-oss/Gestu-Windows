@@ -99,6 +99,11 @@ pub struct DispatchScope {
     /// refuses to create a scope deeper than 1, and [`enforce_tool`] denies
     /// dispatch-as-a-tool ids at depth ≥ 1.
     pub depth: u32,
+    /// Explicit opt-in granting PowerShell (`execute_shell_command`, `bg_start`, `bg_stop`)
+    /// inside an otherwise restricted preset (e.g., `readonly` subagents when the user enabled
+    /// Full Access or `worktree`/`shell` subagents running tests and diagnostics), while keeping
+    /// file-write restrictions and the `depth >= 1` recursion guard intact.
+    pub allow_shell: bool,
 }
 
 impl DispatchScope {
@@ -110,6 +115,7 @@ impl DispatchScope {
             max_wallclock_s,
             unattended: false,
             depth: 0,
+            allow_shell: false,
         }
     }
 
@@ -128,13 +134,23 @@ impl DispatchScope {
 
 /// Dispatch-as-a-tool ids: denied at nested depth (see [`enforce_tool`]).
 fn is_dispatch_tool(canonical: &str) -> bool {
-    matches!(canonical, "dispatch" | "run_dispatch")
+    matches!(
+        canonical,
+        "dispatch"
+            | "run_dispatch"
+            | "subagent"
+            | "subagent_spawn"
+            | "subagent_status"
+            | "subagent_message"
+            | "subagent_list"
+            | "subagent_kill"
+    )
 }
 
 /// Shell tools (deny by id: shell is `World` today, but the id check keeps
 /// the denial layman-clear and robust to effect reclassification).
 fn is_shell_tool(canonical: &str) -> bool {
-    canonical == "execute_shell_command"
+    matches!(canonical, "execute_shell_command" | "bg_start" | "bg_stop")
 }
 
 /// Desktop GUI control & screen automation (`ToolPolicy::evaluate_builtin`
@@ -145,11 +161,11 @@ fn is_desktop_tool(canonical: &str) -> bool {
     canonical.starts_with("desktop_")
 }
 
-/// Network-fetch tools. `web_fetch` / `web_search` are declared `ReadOnly`
-/// effect, so effect alone would let them through under Safe — the preset
-/// matrix denies them by id (Safe: entirely; Standard: unattended only).
+/// Network & built-in browser tools. `web_fetch` / `web_search` and read-only `browser_*`
+/// tools are declared `ReadOnly` effect, so effect alone would let them through under Safe —
+/// the preset matrix denies them by id (Safe: entirely; Standard: unattended only).
 fn is_network_tool(canonical: &str) -> bool {
-    matches!(canonical, "web_fetch" | "web_search")
+    matches!(canonical, "web_fetch" | "web_search") || canonical.starts_with("browser_")
 }
 
 /// File-edit tools: content/structure mutations the scoped-fs layer confines
@@ -159,7 +175,14 @@ fn is_network_tool(canonical: &str) -> bool {
 fn is_file_edit_tool(canonical: &str) -> bool {
     matches!(
         canonical,
-        "fs_write" | "fs_edit" | "fs_mkdir" | "fs_move" | "apply_patch"
+        "fs_write"
+            | "fs_edit"
+            | "fs_mkdir"
+            | "fs_move"
+            | "apply_patch"
+            | "doc_create_xlsx"
+            | "doc_create_docx"
+            | "doc_pdf"
     )
 }
 
@@ -200,6 +223,7 @@ fn is_local_state_tool(canonical: &str) -> bool {
             | "memory_forget"
             | "memory_log"
             | "update_notes"
+            | "todo_write"
     )
 }
 
@@ -269,6 +293,12 @@ pub fn enforce_tool(
     // not). Existing consent gates inside the tools and the registry's own
     // settings-based ToolPolicy still apply underneath — nothing is bypassed.
     if preset == SafetyPreset::FullAccess {
+        return Ok(());
+    }
+
+    // Explicit shell opt-in (e.g., subagents when Full Access is enabled or in worktree/shell
+    // mode): permits PowerShell/bg shell execution while preserving file-edit restrictions.
+    if scope.allow_shell && is_shell_tool(canonical) {
         return Ok(());
     }
 
@@ -432,6 +462,14 @@ impl<E: ToolExecutor> ToolExecutor for ScopedExecutor<E> {
             .collect()
     }
 
+    fn tool_schemas_for(&self, is_local: bool) -> Vec<ToolSchema> {
+        self.inner
+            .tool_schemas_for(is_local)
+            .into_iter()
+            .filter(|schema| self.is_tool_allowed(&schema.name))
+            .collect()
+    }
+
     fn is_write_tool(&self, name: &str) -> bool {
         self.inner.is_write_tool(name)
     }
@@ -483,6 +521,7 @@ mod tests {
             max_wallclock_s: 60,
             unattended,
             depth: 0,
+            allow_shell: false,
         }
     }
 
@@ -910,9 +949,9 @@ mod tests {
     async fn f4_all_builtins_classification_matrix_no_silent_allow() {
         let builtins = f4_all_builtins();
         // Tripwire: a newly added builtin must be classified by a human, not
-        // silently inherit an allow. (54 at time of writing; submit_plan
-        // classified ReadOnly — it only blocks on the plan gate.)
-        assert_eq!(builtins.len(), 54, "builtin count changed — reclassify f4 matrix: {builtins:?}");
+        // silently inherit an allow. (92 builtins: skill_create/skill_delete/browser_tabs
+        // classified World — denied under Safe & Standard-unattended.)
+        assert_eq!(builtins.len(), 92, "builtin count changed — reclassify f4 matrix: {builtins:?}");
         let effect_of: std::collections::HashMap<&str, ToolEffect> =
             builtins.iter().map(|(id, e)| (id.as_str(), *e)).collect();
 
@@ -920,10 +959,20 @@ mod tests {
             matches!(id, "send_notification" | "schedule_task" | "create_commitment" | "complete_commitment")
         };
         let is_file_edit = |id: &str| {
-            matches!(id, "fs_write" | "fs_edit" | "fs_mkdir" | "fs_move" | "apply_patch")
+            matches!(
+                id,
+                "fs_write"
+                    | "fs_edit"
+                    | "fs_mkdir"
+                    | "fs_move"
+                    | "apply_patch"
+                    | "doc_create_xlsx"
+                    | "doc_create_docx"
+                    | "doc_pdf"
+            )
         };
         let is_desktop = |id: &str| id.starts_with("desktop_");
-        let is_web = |id: &str| matches!(id, "web_fetch" | "web_search");
+        let is_web = |id: &str| matches!(id, "web_fetch" | "web_search") || id.starts_with("browser_");
         let is_email_mut = |id: &str| matches!(id, "send_email" | "delete_email" | "setup_email");
 
         // Expected verdicts restated from the intended matrix (task text),
@@ -939,7 +988,12 @@ mod tests {
             e == ToolEffect::ReadOnly && !is_desktop(id) && !is_web(id)
         };
         let expected_std_unattended = |id: &str, e: ToolEffect| {
-            if id == "execute_shell_command" || is_desktop(id) || is_web(id) || is_email_mut(id) || id == "open_url" {
+            if matches!(id, "execute_shell_command" | "bg_start" | "bg_stop" | "subagent")
+                || is_desktop(id)
+                || is_web(id)
+                || is_email_mut(id)
+                || id == "open_url"
+            {
                 return false;
             }
             !(e == ToolEffect::World && !is_file_edit(id) && !is_benign(id))
@@ -979,8 +1033,18 @@ mod tests {
         let allow = |sc: &DispatchScope, id: &str| {
             assert!(enforce_tool(sc, id, effect_of[id]).is_ok(), "{id} must be allowed ({sc:?})");
         };
-        // web_search/web_fetch: ReadOnly effect, network by id — denied even Safe attended.
-        for id in ["web_fetch", "web_search"] {
+        // web_search/web_fetch & browser_*: network/browser by id — denied even Safe attended.
+        for id in [
+            "web_fetch",
+            "web_search",
+            "browser_navigate",
+            "browser_snapshot",
+            "browser_click",
+            "browser_type",
+            "browser_scroll",
+            "browser_eval",
+            "browser_screenshot",
+        ] {
             deny(&safe_att, id); deny(&safe_una, id); deny(&std_una, id);
         }
         // desktop: screenshot/active-window are ReadOnly but denied by prefix.
@@ -1002,6 +1066,15 @@ mod tests {
         for id in ["list_emails", "read_email", "search_emails", "list_email_accounts"] {
             allow(&safe_att, id); allow(&std_una, id);
         }
+        // Read-only git inspection tools are allowed even under Safe & Standard-unattended;
+        // git_commit and subagent are World and denied in Safe/StdUna.
+        for id in ["git_status", "git_diff", "git_log", "git_show", "bg_list", "bg_output"] {
+            allow(&safe_att, id); allow(&safe_una, id); allow(&std_una, id);
+        }
+        for id in ["git_commit", "bg_start", "bg_stop", "subagent"] {
+            deny(&safe_att, id); deny(&safe_una, id); deny(&std_una, id);
+        }
+        allow(&safe_att, "todo_write"); allow(&std_una, "todo_write"); deny(&safe_una, "todo_write");
         // memory/soul/notes classification:
         // update_soul is World (deny Safe + StdUna); update_notes/memory_* LocalState.
         deny(&safe_att, "update_soul"); deny(&std_una, "update_soul"); deny(&safe_una, "update_soul");
@@ -1529,5 +1602,20 @@ mod tests {
         let ok = exec.execute_tool(&call("fs_list")).await;
         assert!(ok.succeeded, "non-dispatch tool unaffected at depth 1: {}", ok.content);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn allow_shell_grants_powershell_to_subagents_without_opening_writes_or_recursion() {
+        let mut sc = scope(SafetyPreset::Safe, true);
+        sc.depth = 1;
+        sc.allow_shell = true;
+
+        assert!(enforce_tool(&sc, "execute_shell_command", ToolEffect::World).is_ok());
+        assert!(enforce_tool(&sc, "bg_start", ToolEffect::World).is_ok());
+        assert!(enforce_tool(&sc, "fs_read", ToolEffect::ReadOnly).is_ok());
+        // File mutations and nested subagents stay blocked under Safe + depth 1.
+        assert!(enforce_tool(&sc, "fs_write", ToolEffect::World).is_err());
+        assert!(enforce_tool(&sc, "fs_delete", ToolEffect::World).is_err());
+        assert!(enforce_tool(&sc, "subagent_spawn", ToolEffect::World).is_err());
     }
 }

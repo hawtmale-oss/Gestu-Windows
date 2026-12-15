@@ -171,10 +171,43 @@ pub struct ActionConfirmationGate {
     turn_lock: AsyncMutex<()>,
     next_id: AtomicU64,
     pending: Arc<std::sync::Mutex<VecDeque<PendingSlot<DestructiveActionRequest, bool>>>>,
+    session_allowed_types: std::sync::Mutex<std::collections::HashSet<DestructiveActionType>>,
+    session_allowed_shell_prefixes: std::sync::Mutex<std::collections::HashSet<String>>,
     notify_tx: Arc<watch::Sender<u64>>,
     notify_rx: watch::Receiver<u64>,
     timeout: Duration,
     wakeup: Option<ApprovalWakeupFn>,
+}
+
+/// Extracts a safe command prefix (binary + optional subcommand, e.g. `"cargo test"`,
+/// `"git status"`, `"pytest"`) for session-wide shell allowlisting. Returns `None` if the
+/// command contains shell chaining/redirection operators so allowing `"cargo test"` never
+/// silently permits `"cargo test; rm -rf ..."`.
+pub fn safe_shell_session_prefix(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(';')
+        || trimmed.contains('|')
+        || trimmed.contains('&')
+        || trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains("$(")
+        || trimmed.contains('`')
+        || trimmed.contains('\n')
+    {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let first = parts.first()?.to_ascii_lowercase();
+    if matches!(
+        first.as_str(),
+        "cargo" | "git" | "npm" | "npx" | "pnpm" | "yarn" | "bun" | "dotnet" | "go" | "uv" | "pip"
+    ) && let Some(sub) = parts.get(1)
+        && !sub.starts_with('-')
+    {
+        return Some(format!("{first} {}", sub.to_ascii_lowercase()));
+    }
+    Some(first)
 }
 
 impl ActionConfirmationGate {
@@ -185,11 +218,83 @@ impl ActionConfirmationGate {
             turn_lock: AsyncMutex::new(()),
             next_id: AtomicU64::new(1),
             pending: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            session_allowed_types: std::sync::Mutex::new(std::collections::HashSet::new()),
+            session_allowed_shell_prefixes: std::sync::Mutex::new(std::collections::HashSet::new()),
             notify_tx: Arc::new(tx),
             notify_rx: rx,
             timeout: DEFAULT_GATE_TIMEOUT,
             wakeup,
         }
+    }
+
+    pub fn is_session_allowed(&self, action_type: DestructiveActionType, command_hint: Option<&str>) -> bool {
+        if action_type == DestructiveActionType::ShellCommand {
+            if let Some(cmd) = command_hint
+                && let Some(prefix) = safe_shell_session_prefix(cmd)
+            {
+                return self
+                    .session_allowed_shell_prefixes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&prefix);
+            }
+            return false;
+        }
+        self.session_allowed_types
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&action_type)
+    }
+
+    pub fn clear_session_allowances(&self) {
+        self.session_allowed_types
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.session_allowed_shell_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Approves `request_id` AND remembers the permission for the remainder of this session:
+    /// - For shell commands without chaining/redirection, remembers the binary/subcommand prefix
+    ///   (e.g. `cargo test`).
+    /// - For file writes / browser actions / MCP writes, remembers that `DestructiveActionType`.
+    /// - Destructive deletions and outbound emails stay per-call (approves this request only).
+    pub fn respond_allow_session(&self, request_id: u64) -> bool {
+        let Some(slot) = take_pending(&self.pending, request_id, |r| r.id) else {
+            return false;
+        };
+        match slot.request.action_type {
+            DestructiveActionType::ShellCommand => {
+                let cmd = slot
+                    .request
+                    .details
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("command"))
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or(slot.request.target_name.as_str());
+                if let Some(prefix) = safe_shell_session_prefix(cmd) {
+                    self.session_allowed_shell_prefixes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(prefix);
+                }
+            }
+            DestructiveActionType::HostFileDelete | DestructiveActionType::EmailSend => {
+                // High-impact irreversible actions never auto-allow for the entire session.
+            }
+            other => {
+                self.session_allowed_types
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(other);
+            }
+        }
+        bump_notify(&self.notify_tx);
+        let _ = slot.tx.send(true);
+        true
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -269,13 +374,22 @@ impl ActionConfirmationGate {
         if !self.is_confirmation_required(action_type) {
             return true;
         }
+        let target_str: String = target_name.into();
+        let cmd_hint = details
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("command"))
+            .map(|(_, v)| v.as_str())
+            .or(Some(target_str.as_str()));
+        if self.is_session_allowed(action_type, cmd_hint) {
+            return true;
+        }
 
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let req = DestructiveActionRequest {
             id,
             action_type,
             title: title.into(),
-            target_name: target_name.into(),
+            target_name: target_str,
             details,
             destination: destination.into(),
             conversation_id,
@@ -297,7 +411,20 @@ impl ActionConfirmationGate {
         };
 
         let _turn = self.turn_lock.lock().await;
-        if !self.is_confirmation_required(action_type) {
+        let cmd_hint_after = lock_queue(&self.pending)
+            .iter()
+            .find(|s| s.request.id == id)
+            .and_then(|s| {
+                s.request
+                    .details
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("command"))
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| Some(s.request.target_name.clone()))
+            });
+        if !self.is_confirmation_required(action_type)
+            || self.is_session_allowed(action_type, cmd_hint_after.as_deref())
+        {
             remove_pending(&self.pending, id, |r: &DestructiveActionRequest| r.id);
             return true;
         }
@@ -1252,5 +1379,59 @@ mod tests {
         assert!(gate.respond(gate.pending_queue()[0].id, false));
         assert!(!await_within(&mut h, "overflow root").await);
         assert_eq!(gate.remaining_session_allowance(), 0);
+    }
+
+    #[tokio::test]
+    async fn session_allowance_permits_safe_prefix_and_blocks_chained_commands() {
+        assert_eq!(safe_shell_session_prefix("cargo test -p gestu-llm"), Some("cargo test".into()));
+        assert_eq!(safe_shell_session_prefix("pytest tests/"), Some("pytest".into()));
+        assert_eq!(safe_shell_session_prefix("cargo test; rm -rf /"), None);
+        assert_eq!(safe_shell_session_prefix("git status | head"), None);
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let gate = Arc::new(
+            ActionConfirmationGate::new(settings, None).with_timeout(Duration::from_millis(250)),
+        );
+        let g = gate.clone();
+        let mut h = tokio::spawn(async move {
+            g.confirm_action(
+                DestructiveActionType::ShellCommand,
+                "Execute PowerShell command",
+                "cargo test -p gestu-tools",
+                vec![("Command".into(), "cargo test -p gestu-tools".into())],
+                "",
+                None,
+            )
+            .await
+        });
+        wait_for_count(|| gate.pending_count(), 1, "shell queued").await;
+        assert!(gate.respond_allow_session(gate.pending_queue()[0].id));
+        assert!(await_within(&mut h, "session-approved").await);
+
+        // Subsequent `cargo test ...` auto-approves immediately with zero prompt.
+        assert!(
+            gate.confirm_action(
+                DestructiveActionType::ShellCommand,
+                "Execute PowerShell command",
+                "cargo test --workspace",
+                vec![("Command".into(), "cargo test --workspace".into())],
+                "",
+                None,
+            )
+            .await
+        );
+        // Chained command does NOT inherit session allowance and times out denied.
+        assert!(
+            !gate
+                .confirm_action(
+                    DestructiveActionType::ShellCommand,
+                    "Execute PowerShell command",
+                    "cargo test; whoami",
+                    vec![("Command".into(), "cargo test; whoami".into())],
+                    "",
+                    None,
+                )
+                .await
+        );
     }
 }

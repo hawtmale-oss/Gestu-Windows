@@ -120,15 +120,22 @@ impl DesktopDebugServer {
                 while !closed_bg.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                            handle_connection(
-                                &mut stream,
-                                &expected_token,
-                                &bridge,
-                                &data_dir_str,
-                                started_at,
-                            );
+                            let expected = expected_token.clone();
+                            let bridge_c = bridge.clone();
+                            let data_dir_c = data_dir_str.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("gestu-debug-req".into())
+                                .spawn(move || {
+                                    let _ = stream.set_nonblocking(false);
+                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                                    handle_connection(
+                                        &mut stream,
+                                        &expected,
+                                        &bridge_c,
+                                        &data_dir_c,
+                                        started_at,
+                                    );
+                                });
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(25));

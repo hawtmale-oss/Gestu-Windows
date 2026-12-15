@@ -1,17 +1,25 @@
+pub mod browser;
 pub mod common;
 pub mod desktop_control;
 pub mod dispatch;
+pub mod documents;
 pub mod email;
 pub mod gates;
 pub mod git;
+pub mod git_tools;
 pub mod harness;
+pub mod hooks;
+pub mod lsp;
 pub mod mcp;
 pub mod patch_tool;
 pub mod powershell;
 pub mod registry;
 pub mod scoped_fs;
+pub mod shell_jobs;
 pub mod skills;
+pub mod subagent;
 pub mod tool_results;
+pub mod win_sandbox;
 pub mod windows_device;
 
 use std::sync::Arc;
@@ -22,10 +30,16 @@ pub fn all_builtin_tools() -> Vec<Arc<dyn Tool>> {
     let mut tools = Vec::new();
     tools.extend(common::common_tools());
     tools.extend(scoped_fs::scoped_fs_tools());
+    tools.extend(documents::document_tools());
     tools.extend(patch_tool::patch_tools());
     tools.extend(powershell::powershell_tools());
+    tools.extend(git_tools::git_tools());
+    tools.extend(shell_jobs::shell_job_tools());
+    tools.extend(subagent::subagent_tools());
+    tools.extend(lsp::lsp_tools());
     tools.extend(windows_device::windows_device_tools());
     tools.extend(desktop_control::desktop_control_tools());
+    tools.extend(browser::browser_tools());
     tools.extend(skills::skill_tools());
     tools.extend(email::email_tools());
     tools
@@ -354,13 +368,14 @@ mod tests {
         let res = reg
             .invoke_by_name(
                 "execute_shell_command",
-                json!({ "command": "Write-Output ('A' * 25000)" }),
+                json!({ "command": "Write-Output (('A' * 25000) + 'TAIL_MARKER_OK')" }),
             )
             .await;
         assert!(res.succeeded, "ps cap failed: {}", res.content);
         let parsed: Value = serde_json::from_str(&res.content).unwrap();
         let stdout = parsed["stdout"].as_str().unwrap();
-        assert_eq!(stdout.chars().count(), 15_000);
+        assert!(stdout.chars().count() <= 15_000, "stdout exceeded cap: {}", stdout.chars().count());
+        assert!(stdout.contains("TAIL_MARKER_OK"), "head+tail cap must preserve trailing error/summary");
         assert_eq!(parsed["stdout_truncated"].as_bool(), Some(true));
         let _ = std::fs::remove_dir_all(&tmp);
     }
