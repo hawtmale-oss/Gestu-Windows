@@ -19,7 +19,7 @@
 
 .PARAMETER LlamaDir
     Path to a directory containing llama-server.exe and its DLLs.
-    Defaults to $env:GESTU_LLAMA_RUNTIME_DIR or "C:\Users\BIG_R\Desktop\Bonsai Desktop\llama".
+    Defaults to $env:GESTU_LLAMA_RUNTIME_DIR. Use stage-llama-cpu.ps1 for the Windows release.
 
 .PARAMETER IncludeLlama
     Bundle the llama.cpp runtime under <INSTALLFOLDER>\llama when available (default: $true).
@@ -128,8 +128,6 @@ Write-Host "Gestu Binary:      $BinaryPath"
 if (-not $LlamaDir) {
     if ($env:GESTU_LLAMA_RUNTIME_DIR -and (Test-Path $env:GESTU_LLAMA_RUNTIME_DIR)) {
         $LlamaDir = $env:GESTU_LLAMA_RUNTIME_DIR
-    } elseif (Test-Path "C:\Users\BIG_R\Desktop\Bonsai Desktop\llama") {
-        $LlamaDir = "C:\Users\BIG_R\Desktop\Bonsai Desktop\llama"
     }
 }
 
@@ -137,19 +135,19 @@ $BundleLlama = $false
 if ($IncludeLlama) {
     if ($LlamaDir -and (Test-Path (Join-Path $LlamaDir "llama-server.exe"))) {
         $BundleLlama = $true
+    } elseif ($LlamaDir) {
+        throw "The specified runtime is missing llama-server.exe in '$LlamaDir'."
     } else {
-        Write-Warning "IncludeLlama requested, but llama-server.exe was not found in '$LlamaDir'. Building without llama runtime."
+        Write-Warning "No runtime specified. Building without llama.cpp."
     }
 }
 
-# Prepare build scratch directory inside target/wix (gitignored)
-$WorkDir = Join-Path $RepoRoot "target\wix"
+# Isolate WiX intermediates for each build, including parallel builds.
+$BuildRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
+$WorkDir = Join-Path (Join-Path $BuildRoot "wix") ([guid]::NewGuid().ToString("N"))
 $ObjDir = Join-Path $WorkDir "obj"
 $LlamaStageDir = Join-Path $WorkDir "llama-stage"
 
-if (Test-Path $WorkDir) {
-    Remove-Item $WorkDir -Recurse -Force
-}
 New-Item -ItemType Directory -Path $ObjDir -Force | Out-Null
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
@@ -167,6 +165,7 @@ $CandleArgs = @(
 )
 
 if ($BundleLlama) {
+    if (!(Test-Path -LiteralPath $HeatExe)) { throw "WiX heat.exe is required to include the local runner." }
     Write-Host "Staging llama.cpp runtime from: $LlamaDir"
     New-Item -ItemType Directory -Path $LlamaStageDir -Force | Out-Null
 

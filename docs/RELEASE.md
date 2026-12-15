@@ -1,5 +1,9 @@
 # Gestu Windows — Release Runbook
 
+For 3.0, complete the [desktop and voice checks](DESKTOP-3.0.md)
+before publishing. The desktop package can install the speech models
+from Settings. Keep local preview models separate from the MSI.
+
 How to cut a Gestu (Rust/GPUI) Windows release: bump the version, build the
 per-user MSI, optionally code-sign it, publish it to GitHub Releases, and
 verify it before announcing. Signing is **one secret away**: until a
@@ -92,17 +96,17 @@ You build the exe first, stage it, then run the script.
 ### Steps
 
 ```powershell
-# 1. Build the release binaries (produces target\release\gestu.exe)
-cargo build --release -p gestu-app --bins
+# Use the regular Windows profile for the MSI.
+& .\scripts\prepare-sherpa.ps1
+cargo build --locked --release -p gestu-app --bins
+if ($LASTEXITCODE) { throw "Build failed" }
 
-# 2. Stage the exe where the packaging script expects it (dist\Gestu.exe).
-#    The script throws "Release binary not found" without this copy.
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
 New-Item -ItemType Directory -Force dist | Out-Null
-Copy-Item target\release\gestu.exe dist\Gestu.exe -Force
-
-# 3. Package the MSI (defaults: version from Cargo.toml, output dist\)
-pwsh -File scripts/build-msi.ps1 -IncludeLlama:$false
-# -> dist\Gestu-<version>.msi
+Copy-Item "$target\release\gestu.exe" dist\Gestu.exe -Force
+Copy-Item "$target\release\gestu-cli.exe" dist\gestu-cli.exe -Force
+$runner = & .\scripts\stage-llama-cpu.ps1
+& .\scripts\build-msi.ps1 -LlamaDir $runner
 ```
 
 Notes:
@@ -115,26 +119,17 @@ Notes:
   `-OutputDir` (defaults to `dist\`), `-CompressionLevel`
   (`none|low|medium|high|mszip`, default `mszip`).
 
-### The llama.cpp runtime caveat
+### The local inference engine
 
-By default the script tries to bundle a local llama.cpp runtime
-(`llama-server.exe` + DLLs) under `<install folder>\llama`. It resolves the
-runtime directory as:
+The Windows 3.0 build and release workflow use the pinned x64 CPU build of
+[llama.cpp b11556](https://github.com/ggml-org/llama.cpp/releases/tag/b11556).
+The staging script checks the archive and license hashes, includes the
+server and its runtime libraries, and adds a marker for the RAM-only fit
+check. No local model weights, profile data or speech models go in the MSI.
+Test the packaged runner with `llama-server.exe --version` after extraction.
 
-1. `-LlamaDir <path>` parameter, else
-2. `$env:GESTU_LLAMA_RUNTIME_DIR` if it exists, else
-3. the hard-coded fallback `C:\Users\BIG_R\Desktop\Bonsai Desktop\llama`.
-
-That fallback only exists on the original author's machine. Everywhere else
-(including CI) the script warns *“llama-server.exe was not found … Building
-without llama runtime”* and produces the lightweight app-only MSI. That is
-graceful by design, but it means **the published MSI does not bundle llama**
-unless you:
-
-- locally: point `-LlamaDir` (or `GESTU_LLAMA_RUNTIME_DIR`) at a real
-  llama.cpp build directory, or
-- skip bundling **explicitly** with `-IncludeLlama:$false` (what CI does),
-  so the choice is deliberate rather than accidental.
+A custom runtime can be supplied with `-LlamaDir` or
+`GESTU_LLAMA_RUNTIME_DIR`. Pass `-IncludeLlama:$false` for app-only builds.
 
 When bundling, only files directly inside the llama directory are staged
 (subfolders are not); `.pdb/.lib/.exp/.ilk` are excluded, and app-local
@@ -345,17 +340,12 @@ modified for this doc). Line refs are to the script as of this writing:
   `dist\Gestu.exe` and throws if missing, while `cargo build` emits
   `target\release\gestu.exe`. CI/local runs must stage the copy (steps 2/3
   above do this).
-- **Hard-coded llama fallback path** (L19, L121–122):
-  `C:\Users\BIG_R\Desktop\Bonsai Desktop\llama` exists only on one machine.
-  Mitigated by `-LlamaDir` / `$env:GESTU_LLAMA_RUNTIME_DIR` / `-IncludeLlama:$false`;
-  when absent it warns (L131) and ships the lightweight MSI — remember the
-  published installer is app-only unless you stage a runtime explicitly.
+- Supply the verified runtime path explicitly. Confirm the MSI shows
+  `Llama: True` before distributing the local AI build.
 - **WiX discovery is path-list based** (L85–106): only `$env:WIX`, the v3.14 /
   v3.11 install folders, or `candle.exe` on `PATH`; otherwise it throws
   (L105). CI installs WiX via Chocolatey when missing.
-- **`heat.exe` is assumed, not checked** (L111, L197–198): discovery verifies
-  only `candle.exe`/`light.exe` (L95), so a partial WiX install fails later
-  with a less clear error when llama bundling runs `heat.exe`.
+- WiX must provide `heat.exe` to harvest runtime files.
 - **MSVC DLL staging is silent on failure** (L171–177): if
   `C:\Windows\System32\vcruntime140*.dll` / `msvcp140.dll` are missing, the
   copy is skipped without warning and `llama-server.exe` may fail to start
@@ -364,16 +354,13 @@ modified for this doc). Line refs are to the script as of this writing:
   directory are copied (no recursion); `.pdb/.lib/.exp/.ilk` excluded
   (L162). A runtime that keeps models/DLLs in subfolders would be silently
   incomplete.
-- **`[switch]$IncludeLlama = $true`** (L36): a switch's default is normally
-  `$false`; here `$true` is set explicitly. `-IncludeLlama:$false` works,
-  but omitting the parameter means “try to bundle”, which is what makes the
-  hard-coded fallback above matter.
+- The packaging script allows an app-only build if the runner is absent.
+  The release workflow explicitly stages the CPU runner.
 - **CLI binary packaged (fixed):** `gestu-cli.exe` now rides in the MSI
   (`GestuCliExe` file in `Product.wxs`, `-CliPath` in the script, staged +
   signed in CI). The script throws if `dist\gestu-cli.exe` is missing.
 - **No signing/hashing in the script:** it prints only path/size (L239–244).
   Signing and SHA256 happen in CI / step 3–4 of this runbook, never inside
   the packaging script.
-- **Scratch dir is wiped unconditionally** (L140–142): `target\wix` is
-  deleted and recreated each run. Fine (gitignored scratch), but don't keep
-  anything precious there.
+- WiX intermediates are isolated in a unique subdirectory under
+  `$CARGO_TARGET_DIR\wix`, defaulting to `target\wix`.

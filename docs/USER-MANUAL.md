@@ -105,14 +105,42 @@ If you ever need to move Gestu's data, you can set the
 `GESTU_HOME` environment variable to a different folder before
 launching; otherwise the folder above is used.
 
-### First launch: the setup wizard
+### First launch in Windows 3.0
 
-The first time you run Gestu, a five-step wizard walks you through
-setup. You can go **Back** at any step, or **Skip setup** /
-**Skip** to finish later — every choice stays changeable in
-Settings. The steps are: **Welcome → Privacy → Voice → Models →
-Ready**.
+Windows recommends **Run AI on this PC**. Choose a model folder or import
+a GGUF file. Use **Check fit** before **Select**. The MSI includes a CPU
+engine. Model weights are separate. A compatible GPU engine can be selected
+in **Settings → Services & Local AI**.
 
+**Use my API key** opens the provider list. Choose a service, enter its key
+and model, then choose **Save Credentials**. Your provider bills you directly.
+**Try Gestu Cloud** is optional. It connects on your first send.
+Total Privacy blocks remote models. Updates preserve personal providers,
+local models and privacy settings.
+
+- **Plan my day** fills the composer. Send it and share your three priorities.
+  After a timed plan, check the suggested local time and message. Only
+  **Set check-in** creates a reminder. Enter a time yourself if no clear
+  start was found. A reminder needs Gestu running for desktop delivery.
+- **Remember** and **Reminder** start editable drafts. After a reply you can
+  save a stated preference, open **Upcoming** or draft a request to extract
+  action items from a PDF or text file. **Hide this suggestion** hides that
+  type on this PC.
+- **Your week with Gestu** uses this profile’s last seven calendar days.
+  Select the strip for details. **Resume chat** reopens the most recently
+  answered, unarchived chat in that period.
+
+The one-time trial covers **five cloud replies** per Windows user on this
+PC, shared across profiles. It never resets monthly. A failed connection
+doesn't count. Voice chat uses the same replies. Scheduled tasks cannot use
+the trial. When it ends, use a local model, a personal key or monthly Pro.
+
+Monthly Pro (US$7.99) includes a cloud allowance. Pro Unlock (US$29.99 once)
+doesn't add cloud replies. Both unlock advanced tools and unlimited scheduling.
+
+### Optional setup wizard
+
+You can reopen the optional setup wizard in Settings.
 #### Step 1 — Welcome
 
 1. Read the short introduction.
@@ -128,7 +156,7 @@ anytime, whichever you picked here.
 
 You pick a privacy boundary:
 
-1. **Hybrid Local + Cloud** (recommended) — use local tools and
+1. **Hybrid Local + Cloud** — use local tools and
    models alongside cloud providers whenever you choose.
 2. **Total Privacy Mode** — zero outbound network traffic.
    Gestu restricts itself to models and tools running on this
@@ -159,10 +187,10 @@ Tap **Continue**.
 
 A **model** is the AI brain. You pick how Gestu gets one:
 
-1. **Local GGUF Engine** — run model files on your own PC.
+1. **Local AI on this PC** (recommended) — run model files on your own PC.
    **GGUF** is a file format for local AI models. This works
    fully offline.
-2. **Hybrid Local + Cloud** (recommended) — mix local models
+2. **Hybrid Local + Cloud** — mix local models
    with cloud services when you want them.
 3. **Cloud AI / Bring Your Own Key** — connect a cloud service
    (called a **provider**) using your own **API key** — a secret
@@ -262,7 +290,31 @@ To use them:
 2. Add the folder that contains your model files (for example
    `E:\Models`). Models are used **in place** — Gestu reads them
    from that folder; it does not copy gigabytes of files.
-3. Pick a model from the list when you start a chat or job.
+3. Select **Check hardware** to see free RAM and GPU memory (VRAM)
+   after the desktop reserve. Use **Check fit** beside a model to
+   estimate how much it needs. Neither action loads a model.
+4. Pick a model from the list when you start a chat or job.
+
+Gestu checks again before starting a managed runner, including a
+GGUF retry on the CPU. The reading is a snapshot. A model already
+running uses memory until you unload it. If a start is blocked,
+close unused apps or choose a smaller model. For GGUF you can also
+try a suggested **Context Window Size** under **Local Engines**.
+Gestu may lower the prompt cache for that launch. Your saved settings
+stay unchanged.
+
+GPU estimates currently require a single NVIDIA GPU visible through
+`nvidia-smi`. GGUF can use CPU mode if there is enough RAM. Basalt and
+SafeTensors need both readings. Custom runners can use more memory
+than estimated. External servers manage their own memory.
+
+**Local Engines** shows the latest memory reading for a managed
+model. If RAM or VRAM stays low, Gestu unloads the model once it is
+idle. An active reply can continue through low VRAM. Critically low
+system RAM can stop a load or interrupt a reply. Gestu shows the
+reason and leaves the request stopped. Free memory or choose a
+smaller context before retrying. Selecting **Never** for the idle
+timer keeps memory protection enabled.
 
 ### Bring your own CLI agent (Claude Code, Codex…)
 
@@ -291,9 +343,9 @@ approval gates as any other job.
 The **Local Engines** section configures the programs that
 actually run local models:
 
-- **llama-server.exe (GGUF)** — the engine for GGUF models. It
-  includes settings such as GPU offload (how much of the model
-  runs on your graphics card).
+- **llama-server.exe (GGUF)** — the MSI includes a CPU engine. Select a
+  GPU-capable executable here to use your graphics card. The bundled CPU
+  engine always uses system memory.
 - **Basalt / Adamant (basalt.exe)** — the engine for Basalt
   packs.
 - **SafeTensors Runtime** — auto-detects runners such as
@@ -404,69 +456,51 @@ Full table in chapter 17. The essentials:
 
 ## 5. Voice conversations
 
-Voice comes in two flavours: **dictation** (talk once, text
-appears) and **hands-free conversation** (a back-and-forth spoken
-loop). Both use Windows' built-in speech on your PC.
+**Voice** starts a conversation. The paperclip’s neighboring microphone
+starts dictation and leaves the words in the message field for you to review.
 
 ### Hands-free voice conversation (F9)
 
-Press **F9** — or the voice button, or Ctrl+Shift+V — from any
-screen, and just talk:
+1. Choose the chat service on Home. A cloud provider receives text. For a fully
+   local conversation, select an on-device model and enable Total Privacy.
+2. Open **Settings → Voice & Audio**. Select **Jenny** or use **Install Jenny**
+   if needed. The portable Jenny preview includes the models. On a standard
+   build, installation downloads about 301 MB. It requires a connection
+   and is disabled under Total Privacy. You can also choose a Windows voice.
+3. Choose **Voice** in the composer or press **F9**. Wait for **Listening**, speak in English
+   and pause. Live words are provisional. Gestu sends the finished text
+   to your selected chat service automatically.
+4. Gestu pauses the microphone while it answers and reads the reply.
+   Wait for **Listening** before speaking again.
+5. Say **stop listening** during a listening turn, click **End**, or press
+   **F9** again. The emergency stop during playback is **F9**. Leaving
+   Chat, changing conversations or changing the service ends voice chat.
 
-1. **Listening** — Gestu listens. Speak your message, then pause.
-2. **Thinking** — the microphone stops while Gestu works on your
-   message, so Gestu never hears its own reply and mistakes it
-   for you.
-3. **Speaking** — Gestu reads the reply aloud.
-4. **Listening again** — the loop repeats with your next message.
+Jenny uses Sherpa-ONNX on your PC. Zipformer produces partial text and
+detects pauses. For turns under 28 seconds, Whisper refines the transcript.
+Longer turns use the streaming transcript. The audio stays in memory
+and the sent text becomes part of the chat. Short, distinct turns work
+best. After repeated silence, the microphone session ends.
 
-A voice card shows the current phase (Listening / Thinking /
-Speaking), what it heard, and a sound-level meter. Press **F9**
-again, or tap **End** on the card, to stop. Stopping also stops
-any speech in progress.
+### Optional wake word on Windows
 
-Useful facts:
+Choose a chat model first. With the Jenny pack installed, open **Settings → Voice & Audio → Start with Hey Gestu**. This starts a session with the microphone on. The local English recognizer runs during standby and playback. The session ends when you leave Chat or close Gestu. It never starts automatically when you open the app.
 
-- In a voice conversation, each finished thing you say is sent
-  as the next message automatically. In plain dictation (below),
-  speech only fills the message box.
-- Intermediate steps (tool calls, status notes) are not read
-  aloud — only the finished spoken answer is.
-- If the microphone keeps stopping in silence, Gestu retries a
-  few times with a short pause (300ms, then 600ms, then 1200ms).
-  After 3 silent restarts it stops the conversation cleanly and
-  tells you: "Voice stopped: microphone stopped after repeated
-  silence." Check your microphone settings if this keeps
-  happening (chapter 15).
+- Say **Hey Gestu** on its own and wait for **Listening**. Speak your request, then pause. The selected service receives the final text.
+- Say **Stop talking** to interrupt a spoken reply and return to listening.
+- Say **Go to sleep** to wait for the wake word. The microphone stays on. Repeated silence during a listening turn also returns to standby.
+- Say **Stop listening**, press **F9** or click **End** to turn off the microphone.
 
-### Dictation (one-shot talk-to-text)
-
-1. Tap the microphone button in the composer (or use the
-   dictation control in Settings → Voice & Audio to test it).
-2. Speak. Your words appear in the message box as you talk.
-3. Tap again to stop dictation. Edit the text if needed, then
-   send normally with Enter.
-
-Dictation never sends anything by itself. That is the difference:
-dictation = talk → text in the box. Hands-free = talk → sent →
-spoken reply → talk again.
+If the room is noisy or the speakers are loud, try headphones. Use **F9** if a command is missed.
 
 ### Voice settings
 
-Settings → **Voice & Audio** holds:
-
-- **Read Replies Aloud** — when on, finished answers are spoken
-  automatically (this is the same choice as the setup wizard's
-  voice step).
-- **Installed Windows Voices** dropdown — pick the voice Gestu
-  uses, or **System Default**.
-- **Speech Speed slider** — from slower (0.6×) to faster (1.8×).
-- **Speech Pitch slider** — lower (0.75×) to higher (1.3×).
-- **Test Speak** and **Stop** buttons to hear changes instantly.
-- A dictation test control for the microphone side.
+**Preview Jenny** plays a sample. **Read Replies Aloud** also reads answers
+to typed messages. **Speech Speed** applies to both engines. The pitch
+control is available for Windows voices. If the microphone is unavailable,
+check the default input device and Windows microphone permissions.
 
 ---
-
 ## 6. Projects & jobs
 
 Projects is where Gestu does work on a folder — safely. The
@@ -924,17 +958,24 @@ answers "had already exited" rather than guessing.
 
 Pairing lets the Gestu phone app see items that **need you**
 (pending approvals and jobs awaiting review) and answer
-approvals away from your desk. Pairing happens inside the apps —
-there is no web form.
+approvals away from your desk. Windows generates the code and the phone
+accepts it. Use the relay for Project Manager task actions or to view and
+continue a selected desktop conversation on your phone. The conversation
+stays on the PC. The devices keep separate chat and personal memory stores.
 
-**Keeping expectations honest:** there are **no push
-notifications** to the phone. The phone app checks ("polls") for
-work while it is open, so an approval you answer on the phone
-appears in the desktop app while the phone app is open and
-checking. If the phone app is closed, nothing arrives until it
-is opened again. Gestu also cannot start jobs from a phone
-screen in this release — the phone shows needs-you items and
-answers them; starting work stays on the desktop.
+Keep Gestu running on the PC. Open the paired phone app to refresh pending work. Pairing by itself does not transfer your personal chat or memory database.
+
+### Chat & memory sync on Windows 3.0.2
+
+Android 3.0 can pair today. Personal sync requires a compatible phone release. **Waiting for a compatible phone** means your choices are saved locally and the phone has yet to request sync.
+
+1. In **Settings → Developer & Diagnostics**, use **Pair via relay**. Enter the code in the phone app. If the current phone is already paired through the relay, keep that pairing.
+2. Under **Chat & memory sync**, enable sharing for that phone. Select individual **Chats** and **Saved memories**. You can choose up to 64 items in total. Each new pairing starts with nothing shared.
+3. The phone requests changes and fetches chat messages on demand. This feature excludes daily logs, attachments, reasoning, tool results and pinned notes. A selected message can still contain personal details you typed or pasted.
+4. Windows applies matching phone edits and deletions automatically. For a conflict, compare **On this PC** and **From phone**. Choose **Keep PC version**, **Use phone version** or **Accept deletion**. Messages received through sync go into history without running the assistant.
+5. Deselect an item to stop sharing it. Switch off sync to clear the selection and pending conflicts. Total Privacy pauses this feature. A copy already held by another device may remain there.
+
+The selections apply to personal sync. Existing Project Manager actions, approvals and remote access to desktop conversations have their own behavior. Revoke the phone to end the pairing.
 
 ### Option A — On my network (LAN pairing)
 
@@ -985,12 +1026,16 @@ sizes/timing; be honest with yourself about that limit.
    relay.
 3. The desktop checks for the completed pairing every few
    seconds, opens the envelope, and stores the pairing.
-4. Afterwards, the desktop checks its relay inbox **every 20
-   seconds** while Gestu is running. That polling is the honest
-   heartbeat of this feature: answers from the phone show up in
-   the desktop app within that cycle **while the phone app is
-   open and polling**. No background push is promised or
-   delivered.
+4. Keep Gestu running on the PC. Windows 3.0.3 checks the relay every
+   two seconds during active use. As the phone goes quiet, checks
+   slow to 15 seconds, five minutes and finally 30 minutes. A new
+   approval on the PC wakes the relay. Total Privacy pauses checks.
+
+A phone request or bot job can wait up to 30 minutes on an idle PC.
+The phone may time out first. In **Settings → Developer & Diagnostics
+→ Pair phone**, choose **Check now** to wake checks from the PC. If
+you need quick replies while away, turn on **Keep relay responsive**
+for that phone before leaving. This uses more data.
 
 ### Answering approvals from the phone
 
@@ -1186,7 +1231,9 @@ behaviour (periodic check-ins), and scheduled/internal tasks.
 Review memories here before trusting them; forget requests go
 through the memory gate.
 
-### Voice & Audio — "Windows TTS, speed & dictation"
+Under **Persistent Memory & Daily Log**, choose **Delete** on the saved fact or daily entry you want to remove, then **Confirm delete**. **Cancel** keeps it. This changes the selected record on this PC. Other entries from that day and the original chat stay intact. You can manage both lists on Free and Pro.
+
+### Voice & Audio — Voice chat, Jenny and dictation
 
 Chapter 5 covers this: **Read Replies Aloud** toggle, voices
 dropdown, **Speech Speed** and **Speech Pitch** sliders, Test
@@ -1298,7 +1345,7 @@ Find your symptom. Each row gives the likely cause and the fix.
 | "There are no changes to keep." | The job ended up changing nothing | Normal. Read the review; if the job missed the point, use Ask for changes or Undo… |
 | Relay pairing code expired / phone can't complete pairing | Relay codes live 5 minutes; LAN codes 3 minutes, 5 tries | Start pairing again and enter the fresh code promptly; on LAN, don't burn attempts guessing |
 | Phone shows 401 / unauthorized | Token expired (90 days), revoked, or wrong device | Re-pair the device (chapter 11); on the desktop, Revoke then pair fresh |
-| Phone never sees approvals | Phone app closed or not polling; or relay inbox not yet checked | Open the Gestu phone app and leave it foregrounded; relay answers arrive on the desktop within the 20-second poll cycle. There is no push notification to wait for |
+| Phone never sees approvals | Phone app closed, relay check pending or Total Privacy enabled | Open Gestu on both devices. If using the relay, check the privacy setting on the PC and use **Check now** under **Pair phone** when relay checks are enabled. |
 | Voice stops: "microphone stopped after repeated silence" | The mic stopped 3 times in a row with no speech; Gestu retries at 300ms/600ms/1200ms, then stops cleanly | Check the right microphone is selected in Windows sound settings, speak promptly after pressing F9, and test dictation in Settings → Voice & Audio |
 | Dictation captures nothing | Wrong/default mic, or Windows mic permission off | Settings → Voice & Audio dictation test; allow microphone access in Windows Settings → Privacy |
 | "File is too large to save here." (Harness preview) | Preview saves are capped at 256 KB | Edit the file in your normal editor instead; the preview is for quick fixes |

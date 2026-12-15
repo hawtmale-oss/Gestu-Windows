@@ -1,38 +1,26 @@
 # Phone pairing protocol (desktop side, S8b)
 
-Gestu Desktop can pair with the Gestu mobile app so a phone can see
-"needs you" items and answer approvals away from the desk. This doc
-is the contract for the Android client (shipped in the Gestu repo:
-LAN + relay modes, Settings → Experimental → Pair with computer;
-the desktop server is complete and tested). There is no web form —
-pairing happens inside the app.
+Gestu Desktop 3.0.4 and Android FOSS 3.0.2-mesh support encrypted LAN pairing for approvals. Earlier desktop versions use an incompatible HTTP listener. Update both apps before pairing.
+
+## Optional chat and memory sync
+
+[Selective sync v1](PERSONAL-SYNC.md) is available through Relay. Android Mesh keeps the shared copies under **Paired computer**. Only explicitly selected chats and saved memories are shared. Daily logs stay private. The LAN transport has no personal sync endpoint.
 
 ## Flow
 
-1. Desktop: Settings → Developer → **Pair phone**. The desktop
-   shows `IP:port` + a 6-digit code (valid 3 minutes, 5 attempts).
-2. Phone: in the Gestu app, open Pair with computer → On my network,
-   enter the address and code, and submit code + device name
-   (`POST /pair`).
-3. Desktop returns a 256-bit bearer token **once**. The phone
-   stores it in platform secure storage. The desktop stores only
-   its SHA-256 hash (Settings store, key `paired_devices`).
-4. Revocation: delete the device on the desktop (Settings →
-   Developer → paired devices list, Revoke button — for relay
-   devices this also revokes server-side). The LAN token dies
-   immediately; tokens also expire 90 days after pairing.
+1. On Android, open **Activity → Project Manager → On my network**. Tap **Allow local network access** if shown. If access was denied, use **Open settings → Permissions**. Returning to the form does not submit the code.
+2. In Windows Settings choose **Pair phone**. Enter the displayed address and six-digit code on Android and tap **Pair**. The window lasts three minutes and permits five attempts.
+3. Check all eight groups of the certificate fingerprint against the Windows screen. Cancel if they differ. Only **Fingerprints match. Pair** sends the code and device name to `POST /pair`.
+4. The desktop returns a 256-bit bearer token once. The phone stores it and the confirmed certificate in secure storage. The desktop stores a SHA-256 hash of the token.
+5. **Revoke** on Windows invalidates the device. Tokens expire after 90 days. **Unpair** on the phone removes its copy.
 
 ## Transport
 
-Plain HTTP on the trusted LAN. **Use Tailscale or a VPN on
-untrusted networks.** The listener binds `0.0.0.0` only after the
-user presses Pair phone in Settings; it closes itself when the
-pairing window expires unused, and stays up after a successful
-pairing to serve the paired phone.
+Windows starts a TLS listener on an ephemeral port only when the user opens a pairing window. It generates a fresh key in memory and a self-signed certificate for the displayed IPv4 address. The phone reads the public certificate in an initial handshake that it deliberately rejects without sending HTTP data. Both screens show the first 16 bytes of the certificate SHA-256 digest in eight uppercase hexadecimal groups.
 
-Port + code + IP are also written to `<data_dir>/mobile.port`
-(`PORT=`, `CODE=`, `IP=` lines) for tooling/debugging. Treat that
-file as secret while the window is open.
+After confirmation, the phone trusts the selected certificate for this connection, pins its public key and verifies the IP address. Pairing and subsequent requests use HTTPS with redirects disabled. The rest of the app keeps its normal trust configuration. A previously saved HTTP link requires unpairing and pairing again.
+
+A successful pairing keeps the listener running until the desktop exits or a new LAN window replaces it. After a restart, pair again. An unused window closes after expiry. `mobile.port` contains the port, IP and TLS flag only.
 
 ## Endpoints (all JSON)
 
@@ -74,10 +62,10 @@ Queue/claim flow (`src/relay.ts` in pro-proxy; desktop client
    HKDF-SHA256(`gestu-relay-v1`) + AES-256-GCM), then
    `POST /relay/pair/complete {code, phone_name, phone_pubkey,
    envelope_b64, secret_hash, device_id}`.
-4. Desktop claims by code (`POST /relay/pair/claim`), decrypts,
-   stores the pairing; inbox polling (20 s) carries sealed commands
+4. Desktop claims by code (`POST /relay/pair/claim`), decrypts the
+   envelope and stores the pairing. The inbox carries sealed commands
    (`approve`, `needs_you`) and sealed replies. `POST /relay/ack`
-   deletes processed messages; `POST /relay/revoke` deletes the
+   deletes processed messages. `POST /relay/revoke` deletes the
    device record.
 
 Envelope wire format (both directions): `b64(ephemeral_pubkey(32) ‖
@@ -89,6 +77,31 @@ Deploy (one time, from `Gestu/cloudflare/pro-proxy`):
 (pair/start → pair/complete → pair/claim → send → inbox → ack)
 using the shapes above; handlers are covered by `test/relay.test.ts`
 (fake-KV, through the real `worker.fetch`) in CI.
+
+## Windows relay checks from 3.0.3
+
+The inbox and bot queue share one timer. With a healthy connection and
+no pending approvals, the default delays between rounds are as follows.
+
+| Time since pairing, app start or last interaction | Delay |
+| --- | --- |
+| First minute | 2 seconds |
+| 1 to 5 minutes | 15 seconds |
+| 5 to 30 minutes | 5 minutes |
+| 30 minutes or longer | 30 minutes |
+
+A new local approval, **Check now**, an interactive command or a bot
+job restarts the fast window. A passive `needs_you` query refreshes
+recent contact without restarting the fast window. Pending approvals
+keep the delay at 15 seconds or less. Inbox failures back off from 15
+seconds to five minutes without shortening a longer idle delay. An
+inbox HTTP 429 pauses checks for at least five minutes. Total Privacy
+suspends periodic checks. Unpairing stops the loop.
+
+The relay cannot wake the PC on arrival. A phone request can time out
+or a bot job can wait until the next check. **Keep relay responsive**
+opts the current pairing into two-second checks even when idle.
+Connection failures and rate limits still take precedence.
 
 ## Client guidance
 

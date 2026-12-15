@@ -114,15 +114,44 @@ Si vous devez un jour déplacer les données de Gestu, vous pouvez
 définir la variable d'environnement `GESTU_HOME` sur un autre
 dossier avant le lancement ; sinon, le dossier ci-dessus est utilisé.
 
-### Premier lancement : l'assistant de configuration
+### Premier lancement sous Windows 3.0
 
-La première fois que vous lancez Gestu, un assistant en cinq
-étapes vous guide dans la configuration. Vous pouvez revenir en
-arrière avec **Back** à toute étape, ou terminer plus tard avec
-**Skip setup** / **Skip** — chaque choix reste modifiable dans
-Settings. Les étapes sont : **Welcome → Privacy → Voice → Models →
-Ready**.
+Windows recommande **Run AI on this PC**. Ajoutez un dossier de modèles
+ou importez un fichier GGUF. Choisissez **Check fit** avant **Select**.
+Le MSI inclut un moteur pour processeur. Les modèles sont à fournir séparément.
 
+**Use my API key** ouvre la liste des fournisseurs. Choisissez un service,
+entrez votre clé et le modèle, puis cliquez sur **Save Credentials**.
+Votre fournisseur vous facture directement. **Try Gestu Cloud** est facultatif.
+La connexion se fait au premier envoi. **Total Privacy** bloque les services
+distants. Les mises à jour conservent vos services et vos préférences.
+
+- **Plan my day** prépare un brouillon. Envoyez-le, puis indiquez vos
+  trois priorités. Après la réponse, vérifiez l’heure locale et le
+  texte avant de choisir **Set check-in**. Si l’horaire est ambigu,
+  entrez vous-même l’heure. Gardez Gestu ouvert pour recevoir le rappel.
+- **Remember** et **Reminder** préparent des brouillons modifiables.
+  Après une réponse, vous pouvez enregistrer une préférence, afficher
+  **Upcoming** ou préparer une demande pour extraire les actions d’un
+  PDF ou d’un fichier texte. **Hide this suggestion** masque ce type
+  de suggestion sur ce PC.
+- **Your week with Gestu** résume les sept derniers jours du profil local.
+  **Resume chat** reprend la discussion non archivée la plus récente
+  ayant reçu une réponse pendant cette période.
+
+L’essai unique donne droit à **cinq réponses dans le nuage** par utilisateur
+Windows sur ce PC, tous profils confondus. Il ne se renouvelle pas chaque mois.
+Les échecs de connexion ne comptent pas. Le mode vocal partage ce même quota.
+Les tâches planifiées ne peuvent pas utiliser l’essai.
+
+Pro (7,99 $ US par mois) comprend un quota mensuel. Pro Unlock (29,99 $ US
+en un seul paiement) n’ajoute aucune réponse dans le nuage. Les deux offres
+débloquent les outils avancés et la planification illimitée.
+
+### Assistant de configuration facultatif
+
+Si l’assistant s’ouvre sur un profil sans service configuré, vous pouvez
+revenir en arrière ou le passer. Ces choix restent disponibles dans Settings.
 #### Étape 1 — Welcome
 
 1. Lisez la courte introduction.
@@ -138,7 +167,7 @@ le Harness à tout moment, quel que soit celui choisi ici.
 
 Vous choisissez une limite de confidentialité :
 
-1. **Hybrid Local + Cloud** (recommended) — utiliser des outils
+1. **Hybrid Local + Cloud** — utiliser des outils
    et des modèles locaux aux côtés de fournisseurs cloud dès que
    vous le choisissez.
 2. **Total Privacy Mode** — zéro trafic réseau sortant. Gestu se
@@ -172,10 +201,10 @@ sur votre PC. Touchez **Continue**.
 Un **model** est le cerveau IA. Vous choisissez comment Gestu
 en obtient un :
 
-1. **Local GGUF Engine** — exécuter des fichiers de modèle sur
+1. **Local AI on this PC** (recommandé) — exécuter des fichiers de modèle sur
    votre propre PC. **GGUF** est un format de fichier pour les
    modèles IA locaux. Cela fonctionne entièrement hors ligne.
-2. **Hybrid Local + Cloud** (recommended) — mélanger des modèles
+2. **Hybrid Local + Cloud** — mélanger des modèles
    locaux avec des services cloud quand vous le souhaitez.
 3. **Cloud AI / Bring Your Own Key** — connecter un service cloud
    (appelé **provider**) avec votre propre **API key** — un code
@@ -284,8 +313,35 @@ Pour les utiliser :
    exemple `E:\Models`). Les modèles sont utilisés **sur place** —
    Gestu les lit depuis ce dossier ; il ne copie pas des gigaoctets
    de fichiers.
-3. Choisissez un modèle dans la liste au démarrage d'une
+3. Cliquez sur **Check hardware** pour voir la mémoire vive et la
+   mémoire vidéo disponibles après déduction de la réserve du système.
+   Utilisez **Check fit** à côté du modèle pour estimer ses besoins.
+   Ces deux commandes ne chargent aucun modèle.
+4. Choisissez un modèle dans la liste au démarrage d'une
    discussion ou d'un travail.
+
+Gestu vérifie à nouveau la mémoire avant chaque démarrage local,
+y compris lors d’un nouvel essai sur processeur pour un modèle GGUF.
+La mesure tient compte des modèles déjà chargés. Si le démarrage est
+bloqué, fermez les applications inutilisées ou choisissez un modèle
+plus petit. Pour GGUF, vous pouvez aussi choisir la taille de contexte
+suggérée dans **Local Engines** → **Context Window Size**. Gestu peut
+réduire le cache pour cette session sans modifier les réglages enregistrés.
+
+La mesure de la mémoire vidéo exige actuellement un seul GPU NVIDIA
+visible par `nvidia-smi`. GGUF peut utiliser le processeur si la mémoire
+vive suffit. Basalt et SafeTensors exigent les deux mesures. Un moteur
+personnalisé peut dépasser l’estimation. Les serveurs externes gèrent
+leur propre mémoire.
+
+**Local Engines** affiche la dernière mesure pour un modèle géré par
+Gestu. Si la mémoire vive ou vidéo reste faible, Gestu décharge le
+modèle dès qu’il est inactif. Une réponse en cours peut continuer si
+seule la mémoire vidéo manque. En cas de pénurie critique de mémoire
+vive, Gestu peut interrompre un chargement ou une réponse. Gestu
+affiche la raison et attend votre intervention. Libérez de la mémoire
+ou réduisez le contexte avant de réessayer. Le réglage **Never** du
+délai d’inactivité laisse cette protection active.
 
 ### Emportez votre propre agent CLI (Claude Code, Codex…)
 
@@ -442,77 +498,52 @@ Tableau complet au chapitre 17. L'essentiel :
 
 ## 5. Conversations vocales
 
-La voix a deux saveurs : la **dictation** (vous parlez une fois,
-le texte apparaît) et la **hands-free conversation** (une boucle
-parlée en aller-retour). Les deux utilisent la parole intégrée
-de Windows sur votre PC.
+**Voice** lance une conversation. Le bouton du microphone à côté du
+trombone lance la dictée et laisse le texte dans le champ de saisie pour
+que vous puissiez le relire.
 
 ### Conversation vocale mains libres (F9)
 
-Appuyez sur **F9** — ou sur le bouton voix, ou Ctrl+Shift+V —
-depuis n'importe quel écran, et parlez simplement :
+1. Choisissez un service de discussion. Le fournisseur distant reçoit le texte.
+   Pour tout traiter sur ce PC, choisissez un modèle local et activez
+   **Total Privacy**.
+2. Ouvrez **Settings → Voice & Audio**. Sélectionnez **Jenny** ou utilisez
+   **Install Jenny** si nécessaire. La version d’essai portable inclut les
+   modèles. Le téléchargement de 301 Mo nécessite une connexion et reste
+   bloqué en mode **Total Privacy**. Les voix Windows restent disponibles.
+3. Sélectionnez **Voice** ou appuyez sur **F9**. Parlez en anglais, puis
+   marquez une pause. Les mots affichés en direct sont provisoires.
+   Gestu envoie la transcription finale au service sélectionné.
+4. Le micro s’arrête pendant la préparation et la lecture de la réponse.
+   Attendez que **Listening** réapparaisse pour reprendre la parole.
+5. Dites **stop listening** pendant l’écoute, cliquez sur **End** ou
+   appuyez de nouveau sur **F9**. Pendant la lecture, utilisez **F9**.
+   Quitter Chat, changer de conversation ou de service arrête l’écoute.
 
-1. **Listening** — Gestu écoute. Prononcez votre message, puis
-   faites une pause.
-2. **Thinking** — le microphone s'arrête pendant que Gestu travaille
-   sur votre message, de sorte que Gestu n'entend jamais sa propre
-   réponse et ne la prend pas pour vous.
-3. **Speaking** — Gestu lit la réponse à voix haute.
-4. **Listening again** — la boucle recommence avec votre prochain
-   message.
+Jenny utilise Sherpa-ONNX sur ce PC. Zipformer affiche les mots et
+repère les pauses. Whisper affine les transcriptions de moins de
+28 secondes. Au-delà, Gestu utilise la transcription en direct. L’audio
+reste en mémoire. Le texte envoyé est conservé dans la conversation.
+Des silences répétés mettent fin à la session.
 
-Une carte vocale affiche la phase actuelle (Listening / Thinking /
-Speaking), ce qu'elle a entendu, et un indicateur de niveau sonore.
-Appuyez de nouveau sur **F9**, ou touchez **End** sur la carte,
-pour arrêter. L'arrêt arrête aussi toute parole en cours.
+### Mot d’activation facultatif sous Windows
 
-Faits utiles :
+Choisissez un modèle de discussion et installez le pack Jenny. Ouvrez **Settings → Voice & Audio → Start with Hey Gestu**. Le micro reste actif pendant la veille et la lecture des réponses. La reconnaissance vocale se fait en anglais, sur le PC. La session se termine quand vous quittez Chat ou fermez Gestu. Elle ne démarre jamais automatiquement.
 
-- Dans une conversation vocale, chaque chose terminée que vous
-  dites est envoyée automatiquement comme prochain message. En
-  dictation simple (ci-dessous), la parole remplit seulement la
-  boîte de message.
-- Les étapes intermédiaires (appels d'outils, notes de statut) ne
-  sont pas lues à voix haute — seule la réponse parlée terminée l'est.
-- Si le microphone s'arrête sans cesse en silence, Gestu réessaie
-  quelques fois avec une courte pause (300ms, puis 600ms, puis
-  1200ms). Après 3 redémarrages silencieux, il arrête la
-  conversation proprement et vous dit : « Voice stopped: microphone
-  stopped after repeated silence. » Vérifiez vos réglages de
-  microphone si cela continue (chapitre 15).
-
-### Dictation (parole-en-texte en une fois)
-
-1. Touchez le bouton microphone dans le composer (ou utilisez le
-   contrôle de dictation dans Settings → Voice & Audio pour le tester).
-2. Parlez. Vos mots apparaissent dans la boîte de message au fur
-   et à mesure.
-3. Touchez de nouveau pour arrêter la dictation. Modifiez le
-   texte si besoin, puis envoyez normalement avec Enter.
-
-La dictation n'envoie jamais rien par elle-même. C'est la
-différence : dictation = parler → texte dans la boîte. Hands-free
-= parler → envoyé → réponse parlée → reparler.
+- Dites **Hey Gestu** seul et attendez **Listening**. Posez votre question, puis marquez une pause pour envoyer le texte au service sélectionné.
+- Dites **Stop talking** pour interrompre la lecture et reprendre la parole.
+- Dites **Go to sleep** pour revenir en veille. Le micro reste actif. Après plusieurs silences, le mode revient aussi en veille.
+- Dites **Stop listening**, appuyez sur **F9** ou cliquez sur **End** pour éteindre le micro.
 
 ### Réglages vocaux
 
-Settings → **Voice & Audio** contient :
-
-- **Read Replies Aloud** — activé, les réponses terminées sont
-  lues automatiquement (c'est le même choix que l'étape vocale de
-  l'assistant de configuration).
-- Le menu déroulant **Installed Windows Voices** — choisissez la
-  voix utilisée par Gestu, ou **System Default**.
-- Le curseur **Speech Speed slider** — de plus lent (0.6×) à plus
-  rapide (1.8×).
-- Le curseur **Speech Pitch slider** — de plus grave (0.75×) à plus
-  aigu (1.3×).
-- Les boutons **Test Speak** et **Stop** pour entendre les
-  changements instantanément.
-- Un contrôle de test de dictation pour le côté microphone.
+**Preview Jenny** joue un extrait. **Read Replies Aloud** lit aussi les
+réponses aux messages écrits. **Speech Speed** règle la vitesse des deux
+moteurs. Le réglage de hauteur est réservé aux voix Windows. Si le micro
+ne fonctionne pas, vérifiez le périphérique d’entrée et les autorisations
+du microphone dans Windows.
 
 ---
-
 ## 6. Projects & jobs
 
 Projects est l'endroit où Gestu travaille sur un dossier — en
@@ -1005,19 +1036,22 @@ exited » plutôt que de deviner.
 L'appairage permet à l'application téléphone Gestu de voir les
 éléments qui **ont besoin de vous** (approbations en attente et
 travaux en attente de relecture) et de répondre aux approbations
-loin de votre bureau. L'appairage se fait dans les applications —
-il n'y a aucun formulaire web.
+loin de votre bureau. Windows crée le code à saisir sur le téléphone.
+Le relais permet aussi de gérer les tâches de Project Manager et de
+poursuivre sur le téléphone une conversation choisie sur le PC. Chaque
+appareil conserve ses propres conversations et souvenirs.
 
-**Des attentes honnêtes :** il n'y a **aucune notification push**
-vers le téléphone. L'application téléphone vérifie (« polls ») le
-travail tant qu'elle est ouverte, de sorte qu'une approbation à
-laquelle vous répondez sur le téléphone apparaît dans
-l'application de bureau tant que l'application téléphone est
-ouverte et vérifie. Si l'application téléphone est fermée, rien
-n'arrive jusqu'à ce qu'elle soit rouverte. Gestu ne peut pas non
-plus démarrer de travaux depuis un écran de téléphone dans cette
-version — le téléphone affiche les éléments qui ont besoin de
-vous et y répond ; démarrer le travail reste sur le bureau.
+Gardez Gestu ouvert sur le PC et ouvrez l’application du téléphone pour actualiser les demandes. L’appairage seul ne transfère pas vos discussions ni vos souvenirs personnels.
+
+### Synchronisation des discussions et des souvenirs sous Windows 3.0.2
+
+Android 3.0 permet l’appairage. La synchronisation personnelle nécessite une version compatible du téléphone. En attendant, les sélections restent sur le PC.
+
+1. Dans **Settings → Developer & Diagnostics**, utilisez **Pair via relay**. Saisissez le code sur le téléphone. Si le téléphone utilise déjà le relais, conservez cet appairage.
+2. Activez **Chat & memory sync** pour cet appareil et choisissez les **Chats** et **Saved memories** à partager, jusqu’à 64 éléments. Le journal quotidien, les pièces jointes, le raisonnement et les résultats des outils restent privés.
+3. Le téléphone demande les changements et charge les messages à la demande. Windows applique les modifications compatibles. En cas de conflit, comparez les versions et choisissez **Keep PC version**, **Use phone version** ou **Accept deletion**.
+4. Désactivez le partage pour effacer la sélection et les conflits en attente. Les copies déjà reçues sur le téléphone peuvent subsister. **Total Privacy** suspend cette fonction.
+
 
 ### Option A — On my network (appairage LAN)
 
@@ -1072,12 +1106,19 @@ sur cette limite.
    son secret à cette clé, et remet l'enveloppe scellée au relay.
 3. Le bureau vérifie l'appairage terminé toutes les quelques
    secondes, ouvre l'enveloppe, et stocke l'appairage.
-4. Ensuite, le bureau vérifie sa boîte de réception relay **toutes
-   les 20 secondes** tant que Gestu tourne. Cette interrogation est
-   le battement de cœur honnête de cette fonctionnalité : les
-   réponses du téléphone apparaissent dans l'application de bureau
-   dans ce cycle **tant que l'application téléphone est ouverte et
-   interroge**. Aucun push en arrière-plan n'est promis ni livré.
+4. Laissez Gestu ouvert sur le PC. Sous Windows, la version 3.0.3
+   vérifie le relais toutes les deux secondes pendant les échanges.
+   En cas d’inactivité du téléphone, l’intervalle passe à 15 secondes,
+   puis à cinq minutes et enfin à 30 minutes. Une nouvelle demande
+   d’approbation sur le PC relance les vérifications. Le mode
+   **Total Privacy** les suspend.
+
+Une requête du téléphone ou une tâche de bot peut attendre jusqu’à
+30 minutes. Le délai d’attente du téléphone peut expirer entre-temps.
+Sur le PC, ouvrez **Settings → Developer & Diagnostics → Pair phone**
+et choisissez **Check now** pour relancer les vérifications. Pour
+obtenir des réponses rapides à distance, activez **Keep relay responsive**
+pour ce téléphone avant de partir. Cette option consomme plus de données.
 
 ### Répondre aux approbations depuis le téléphone
 
@@ -1291,7 +1332,9 @@ heartbeat (vérifications périodiques), et les tâches
 planifiées/internes. Relisez les memories ici avant de leur faire
 confiance ; les demandes forget passent par le gate memory.
 
-### Voice & Audio — « Windows TTS, speed & dictation »
+Dans **Persistent Memory & Daily Log**, cliquez sur **Delete** à côté du souvenir ou de l’entrée du journal, puis sur **Confirm delete**. **Cancel** annule l’opération. Seule l’entrée choisie est supprimée sur ce PC. Les autres entrées du jour et la conversation d’origine restent intactes. Cette fonction est disponible avec Free et Pro.
+
+### Voice & Audio — Conversation vocale, Jenny et dictée
 
 Le chapitre 5 couvre ceci : basculeur **Read Replies Aloud**,
 menu déroulant de voix, curseurs **Speech Speed** et
@@ -1414,7 +1457,7 @@ le correctif.
 | « There are no changes to keep. » | Le travail a fini par ne rien changer | Normal. Lisez la relecture ; si le travail a raté le but, utilisez Ask for changes ou Undo… |
 | Code d'appairage relay expiré / le téléphone ne peut pas terminer l'appairage | Les codes relay vivent 5 minutes ; les codes LAN 3 minutes, 5 essais | Redémarrez l'appairage et entrez le code frais promptement ; en LAN, ne brûlez pas les tentatives en devinant |
 | Le téléphone affiche 401 / unauthorized | Token expiré (90 days), révoqué, ou mauvais appareil | Réappairez l'appareil (chapitre 11) ; sur le bureau, Revoke puis appairez frais |
-| Le téléphone ne voit jamais les approbations | Application téléphone fermée ou n'interrogeant pas ; ou boîte relay pas encore vérifiée | Ouvrez l'application téléphone Gestu et laissez-la au premier plan ; les réponses relay arrivent sur le bureau dans le cycle d'interrogation de 20 secondes. Il n'y a aucune notification push à attendre |
+| Le téléphone ne voit jamais les approbations | Application fermée, vérification du relais en attente ou mode **Total Privacy** activé | Ouvrez Gestu sur les deux appareils. Si vous utilisez le relais, vérifiez le mode de confidentialité du PC. Lorsque les vérifications sont actives, choisissez **Check now** sous **Pair phone**. |
 | La voix s'arrête : « microphone stopped after repeated silence » | Le micro s'est arrêté 3 fois de suite sans parole ; Gestu réessaie à 300ms/600ms/1200ms, puis s'arrête proprement | Vérifiez que le bon microphone est sélectionné dans les réglages son de Windows, parlez promptement après avoir appuyé sur F9, et testez la dictation dans Settings → Voice & Audio |
 | La dictation ne capture rien | Mauvais micro/micro par défaut, ou autorisation micro Windows désactivée | Test de dictation dans Settings → Voice & Audio ; autorisez l'accès au microphone dans Windows Settings → Privacy |
 | « File is too large to save here. » (aperçu Harness) | Les enregistrements d'aperçu sont plafonnés à 256 KB | Modifiez le fichier dans votre éditeur habituel ; l'aperçu sert aux correctifs rapides |

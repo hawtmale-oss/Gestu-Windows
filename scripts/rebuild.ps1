@@ -25,6 +25,7 @@ if (-not $env:CARGO_TARGET_DIR) {
     $env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'gestu-windows-rs-target'
 }
 Push-Location $root
+& "$PSScriptRoot\prepare-sherpa.ps1"
 cargo build -p gestu-app --bins
 $buildExit = $LASTEXITCODE
 Pop-Location

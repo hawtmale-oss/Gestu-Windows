@@ -48,7 +48,9 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Test
-        run: cargo test --workspace
+        run: |
+          & .\scripts\prepare-sherpa.ps1
+          cargo test --workspace
 
       # Informational only for now: the codebase has pre-existing clippy
       # warnings, so this step reports them without failing the build.
@@ -118,7 +120,9 @@ jobs:
           Write-Host "Tag and Cargo workspace version both $cargoVersion"
 
       - name: Build release binaries
-        run: cargo build --release -p gestu-app --bins
+        run: |
+          & .\scripts\prepare-sherpa.ps1
+          cargo build --release -p gestu-app --bins
 
       # scripts/build-msi.ps1 does NOT build the binaries itself: it expects
       # prebuilt dist\Gestu.exe + dist\gestu-cli.exe and throws if either is
@@ -186,12 +190,11 @@ jobs:
           }
           Write-Host "WiX Toolset v3 available"
 
-      # CI runners have no llama.cpp runtime, so build the lightweight
-      # app-only MSI explicitly instead of relying on the script's local
-      # hardcoded fallback path (see docs/RELEASE.md).
-      - name: Build MSI
+      - name: Build MSI with the verified Windows CPU runner
         shell: pwsh
-        run: .\scripts\build-msi.ps1 -IncludeLlama:$false
+        run: |
+          $runner = & .\scripts\stage-llama-cpu.ps1
+          .\scripts\build-msi.ps1 -LlamaDir $runner
 
       - name: Locate MSI
         shell: pwsh
