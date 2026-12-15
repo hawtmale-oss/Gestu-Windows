@@ -22,6 +22,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+use crate::runtime_memory::{self, MemoryEvents, Monitor};
 
 use crate::adapters::{
     DEFAULT_SSE_CHUNK_IDLE_TIMEOUT, StreamRequest, effective_first_byte_timeout,
@@ -35,7 +36,7 @@ use crate::local_llama::{
 use crate::local_models::{
     DiscoveredLocalModel, LocalModelFormat, discover_all_local_models_in,
     discover_unified_local_model_entries_in, find_sibling_basalt_pack, parse_safetensors_config,
-    requires_basalt_delegation, resolve_local_model_in, safetensors_dir_total_bytes,
+    requires_basalt_delegation, resolve_local_model_in,
 };
 use crate::messages::{
     MAX_REQUEST_MESSAGE_CHARS, OpenAIMessage, cap_for_request, sanitize_tool_messages,
@@ -135,26 +136,7 @@ pub fn apply_basalt_thinking(body: &mut Value, thinking: ThinkingDepth) {
 
 /// Best-effort NVIDIA total VRAM detection in bytes via `nvidia-smi`.
 pub fn detect_nvidia_vram_bytes() -> Option<u64> {
-    let mut cmd = std::process::Command::new("nvidia-smi");
-    cmd.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mib: u64 = text
-        .lines()
-        .filter_map(|l| l.trim().parse::<u64>().ok())
-        .max()?;
-    Some(mib.saturating_mul(1024 * 1024))
+    gestu_model_fit::hardware::gpu_memory()?.total.checked_mul(gestu_model_fit::MIB)
 }
 
 #[derive(Debug, Deserialize)]
@@ -377,12 +359,23 @@ where
             .and_then(|c| c.as_array())
             .and_then(|a| a.first())
             .and_then(|c| c.get("message"));
-        let text = local_content_to_string(msg.and_then(|m| m.get("content")));
-        let reasoning = msg
+        let raw_text = local_content_to_string(msg.and_then(|m| m.get("content")));
+        let mut reasoning_buf = msg
             .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let mut text = String::new();
+        let mut ex = crate::stream::ThinkTagExtractor::new();
+        for ev in ex.push(&raw_text).into_iter().chain(ex.finish()) {
+            match ev {
+                StreamEvent::Text(t) => text.push_str(&t),
+                StreamEvent::Reasoning(r) => reasoning_buf.push_str(&r),
+                _ => {}
+            }
+        }
+        let reasoning = (!reasoning_buf.is_empty()).then_some(reasoning_buf);
         if let Some(r) = &reasoning {
             on_event(StreamEvent::Reasoning(r.clone()));
         }
@@ -441,6 +434,7 @@ where
     }
 
     let mut accumulator = StreamAccumulator::new();
+    let mut think_extractor = crate::stream::ThinkTagExtractor::new();
     let mut byte_stream = resp.bytes_stream();
     let mut buffer: Vec<u8> = Vec::with_capacity(4096);
     let mut decoder = SseDecoder::new();
@@ -498,9 +492,10 @@ where
             }
             let text = local_content_to_string(delta.content.as_ref());
             if !text.is_empty() {
-                let ev = StreamEvent::Text(text);
-                accumulator.apply(&ev);
-                on_event(ev);
+                for ev in think_extractor.push(&text) {
+                    accumulator.apply(&ev);
+                    on_event(ev);
+                }
             }
             if let Some(calls) = delta.tool_calls {
                 for tc in calls {
@@ -556,12 +551,17 @@ where
         };
         let chunk = chunk_res?;
         buffer.extend_from_slice(&chunk);
-        while let Some(nl_pos) = buffer.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = buffer.drain(..=nl_pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+        let mut consumed = 0usize;
+        while let Some(rel_nl) = buffer[consumed..].iter().position(|&b| b == b'\n') {
+            let line_end = consumed + rel_nl;
+            let line = String::from_utf8_lossy(&buffer[consumed..line_end]);
+            consumed = line_end + 1;
             if let Some(ev) = decoder.feed(&line) {
                 handle_data(&ev.data)?;
             }
+        }
+        if consumed > 0 {
+            buffer.drain(..consumed);
         }
     }
     if !buffer.is_empty() {
@@ -572,6 +572,10 @@ where
     }
     if let Some(ev) = decoder.flush() {
         handle_data(&ev.data)?;
+    }
+    for tail_ev in think_extractor.finish() {
+        accumulator.apply(&tail_ev);
+        on_event(tail_ev);
     }
 
     if !saw_frame && !saw_done && accumulator.is_empty() {
@@ -598,11 +602,27 @@ fn usage_from_local_dto(u: OpenAiLocalUsage) -> TokenUsage {
     }
 }
 
+#[cfg(windows)]
+fn kill_process_tree_windows(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
 async fn terminate_managed_child(
     mut child: Child,
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
 ) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = tokio::task::spawn_blocking(move || kill_process_tree_windows(pid)).await;
+    }
     let _ = child.start_kill();
     let _ = tokio::time::timeout(DEFAULT_ENGINE_SHUTDOWN_WAIT, child.wait()).await;
     for task in [stdout_task, stderr_task].into_iter().flatten() {
@@ -649,6 +669,12 @@ pub struct BasaltLaunchConfig {
     pub python_exe_path: String,
     #[serde(default)]
     pub gpu_indices: String,
+    /// Requested context window (`0` = Auto: defaults to 16,384 + FP8 KV on Inkling packs).
+    #[serde(default)]
+    pub context_tokens: u32,
+    /// Requested KV cache dtype (`""` = Auto, `"fp8"`, `"fp16"`).
+    #[serde(default)]
+    pub kv_cache_mode: String,
     #[serde(default)]
     pub max_output_tokens: u32,
     #[serde(default = "default_idle_minutes")]
@@ -667,6 +693,8 @@ impl Default for BasaltLaunchConfig {
             basalt_exe_path: String::new(),
             python_exe_path: String::new(),
             gpu_indices: String::new(),
+            context_tokens: 0,
+            kv_cache_mode: String::new(),
             max_output_tokens: 0,
             idle_unload_minutes: DEFAULT_IDLE_UNLOAD_MINUTES,
             extra_args: Vec::new(),
@@ -1024,6 +1052,65 @@ pub fn resolve_basalt_python(
     None
 }
 
+fn basalt_extra_has_flag(extra_args: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    extra_args.iter().any(|arg| {
+        let lower = arg.trim().to_ascii_lowercase();
+        lower == flag || lower.starts_with(&prefix)
+    })
+}
+
+fn append_basalt_context_and_kv_flags(
+    args: &mut Vec<String>,
+    model_path: &Path,
+    cfg: &BasaltLaunchConfig,
+) {
+    let is_inkling = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains("inkling"));
+
+    if !basalt_extra_has_flag(&cfg.extra_args, "--max-context") {
+        if cfg.context_tokens > 0 {
+            args.push("--max-context".to_string());
+            args.push(cfg.context_tokens.to_string());
+        } else if is_inkling {
+            // Inkling-2 defaults to 8K FP16 KV; 16K FP8 KV uses the same VRAM while doubling
+            // context headroom for tool-calling agents and boosting hot GPU expert hit rate.
+            args.push("--max-context".to_string());
+            args.push("16384".to_string());
+        }
+    }
+
+    if !basalt_extra_has_flag(&cfg.extra_args, "--kv") {
+        let requested = cfg.kv_cache_mode.trim().to_ascii_lowercase();
+        let resolved_kv: Option<&str> = if is_inkling {
+            match requested.as_str() {
+                "fp16" | "f16" => Some("fp16"),
+                "fp8" | "q8_0" | "q4_0" => Some("fp8"),
+                "" if cfg.context_tokens == 0 || cfg.context_tokens >= 16_384 => Some("fp8"),
+                _ => None,
+            }
+        } else if !requested.is_empty() {
+            match requested.as_str() {
+                "fp16" | "f16" => Some("fp16"),
+                "int8" | "q4_0" | "k8v4" => Some(match requested.as_str() {
+                    "int8" => "int8",
+                    "q4_0" => "q4_0",
+                    _ => "k8v4",
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(kv) = resolved_kv {
+            args.push("--kv".to_string());
+            args.push(kv.to_string());
+        }
+    }
+}
+
 /// Constructs the exact command `(program, args, work_dir)` to serve a `.basalt` pack via
 /// Adamant/Basalt's OpenAI-compatible HTTP server (`basalt.exe serve --model <file.basalt> ...`
 /// when a valid `.venv` or configured Python is available, or `uv run --with-requirements ...
@@ -1095,6 +1182,7 @@ pub fn build_basalt_serve_command(
             args.push("--api-key".to_string());
             args.push(key.trim().to_string());
         }
+        append_basalt_context_and_kv_flags(&mut args, &clean_model, cfg);
         args.extend(
             cfg.extra_args
                 .iter()
@@ -1133,6 +1221,8 @@ pub fn build_basalt_serve_command(
         args.push(key.trim().to_string());
     }
 
+    append_basalt_context_and_kv_flags(&mut args, &clean_model, cfg);
+
     args.extend(
         cfg.extra_args
             .iter()
@@ -1145,6 +1235,7 @@ pub fn build_basalt_serve_command(
 
 #[derive(Default)]
 struct ManagedExternalChild {
+    monitor: Option<Arc<Monitor>>,
     child: Option<Child>,
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
@@ -1152,11 +1243,55 @@ struct ManagedExternalChild {
     api_key: Option<String>,
     model_name: Option<String>,
     active_model_path: Option<PathBuf>,
+    active_context_tokens: u32,
+    active_kv_cache_mode: String,
     vision_enabled: bool,
     context_window_tokens: u32,
 }
 
 impl ManagedExternalChild {
+    async fn shutdown(&mut self) {
+        let mut old = std::mem::take(self);
+        if let Some(child) = old.child.take() {
+            terminate_managed_child(child, old.stdout_task.take(), old.stderr_task.take()).await;
+        }
+    }
+
+    async fn memory_tick(
+        lifecycle: &AsyncMutex<Self>,
+        status: &StdRwLock<LocalEngineStatusSnapshot>,
+        events: &MemoryEvents,
+        monitor: Arc<Monitor>,
+        sample: gestu_model_fit::pressure::Reading,
+    ) {
+        let Ok(mut state) = lifecycle.try_lock() else { return };
+        if state.child.is_none() || !monitor.current(&state.monitor) {
+            return;
+        }
+        if state.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_)))) {
+            state.shutdown().await;
+            *write_recover(status) = LocalEngineStatusSnapshot {
+                state: LocalEngineState::Error,
+                last_error: Some("Local runner exited.".into()),
+                ..Default::default()
+            };
+            drop(state);
+            events.notify(None);
+            return;
+        }
+        let reason = monitor.evaluate(sample, status);
+        if let Some(message) = &reason {
+            warn!("{message}");
+            state.shutdown().await;
+            *write_recover(status) = LocalEngineStatusSnapshot {
+                memory_status: Some(message.clone()),
+                ..Default::default()
+            };
+        }
+        drop(state);
+        events.notify(reason);
+    }
+
     fn is_alive(&mut self) -> bool {
         match self.child.as_mut() {
             Some(c) => matches!(c.try_wait(), Ok(None)),
@@ -1166,6 +1301,10 @@ impl ManagedExternalChild {
 
     fn kill_sync_on_drop(&mut self) {
         if let Some(mut c) = self.child.take() {
+            #[cfg(windows)]
+            if let Some(pid) = c.id() {
+                kill_process_tree_windows(pid);
+            }
             let _ = c.start_kill();
         }
         if let Some(t) = self.stdout_task.take() {
@@ -1178,6 +1317,23 @@ impl ManagedExternalChild {
     }
 }
 
+fn record_load_error(
+    status: &StdRwLock<LocalEngineStatusSnapshot>,
+    events: &MemoryEvents,
+    err: &LocalLlamaError,
+) {
+    if let LocalLlamaError::MemoryPressure(reason) = err {
+        *write_recover(status) = LocalEngineStatusSnapshot {
+            state: LocalEngineState::Error,
+            last_error: Some(reason.clone()),
+            ..Default::default()
+        };
+        events.notify(Some(reason.clone()));
+    } else {
+        *write_recover(status) = LocalEngineStatusSnapshot::default();
+    }
+}
+
 struct LocalBasaltInner {
     client: Client,
     config: StdRwLock<BasaltLaunchConfig>,
@@ -1186,6 +1342,7 @@ struct LocalBasaltInner {
     base_start_port: AtomicUsize,
     health_timeout_ms: AtomicI64,
     lifecycle: AsyncMutex<ManagedExternalChild>,
+    memory_events: MemoryEvents,
     status: StdRwLock<LocalEngineStatusSnapshot>,
 }
 
@@ -1214,6 +1371,7 @@ impl LocalBasaltEngine {
                 base_start_port: AtomicUsize::new(DEFAULT_BASALT_PORT as usize),
                 health_timeout_ms: AtomicI64::new(DEFAULT_ENGINE_HEALTH_TIMEOUT.as_millis() as i64),
                 lifecycle: AsyncMutex::new(ManagedExternalChild::default()),
+                memory_events: MemoryEvents::default(),
                 status: StdRwLock::new(LocalEngineStatusSnapshot::default()),
             }),
         }
@@ -1221,6 +1379,10 @@ impl LocalBasaltEngine {
 
     pub fn set_child_pid_callback(&self, cb: Option<ChildPidCallback>) {
         *write_recover(&self.inner.on_child_spawned) = cb;
+    }
+
+    pub(crate) fn set_memory_callback(&self, cb: Arc<dyn Fn(Option<String>) + Send + Sync>) {
+        self.inner.memory_events.set(cb);
     }
 
     pub fn config(&self) -> BasaltLaunchConfig {
@@ -1236,6 +1398,12 @@ impl LocalBasaltEngine {
             .basalt_exe_path = path.trim().to_string();
     }
 
+    pub fn set_launch_overrides(&self, context_tokens: u32, kv_cache_mode: String) {
+        let mut cfg = write_recover(&self.inner.config);
+        cfg.context_tokens = context_tokens;
+        cfg.kv_cache_mode = kv_cache_mode;
+    }
+
     pub fn with_extra_search_dirs(self, dirs: Vec<PathBuf>) -> Self {
         *write_recover(&self.inner.extra_search_dirs) = dirs;
         self
@@ -1247,23 +1415,8 @@ impl LocalBasaltEngine {
 
     pub async fn shutdown(&self) {
         let mut st = self.inner.lifecycle.lock().await;
-        Self::shutdown_locked(&mut st).await;
+        st.shutdown().await;
         *write_recover(&self.inner.status) = LocalEngineStatusSnapshot::default();
-    }
-
-    async fn shutdown_locked(st: &mut ManagedExternalChild) {
-        let child = st.child.take();
-        let stdout_task = st.stdout_task.take();
-        let stderr_task = st.stderr_task.take();
-        st.base_url = None;
-        st.api_key = None;
-        st.model_name = None;
-        st.active_model_path = None;
-        st.vision_enabled = false;
-        st.context_window_tokens = 0;
-        if let Some(c) = child {
-            terminate_managed_child(c, stdout_task, stderr_task).await;
-        }
     }
 
     /// Starts (or reuses) a loopback `basalt.exe serve` process for `model_path`.
@@ -1288,15 +1441,18 @@ impl LocalBasaltEngine {
         let mut st = self.inner.lifecycle.lock().await;
 
         if st.active_model_path.as_ref() == Some(&canonical)
+            && st.active_context_tokens == cfg.context_tokens
+            && st.active_kv_cache_mode == cfg.kv_cache_mode
             && st.is_alive()
             && st.base_url.is_some()
         {
             return Ok(self.status_snapshot());
         }
 
-        Self::shutdown_locked(&mut st).await;
+        st.shutdown().await;
         {
             let mut snap = write_recover(&self.inner.status);
+            *snap = LocalEngineStatusSnapshot::default();
             snap.state = LocalEngineState::Initializing;
             snap.active_model_path = Some(canonical.clone());
             snap.last_error = None;
@@ -1310,7 +1466,7 @@ impl LocalBasaltEngine {
         )
         .ok_or_else(|| {
             let msg = format!(
-                "basalt.exe not found. Install Adamant/Basalt (e.g. {}) or set Basalt Executable Path in Settings -> Services & Local AI.",
+                "basalt.exe not found. Install Adamant/Basalt (e.g. {}) or set Basalt Executable Path in Settings -> Local AI.",
                 DEFAULT_ADAMANT_BASALT_EXE
             );
             let mut snap = write_recover(&self.inner.status);
@@ -1319,6 +1475,16 @@ impl LocalBasaltEngine {
             LocalLlamaError::ServerStartFailed(msg)
         })?;
 
+        let _start = crate::model_fit::START.lock().await;
+        let (_, _, fit_note) =
+            crate::model_fit::inspect_runner_advisory(canonical.clone(), None).await;
+        if let Some(note) = fit_note {
+            info!(%note, "basalt launch memory advisory");
+        }
+        if is_cancelled(cancel_rx) {
+            write_recover(&self.inner.status).state = LocalEngineState::Uninitialized;
+            return Err(LocalLlamaError::Cancelled);
+        }
         let start_port = self.inner.base_start_port.load(Ordering::SeqCst) as u16;
         let port = find_free_loopback_port(start_port).ok_or_else(|| {
             LocalLlamaError::ServerStartFailed(format!(
@@ -1395,12 +1561,19 @@ impl LocalBasaltEngine {
                     .to_string();
                 let resolved_name = if model_name.is_empty() { stem.clone() } else { model_name };
                 st.child = Some(child);
+                st.monitor = Some(Monitor::spawn(&self.inner, true, |inner, session, sample| async move {
+                    ManagedExternalChild::memory_tick(
+                        &inner.lifecycle, &inner.status, &inner.memory_events, session, sample,
+                    ).await;
+                }));
                 st.stdout_task = stdout_task;
                 st.stderr_task = stderr_task;
                 st.base_url = Some(base_url.clone());
                 st.api_key = Some(api_key);
                 st.model_name = Some(resolved_name.clone());
                 st.active_model_path = Some(canonical.clone());
+                st.active_context_tokens = cfg.context_tokens;
+                st.active_kv_cache_mode = cfg.kv_cache_mode.clone();
                 st.vision_enabled = vision;
                 st.context_window_tokens = max_ctx;
 
@@ -1429,8 +1602,7 @@ impl LocalBasaltEngine {
             }
             Err(err) => {
                 terminate_managed_child(child, stdout_task, stderr_task).await;
-                let mut snap = write_recover(&self.inner.status);
-                snap.state = LocalEngineState::Uninitialized;
+                record_load_error(&self.inner.status, &self.inner.memory_events, &err);
                 Err(err)
             }
         }
@@ -1447,7 +1619,7 @@ impl LocalBasaltEngine {
         F: FnMut(StreamEvent) + Send,
     {
         self.ensure_started(model_path, cancel_rx).await?;
-        let (base_url, api_key, model_name, vision) = {
+        let (base_url, api_key, model_name, vision, lease) = {
             let st = self.inner.lifecycle.lock().await;
             (
                 st.base_url
@@ -1458,10 +1630,11 @@ impl LocalBasaltEngine {
                     .clone()
                     .unwrap_or_else(|| "basalt".to_string()),
                 st.vision_enabled,
+                st.monitor.as_ref().map(|m| m.subscribe()),
             )
         };
         let cfg = self.config();
-        stream_openai_local_chat(
+        let stream = stream_openai_local_chat(
             &self.inner.client,
             &base_url,
             &model_name,
@@ -1476,8 +1649,8 @@ impl LocalBasaltEngine {
             req.request_timeout,
             cancel_rx,
             on_event,
-        )
-        .await
+        );
+        runtime_memory::protect(lease, stream).await
     }
 }
 
@@ -1840,8 +2013,9 @@ struct LocalSafeTensorsInner {
     base_start_port: AtomicUsize,
     health_timeout_ms: AtomicI64,
     lifecycle: AsyncMutex<ManagedExternalChild>,
+    memory_events: MemoryEvents,
     status: StdRwLock<LocalEngineStatusSnapshot>,
-    delegated_to_basalt: StdRwLock<Option<PathBuf>>,
+    delegated_to_basalt: StdRwLock<Option<(PathBuf, std::sync::Weak<LocalBasaltInner>)>>,
 }
 
 impl Drop for LocalSafeTensorsInner {
@@ -1871,6 +2045,7 @@ impl LocalSafeTensorsEngine {
                 base_start_port: AtomicUsize::new(DEFAULT_SAFETENSORS_PORT as usize),
                 health_timeout_ms: AtomicI64::new(DEFAULT_ENGINE_HEALTH_TIMEOUT.as_millis() as i64),
                 lifecycle: AsyncMutex::new(ManagedExternalChild::default()),
+                memory_events: MemoryEvents::default(),
                 status: StdRwLock::new(LocalEngineStatusSnapshot::default()),
                 delegated_to_basalt: StdRwLock::new(None),
             }),
@@ -1879,6 +2054,10 @@ impl LocalSafeTensorsEngine {
 
     pub fn set_child_pid_callback(&self, cb: Option<ChildPidCallback>) {
         *write_recover(&self.inner.on_child_spawned) = cb;
+    }
+
+    pub(crate) fn set_memory_callback(&self, cb: Arc<dyn Fn(Option<String>) + Send + Sync>) {
+        self.inner.memory_events.set(cb);
     }
 
     pub fn config(&self) -> SafeTensorsLaunchConfig {
@@ -1899,34 +2078,27 @@ impl LocalSafeTensorsEngine {
     }
 
     pub fn status_snapshot(&self) -> LocalEngineStatusSnapshot {
+        if let Some((path, owner)) = read_recover(&self.inner.delegated_to_basalt).as_ref() {
+            let Some(owner) = owner.upgrade() else { return LocalEngineStatusSnapshot::default() };
+            let live = read_recover(&owner.status).clone();
+            if live.active_model_path.as_ref().is_some_and(|active| active != path) {
+                return LocalEngineStatusSnapshot::default();
+            }
+            return live;
+        }
         read_recover(&self.inner.status).clone()
     }
 
     pub fn delegated_basalt_path(&self) -> Option<PathBuf> {
         read_recover(&self.inner.delegated_to_basalt)
-            .clone()
+            .as_ref().map(|(path, _)| path.clone())
     }
 
     pub async fn shutdown(&self) {
         let mut st = self.inner.lifecycle.lock().await;
-        Self::shutdown_locked(&mut st).await;
+        st.shutdown().await;
         *write_recover(&self.inner.delegated_to_basalt) = None;
         *write_recover(&self.inner.status) = LocalEngineStatusSnapshot::default();
-    }
-
-    async fn shutdown_locked(st: &mut ManagedExternalChild) {
-        let child = st.child.take();
-        let stdout_task = st.stdout_task.take();
-        let stderr_task = st.stderr_task.take();
-        st.base_url = None;
-        st.api_key = None;
-        st.model_name = None;
-        st.active_model_path = None;
-        st.vision_enabled = false;
-        st.context_window_tokens = 0;
-        if let Some(c) = child {
-            terminate_managed_child(c, stdout_task, stderr_task).await;
-        }
     }
 
     /// Starts (or reuses) a SafeTensors loopback server for `model_dir`, or automatically routes
@@ -1958,12 +2130,15 @@ impl LocalSafeTensorsEngine {
                     let snap = basalt_engine
                         .ensure_started(&sibling_basalt, cancel_rx)
                         .await?;
-                    *write_recover(&self.inner.delegated_to_basalt) = Some(sibling_basalt);
+                    *write_recover(&self.inner.delegated_to_basalt) = Some((
+                        snap.active_model_path.clone().unwrap_or(sibling_basalt),
+                        Arc::downgrade(&basalt_engine.inner),
+                    ));
                     *write_recover(&self.inner.status) = snap.clone();
                     return Ok(snap);
                 }
                 let msg = format!(
-                    "Model '{}' uses custom architecture '{}' which requires Basalt/Adamant. A sibling packed file was found at '{}'; configure basalt.exe in Settings -> Services & Local AI to run it.",
+                    "Model '{}' uses custom architecture '{}' which requires Basalt/Adamant. A sibling packed file was found at '{}'; configure basalt.exe in Settings -> Local AI to run it.",
                     model_dir.display(),
                     meta.model_type.as_deref().unwrap_or("custom"),
                     sibling_basalt.display()
@@ -1993,9 +2168,10 @@ impl LocalSafeTensorsEngine {
             return Ok(self.status_snapshot());
         }
 
-        Self::shutdown_locked(&mut st).await;
+        st.shutdown().await;
         {
             let mut snap = write_recover(&self.inner.status);
+            *snap = LocalEngineStatusSnapshot::default();
             snap.state = LocalEngineState::Initializing;
             snap.active_model_path = Some(canonical.clone());
             snap.last_error = None;
@@ -2008,13 +2184,23 @@ impl LocalSafeTensorsEngine {
             &extra_dirs,
         )
         .ok_or_else(|| {
-            let msg = "No SafeTensors inference runtime found. Drop mistralrs-server.exe into the Gestu app folder or %LOCALAPPDATA%\\Gestu (or PATH), or configure a custom SafeTensors runner command (e.g. mistralrs-server / vllm / sglang) in Settings -> Services & Local AI.".to_string();
+            let msg = "No SafeTensors inference runtime found. Drop mistralrs-server.exe into the Gestu app folder or %LOCALAPPDATA%\\Gestu (or PATH), or configure a custom SafeTensors runner command (e.g. mistralrs-server / vllm / sglang) in Settings -> Local AI.".to_string();
             let mut snap = write_recover(&self.inner.status);
             snap.state = LocalEngineState::Error;
             snap.last_error = Some(msg.clone());
             LocalLlamaError::ServerStartFailed(msg)
         })?;
 
+        let _start = crate::model_fit::START.lock().await;
+        let (weight_bytes, vram_bytes, fit_note) =
+            crate::model_fit::inspect_runner_advisory(canonical.clone(), cfg.vram_budget_mb).await;
+        if let Some(note) = fit_note {
+            info!(%note, "safetensors launch memory advisory");
+        }
+        if is_cancelled(cancel_rx) {
+            write_recover(&self.inner.status).state = LocalEngineState::Uninitialized;
+            return Err(LocalLlamaError::Cancelled);
+        }
         let start_port = self.inner.base_start_port.load(Ordering::SeqCst) as u16;
         let port = find_free_loopback_port(start_port).ok_or_else(|| {
             LocalLlamaError::ServerStartFailed(format!(
@@ -2022,12 +2208,6 @@ impl LocalSafeTensorsEngine {
             ))
         })?;
         let base_url = format!("http://{LOOPBACK_HOST}:{port}");
-        let weight_bytes = safetensors_dir_total_bytes(&canonical);
-        let vram_bytes = cfg
-            .vram_budget_mb
-            .map(|mb| mb.saturating_mul(1024 * 1024))
-            .or_else(detect_nvidia_vram_bytes);
-
         let (program, args) = build_safetensors_launch_command(
             &runtime,
             &canonical,
@@ -2097,6 +2277,11 @@ impl LocalSafeTensorsEngine {
                 };
                 let ctx_tokens = meta.context_length.unwrap_or(32_768).min(1_048_576);
                 st.child = Some(child);
+                st.monitor = Some(Monitor::spawn(&self.inner, true, |inner, session, sample| async move {
+                    ManagedExternalChild::memory_tick(
+                        &inner.lifecycle, &inner.status, &inner.memory_events, session, sample,
+                    ).await;
+                }));
                 st.stdout_task = stdout_task;
                 st.stderr_task = stderr_task;
                 st.base_url = Some(base_url.clone());
@@ -2140,8 +2325,7 @@ impl LocalSafeTensorsEngine {
             }
             Err(err) => {
                 terminate_managed_child(child, stdout_task, stderr_task).await;
-                let mut snap = write_recover(&self.inner.status);
-                snap.state = LocalEngineState::Uninitialized;
+                record_load_error(&self.inner.status, &self.inner.memory_events, &err);
                 Err(err)
             }
         }
@@ -2166,7 +2350,7 @@ impl LocalSafeTensorsEngine {
                 .stream_chat(&sibling_basalt, req, cancel_rx, on_event)
                 .await;
         }
-        let (base_url, api_key, model_name, vision) = {
+        let (base_url, api_key, model_name, vision, lease) = {
             let st = self.inner.lifecycle.lock().await;
             (
                 st.base_url
@@ -2177,10 +2361,11 @@ impl LocalSafeTensorsEngine {
                     .clone()
                     .unwrap_or_else(|| "default".to_string()),
                 st.vision_enabled,
+                st.monitor.as_ref().map(|m| m.subscribe()),
             )
         };
         let cfg = self.config();
-        stream_openai_local_chat(
+        let stream = stream_openai_local_chat(
             &self.inner.client,
             &base_url,
             &model_name,
@@ -2195,8 +2380,8 @@ impl LocalSafeTensorsEngine {
             req.request_timeout,
             cancel_rx,
             on_event,
-        )
-        .await
+        );
+        runtime_memory::protect(lease, stream).await
     }
 }
 
@@ -2458,6 +2643,38 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[tokio::test]
+    async fn runtime_memory_dedicated_runners_report_advisory_without_stopping() {
+        use crate::runtime_memory::tests::{critical, dummy_child, low};
+        let client = Client::new();
+        let basalt = LocalBasaltEngine::new(client.clone(), Default::default());
+        let hf = LocalSafeTensorsEngine::new(client, Default::default());
+        for delegated in [false, true] {
+            let (lifecycle, status, events) = if delegated {
+                *write_recover(&hf.inner.delegated_to_basalt) =
+                    Some((PathBuf::from("dummy.basalt"), Arc::downgrade(&basalt.inner)));
+                (&basalt.inner.lifecycle, &basalt.inner.status, &basalt.inner.memory_events)
+            } else {
+                (&hf.inner.lifecycle, &hf.inner.status, &hf.inner.memory_events)
+            };
+            let session = Monitor::new(true);
+            {
+                let mut state = lifecycle.lock().await;
+                state.child = Some(dummy_child());
+                state.monitor = Some(session.clone());
+                write_recover(status).state = LocalEngineState::Ready;
+            }
+            ManagedExternalChild::memory_tick(lifecycle, status, events, session.clone(), low()).await;
+            assert_eq!(hf.status_snapshot().state, LocalEngineState::Ready);
+            assert!(lifecycle.lock().await.is_alive());
+            ManagedExternalChild::memory_tick(lifecycle, status, events, session, critical()).await;
+            assert!(lifecycle.lock().await.is_alive());
+            assert_eq!(hf.status_snapshot().state, LocalEngineState::Ready);
+            assert!(hf.status_snapshot().memory_status.unwrap().contains("advisory"));
+            lifecycle.lock().await.shutdown().await;
+        }
+    }
+
     fn make_temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2492,6 +2709,8 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--port", "8190"]));
         assert!(args.windows(2).any(|w| w == ["--gpu", "0"]));
         assert!(args.windows(2).any(|w| w == ["--api-key", "secret-key"]));
+        assert!(args.windows(2).any(|w| w == ["--max-context", "16384"]));
+        assert!(args.windows(2).any(|w| w == ["--kv", "fp8"]));
 
         let mut body_off = json!({});
         apply_basalt_thinking(&mut body_off, ThinkingDepth::Off);
@@ -2604,7 +2823,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err2.contains("mistralrs-server.exe"), "got: {err2}");
-            assert!(err2.contains("Settings -> Services & Local AI"), "got: {err2}");
+            assert!(err2.contains("Settings -> Local AI"), "got: {err2}");
         }
 
         let _ = std::fs::remove_dir_all(&root);

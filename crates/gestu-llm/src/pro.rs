@@ -18,6 +18,7 @@ use crate::{read_recover, write_recover};
 use crate::stream::{FREE_MONTHLY_OUTPUT_TOKENS, QuotaStatus};
 
 pub const FREE_MANAGED_INSTANCE_ID: &str = "gestu-free-managed-cloud";
+const TRIAL_OPT_IN: &str = "desktop_cloud_trial_opt_in";
 pub const FREE_MANAGED_MIN_PROVISION_INTERVAL_MS: i64 = 60_000;
 pub const FREE_MANAGED_MIN_REPAIR_INTERVAL_MS: i64 = 60_000;
 
@@ -45,6 +46,7 @@ pub const LITE_MANAGED_MODEL_ALIAS: &str = "gestu-lite-flash";
 pub const MANAGED_MODEL_ALIAS: &str = "gestu-pro-flash";
 pub const MANAGED_DISPLAY_NAME: &str = "Gestu Managed AI";
 pub const MANAGED_SERVICE_ID: &str = "meta";
+pub const PAID_MANAGED_INSTANCE_ID: &str = "gestu-paid-managed-cloud";
 
 pub const SOVEREIGN_MODEL_ID: &str = "deepseek-flash";
 pub const LICENCE_TERM_DAYS: i64 = 365;
@@ -54,6 +56,7 @@ pub const MILLIS_PER_DAY: i64 = 86_400_000;
 pub enum ProPlan {
     #[default]
     Free,
+    Unlock,
     Lite,
     Pro,
 }
@@ -61,7 +64,7 @@ pub enum ProPlan {
 impl ProPlan {
     pub fn model_alias(self) -> &'static str {
         match self {
-            Self::Free => FREE_MANAGED_MODEL_ALIAS,
+            Self::Free | Self::Unlock => FREE_MANAGED_MODEL_ALIAS,
             Self::Lite => LITE_MANAGED_MODEL_ALIAS,
             Self::Pro => MANAGED_MODEL_ALIAS,
         }
@@ -70,9 +73,13 @@ impl ProPlan {
     pub fn from_product_or_plan(plan: &str, product_id: &str) -> Self {
         let lp = plan.trim().to_ascii_lowercase();
         let lprod = product_id.trim().to_ascii_lowercase();
-        if lp == "lite" || lprod.contains("lite") {
+        if matches!(lp.as_str(), "gestu_pro_lifetime" | "lifetime" | "pro_lifetime")
+            || lprod == "gestu_pro_lifetime"
+        {
+            Self::Unlock
+        } else if matches!(lp.as_str(), "lite" | "gestu_lite_monthly") || lprod.contains("lite") {
             Self::Lite
-        } else if lp == "pro"
+        } else if matches!(lp.as_str(), "pro" | "gestu_pro_monthly" | "gestu_pro_yearly")
             || lp == "business"
             || lprod.contains("pro")
             || lprod == "gestu_business"
@@ -597,10 +604,15 @@ impl ProManager {
     pub fn virtual_key(&self) -> String {
         self.settings
             .get_string(KEY_PRO_VIRTUAL_KEY)
+            .filter(|key| key != "lifetime_no_cloud")
             .unwrap_or_default()
     }
 
     pub fn free_virtual_key(&self) -> String {
+        let expiry = self.settings.raw().get_long(KEY_FREE_MANAGED_EXPIRES_AT).unwrap_or(0);
+        if self.is_total_privacy() || (expiry > 0 && expiry <= chrono::Utc::now().timestamp_millis()) {
+            return String::new();
+        }
         self.settings
             .get_string(KEY_FREE_MANAGED_VIRTUAL_KEY)
             .unwrap_or_default()
@@ -775,43 +787,9 @@ impl ProManager {
     }
 
     pub async fn ensure_free_token(&self) -> Result<String, String> {
-        if self.is_total_privacy() {
-            return Err(
-                "Total Privacy Mode is enabled; Free Managed Cloud provisioning is blocked."
-                    .to_string(),
-            );
-        }
-        let existing = self.free_virtual_key();
-        if !existing.trim().is_empty() {
-            return Ok(existing);
-        }
-        let device_id = self.settings.pro_device_id();
-        match self.provisioner.provision_free_token(&device_id).await {
-            ProvisionOutcome::Provisioned(p) => {
-                self.settings
-                    .put_string(KEY_FREE_MANAGED_VIRTUAL_KEY, &p.virtual_key);
-                self.settings
-                    .put_string(KEY_FREE_MANAGED_BASE_URL, &p.proxy_base_url);
-                let quota = QuotaStatus {
-                    period_id: p.quota_period,
-                    used_tokens: p.quota_used.unwrap_or(0),
-                    limit_tokens: p.quota_limit.unwrap_or(FREE_MONTHLY_OUTPUT_TOKENS),
-                    renews_at_epoch_ms: p.quota_renews_at_epoch_ms,
-                    quota_mode: p.quota_mode,
-                    ..Default::default()
-                };
-                if let Ok(qjson) = serde_json::to_string(&quota) {
-                    self.settings.put_string(KEY_FREE_MANAGED_QUOTA, &qjson);
-                }
-                Ok(p.virtual_key)
-            }
-            ProvisionOutcome::Denied { reason, message } => Err(if message.is_empty() {
-                reason
-            } else {
-                message
-            }),
-            ProvisionOutcome::Failed(e) => Err(e),
-        }
+        FreeManagedCloudManager::new(self.settings.clone(), self.provisioner.clone())
+            .ensure_free_token(false, chrono::Utc::now().timestamp_millis())
+            .await
     }
 
     pub fn update_quota_from_response(&self, is_free_route: bool, quota: &QuotaStatus) {
@@ -824,6 +802,33 @@ impl ProManager {
         }
     }
 
+    /// An API key supplied for a Meta connection belongs to that connection.
+    /// Keep legacy keyless Meta rows usable for existing managed subscriptions.
+    pub fn managed_base_url_for_instance(&self, instance: &ServiceInstance) -> Option<String> {
+        if instance.service_id != MANAGED_SERVICE_ID
+            || !self.settings.instance_api_key(&instance.instance_id).trim().is_empty()
+        {
+            return None;
+        }
+        self.managed_base_url_for_service(&service_by_id(&instance.service_id))
+    }
+
+    pub fn select_paid_cloud(&self) -> bool {
+        if self.is_total_privacy() || self.managed_base_url_for_service(&service_by_id(MANAGED_SERVICE_ID)).is_none() {
+            return false;
+        }
+        let mut instances = self.settings.configured_service_instances();
+        if !instances.iter().any(|i| i.instance_id == PAID_MANAGED_INSTANCE_ID) {
+            instances.push(ServiceInstance {
+                instance_id: PAID_MANAGED_INSTANCE_ID.into(),
+                service_id: MANAGED_SERVICE_ID.into(),
+            });
+            self.settings.set_configured_service_instances(&instances);
+        }
+        self.settings.set_current_service_id(PAID_MANAGED_INSTANCE_ID);
+        true
+    }
+
     pub fn managed_base_url_for_service(&self, service: &ServiceDef) -> Option<String> {
         if service.id != MANAGED_SERVICE_ID {
             return None;
@@ -831,7 +836,7 @@ impl ProManager {
         let ent = self.entitlement();
         let quota = self.quota();
         let vkey = self.virtual_key();
-        if !ent.allowed || vkey.trim().is_empty() {
+        if !ent.allowed || ent.plan == ProPlan::Unlock || vkey.trim().is_empty() {
             return None;
         }
         if !quota.is_ppm() && quota.is_exhausted() {
@@ -849,6 +854,9 @@ impl ProManager {
     }
 
     pub fn display_name_for_instance(&self, instance: &ServiceInstance) -> String {
+        if instance.instance_id == FREE_MANAGED_INSTANCE_ID {
+            return "Gestu Cloud trial".into();
+        }
         let svc = service_by_id(&instance.service_id);
         let base_url = self.settings.instance_base_url(&instance.instance_id);
         let free_id = self
@@ -857,7 +865,7 @@ impl ProManager {
             .unwrap_or_default();
         if (!free_id.is_empty() && instance.instance_id == free_id)
             || is_managed_gateway_url(&base_url)
-            || self.managed_base_url_for_service(&svc).is_some()
+            || self.managed_base_url_for_instance(instance).is_some()
         {
             MANAGED_DISPLAY_NAME.to_string()
         } else {
@@ -871,14 +879,20 @@ impl ProManager {
         if is_managed_gateway_url(&base_url) && svc.id == "openai-compatible" {
             return Some(FREE_MANAGED_MODEL_ALIAS.to_string());
         }
-        if self.managed_base_url_for_service(&svc).is_some() {
+        if self.managed_base_url_for_instance(instance).is_some() {
             return Some(self.entitlement().plan.model_alias().to_string());
         }
         None
     }
 
     fn persist_provisioned(&self, p: &ProvisionedPayload, _now_epoch_ms: i64) {
-        if !p.virtual_key.trim().is_empty() {
+        let plan = ProPlan::from_product_or_plan(&p.plan, "");
+        // The lifetime response carries a placeholder to satisfy the wire contract.
+        // Its entitlement grants tools only. Keep the separate Free credential intact.
+        if plan == ProPlan::Unlock {
+            self.settings.remove(KEY_PRO_VIRTUAL_KEY);
+            self.settings.remove(KEY_PRO_QUOTA);
+        } else if !p.virtual_key.trim().is_empty() {
             self.settings.put_string(KEY_PRO_VIRTUAL_KEY, &p.virtual_key);
         }
         if !p.licence_token.trim().is_empty() {
@@ -887,7 +901,6 @@ impl ProManager {
         self.settings
             .put_string(KEY_PRO_PROXY_BASE_URL, &p.proxy_base_url);
 
-        let plan = ProPlan::from_product_or_plan(&p.plan, "");
         let ent = ProEntitlement {
             allowed: true,
             plan,
@@ -910,7 +923,7 @@ impl ProManager {
             self.settings.put_string(KEY_PRO_ENTITLEMENT, &json);
         }
 
-        if p.quota_used.is_some() || p.quota_limit.is_some() {
+        if plan != ProPlan::Unlock && (p.quota_used.is_some() || p.quota_limit.is_some()) {
             let q = QuotaStatus {
                 period_id: p.quota_period.clone(),
                 used_tokens: p.quota_used.unwrap_or(0),
@@ -985,7 +998,7 @@ impl FreeManagedCloudState {
         self.has_credential
             && self.phase != FreeManagedCloudPhase::Denied
             && self.phase != FreeManagedCloudPhase::BlockedPrivacy
-            && !self.quota.is_exhausted()
+            && self.phase != FreeManagedCloudPhase::QuotaExhausted
     }
 }
 
@@ -1040,6 +1053,7 @@ pub fn roll_free_managed_quota_if_needed(status: &QuotaStatus, now_epoch_ms: i64
 #[derive(Clone)]
 pub struct FreeManagedCloudManager {
     inner: Arc<FreeManagedCloudInner>,
+    trial: crate::trial::Trial,
 }
 
 struct FreeManagedCloudInner {
@@ -1053,6 +1067,53 @@ struct FreeManagedCloudInner {
 }
 
 impl FreeManagedCloudManager {
+    pub fn trial_remaining(&self) -> Result<usize, String> {
+        self.trial.remaining()
+    }
+
+    pub fn trial_label(&self) -> String {
+        match self.trial_remaining() {
+            Ok(0) => "Trial ended".into(),
+            Ok(1) => "1 trial reply left".into(),
+            Ok(n) => format!("{n} trial replies left"),
+            Err(_) => "Trial unavailable".into(),
+        }
+    }
+
+    pub fn check_trial(&self) -> Result<(), String> {
+        if self.is_total_privacy() || !self.inner.is_available.load(Ordering::SeqCst) {
+            return Err("Cloud trial is off. Choose a local model.".into());
+        }
+        if self.trial_remaining()? == 0 {
+            return Err(crate::trial::ENDED.into());
+        }
+        if !self.is_managed_instance(&self.inner.settings.current_service_id())
+            || !self.inner.settings.raw().get_bool(TRIAL_OPT_IN).unwrap_or(false)
+        {
+            return Err("Select the one-time cloud trial before sending, or choose a local model or API key.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_reply(&self) -> Result<crate::trial::Reply, String> {
+        self.check_trial()?;
+        self.trial.reserve()
+    }
+
+    pub fn select_for_chat(&self) -> bool {
+        if self.is_total_privacy() || !self.inner.is_available.load(Ordering::SeqCst)
+            || self.trial_remaining().unwrap_or(0) == 0 {
+            return false;
+        }
+        self.ensure_service_configured(false);
+        let settings = &self.inner.settings;
+        settings.raw().put_bool(TRIAL_OPT_IN, true);
+        let id = settings.get_string(KEY_FREE_MANAGED_INSTANCE_ID)
+            .unwrap_or_else(|| FREE_MANAGED_INSTANCE_ID.into());
+        settings.set_current_service_id(&id);
+        true
+    }
+
     pub fn new(settings: AppSettings, provisioner: ProKeyProvisioner) -> Self {
         let initial_quota = settings
             .get_string(KEY_FREE_MANAGED_QUOTA)
@@ -1081,7 +1142,13 @@ impl FreeManagedCloudManager {
                 ..Default::default()
             }),
         });
-        let mgr = Self { inner };
+        #[cfg(not(test))]
+        let trial = crate::trial::Trial::desktop();
+        #[cfg(test)]
+        let trial = crate::trial::Trial::isolated(
+            std::env::temp_dir().join(format!("gestu-cloud-test-{}", uuid::Uuid::new_v4()))
+        );
+        let mgr = Self { inner, trial };
         let phase = mgr.derive_default_phase(chrono::Utc::now().timestamp_millis());
         mgr.publish_phase(phase);
         mgr
@@ -1166,7 +1233,7 @@ impl FreeManagedCloudManager {
     }
 
     pub fn can_route(&self, now_epoch_ms: i64) -> bool {
-        !self.is_total_privacy()
+        self.check_trial().is_ok()
             && self.state().can_route()
             && self.has_usable_credential(now_epoch_ms)
     }
@@ -1191,22 +1258,23 @@ impl FreeManagedCloudManager {
             );
         }
 
+        self.check_trial()?;
         self.discard_expired_credential(now_epoch_ms);
         self.reconcile_quota_period(now_epoch_ms);
 
         if self.has_usable_credential(now_epoch_ms) {
-            let quota = self.state().quota;
-            if quota.is_exhausted() {
-                self.disable_free_managed_row();
-                self.publish_phase(FreeManagedCloudPhase::QuotaExhausted);
-                return Err("Monthly Gestu Free cloud quota is exhausted.".to_string());
-            }
+            // Upstream reasoning quota is separate from the one-time reply limit.
             self.ensure_service_configured(false);
             self.publish_phase(FreeManagedCloudPhase::Ready);
             return Ok(self.stored_key());
         }
 
         let _guard = self.inner.provision_lock.lock().await;
+        self.check_trial()?;
+        if self.is_total_privacy() {
+            self.publish_phase(FreeManagedCloudPhase::BlockedPrivacy);
+            return Err("Total Privacy is on. Choose a local model.".into());
+        }
         if self.has_usable_credential(now_epoch_ms) {
             self.publish_phase(FreeManagedCloudPhase::Ready);
             return Ok(self.stored_key());
@@ -1238,6 +1306,7 @@ impl FreeManagedCloudManager {
 
     /// Re-mints the device credential after a gateway 401 (rate-limited).
     pub async fn note_unauthorized(&self, now_epoch_ms: i64) -> Result<String, String> {
+        self.check_trial()?;
         if !self.inner.is_available.load(Ordering::SeqCst) || self.is_total_privacy() {
             return Err("Free Managed Cloud repair blocked.".to_string());
         }
@@ -1307,13 +1376,8 @@ impl FreeManagedCloudManager {
             }
         };
         self.persist_quota(&next);
-        if next.is_exhausted() {
-            self.disable_free_managed_row();
-            self.publish_phase(FreeManagedCloudPhase::QuotaExhausted);
-        } else {
-            self.ensure_service_configured(false);
-            self.publish_phase(FreeManagedCloudPhase::Ready);
-        }
+        self.ensure_service_configured(false);
+        self.publish_phase(FreeManagedCloudPhase::Ready);
     }
 
     /// Marks the Free managed quota exhausted on HTTP 402/429 and disables the managed row.
@@ -1394,7 +1458,7 @@ impl FreeManagedCloudManager {
             return;
         }
         self.reconcile_quota_period(now_epoch_ms);
-        if self.has_usable_credential(now_epoch_ms) && !self.state().quota.is_exhausted() {
+        if self.has_usable_credential(now_epoch_ms) {
             self.ensure_service_configured(false);
             self.publish_phase(FreeManagedCloudPhase::Ready);
         } else {
@@ -1450,13 +1514,8 @@ impl FreeManagedCloudManager {
                     ..Default::default()
                 };
                 self.persist_quota(&quota);
-                if quota.is_exhausted() {
-                    self.disable_free_managed_row();
-                    self.publish_phase(FreeManagedCloudPhase::QuotaExhausted);
-                } else {
-                    self.ensure_service_configured(false);
-                    self.publish_phase(FreeManagedCloudPhase::Ready);
-                }
+                self.ensure_service_configured(false);
+                self.publish_phase(FreeManagedCloudPhase::Ready);
                 Ok(key)
             }
             ProvisionOutcome::Denied { reason, message } => {
@@ -1595,11 +1654,7 @@ impl FreeManagedCloudManager {
             return FreeManagedCloudPhase::BlockedPrivacy;
         }
         if self.has_usable_credential(now_epoch_ms) {
-            if self.state().quota.is_exhausted() {
-                FreeManagedCloudPhase::QuotaExhausted
-            } else {
-                FreeManagedCloudPhase::Ready
-            }
+            FreeManagedCloudPhase::Ready
         } else if self
             .inner
             .settings

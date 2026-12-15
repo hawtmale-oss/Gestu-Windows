@@ -51,6 +51,29 @@ pub fn effective_first_byte_timeout(is_on_device: bool, requested: Option<Durati
     }
 }
 
+/// Parses an integer `Retry-After` HTTP header in seconds, clamped to 1..=15s.
+pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(secs.clamp(1, 15))
+}
+
+async fn wait_for_cancel(cancel_rx: Option<&watch::Receiver<bool>>) {
+    match cancel_rx {
+        Some(rx) => {
+            if *rx.borrow() {
+                return;
+            }
+            let mut cloned = rx.clone();
+            let _ = cloned.wait_for(|v| *v).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Sends a streaming request, bounding only the wait for the response to begin.
 ///
 /// A whole-request timeout on a streaming body cuts a long answer off mid-sentence (a local
@@ -60,15 +83,35 @@ pub async fn send_with_first_byte_timeout(
     req: reqwest::RequestBuilder,
     first_byte: Option<Duration>,
 ) -> Result<reqwest::Response, LlmError> {
+    send_with_first_byte_timeout_cancellable(req, first_byte, None).await
+}
+
+/// Like [`send_with_first_byte_timeout`], aborting immediately when `cancel_rx` becomes `true`.
+pub async fn send_with_first_byte_timeout_cancellable(
+    req: reqwest::RequestBuilder,
+    first_byte: Option<Duration>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<reqwest::Response, LlmError> {
+    if cancel_rx.is_some_and(|c| *c.borrow()) {
+        return Err(LlmError::Cancelled);
+    }
     match first_byte {
-        Some(t) => match tokio::time::timeout(t, req.send()).await {
-            Ok(res) => Ok(res?),
-            Err(_) => Err(LlmError::Connection(format!(
-                "No response within {}s",
-                t.as_secs()
-            ))),
+        Some(t) => tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel_rx) => Err(LlmError::Cancelled),
+            res = tokio::time::timeout(t, req.send()) => match res {
+                Ok(res) => Ok(res?),
+                Err(_) => Err(LlmError::Connection(format!(
+                    "No response within {}s",
+                    t.as_secs()
+                ))),
+            }
         },
-        None => Ok(req.send().await?),
+        None => tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel_rx) => Err(LlmError::Cancelled),
+            res = req.send() => Ok(res?),
+        },
     }
 }
 
@@ -100,13 +143,17 @@ where
 
     match req.service.protocol {
         ApiProtocol::CliAgent => cli_agent::stream_cli_agent(req, cancel_rx, on_event).await,
-        ApiProtocol::AnthropicMessages => anthropic::stream_anthropic(client, req, on_event).await,
-        ApiProtocol::GeminiGenerateContent => gemini::stream_gemini(client, req, on_event).await,
+        ApiProtocol::AnthropicMessages => {
+            anthropic::stream_anthropic(client, req, cancel_rx, on_event).await
+        }
+        ApiProtocol::GeminiGenerateContent => {
+            gemini::stream_gemini(client, req, cancel_rx, on_event).await
+        }
         ApiProtocol::Responses | ApiProtocol::ChatCompletions => {
             if should_use_responses(req.service, req.credentials) {
-                responses::stream_responses(client, req, on_event).await
+                responses::stream_responses(client, req, cancel_rx, on_event).await
             } else {
-                chat_completions::stream_chat_completions(client, req, on_event).await
+                chat_completions::stream_chat_completions(client, req, cancel_rx, on_event).await
             }
         }
         ApiProtocol::OnDevice => {

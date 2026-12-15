@@ -117,6 +117,48 @@ pub fn build_transcript(req: &StreamRequest<'_>) -> String {
     out
 }
 
+/// Builds a platform-safe `tokio::process::Command` for a CLI agent binary, resolving npm
+/// `.cmd`/`.bat` shims (e.g. `claude.cmd`, `codex.cmd`, `gemini.cmd`) cleanly on Windows without
+/// flashing a console window.
+fn build_cli_command(program: &str, args: &[String]) -> Command {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let resolved = crate::subscription_auth::resolve_cli_binary(program);
+        let is_batch = resolved
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+            || program.to_ascii_lowercase().ends_with(".cmd")
+            || program.to_ascii_lowercase().ends_with(".bat");
+
+        let mut cmd = if is_batch {
+            let batch_path = resolved
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| program.to_string());
+            let mut c = Command::new("cmd.exe");
+            c.arg("/D").arg("/C").arg(batch_path).args(args);
+            c
+        } else {
+            let bin = resolved
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| program.to_string());
+            let mut c = Command::new(bin);
+            c.args(args);
+            c
+        };
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        cmd
+    }
+}
+
 pub async fn stream_cli_agent<F>(
     req: StreamRequest<'_>,
     cancel_rx: Option<&watch::Receiver<bool>>,
@@ -145,9 +187,8 @@ where
         }
     }
     let (program, args) = argv.split_first().expect("non-empty argv");
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(if substituted { Stdio::null() } else { Stdio::piped() })
+    let mut cmd = build_cli_command(program, args);
+    cmd.stdin(if substituted { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

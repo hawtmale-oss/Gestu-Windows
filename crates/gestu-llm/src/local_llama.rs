@@ -28,10 +28,12 @@ use crate::local_models::{
     LocalModelFormat, discover_unified_local_model_entries_in, resolve_local_model_in,
 };
 use crate::messages::{
-    MAX_REQUEST_MESSAGE_CHARS, OpenAIMessage, cap_for_request, sanitize_tool_messages,
-    split_attachments, to_openai_message, unconsumable_note, with_current_time,
+    MAX_REQUEST_MESSAGE_CHARS, OpenAIMessage, cap_for_request,
+    sanitize_tool_messages, split_attachments, to_openai_message, unconsumable_note,
+    with_current_time,
 };
 use crate::sse::SseDecoder;
+use crate::runtime_memory::{self, Monitor, MemoryEvents};
 use crate::stream::{
     LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkingDepth, TokenUsage,
     ToolSchema,
@@ -42,6 +44,7 @@ use crate::{lock_recover, read_recover, write_recover};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const LOOPBACK_HOST: &str = "127.0.0.1";
+pub const LAN_BIND_HOST: &str = "0.0.0.0";
 pub const DEFAULT_SERVER_PORT: u16 = 8089;
 pub const PORT_SCAN_RANGE: u16 = 200;
 pub const DEFAULT_REUSE_PORTS: &[u16] = &[8080, 8089];
@@ -53,6 +56,11 @@ pub const MAX_THREADS: u32 = 256;
 pub const MIN_CONTEXT_TOKENS: u32 = 1_024;
 pub const DEFAULT_CONTEXT_TOKENS: u32 = 32_768;
 pub const MAX_CONTEXT_TOKENS: u32 = 131_072;
+pub const CONTEXT_PRESETS: &[(i32, &str)] = &[
+    (0, "Auto"), (2048, "2k"), (4096, "4k"), (8192, "8k"),
+    (16384, "16k"), (24576, "24k"), (32768, "32k"),
+    (49152, "49k"), (65536, "65k"), (131072, "128k"),
+];
 pub const RECOMMENDED_MAX_CONTEXT_TOKENS: u32 = 49_152;
 pub const RECOMMENDED_CONTEXT_ALIGNMENT_TOKENS: u32 = 4_096;
 
@@ -108,7 +116,7 @@ pub type ChildPidCallback = Arc<dyn Fn(u32) + Send + Sync>;
 
 #[derive(Debug, Error)]
 pub enum LocalLlamaError {
-    #[error("llama-server executable not found. Place llama-server.exe in the app folder, C:\\Users\\BIG_R\\Desktop\\Bonsai Desktop\\llama, PATH, or set its path in Settings.")]
+    #[error("llama-server executable not found. Choose llama-server.exe in Settings under Local AI or repair the installation.")]
     ExecutableNotFound,
 
     #[error("No local GGUF model found for '{0}'")]
@@ -119,6 +127,9 @@ pub enum LocalLlamaError {
 
     #[error("llama-server failed to start: {0}")]
     ServerStartFailed(String),
+
+    #[error("{0}")]
+    MemoryPressure(String),
 
     #[error("The local model server stopped unexpectedly: {0}")]
     ServerStopped(String),
@@ -150,6 +161,7 @@ impl From<LocalLlamaError> for LlmError {
     fn from(err: LocalLlamaError) -> Self {
         match err {
             LocalLlamaError::Cancelled => LlmError::Cancelled,
+            LocalLlamaError::MemoryPressure(msg) => LlmError::MemoryPressure(msg),
             LocalLlamaError::Http { status, body } => LlmError::from_status(status, body),
             LocalLlamaError::ServerStopped(msg) => LlmError::Connection(msg),
             other => LlmError::Generic(other.to_string()),
@@ -247,6 +259,8 @@ pub struct LocalEngineStatusSnapshot {
     pub last_timings: Option<LocalGenerationTimings>,
     pub last_launch_args_redacted: Vec<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub memory_status: Option<String>,
 }
 
 /// Curated or imported local model descriptor matching Kotlin `LocalModel`.
@@ -821,6 +835,10 @@ pub fn resolve_model_path_in(
 pub struct LlamaLaunchConfig {
     #[serde(default = "default_context_tokens")]
     pub context_tokens: u32,
+    /// When true (`ctx_size == 0` / "Auto"), GGUF launches automatically size context for the
+    /// detected RAM/VRAM budget instead of always using `DEFAULT_CONTEXT_TOKENS`.
+    #[serde(default)]
+    pub auto_context: bool,
     #[serde(default = "default_gpu_layers")]
     pub gpu_layers: i32,
     #[serde(default = "default_true")]
@@ -837,6 +855,10 @@ pub struct LlamaLaunchConfig {
     /// context KV caches (64k–128k) allocate in system RAM.
     #[serde(default)]
     pub kv_cache_in_ram: bool,
+    /// MoE expert CPU offload: 0 = Auto, -1 = All experts in RAM (`-cmoe`),
+    /// N > 0 = First N MoE layers in RAM (`-ncmoe N`) while keeping attention/KV/hot experts on GPU.
+    #[serde(default)]
+    pub moe_cpu_layers: i32,
     /// System RAM prompt-cache size passed via `--cache-ram <MiB>` (0 disables RAM prompt cache).
     #[serde(default = "default_ram_cache_mb")]
     pub ram_cache_mb: u32,
@@ -852,6 +874,16 @@ pub struct LlamaLaunchConfig {
     pub server_executable_path: String,
     #[serde(default)]
     pub external_server_url: String,
+    /// Optional Bearer API key sent when attaching to an external / LAN Hub `llama-server`.
+    #[serde(default)]
+    pub external_server_api_key: String,
+    /// When true, binds the managed `llama-server` to `0.0.0.0` (with Bearer auth enforced)
+    /// so thin office PCs on the same LAN can share this workstation's local model.
+    #[serde(default)]
+    pub share_on_lan: bool,
+    /// Persistent Bearer token enforced when `share_on_lan` is enabled.
+    #[serde(default)]
+    pub lan_api_key: String,
     #[serde(default)]
     pub models_dir: Option<PathBuf>,
     /// User-added folders searched for `.gguf` files in place (e.g. `E:\Models`).
@@ -889,6 +921,7 @@ impl Default for LlamaLaunchConfig {
     fn default() -> Self {
         Self {
             context_tokens: DEFAULT_CONTEXT_TOKENS,
+            auto_context: false,
             gpu_layers: DEFAULT_GPU_LAYERS,
             cpu_fallback: true,
             threads: 0,
@@ -896,6 +929,7 @@ impl Default for LlamaLaunchConfig {
             flash_attention: true,
             kv_cache_quant: KvCacheQuant::Q8_0,
             kv_cache_in_ram: false,
+            moe_cpu_layers: 0,
             ram_cache_mb: DEFAULT_RAM_CACHE_MB,
             cache_reuse_tokens: DEFAULT_CACHE_REUSE_TOKENS,
             vram_headroom_mb: DEFAULT_VRAM_HEADROOM_MB,
@@ -903,6 +937,9 @@ impl Default for LlamaLaunchConfig {
             idle_unload_minutes: DEFAULT_IDLE_UNLOAD_MINUTES,
             server_executable_path: String::new(),
             external_server_url: String::new(),
+            external_server_api_key: String::new(),
+            share_on_lan: false,
+            lan_api_key: String::new(),
             models_dir: None,
             extra_model_dirs: Vec::new(),
             extra_args: Vec::new(),
@@ -914,6 +951,7 @@ impl Default for LlamaLaunchConfig {
 impl LlamaLaunchConfig {
     /// Returns a clamped, sanitized copy suitable for launching `llama-server`.
     pub fn normalized(&self) -> Self {
+        let auto_context = self.auto_context || self.context_tokens == 0;
         let context_tokens = if self.context_tokens == 0 {
             DEFAULT_CONTEXT_TOKENS
         } else {
@@ -927,6 +965,7 @@ impl LlamaLaunchConfig {
         };
         Self {
             context_tokens,
+            auto_context,
             gpu_layers,
             cpu_fallback: self.cpu_fallback,
             threads: self.threads.min(MAX_THREADS),
@@ -934,6 +973,7 @@ impl LlamaLaunchConfig {
             flash_attention: self.flash_attention,
             kv_cache_quant: self.kv_cache_quant,
             kv_cache_in_ram: self.kv_cache_in_ram,
+            moe_cpu_layers: self.moe_cpu_layers.clamp(-1, 256),
             ram_cache_mb: self.ram_cache_mb.min(MAX_RAM_CACHE_MB),
             cache_reuse_tokens: self.cache_reuse_tokens.min(MAX_CACHE_REUSE_TOKENS),
             vram_headroom_mb: self.vram_headroom_mb.min(MAX_VRAM_HEADROOM_MB),
@@ -941,6 +981,9 @@ impl LlamaLaunchConfig {
             idle_unload_minutes: self.idle_unload_minutes,
             server_executable_path: self.server_executable_path.trim().to_string(),
             external_server_url: self.external_server_url.trim().trim_end_matches('/').to_string(),
+            external_server_api_key: self.external_server_api_key.trim().to_string(),
+            share_on_lan: self.share_on_lan,
+            lan_api_key: self.lan_api_key.trim().to_string(),
             models_dir: self.models_dir.clone(),
             extra_model_dirs: self.extra_model_dirs.clone(),
             extra_args: self
@@ -995,17 +1038,22 @@ impl LlamaLaunchConfig {
         args.push("-m".into());
         args.push(model_file.to_string_lossy().into_owned());
         args.push("--host".into());
-        args.push(LOOPBACK_HOST.into());
+        args.push(if cfg.share_on_lan {
+            LAN_BIND_HOST.into()
+        } else {
+            LOOPBACK_HOST.into()
+        });
         args.push("--port".into());
         args.push(port.to_string());
         args.push("-c".into());
         args.push(cfg.context_tokens.to_string());
 
-        // When `kv_cache_in_ram` (`-nkvo`) is enabled, use explicit `-ngl` instead of `-fit on`
-        // so llama-server keeps weights on GPU and allocates huge 64k–128k KV caches in system RAM
-        // cleanly without `-fit` stalling or shrinking the context window.
+        // When `kv_cache_in_ram` (`-nkvo`) or explicit MoE CPU offload (`-cmoe` / `-ncmoe`) is
+        // enabled, use explicit `-ngl` instead of `-fit on` so llama-server honors the requested
+        // GPU/RAM split cleanly without `-fit` shrinking context or overriding MoE placement.
         let fit_with_headroom = include_optional_optimizations
             && !cfg.kv_cache_in_ram
+            && cfg.moe_cpu_layers == 0
             && gpu_layers == DEFAULT_GPU_LAYERS
             && cfg.vram_headroom_mb > 0
             && !has_extra_flag(&[
@@ -1027,23 +1075,42 @@ impl LlamaLaunchConfig {
             args.push(gpu_layers.to_string());
         }
 
-        // `--jinja` and `--reasoning-format deepseek` ensure structured tool calls and
-        // separated `reasoning_content` deltas from llama-server.
+        // `--jinja` and `--reasoning-format auto` ensure structured tool calls and native
+        // reasoning extraction across Qwen3/3.5, DeepSeek, Gemma 4, Magistral, and gpt-oss.
         args.push("--jinja".into());
         args.push("--reasoning-format".into());
-        args.push("deepseek".into());
+        args.push("auto".into());
         args.push("-np".into());
         args.push("1".into());
 
-        // 256-token physical batch keeps Windows GPU submissions safely inside WDDM TDR (~2s).
+        // 512-token physical micro-batch matches llama.cpp's default for strong prompt prefill
+        // speed while staying well inside Windows WDDM TDR (CUDA safe mode overrides to 128).
         if !has_extra_flag(&["-ub", "--ubatch-size"]) {
             args.push("-ub".into());
-            args.push("256".into());
+            args.push("512".into());
         }
+
+        let is_qwen4 = model_file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().contains("qwen4"));
 
         if include_optional_optimizations {
             if !has_extra_flag(&["--no-webui", "--webui"]) {
                 args.push("--no-webui".into());
+            }
+            if is_qwen4 {
+                // Qwen4 (`qwen4exp`) carries a large per-layer n-gram embedding table (PLE).
+                // `--lazy-mode auto --load-mode none` enables 3-tier VRAM + RAM + lazy NVMe
+                // streaming in llama.cpp b13269+ without faulting the 13+ GiB table into RAM.
+                if !has_extra_flag(&["--lazy-mode"]) {
+                    args.push("--lazy-mode".into());
+                    args.push("auto".into());
+                }
+                if !has_extra_flag(&["--load-mode"]) {
+                    args.push("--load-mode".into());
+                    args.push("none".into());
+                }
             }
             if let Some(key) = api_key
                 && !key.trim().is_empty()
@@ -1053,9 +1120,8 @@ impl LlamaLaunchConfig {
                 args.push(key.to_string());
             }
 
-            let wants_kv_quant = gpu_layers != 0 && cfg.kv_cache_quant != KvCacheQuant::F16;
-            if gpu_layers != 0
-                && (cfg.flash_attention || wants_kv_quant)
+            let wants_kv_quant = cfg.kv_cache_quant != KvCacheQuant::F16;
+            if (cfg.flash_attention || wants_kv_quant)
                 && !has_extra_flag(&["-fa", "--flash-attn"])
             {
                 args.push("-fa".into());
@@ -1075,6 +1141,24 @@ impl LlamaLaunchConfig {
             {
                 args.push("-nkvo".into());
             }
+            if gpu_layers != 0
+                && cfg.moe_cpu_layers != 0
+                && !has_extra_flag(&[
+                    "-cmoe",
+                    "--cpu-moe",
+                    "-ncmoe",
+                    "--n-cpu-moe",
+                    "-ot",
+                    "--override-tensor",
+                ])
+            {
+                if cfg.moe_cpu_layers < 0 {
+                    args.push("-cmoe".into());
+                } else {
+                    args.push("-ncmoe".into());
+                    args.push(cfg.moe_cpu_layers.to_string());
+                }
+            }
             if !has_extra_flag(&["-cram", "--cache-ram"]) {
                 args.push("--cache-ram".into());
                 args.push(cfg.ram_cache_mb.to_string());
@@ -1085,9 +1169,29 @@ impl LlamaLaunchConfig {
             }
         }
 
-        if cfg.threads > 0 && !has_extra_flag(&["-t", "--threads"]) {
+        if cfg.threads > 0 {
+            if !has_extra_flag(&["-t", "--threads"]) {
+                args.push("-t".into());
+                args.push(cfg.threads.to_string());
+            }
+        } else if (gpu_layers == 0 || cfg.moe_cpu_layers != 0 || is_qwen4)
+            && !has_extra_flag(&["-t", "--threads", "-tb", "--threads-batch"])
+        {
+            // Auto-tune CPU threads for decode (physical-core estimate) and prompt prefill
+            // when running on CPU or hybrid MoE RAM offload.
+            let logical = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(8);
+            let decode_t = if logical >= 8 {
+                (logical / 2).clamp(4, 16)
+            } else {
+                logical.max(2)
+            };
+            let batch_t = logical.saturating_sub(2).max(decode_t).min(32);
             args.push("-t".into());
-            args.push(cfg.threads.to_string());
+            args.push(decode_t.to_string());
+            args.push("-tb".into());
+            args.push(batch_t.to_string());
         }
 
         if let Some(mmproj) = mmproj_file
@@ -1095,6 +1199,9 @@ impl LlamaLaunchConfig {
         {
             args.push("--mmproj".into());
             args.push(mmproj.to_string_lossy().into_owned());
+            if gpu_layers == 0 {
+                args.push("--no-mmproj-offload".into());
+            }
         }
 
         args.extend(cfg.extra_args);
@@ -1131,6 +1238,12 @@ fn executable_names() -> &'static [&'static str] {
     {
         &["llama-server"]
     }
+}
+
+/// The small Windows MSI bundles a CPU runner. Never credit it with VRAM
+/// even when the PC has a GPU. An explicitly chosen GPU runner stays eligible.
+pub fn is_bundled_cpu_runner(exe: &Path) -> bool {
+    exe.with_file_name("gestu-cpu-only.txt").is_file()
 }
 
 fn probe_dir_for_llama(dir: &Path, include_app_llama: bool) -> Option<PathBuf> {
@@ -1174,6 +1287,41 @@ fn probe_configured_exe_path(raw: &str) -> Option<PathBuf> {
     }
 }
 
+fn llama_build(banner: &str) -> Option<u32> {
+    banner.lines().find_map(|line| {
+        let version = line.trim().strip_prefix("version:")?.trim();
+        if let Some((_, build)) = version.split_once("(build ") {
+            return build.split([',', ')', ' ']).next()?.parse().ok();
+        }
+        version.split_whitespace().next()?.trim_start_matches('b').parse().ok()
+    })
+}
+
+/// The upstream Q2_0 release needs Hadamard activation support. Older stock
+/// runners accept the file but silently generate invalid output.
+async fn check_bonsai_runner(exe: &Path, model: &Path) -> Result<(), LocalLlamaError> {
+    let name = model.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    if !name.contains("ternary-bonsai-2.5-27b") || !name.contains("q2_0") {
+        return Ok(());
+    }
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version").stdin(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let build = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await.ok().and_then(Result::ok)
+        .filter(|out| out.status.success())
+        .and_then(|out| llama_build(&String::from_utf8_lossy(&out.stderr))
+            .or_else(|| llama_build(&String::from_utf8_lossy(&out.stdout))));
+    if build.is_some_and(|b| b >= 11556) {
+        return Ok(());
+    }
+    let found = build.map(|b| format!("found b{b}")).unwrap_or_else(|| "could not verify the build".into());
+    Err(LocalLlamaError::ServerStartFailed(format!(
+        "Ternary Bonsai 2.5 27B Q2_0 requires llama.cpp b11556 or newer ({found}). Choose a compatible llama-server in Settings → Local AI."
+    )))
+}
+
 /// Discovers `llama-server.exe` in priority order:
 /// 1. Explicit `configured_path` (file or directory)
 /// 2. `GESTU_LLAMA_SERVER` environment override
@@ -1202,6 +1350,20 @@ pub fn find_llama_server_executable(
         return Some(found);
     }
 
+    // Prefer a GPU-capable runner over a bundled CPU-only runner (`gestu-cpu-only.txt`) so the
+    // installer's fallback CPU binary never shadows a CUDA/Vulkan llama-server installed on the PC.
+    let mut cpu_fallback_runner: Option<PathBuf> = None;
+    let mut consider = |candidate: PathBuf| -> Option<PathBuf> {
+        if is_bundled_cpu_runner(&candidate) {
+            if cpu_fallback_runner.is_none() {
+                cpu_fallback_runner = Some(candidate);
+            }
+            None
+        } else {
+            Some(candidate)
+        }
+    };
+
     // 3. Model source sidecar & parent hierarchy
     if let Some(model) = model_file {
         let mut model_dirs = Vec::new();
@@ -1220,16 +1382,20 @@ pub fn find_llama_server_executable(
             }
         }
         for dir in model_dirs {
-            if let Some(found) = probe_dir_for_llama(&dir, false) {
-                return Some(found);
+            if let Some(found) = probe_dir_for_llama(&dir, false)
+                && let Some(chosen) = consider(found)
+            {
+                return Some(chosen);
             }
         }
     }
 
     // 4. Caller-injected directories
     for dir in extra_search_dirs {
-        if let Some(found) = probe_dir_for_llama(dir, true) {
-            return Some(found);
+        if let Some(found) = probe_dir_for_llama(dir, true)
+            && let Some(chosen) = consider(found)
+        {
+            return Some(chosen);
         }
     }
 
@@ -1247,8 +1413,10 @@ pub fn find_llama_server_executable(
         app_dirs.push(cwd);
     }
     for dir in app_dirs {
-        if let Some(found) = probe_dir_for_llama(&dir, true) {
-            return Some(found);
+        if let Some(found) = probe_dir_for_llama(&dir, true)
+            && let Some(chosen) = consider(found)
+        {
+            return Some(chosen);
         }
     }
 
@@ -1258,21 +1426,26 @@ pub fn find_llama_server_executable(
     {
         let base = PathBuf::from(local_app_data);
         for folder in ["Gestu Data", "Gestu"] {
-            if let Some(found) = probe_dir_for_llama(&base.join(folder), false) {
-                return Some(found);
+            if let Some(found) = probe_dir_for_llama(&base.join(folder), false)
+                && let Some(chosen) = consider(found)
+            {
+                return Some(chosen);
             }
         }
     }
 
     // 7. Bonsai Desktop llama bundle directory
     let bonsai_llama = PathBuf::from(BONSAI_DESKTOP_LLAMA_DIR);
-    if let Some(found) = probe_dir_for_llama(&bonsai_llama, false) {
-        return Some(found);
+    if let Some(found) = probe_dir_for_llama(&bonsai_llama, false)
+        && let Some(chosen) = consider(found)
+    {
+        return Some(chosen);
     }
     if let Some(parent) = bonsai_llama.parent()
         && let Some(found) = probe_dir_for_llama(parent, false)
+        && let Some(chosen) = consider(found)
     {
-        return Some(found);
+        return Some(chosen);
     }
 
     // 8. System PATH
@@ -1280,14 +1453,16 @@ pub fn find_llama_server_executable(
         for dir in std::env::split_paths(&path_os) {
             for bin in executable_names() {
                 let candidate = dir.join(bin);
-                if candidate.is_file() {
-                    return Some(candidate);
+                if candidate.is_file()
+                    && let Some(chosen) = consider(candidate)
+                {
+                    return Some(chosen);
                 }
             }
         }
     }
 
-    None
+    cpu_fallback_runner
 }
 
 /// Strips inline `<think>...</think>` blocks emitted by models that do not separate reasoning.
@@ -1321,6 +1496,213 @@ fn generate_api_key() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
+/// Generates a persistent Bearer token for Office LAN Hub mode (`gestu-lan-...`).
+pub fn generate_lan_api_key() -> String {
+    format!("gestu-lan-{}", Uuid::new_v4().simple())
+}
+
+/// Detects this machine's primary non-loopback IPv4 LAN address without sending network packets.
+pub fn detect_lan_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4.to_string()),
+        _ => None,
+    }
+}
+
+/// Prebuilt official `ggml-org/llama.cpp` Windows x64 runtime backend choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlamaRuntimeBackend {
+    Cuda124,
+    Vulkan,
+    Cpu,
+}
+
+impl LlamaRuntimeBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cuda124 => "CUDA 12.4 (NVIDIA)",
+            Self::Vulkan => "Vulkan (AMD / Intel / GPU)",
+            Self::Cpu => "CPU AVX2 (No GPU)",
+        }
+    }
+}
+
+/// Recommends the best `llama-server` backend for this PC based on detected GPU hardware.
+pub fn recommended_llama_runtime_backend() -> LlamaRuntimeBackend {
+    if gestu_model_fit::hardware::detect(true)
+        .ok()
+        .and_then(|h| h.gpu)
+        .is_some_and(|g| g.total >= 3072)
+    {
+        LlamaRuntimeBackend::Cuda124
+    } else {
+        LlamaRuntimeBackend::Vulkan
+    }
+}
+
+/// Selects official `ggml-org/llama.cpp` Windows x64 release zip download URLs for `backend`.
+pub fn select_llama_release_asset_urls(
+    assets: &[(String, String)],
+    backend: LlamaRuntimeBackend,
+) -> Result<Vec<(String, String)>, String> {
+    let find_matching = |pred: &dyn Fn(&str) -> bool| -> Option<(String, String)> {
+        assets
+            .iter()
+            .find(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower.ends_with(".zip") && pred(&lower)
+            })
+            .cloned()
+    };
+
+    let mut chosen = Vec::new();
+    match backend {
+        LlamaRuntimeBackend::Cuda124 => {
+            let main = find_matching(&|n| {
+                n.contains("bin-win-cuda-12.4-x64") && !n.contains("cudart")
+            })
+            .or_else(|| {
+                find_matching(&|n| n.contains("bin-win-cuda") && n.contains("x64") && !n.contains("cudart"))
+            })
+            .ok_or_else(|| "No Windows x64 CUDA release zip found in latest llama.cpp release.".to_string())?;
+            chosen.push(main);
+            if let Some(cudart) = find_matching(&|n| {
+                n.contains("cudart") && n.contains("win-cuda-12.4-x64")
+            })
+            .or_else(|| find_matching(&|n| n.contains("cudart") && n.contains("win-cuda") && n.contains("x64")))
+            {
+                chosen.push(cudart);
+            }
+        }
+        LlamaRuntimeBackend::Vulkan => {
+            let main = find_matching(&|n| n.contains("bin-win-vulkan-x64"))
+                .ok_or_else(|| "No Windows x64 Vulkan release zip found in latest llama.cpp release.".to_string())?;
+            chosen.push(main);
+        }
+        LlamaRuntimeBackend::Cpu => {
+            let main = find_matching(&|n| n.contains("bin-win-cpu-x64"))
+                .or_else(|| find_matching(&|n| n.contains("win-avx2-x64")))
+                .ok_or_else(|| "No Windows x64 CPU release zip found in latest llama.cpp release.".to_string())?;
+            chosen.push(main);
+        }
+    }
+    Ok(chosen)
+}
+
+#[derive(Debug, Clone)]
+pub struct LlamaRuntimeInstallResult {
+    pub tag: String,
+    pub backend: LlamaRuntimeBackend,
+    pub exe_path: PathBuf,
+    pub files_extracted: usize,
+}
+
+/// Downloads and extracts the latest official `ggml-org/llama.cpp` Windows x64 runtime into
+/// `target_dir` (e.g. `%LOCALAPPDATA%\Gestu Data\llama`) and returns the extracted `llama-server.exe`.
+pub async fn install_latest_llama_server(
+    client: &Client,
+    backend: LlamaRuntimeBackend,
+    target_dir: &Path,
+) -> Result<LlamaRuntimeInstallResult, String> {
+    let release: Value = client
+        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
+        .header("User-Agent", "Gestu-Desktop/3.0")
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to query llama.cpp releases: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("GitHub releases API error: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+
+    let tag = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("latest")
+        .to_string();
+    let assets: Vec<(String, String)> = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let name = a.get("name")?.as_str()?.to_string();
+                    let url = a.get("browser_download_url")?.as_str()?.to_string();
+                    Some((name, url))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let downloads = select_llama_release_asset_urls(&assets, backend)?;
+    let mut raw_zips: Vec<Vec<u8>> = Vec::with_capacity(downloads.len());
+    for (name, url) in &downloads {
+        let bytes = client
+            .get(url)
+            .header("User-Agent", "Gestu-Desktop/3.0")
+            .timeout(Duration::from_secs(600))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to download {name}: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("HTTP error downloading {name}: {e}"))?
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed reading {name}: {e}"))?
+            .to_vec();
+        raw_zips.push(bytes);
+    }
+
+    let install_dir = target_dir.to_path_buf();
+    let (exe_path, files_extracted) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, usize), String> {
+        std::fs::create_dir_all(&install_dir)
+            .map_err(|e| format!("Failed creating {}: {e}", install_dir.display()))?;
+        // Remove any legacy bundled CPU marker when installing a real runtime.
+        let _ = std::fs::remove_file(install_dir.join("gestu-cpu-only.txt"));
+        let mut extracted = 0usize;
+        for zip_bytes in raw_zips {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+                .map_err(|e| format!("Invalid llama.cpp zip archive: {e}"))?;
+            for i in 0..archive.len() {
+                let mut entry = archive
+                    .by_index(i)
+                    .map_err(|e| format!("Zip entry read error: {e}"))?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let Some(fname) = Path::new(entry.name()).file_name().map(|s| s.to_owned()) else {
+                    continue;
+                };
+                let out_path = install_dir.join(fname);
+                let mut out_file = std::fs::File::create(&out_path)
+                    .map_err(|e| format!("Failed writing {}: {e}", out_path.display()))?;
+                std::io::copy(&mut entry, &mut out_file)
+                    .map_err(|e| format!("Failed extracting {}: {e}", out_path.display()))?;
+                extracted += 1;
+            }
+        }
+        let exe = install_dir.join("llama-server.exe");
+        if !exe.is_file() {
+            return Err(format!("llama-server.exe not found after extracting to {}", install_dir.display()));
+        }
+        Ok((exe, extracted))
+    })
+    .await
+    .map_err(|e| format!("Runtime extraction task failed: {e}"))??;
+
+    Ok(LlamaRuntimeInstallResult {
+        tag,
+        backend,
+        exe_path,
+        files_extracted,
+    })
+}
+
 fn find_free_loopback_port(start_port: u16) -> Option<u16> {
     let end = start_port.saturating_add(PORT_SCAN_RANGE);
     for port in start_port..end {
@@ -1336,6 +1718,7 @@ fn find_free_loopback_port(start_port: u16) -> Option<u16> {
 
 #[derive(Default)]
 struct ManagedServerState {
+    monitor: Option<Arc<Monitor>>,
     child: Option<Child>,
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
@@ -1391,6 +1774,7 @@ struct LocalLlamaInner {
     safetensors: LocalSafeTensorsEngine,
     active_format: StdRwLock<LocalModelFormat>,
     on_child_spawned: StdRwLock<Option<ChildPidCallback>>,
+    memory_events: MemoryEvents,
     extra_search_dirs: StdRwLock<Vec<PathBuf>>,
     reuse_probe_ports: StdRwLock<Vec<u16>>,
     base_start_port: AtomicUsize,
@@ -1423,20 +1807,39 @@ pub struct LocalLlamaEngine {
     inner: Arc<LocalLlamaInner>,
 }
 
+fn basalt_overrides_from_llama_cfg(cfg: &LlamaLaunchConfig) -> (u32, String) {
+    let ctx = if cfg.auto_context { 0 } else { cfg.context_tokens };
+    let kv = match cfg.kv_cache_quant {
+        KvCacheQuant::F16 => "fp16".to_string(),
+        KvCacheQuant::Q8_0 | KvCacheQuant::Q4_0 => "fp8".to_string(),
+    };
+    (ctx, kv)
+}
+
 impl LocalLlamaEngine {
     pub fn new(client: Client, config: LlamaLaunchConfig) -> Self {
         let (timings_tx, _) = watch::channel(None);
-        let basalt = LocalBasaltEngine::new(client.clone(), BasaltLaunchConfig::default());
+        let normalized = config.normalized();
+        let (basalt_ctx, basalt_kv) = basalt_overrides_from_llama_cfg(&normalized);
+        let basalt = LocalBasaltEngine::new(
+            client.clone(),
+            BasaltLaunchConfig {
+                context_tokens: basalt_ctx,
+                kv_cache_mode: basalt_kv,
+                ..Default::default()
+            },
+        );
         let safetensors =
             LocalSafeTensorsEngine::new(client.clone(), SafeTensorsLaunchConfig::default());
         Self {
             inner: Arc::new(LocalLlamaInner {
                 client,
-                config: StdRwLock::new(config.normalized()),
+                config: StdRwLock::new(normalized),
                 basalt,
                 safetensors,
                 active_format: StdRwLock::new(LocalModelFormat::Gguf),
                 on_child_spawned: StdRwLock::new(None),
+                memory_events: MemoryEvents::default(),
                 extra_search_dirs: StdRwLock::new(Vec::new()),
                 reuse_probe_ports: StdRwLock::new(DEFAULT_REUSE_PORTS.to_vec()),
                 base_start_port: AtomicUsize::new(DEFAULT_SERVER_PORT as usize),
@@ -1470,6 +1873,13 @@ impl LocalLlamaEngine {
         self.inner.basalt.set_child_pid_callback(cb.clone());
         self.inner.safetensors.set_child_pid_callback(cb.clone());
         *write_recover(&self.inner.on_child_spawned) = cb;
+    }
+
+    /// A new reading requests a refresh. An unload also carries a user-facing reason.
+    pub fn set_memory_callback(&self, cb: Arc<dyn Fn(Option<String>) + Send + Sync>) {
+        self.inner.basalt.set_memory_callback(cb.clone());
+        self.inner.safetensors.set_memory_callback(cb.clone());
+        self.inner.memory_events.set(cb);
     }
 
     pub fn set_basalt_exe_path(&self, path: String) {
@@ -1535,8 +1945,31 @@ impl LocalLlamaEngine {
         read_recover(&self.inner.config).clone()
     }
 
+    pub(crate) fn runner_search_dirs(&self) -> Vec<PathBuf> {
+        read_recover(&self.inner.extra_search_dirs).clone()
+    }
+
+    pub(crate) fn effective_launch_config(&self) -> LlamaLaunchConfig {
+        let mut cfg = self.config();
+        if self.is_cuda_safe_mode() {
+            cfg.vram_headroom_mb = cfg.vram_headroom_mb.max(SAFE_MODE_VRAM_HEADROOM_MB);
+            let has_ub = cfg.extra_args.iter().any(|a| {
+                let low = a.to_ascii_lowercase();
+                low == "-ub" || low == "--ubatch-size" || low.starts_with("-ub=") || low.starts_with("--ubatch-size=")
+            });
+            if !has_ub {
+                cfg.extra_args.push("-ub".into());
+                cfg.extra_args.push("128".into());
+            }
+        }
+        cfg
+    }
+
     pub fn update_config(&self, config: LlamaLaunchConfig) {
-        *write_recover(&self.inner.config) = config.normalized();
+        let normalized = config.normalized();
+        let (basalt_ctx, basalt_kv) = basalt_overrides_from_llama_cfg(&normalized);
+        self.inner.basalt.set_launch_overrides(basalt_ctx, basalt_kv);
+        *write_recover(&self.inner.config) = normalized;
     }
 
     pub fn status_snapshot(&self) -> LocalEngineStatusSnapshot {
@@ -1545,6 +1978,12 @@ impl LocalLlamaEngine {
             LocalModelFormat::SafeTensors => self.inner.safetensors.status_snapshot(),
             LocalModelFormat::Gguf => read_recover(&self.inner.status).clone(),
         }
+    }
+
+    /// Returns `true` while an inference or warmup request is actively running on this local
+    /// engine (used by the conversational voice narrator to avoid contending with slot 0).
+    pub fn is_busy(&self) -> bool {
+        self.inner.active_requests.load(Ordering::SeqCst) > 0
     }
 
     pub fn last_timings(&self) -> Option<LocalGenerationTimings> {
@@ -1629,6 +2068,7 @@ impl LocalLlamaEngine {
         s.vision_enabled = state.vision_enabled;
         s.context_window_tokens = state.context_window_tokens;
         s.last_error = last_error;
+        s.memory_status = None;
         if let Some(args) = redacted_args {
             s.last_launch_args_redacted = args;
         }
@@ -1645,7 +2085,7 @@ impl LocalLlamaEngine {
             return Err(LocalLlamaError::Cancelled);
         }
 
-        let cfg = self.config();
+        let cfg = self.effective_launch_config();
 
         // Dispatch `.basalt` packs and HuggingFace SafeTensors directories to their dedicated
         // loopback engines (unless an external server URL is explicitly overriding local spawning).
@@ -1701,7 +2141,12 @@ impl LocalLlamaEngine {
         // 1. External server URL takes precedence over local process management.
         if !cfg.external_server_url.is_empty() {
             let external = cfg.external_server_url.clone();
-            if state.base_url.as_deref() == Some(external.as_str()) && !state.owns_process {
+            let ext_key = (!cfg.external_server_api_key.is_empty())
+                .then(|| cfg.external_server_api_key.clone());
+            if state.base_url.as_deref() == Some(external.as_str())
+                && state.api_key == ext_key
+                && !state.owns_process
+            {
                 self.touch_activity();
                 return Ok(self.status_snapshot());
             }
@@ -1709,7 +2154,10 @@ impl LocalLlamaEngine {
             self.update_status_from_state(&state, LocalEngineState::Initializing, None, Some(Vec::new()));
             self.record_log(
                 LocalEngineLogSource::Lifecycle,
-                &format!("attaching to external llama-server at {external}"),
+                &format!(
+                    "attaching to external llama-server at {external}{}",
+                    if ext_key.is_some() { " (with Bearer auth)" } else { "" }
+                ),
             );
             let timeout = Duration::from_millis(
                 self.inner.external_attach_timeout_ms.load(Ordering::SeqCst) as u64,
@@ -1721,7 +2169,7 @@ impl LocalLlamaEngine {
                 &self.inner.client,
                 None,
                 &external,
-                None,
+                ext_key.as_deref(),
                 timeout,
                 poll,
                 cancel_rx,
@@ -1739,10 +2187,15 @@ impl LocalLlamaEngine {
                 );
                 return Err(err);
             }
-            let (vision, n_ctx) =
-                probe_server_props(&self.inner.client, &external, None, &self.inner.logs).await;
+            let (vision, n_ctx) = probe_server_props(
+                &self.inner.client,
+                &external,
+                ext_key.as_deref(),
+                &self.inner.logs,
+            )
+            .await;
             state.base_url = Some(external);
-            state.api_key = None;
+            state.api_key = ext_key;
             state.owns_process = false;
             state.active_model_id = if model_id_or_path.trim().is_empty() {
                 Some("external".to_string())
@@ -1761,21 +2214,8 @@ impl LocalLlamaEngine {
 
         // 2. Resolve the requested `.gguf` file on disk.
         let cuda_safe_mode = self.is_cuda_safe_mode();
-        let mut effective_cfg = cfg.clone();
-        if cuda_safe_mode {
-            effective_cfg.vram_headroom_mb =
-                effective_cfg.vram_headroom_mb.max(SAFE_MODE_VRAM_HEADROOM_MB);
-            let has_ub = effective_cfg.extra_args.iter().any(|a| {
-                let low = a.to_ascii_lowercase();
-                low == "-ub" || low == "--ubatch-size" || low.starts_with("-ub=") || low.starts_with("--ubatch-size=")
-            });
-            if !has_ub {
-                effective_cfg.extra_args.push("-ub".into());
-                effective_cfg.extra_args.push("128".into());
-            }
-        }
-        let models_dir = effective_cfg.effective_models_dir();
-        let model_path = resolve_model_path_in(&models_dir, &effective_cfg.extra_model_dirs, model_id_or_path)
+        let models_dir = cfg.effective_models_dir();
+        let model_path = resolve_model_path_in(&models_dir, &cfg.extra_model_dirs, model_id_or_path)
             .ok_or_else(|| LocalLlamaError::ModelNotFound(model_id_or_path.to_string()))?;
         let canonical_model = strip_windows_verbatim_prefix(
             &std::fs::canonicalize(&model_path).unwrap_or_else(|_| model_path.clone()),
@@ -1793,14 +2233,13 @@ impl LocalLlamaEngine {
 
         // Fast path: already serving this exact model & config and process is healthy.
         if state.active_model_path.as_ref() == Some(&canonical_model)
-            && state.active_config.as_ref() == Some(&effective_cfg)
+            && state.active_config.as_ref() == Some(&cfg)
             && state.child_is_alive()
             && state.base_url.is_some()
         {
             self.touch_activity();
             return Ok(self.status_snapshot());
         }
-        let cfg = effective_cfg;
 
         // Shut down any previous managed server before switching model or launch config.
         Self::shutdown_state_locked(&mut state, &self.inner.logs, true).await;
@@ -1841,14 +2280,18 @@ impl LocalLlamaEngine {
         }
 
         // 4. Locate llama-server binary and spawn managed child with GPU -> CPU fallback.
-        let extra_dirs = read_recover(&self.inner.extra_search_dirs)
-            .clone();
+        let extra_dirs = self.runner_search_dirs();
         let exe = find_llama_server_executable(
             Some(cfg.server_executable_path.as_str()),
             Some(&model_path),
             &extra_dirs,
         )
         .ok_or(LocalLlamaError::ExecutableNotFound)?;
+        if let Err(advisory) = check_bonsai_runner(&exe, &model_path).await {
+            let msg = format!("Runner version advisory: {advisory}");
+            warn!("{msg}");
+            self.record_log(LocalEngineLogSource::Lifecycle, &msg);
+        }
 
         let mmproj_file = if cfg.vision_projector_enabled {
             find_mmproj_file(&model_path)
@@ -1856,7 +2299,7 @@ impl LocalLlamaEngine {
             None
         };
 
-        let candidates: Vec<(i32, HardwareBackend)> = if cfg.gpu_layers == 0 {
+        let candidates: Vec<(i32, HardwareBackend)> = if cfg.gpu_layers == 0 || is_bundled_cpu_runner(&exe) {
             vec![(0, HardwareBackend::Cpu)]
         } else if cfg.cpu_fallback {
             vec![
@@ -1880,6 +2323,7 @@ impl LocalLlamaEngine {
         let mut mmproj_failed = false;
         let mut optional_flags_unsupported = false;
         let mut last_error: Option<LocalLlamaError> = None;
+        let _start = crate::model_fit::START.lock().await;
 
         for (gpu_layers, target_backend) in candidates {
             let mut try_with_mmproj = mmproj_file.is_some() && !mmproj_failed;
@@ -1889,24 +2333,63 @@ impl LocalLlamaEngine {
                     return Err(LocalLlamaError::Cancelled);
                 }
 
+                let projector = if try_with_mmproj { mmproj_file.as_ref() } else { None };
+                let adapted = crate::model_fit::adapt_gguf_launch(
+                    model_path.clone(),
+                    projector.cloned(),
+                    cfg.clone(),
+                    gpu_layers,
+                    !optional_flags_unsupported,
+                )
+                .await;
+                if is_cancelled(cancel_rx) {
+                    self.update_status_from_state(&state, LocalEngineState::Uninitialized, None, None);
+                    return Err(LocalLlamaError::Cancelled);
+                }
+                let mut launch_cfg = cfg.clone();
+                match adapted {
+                    Ok(res) => {
+                        self.record_log(LocalEngineLogSource::Lifecycle, &res.plan.explanation);
+                        if let Some(note) = &res.note {
+                            self.record_log(LocalEngineLogSource::Lifecycle, note);
+                        }
+                        launch_cfg.context_tokens = res.context_tokens;
+                        launch_cfg.moe_cpu_layers = res.moe_cpu_layers;
+                    }
+                    Err(err) => {
+                        self.record_log(
+                            LocalEngineLogSource::Lifecycle,
+                            &format!("Memory estimate advisory unavailable: {err}"),
+                        );
+                    }
+                }
                 let port = find_free_loopback_port(start_port).ok_or_else(|| {
                     LocalLlamaError::ServerStartFailed(format!(
                         "No free loopback port available starting at {start_port}"
                     ))
                 })?;
                 let started_url = format!("http://{LOOPBACK_HOST}:{port}");
-                let launch_api_key = if !optional_flags_unsupported {
+                let launch_api_key = if launch_cfg.share_on_lan {
+                    let key = if launch_cfg.lan_api_key.is_empty() {
+                        generate_lan_api_key()
+                    } else {
+                        launch_cfg.lan_api_key.clone()
+                    };
+                    if let Some(ip) = detect_lan_ipv4() {
+                        self.record_log(
+                            LocalEngineLogSource::Lifecycle,
+                            &format!("Office LAN Hub active at http://{ip}:{port} (Bearer auth enforced)"),
+                        );
+                    }
+                    Some(key)
+                } else if !optional_flags_unsupported {
                     Some(generate_api_key())
                 } else {
                     None
                 };
-                let args = cfg.build_launch_args(
+                let args = launch_cfg.build_launch_args(
                     &model_path,
-                    if try_with_mmproj {
-                        mmproj_file.as_deref()
-                    } else {
-                        None
-                    },
+                    projector.map(PathBuf::as_path),
                     port,
                     gpu_layers,
                     launch_api_key.as_deref(),
@@ -1916,12 +2399,13 @@ impl LocalLlamaEngine {
                 self.record_log(
                     LocalEngineLogSource::Lifecycle,
                     &format!(
-                        "launch: {} port={port} ngl={gpu_layers} ctx={} fa={} kv={}",
+                        "launch: {} port={port} ngl={gpu_layers} ctx={} moe_cpu={} fa={} kv={}",
                         exe.file_name().and_then(|s| s.to_str()).unwrap_or("llama-server"),
-                        cfg.context_tokens,
-                        cfg.flash_attention && !optional_flags_unsupported,
+                        launch_cfg.context_tokens,
+                        launch_cfg.moe_cpu_layers,
+                        launch_cfg.flash_attention && !optional_flags_unsupported,
                         if gpu_layers != 0 && !optional_flags_unsupported {
-                            cfg.kv_cache_quant.as_flag_value()
+                            launch_cfg.kv_cache_quant.as_flag_value()
                         } else {
                             "f16"
                         }
@@ -1975,45 +2459,39 @@ impl LocalLlamaEngine {
                     .take()
                     .map(|err| spawn_log_drainer(err, self.inner.clone()));
 
-                let ready_res = wait_for_healthy(
-                    &self.inner.client,
-                    Some(&mut child),
-                    &started_url,
-                    launch_api_key.as_deref(),
-                    health_timeout,
-                    poll_interval,
-                    cancel_rx,
-                )
-                .await;
+                let ready_res: Result<Option<(bool, u32)>, LocalLlamaError> = async {
+                    if !wait_for_healthy(
+                        &self.inner.client, Some(&mut child), &started_url,
+                        launch_api_key.as_deref(), health_timeout, poll_interval, cancel_rx,
+                    ).await? {
+                        return Ok(None);
+                    }
+                    Ok(Some(probe_server_props(
+                        &self.inner.client, &started_url, launch_api_key.as_deref(), &self.inner.logs,
+                    ).await))
+                }.await;
 
                 match ready_res {
-                    Ok(true) => {
+                    Ok(Some((vision, n_ctx))) => {
                         info!(url = %started_url, backend = ?target_backend, "local llama-server ready");
                         self.record_log(
                             LocalEngineLogSource::Lifecycle,
                             &format!("ready at {started_url} (backend={target_backend:?})"),
                         );
-                        let (vision, n_ctx) = probe_server_props(
-                            &self.inner.client,
-                            &started_url,
-                            launch_api_key.as_deref(),
-                            &self.inner.logs,
-                        )
-                        .await;
-
                         state.child = Some(child);
                         state.stdout_task = stdout_task;
                         state.stderr_task = stderr_task;
                         state.base_url = Some(started_url);
                         state.api_key = launch_api_key;
                         state.owns_process = true;
+                        state.monitor = Some(Monitor::spawn(&self.inner, gpu_layers != 0, Self::memory_tick));
                         state.active_model_path = Some(canonical_model);
                         state.active_model_id = Some(model_id);
                         state.active_config = Some(cfg.clone());
                         state.active_backend = Some(target_backend);
                         state.vision_enabled = vision;
                         state.context_window_tokens =
-                            if n_ctx > 0 { n_ctx } else { cfg.context_tokens };
+                            if n_ctx > 0 { n_ctx } else { launch_cfg.context_tokens };
 
                         self.touch_activity();
                         state.idle_generation = state.idle_generation.wrapping_add(1);
@@ -2027,7 +2505,7 @@ impl LocalLlamaEngine {
                         );
                         return Ok(self.status_snapshot());
                     }
-                    Ok(false) => {
+                    Ok(None) => {
                         let exit_status = child.try_wait().ok().flatten();
                         terminate_child_and_drainers(
                             child,
@@ -2088,12 +2566,13 @@ impl LocalLlamaEngine {
                             DEFAULT_SHUTDOWN_WAIT,
                         )
                         .await;
-                        self.update_status_from_state(
-                            &state,
-                            LocalEngineState::Uninitialized,
-                            None,
-                            None,
-                        );
+                        if let LocalLlamaError::MemoryPressure(reason) = &err {
+                            self.record_log(LocalEngineLogSource::Lifecycle, reason);
+                            self.update_status_from_state(&state, LocalEngineState::Error, Some(reason.clone()), None);
+                            self.inner.memory_events.notify(Some(reason.clone()));
+                        } else {
+                            self.update_status_from_state(&state, LocalEngineState::Uninitialized, None, None);
+                        }
                         return Err(err);
                     }
                 }
@@ -2113,6 +2592,37 @@ impl LocalLlamaEngine {
             None,
         );
         Err(err)
+    }
+
+    async fn memory_tick(
+        inner: Arc<LocalLlamaInner>,
+        monitor: Arc<Monitor>,
+        sample: gestu_model_fit::pressure::Reading,
+    ) {
+        let engine = Self { inner };
+        let Ok(mut state) = engine.inner.lifecycle.try_lock() else { return };
+        if !state.owns_process || state.child.is_none() || !monitor.current(&state.monitor) {
+            return;
+        }
+        if state.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_)))) {
+            // The server exited independently. Retain normal crash recovery semantics.
+            Self::shutdown_state_locked(&mut state, &engine.inner.logs, true).await;
+            engine.update_status_from_state(
+                &state, LocalEngineState::Error, Some("Local runner exited.".into()), None,
+            );
+            drop(state);
+            engine.inner.memory_events.notify(None);
+            return;
+        }
+        let reason = monitor.evaluate(sample, &engine.inner.status);
+        if let Some(message) = &reason {
+            engine.record_log(LocalEngineLogSource::Lifecycle, message);
+            Self::shutdown_state_locked(&mut state, &engine.inner.logs, true).await;
+            engine.update_status_from_state(&state, LocalEngineState::Uninitialized, None, Some(Vec::new()));
+            write_recover(&engine.inner.status).memory_status = Some(message.clone());
+        }
+        drop(state);
+        engine.inner.memory_events.notify(reason);
     }
 
     fn spawn_idle_watchdog(&self, cfg: &LlamaLaunchConfig, generation: u64) -> Option<JoinHandle<()>> {
@@ -2185,6 +2695,14 @@ impl LocalLlamaEngine {
 
     /// Cleanly and deadlock-free shuts down any managed local server process (GGUF, Basalt, or
     /// SafeTensors) and drains pipes.
+    async fn shutdown_gguf_only(&self) {
+        let mut state = self.inner.lifecycle.lock().await;
+        if state.child.is_some() || state.base_url.is_some() {
+            Self::shutdown_state_locked(&mut state, &self.inner.logs, true).await;
+            self.update_status_from_state(&state, LocalEngineState::Uninitialized, None, Some(Vec::new()));
+        }
+    }
+
     pub async fn shutdown(&self) {
         self.inner.basalt.shutdown().await;
         self.inner.safetensors.shutdown().await;
@@ -2206,6 +2724,7 @@ impl LocalLlamaEngine {
             idle.abort();
         }
         let owns = state.owns_process;
+        state.monitor = None;
         let child = state.child.take();
         let stdout_task = state.stdout_task.take();
         let stderr_task = state.stderr_task.take();
@@ -2295,8 +2814,12 @@ impl LocalLlamaEngine {
             )
             && resolved.format != LocalModelFormat::Gguf
         {
+            // Shut down any running llama-server before delegating to Basalt or SafeTensors so
+            // two large local models never compete for VRAM/RAM simultaneously.
+            self.shutdown_gguf_only().await;
             return match resolved.format {
                 LocalModelFormat::Basalt => {
+                    self.inner.safetensors.shutdown().await;
                     *write_recover(&self.inner.active_format) =
                         LocalModelFormat::Basalt;
                     self.inner
@@ -2324,7 +2847,7 @@ impl LocalLlamaEngine {
 
         for attempt in 0..2 {
             self.ensure_started(model_selector, cancel_rx).await?;
-            let (base_url, api_key, vision_enabled, context_window_tokens, owns_process) = {
+            let (base_url, api_key, vision_enabled, context_window_tokens, owns_process, lease) = {
                 let st = self.inner.lifecycle.lock().await;
                 (
                     st.base_url.clone().ok_or_else(|| {
@@ -2334,15 +2857,23 @@ impl LocalLlamaEngine {
                     st.vision_enabled,
                     st.context_window_tokens,
                     st.owns_process,
+                    st.monitor.as_ref().map(|m| m.subscribe()),
                 )
             };
             let cfg = self.config();
+            let active_model_hint = {
+                let st = self.inner.lifecycle.lock().await;
+                st.active_model_id
+                    .clone()
+                    .unwrap_or_else(|| model_selector.to_string())
+            };
             let mut emitted_visible = false;
-            let res = stream_llama_chat_completions(
+            let stream = stream_llama_chat_completions_with_model_hint(
                 &self.inner.client,
                 &base_url,
                 api_key.as_deref(),
                 &cfg,
+                Some(active_model_hint.as_str()),
                 vision_enabled,
                 context_window_tokens,
                 req.messages,
@@ -2360,8 +2891,8 @@ impl LocalLlamaEngine {
                     }
                     on_event(ev);
                 },
-            )
-            .await;
+            );
+            let res = runtime_memory::protect(lease, stream).await;
 
             match res {
                 Ok(resp) => {
@@ -2422,9 +2953,10 @@ impl LocalLlamaEngine {
         system_prompt: Option<&str>,
         tools: &[ToolSchema],
     ) -> Option<u64> {
-        let (base_url, api_key) = {
+        let _active_guard = ActiveRequestGuard::new(&self.inner);
+        let (base_url, api_key, _lease) = {
             let st = self.inner.lifecycle.lock().await;
-            (st.base_url.clone()?, st.api_key.clone())
+            (st.base_url.clone()?, st.api_key.clone(), st.monitor.as_ref().map(|m| m.subscribe()))
         };
 
         let mut plain_messages = Vec::new();
@@ -2966,13 +3498,16 @@ fn build_local_openai_messages(
                 let image_count = msg
                     .attachments
                     .iter()
-                    .filter(|a| a.mime_type.to_ascii_lowercase().starts_with("image/"))
+                    .filter(|a| crate::messages::is_raster_image_mime(&a.mime_type))
                     .count();
                 if image_count > 0 && (!vision_enabled || !keep_image_set.contains(&idx)) {
                     let split = split_attachments(&msg.attachments);
+                    let (doc_text, _) =
+                        crate::messages::extract_document_attachments_text(&msg.attachments, true);
                     let mut text = format!(
-                        "{}{}{}",
+                        "{}{}{}{}",
                         split.text_prefix,
+                        doc_text,
                         unconsumable_note(&msg.attachments),
                         msg.text()
                     );
@@ -3054,6 +3589,29 @@ pub(crate) fn apply_local_thinking(body: &mut Value, thinking: ThinkingDepth) {
     }
 }
 
+/// Selects sensible architecture-aware sampling defaults for local GGUF models.
+pub(crate) fn sampling_for_local_model(
+    model_hint: Option<&str>,
+    thinking: ThinkingDepth,
+) -> (f64, f64, u32, f64) {
+    let name = model_hint.unwrap_or("").to_ascii_lowercase();
+    if name.contains("gemma-3")
+        || name.contains("gemma3")
+        || name.contains("gemma-4")
+        || name.contains("gemma4")
+    {
+        (1.0, 0.95, 64, 0.0)
+    } else if (name.contains("qwen3") || name.contains("qwen-3")) && thinking != ThinkingDepth::Off {
+        (0.6, 0.95, 20, 0.0)
+    } else if name.contains("deepseek-r1") || name.contains("deepseek_r1") {
+        (0.6, 0.95, 40, 0.05)
+    } else if name.contains("devstral") || name.contains("mistral") || name.contains("ministral") {
+        (0.2, 0.95, 40, 0.05)
+    } else {
+        (0.7, 0.9, 40, 0.05)
+    }
+}
+
 /// Streams a single `/v1/chat/completions` request against a `llama-server` endpoint with full
 /// support for answer deltas, reasoning/thinking deltas, OpenAI tool calls, `timings`, and
 /// cooperative cancellation.
@@ -3063,6 +3621,45 @@ pub async fn stream_llama_chat_completions<F>(
     base_url: &str,
     api_key: Option<&str>,
     config: &LlamaLaunchConfig,
+    vision_enabled: bool,
+    context_window_tokens: u32,
+    messages: &[ChatMessage],
+    system_prompt: Option<&str>,
+    tools: &[ToolSchema],
+    thinking: ThinkingDepth,
+    request_timeout: Option<Duration>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    on_event: F,
+) -> Result<StreamingChatResponse, LlmError>
+where
+    F: FnMut(StreamEvent) + Send,
+{
+    stream_llama_chat_completions_with_model_hint(
+        client,
+        base_url,
+        api_key,
+        config,
+        None,
+        vision_enabled,
+        context_window_tokens,
+        messages,
+        system_prompt,
+        tools,
+        thinking,
+        request_timeout,
+        cancel_rx,
+        on_event,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_llama_chat_completions_with_model_hint<F>(
+    client: &Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    config: &LlamaLaunchConfig,
+    model_hint: Option<&str>,
     vision_enabled: bool,
     context_window_tokens: u32,
     messages: &[ChatMessage],
@@ -3081,14 +3678,16 @@ where
     }
 
     let wire_messages = build_local_openai_messages(messages, system_prompt, vision_enabled);
+    let (temperature, top_p, top_k, min_p) = sampling_for_local_model(model_hint, thinking);
     let mut body = json!({
         "messages": wire_messages,
         "stream": true,
         "stream_options": { "include_usage": true },
-        "temperature": 0.7,
-        "top_p": 0.9,
-        "top_k": 40,
-        "min_p": 0.05,
+        "cache_prompt": true,
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+        "min_p": min_p,
     });
     if config.max_output_tokens > 0 {
         body["max_tokens"] = Value::Number(config.max_output_tokens.into());
@@ -3143,6 +3742,7 @@ where
     }
 
     let mut accumulator = StreamAccumulator::new();
+    let mut think_extractor = crate::stream::ThinkTagExtractor::new();
     let mut byte_stream = resp.bytes_stream();
     let mut buffer: Vec<u8> = Vec::with_capacity(4096);
     let mut decoder = SseDecoder::new();
@@ -3204,9 +3804,10 @@ where
             }
             let text = flexible_content_to_string(delta.content.as_ref());
             if !text.is_empty() {
-                let ev = StreamEvent::Text(text);
-                accumulator.apply(&ev);
-                on_event(ev);
+                for ev in think_extractor.push(&text) {
+                    accumulator.apply(&ev);
+                    on_event(ev);
+                }
             }
             if let Some(calls) = delta.tool_calls {
                 for tc in calls {
@@ -3260,12 +3861,17 @@ where
         let chunk = chunk_res?;
         buffer.extend_from_slice(&chunk);
 
-        while let Some(nl_pos) = buffer.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = buffer.drain(..=nl_pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+        let mut consumed = 0usize;
+        while let Some(rel_nl) = buffer[consumed..].iter().position(|&b| b == b'\n') {
+            let line_end = consumed + rel_nl;
+            let line = String::from_utf8_lossy(&buffer[consumed..line_end]);
+            consumed = line_end + 1;
             if let Some(ev) = decoder.feed(&line) {
                 handle_sse_data(&ev.data)?;
             }
+        }
+        if consumed > 0 {
+            buffer.drain(..consumed);
         }
     }
 
@@ -3277,6 +3883,10 @@ where
     }
     if let Some(ev) = decoder.flush() {
         handle_sse_data(&ev.data)?;
+    }
+    for tail_ev in think_extractor.finish() {
+        accumulator.apply(&tail_ev);
+        on_event(tail_ev);
     }
 
     if !saw_frame && !saw_done && accumulator.is_empty() {
@@ -3323,13 +3933,26 @@ where
     }
 
     let msg = whole.choices.into_iter().next().and_then(|c| c.message);
-    let text = flexible_content_to_string(msg.as_ref().and_then(|m| m.content.as_ref()));
-    let reasoning = msg.as_ref().and_then(|m| {
-        m.reasoning_content
-            .clone()
-            .or_else(|| m.reasoning.clone())
-            .filter(|s| !s.is_empty())
-    });
+    let raw_text = flexible_content_to_string(msg.as_ref().and_then(|m| m.content.as_ref()));
+    let mut reasoning_buf = msg
+        .as_ref()
+        .and_then(|m| {
+            m.reasoning_content
+                .clone()
+                .or_else(|| m.reasoning.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    let mut text = String::new();
+    let mut ex = crate::stream::ThinkTagExtractor::new();
+    for ev in ex.push(&raw_text).into_iter().chain(ex.finish()) {
+        match ev {
+            StreamEvent::Text(t) => text.push_str(&t),
+            StreamEvent::Reasoning(r) => reasoning_buf.push_str(&r),
+            _ => {}
+        }
+    }
+    let reasoning = (!reasoning_buf.is_empty()).then_some(reasoning_buf);
 
     if let Some(r) = &reasoning {
         on_event(StreamEvent::Reasoning(r.clone()));
@@ -3414,10 +4037,143 @@ mod tests {
     };
     use crate::stream::ServiceCredentials;
 
+    #[tokio::test]
+    async fn runtime_memory_gguf_reports_advisory_without_killing_child() {
+        use crate::runtime_memory::tests::{critical, dummy_child, low};
+        let engine = LocalLlamaEngine::new(Client::new(), LlamaLaunchConfig::default());
+        let session = Monitor::new(false);
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let notices = notifications.clone();
+        engine.set_memory_callback(Arc::new(move |reason| {
+            if reason.is_some() { notices.fetch_add(1, Ordering::SeqCst); }
+        }));
+        {
+            let mut state = engine.inner.lifecycle.lock().await;
+            state.child = Some(dummy_child());
+            state.monitor = Some(session.clone());
+            state.base_url = Some("http://127.0.0.1:18089".into());
+            state.owns_process = true;
+            engine.update_status_from_state(&state, LocalEngineState::Ready, None, None);
+        }
+        LocalLlamaEngine::memory_tick(engine.inner.clone(), session.clone(), low()).await;
+        LocalLlamaEngine::memory_tick(engine.inner.clone(), session, critical()).await;
+        assert!(engine.inner.lifecycle.lock().await.child_is_alive());
+        let status = engine.status_snapshot();
+        assert_eq!(status.state, LocalEngineState::Ready);
+        assert!(status.memory_status.unwrap().contains("advisory"));
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+        assert!(!engine.is_cuda_safe_mode());
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn runtime_memory_monitor_detaches_when_the_runner_exits() {
+        use crate::runtime_memory::tests::dummy_child;
+        let engine = LocalLlamaEngine::new(Client::new(), LlamaLaunchConfig::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        engine.set_memory_callback(Arc::new(move |message| {
+            let _ = tx.send(message);
+        }));
+        let mut child = dummy_child();
+        child.kill().await.unwrap();
+        {
+            let mut state = engine.inner.lifecycle.lock().await;
+            state.child = Some(child);
+            state.owns_process = true;
+            state.monitor = Some(Monitor::spawn(&engine.inner, false, LocalLlamaEngine::memory_tick));
+        }
+        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv()).await.unwrap();
+        assert_eq!(event, Some(None), "ordinary exit must not send a pressure warning");
+        assert!(engine.inner.lifecycle.lock().await.monitor.is_none());
+        assert_eq!(engine.status_snapshot().state, LocalEngineState::Error);
+    }
+
+    // Optional desktop smoke test. Only explicitly supplied local files are considered.
+    #[ignore = "requires an explicitly selected GGUF and compatible CPU runner"]
+    #[tokio::test]
+    async fn desktop_gguf_smoke() {
+        let file = PathBuf::from(std::env::var_os("GESTU_SMOKE_GGUF").unwrap());
+        let exe = std::env::var("GESTU_SMOKE_RUNNER").unwrap();
+        assert!(file.is_file() && Path::new(&exe).is_file());
+        let cfg = LlamaLaunchConfig {
+            gpu_layers: 0, threads: 2, context_tokens: 2048, ram_cache_mb: 0,
+            cache_reuse_tokens: 0, cpu_fallback: false, reuse_existing_server: false,
+            vision_projector_enabled: false, server_executable_path: exe,
+            models_dir: Some(file.parent().unwrap().to_owned()), ..Default::default()
+        };
+        let client = Client::builder().no_proxy().build().unwrap();
+        let engine = LocalLlamaEngine::new(client.clone(), cfg);
+        let report = engine.check_fit(file.clone()).await.unwrap();
+        println!("{report}");
+        if std::env::var("GESTU_SMOKE_GENERATE").as_deref() != Ok("1") { return; }
+        assert!(gestu_model_fit::hardware::ram_memory().unwrap().free >= 15*1024);
+        let start = std::time::Instant::now();
+        let snapshot = engine.ensure_started(file.to_str().unwrap(), None).await.unwrap();
+        let load = start.elapsed();
+        let (key, lease) = {
+            let st = engine.inner.lifecycle.lock().await;
+            assert!(st.owns_process);
+            (st.api_key.clone().unwrap(), st.monitor.as_ref().unwrap().subscribe())
+        };
+        let url = snapshot.active_server_url.unwrap();
+        let result = client.post(format!("{url}/completion")).bearer_auth(key)
+            .timeout(Duration::from_secs(50))
+            .json(&json!({"prompt":"The capital of France is","temperature":0.0,"n_predict":8,"stream":false}))
+            .send().await;
+        let body = match result {
+            Ok(r) => r.json::<Value>().await,
+            Err(err) => Err(err),
+        };
+        drop(lease);
+        engine.shutdown().await;
+        let response = body.unwrap();
+        println!("Load {load:?}, timings {}, output {:?}", response["timings"], response["content"]);
+        assert!(response["content"].as_str().unwrap_or_default().to_lowercase().contains("paris"));
+        assert_eq!(engine.status_snapshot().state, LocalEngineState::Uninitialized);
+    }
+
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn bundled_cpu_marker_applies_only_to_that_runner_directory() {
+        let dir = temp_dir("cpu-marker");
+        let exe = dir.join("llama-server.exe");
+        assert!(!is_bundled_cpu_runner(&exe));
+        std::fs::write(dir.join("gestu-cpu-only.txt"), "cpu").unwrap();
+        assert!(is_bundled_cpu_runner(&exe));
+        assert!(!is_bundled_cpu_runner(&dir.join("custom").join("llama-server.exe")));
+
+        // A GPU-capable runner in a lower-priority directory beats a bundled CPU-only runner.
+        let gpu_dir = dir.join("gpu");
+        std::fs::create_dir_all(&gpu_dir).unwrap();
+        let gpu_exe = gpu_dir.join("llama-server.exe");
+        std::fs::write(&gpu_exe, b"gpu-stub").unwrap();
+        std::fs::write(&exe, b"cpu-stub").unwrap();
+        let found = find_llama_server_executable(None, None, &[dir.clone(), gpu_dir.clone()]);
+        assert_eq!(found, Some(gpu_exe));
+
+        // Architecture-aware sampling defaults adapt cleanly across model families.
+        assert_eq!(
+            sampling_for_local_model(Some("gemma-4-26b-a4b.gguf"), ThinkingDepth::Default),
+            (1.0, 0.95, 64, 0.0)
+        );
+        assert_eq!(
+            sampling_for_local_model(Some("Qwen3-30B-A3B.gguf"), ThinkingDepth::High),
+            (0.6, 0.95, 20, 0.0)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bonsai_version_uses_only_the_runner_build_number() {
+        assert_eq!(llama_build("CUDA 13.0\nversion: 10743 (abc)\n"), Some(10743));
+        assert_eq!(llama_build("version: b11556 (abc)"), Some(11556));
+        assert_eq!(llama_build("version: 0.6.0-dev (build 11556, commit a9d27ac69)"), Some(11556));
+        assert_eq!(llama_build("CUDA 13010"), None);
     }
 
     #[test]
@@ -3441,9 +4197,9 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-fitt", "1536"]));
         assert!(!args.iter().any(|a| a == "-ngl"));
         assert!(args.iter().any(|a| a == "--jinja"));
-        assert!(args.windows(2).any(|w| w == ["--reasoning-format", "deepseek"]));
+        assert!(args.windows(2).any(|w| w == ["--reasoning-format", "auto"]));
         assert!(args.windows(2).any(|w| w == ["-np", "1"]));
-        assert!(args.windows(2).any(|w| w == ["-ub", "256"]));
+        assert!(args.windows(2).any(|w| w == ["-ub", "512"]));
         assert!(args.iter().any(|a| a == "--no-webui"));
         assert!(args.windows(2).any(|w| w == ["--api-key", "secret-token-123"]));
         assert!(args.windows(2).any(|w| w == ["-fa", "on"]));
@@ -3451,6 +4207,24 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
         assert!(args.windows(2).any(|w| w == ["--cache-reuse", "256"]));
         assert!(!args.iter().any(|a| a == "-t"));
+
+        // Hybrid MoE expert offload (`-cmoe` / `-ncmoe N`) uses explicit `-ngl` + auto CPU threads.
+        let moe_cfg = LlamaLaunchConfig {
+            moe_cpu_layers: 16,
+            ..Default::default()
+        };
+        let moe_args = moe_cfg.build_launch_args(&model, None, 8092, DEFAULT_GPU_LAYERS, None, true);
+        assert!(moe_args.windows(2).any(|w| w == ["-ngl", "99"]));
+        assert!(moe_args.windows(2).any(|w| w == ["-ncmoe", "16"]));
+        assert!(!moe_args.iter().any(|a| a == "-fit"));
+        assert!(moe_args.iter().any(|a| a == "-t"));
+
+        let all_moe_cfg = LlamaLaunchConfig {
+            moe_cpu_layers: -1,
+            ..Default::default()
+        };
+        let all_moe_args = all_moe_cfg.build_launch_args(&model, None, 8093, DEFAULT_GPU_LAYERS, None, true);
+        assert!(all_moe_args.iter().any(|a| a == "-cmoe"));
 
         let redacted = redact_launch_args(&args);
         assert!(redacted.windows(2).any(|w| w == ["--api-key", "<redacted>"]));
@@ -3478,6 +4252,59 @@ mod tests {
         assert!(!ram_kv_args.iter().any(|a| a == "-fit"));
         assert!(ram_kv_args.iter().any(|a| a == "-nkvo"));
         assert!(ram_kv_args.windows(2).any(|w| w == ["--cache-ram", "12288"]));
+
+        // Qwen4 GGUF enables 3-tier lazy NVMe PLE (`--lazy-mode auto --load-mode none`),
+        // preserves native `-fit on`, and auto-tunes physical CPU decode threads (`-t`/`-tb`).
+        let qwen4_model = PathBuf::from(r"D:\Models\Qwen4-35B-A3B-Heretic-Q4_K_M.gguf");
+        let qwen4_args = cfg.build_launch_args(
+            &qwen4_model,
+            None,
+            8094,
+            DEFAULT_GPU_LAYERS,
+            None,
+            true,
+        );
+        assert!(qwen4_args.windows(2).any(|w| w == ["-fit", "on"]));
+        assert!(!qwen4_args.iter().any(|a| a == "-ngl"));
+        assert!(qwen4_args.windows(2).any(|w| w == ["--lazy-mode", "auto"]));
+        assert!(qwen4_args.windows(2).any(|w| w == ["--load-mode", "none"]));
+        assert!(qwen4_args.iter().any(|a| a == "-t"));
+        assert!(qwen4_args.iter().any(|a| a == "-tb"));
+
+        // Office LAN Hub binds 0.0.0.0 with persistent Bearer key, and redacts the key cleanly.
+        let lan_cfg = LlamaLaunchConfig {
+            share_on_lan: true,
+            lan_api_key: "gestu-lan-testtoken".into(),
+            ..Default::default()
+        };
+        let lan_args = lan_cfg.build_launch_args(
+            &model,
+            None,
+            8089,
+            DEFAULT_GPU_LAYERS,
+            Some("gestu-lan-testtoken"),
+            true,
+        );
+        assert!(lan_args.windows(2).any(|w| w == ["--host", "0.0.0.0"]));
+        assert!(lan_args.windows(2).any(|w| w == ["--api-key", "gestu-lan-testtoken"]));
+        let lan_redacted = redact_launch_args(&lan_args);
+        assert!(!lan_redacted.iter().any(|a| a.contains("gestu-lan-testtoken")));
+
+        // Runtime release asset selection picks the right Windows x64 zips for CUDA, Vulkan, CPU.
+        let fake_assets = vec![
+            ("llama-b13269-bin-win-cuda-12.4-x64.zip".into(), "https://ex/cuda.zip".into()),
+            ("cudart-llama-bin-win-cuda-12.4-x64.zip".into(), "https://ex/cudart.zip".into()),
+            ("llama-b13269-bin-win-vulkan-x64.zip".into(), "https://ex/vulkan.zip".into()),
+            ("llama-b13269-bin-win-cpu-x64.zip".into(), "https://ex/cpu.zip".into()),
+        ];
+        let cuda_zips = select_llama_release_asset_urls(&fake_assets, LlamaRuntimeBackend::Cuda124).unwrap();
+        assert_eq!(cuda_zips.len(), 2);
+        let vk_zips = select_llama_release_asset_urls(&fake_assets, LlamaRuntimeBackend::Vulkan).unwrap();
+        assert_eq!(vk_zips.len(), 1);
+        assert!(vk_zips[0].0.contains("vulkan"));
+        let cpu_zips = select_llama_release_asset_urls(&fake_assets, LlamaRuntimeBackend::Cpu).unwrap();
+        assert_eq!(cpu_zips.len(), 1);
+        assert!(cpu_zips[0].0.contains("cpu"));
     }
 
     #[test]
@@ -3485,7 +4312,8 @@ mod tests {
         let model = PathBuf::from(r"C:\models\model.gguf");
         let mmproj = PathBuf::from(r"C:\models\mmproj-BF16.gguf");
 
-        // CPU mode omits flash attention and KV cache quantization, includes explicit threads.
+        // CPU mode retains flash attention and KV cache quantization to cut RAM and bandwidth,
+        // and includes explicit threads.
         let cpu_cfg = LlamaLaunchConfig {
             context_tokens: 8_192,
             gpu_layers: 0,
@@ -3497,11 +4325,12 @@ mod tests {
         let cpu_args = cpu_cfg.build_launch_args(&model, Some(&mmproj), 8090, 0, None, true);
         assert!(cpu_args.windows(2).any(|w| w == ["-ngl", "0"]));
         assert!(!cpu_args.iter().any(|a| a == "-fit"));
-        assert!(!cpu_args.iter().any(|a| a == "-fa"));
-        assert!(!cpu_args.iter().any(|a| a == "-ctk"));
-        assert!(!cpu_args.iter().any(|a| a == "-ctv"));
+        assert!(cpu_args.windows(2).any(|w| w == ["-fa", "on"]));
+        assert!(cpu_args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
+        assert!(cpu_args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
         assert!(cpu_args.windows(2).any(|w| w == ["-t", "8"]));
         assert!(cpu_args.windows(2).any(|w| w == ["--mmproj", r"C:\models\mmproj-BF16.gguf"]));
+        assert!(cpu_args.iter().any(|a| a == "--no-mmproj-offload"));
 
         // Quantized KV (Q4_0) forces `-fa on` even when `flash_attention` is false, and extra_args
         // override `-ub`.
@@ -3546,6 +4375,15 @@ mod tests {
         assert_eq!(weird.threads, MAX_THREADS);
         assert_eq!(weird.vram_headroom_mb, MAX_VRAM_HEADROOM_MB);
         assert_eq!(weird.external_server_url, "http://127.0.0.1:8080");
+
+        let ctx_128k_cap = LlamaLaunchConfig {
+            context_tokens: 262_144,
+            kv_cache_in_ram: true,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(ctx_128k_cap.context_tokens, MAX_CONTEXT_TOKENS);
+        assert!(!ctx_128k_cap.auto_context);
     }
 
     #[test]

@@ -1,17 +1,26 @@
 pub mod adapters;
 pub mod catalog;
 pub mod compaction;
+pub mod documents;
 pub mod engine;
 pub mod local_engines;
 pub mod local_llama;
 pub mod local_models;
 pub mod messages;
+mod model_fit;
+mod runtime_memory;
 pub mod pricing;
 pub mod pro;
 pub mod prompt;
 pub mod prompt_ui;
 pub mod sse;
 pub mod stream;
+pub mod subscription_auth;
+pub mod trace_log;
+pub mod trial;
+pub mod wire_tap;
+
+pub use gestu_model_fit::{HardwareAdvisor, HardwareTier};
 
 /// Recover-on-poison lock (mirror of gestu-storage `db::lock_recover`): a
 /// panicking holder must not permanently wedge later callers — `into_inner()`
@@ -730,6 +739,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pro_unlock_keeps_free_limits_and_meta_keeps_its_own_routing() {
+        use crate::pro::{ProPlan, FREE_MANAGED_MODEL_ALIAS};
+        use gestu_storage::models::ServiceInstance;
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let base = spawn_http_sequence(["gestu_pro_monthly", "gestu_pro_lifetime"]
+            .into_iter().map(|plan| {
+                let body = serde_json::json!({
+                    "ok":true,"licenceToken":"test-seat","plan":plan,
+                    "virtualKey": if plan.ends_with("lifetime") {"lifetime_no_cloud"} else {"test-managed"}
+                });
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}")
+            }).collect()).await;
+        let prov = ProKeyProvisioner::with_endpoints(reqwest::Client::new(), &base, &base);
+        let pro = ProManager::new(settings.clone(), prov);
+        let code = "GESTU-AAAAA-BBBBB-CCCCC-DDDDD";
+        pro.redeem(code, 1000).await.unwrap();
+        assert_eq!(pro.entitlement().plan, ProPlan::Pro);
+        assert!(pro.select_paid_cloud());
+        let own = ServiceInstance { instance_id: "personal-meta".into(), service_id: "meta".into() };
+        settings.set_instance_api_key(&own.instance_id, "my-provider");
+        assert!(pro.managed_base_url_for_instance(&own).is_none());
+        assert!(pro.managed_prompt_alias(&own).is_none());
+        pro.redeem(code, 2000).await.unwrap();
+        assert!(pro.is_pro_features_unlocked(2000));
+        assert_eq!(pro.entitlement().plan, ProPlan::Unlock);
+        assert_eq!(pro.entitlement().plan.model_alias(), FREE_MANAGED_MODEL_ALIAS);
+        assert!(pro.virtual_key().is_empty());
+        assert!(!pro.select_paid_cloud());
+    }
+
+    #[test]
+    fn free_managed_desktop_requires_explicit_selection_even_on_legacy_profiles() {
+        use crate::pro::{FreeManagedCloudManager, FREE_MANAGED_INSTANCE_ID};
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let prov = ProKeyProvisioner::new(reqwest::Client::new());
+        let free = FreeManagedCloudManager::new(settings.clone(), prov);
+        assert!(settings.configured_service_instances().is_empty());
+        settings.set_current_service_id(FREE_MANAGED_INSTANCE_ID);
+        assert!(free.check_trial().is_err());
+        settings.set_total_privacy_mode(true);
+        assert!(!free.select_for_chat());
+        assert!(settings.configured_service_instances().is_empty());
+        settings.set_total_privacy_mode(false);
+        assert!(free.select_for_chat());
+        assert!(free.check_trial().is_ok());
+        assert!(free.virtual_key(1000).is_empty());
+        assert_eq!(settings.current_service_id(), FREE_MANAGED_INSTANCE_ID);
+        settings.set_current_service_id("personal");
+        assert!(free.check_trial().is_err());
+        assert_eq!(settings.current_service_id(), "personal");
+        assert!(free.select_for_chat());
+        assert_eq!(settings.configured_service_instances().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn desktop_trial_stops_after_five_replies_and_personal_keys_still_work() {
+        use crate::pro::{FREE_MANAGED_INSTANCE_ID, FreeManagedCloudManager};
+        use crate::stream::LlmError;
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let manager = Arc::new(FreeManagedCloudManager::new(
+            settings.clone(), ProKeyProvisioner::new(reqwest::Client::new()),
+        ));
+        assert!(manager.select_for_chat());
+        let engine = ChatTurnEngine::new(reqwest::Client::new(), None)
+            .with_free_cloud(manager.clone());
+        let ok = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\r\n\r\n",
+            "data: [DONE]\r\n\r\n"
+        );
+        let mut responses = vec!["HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_owned()];
+        responses.extend(vec![ok.to_owned(); 6]);
+        let url = spawn_http_sequence(responses).await;
+        let turn = |trial: bool| TurnParams {
+            candidates: vec![ProviderCandidate {
+                instance_id: if trial { FREE_MANAGED_INSTANCE_ID } else { "personal" }.into(),
+                service: service_by_id("openai-compatible"),
+                credentials: ServiceCredentials {
+                    api_key: "fixture".into(),
+                    base_url: url.clone(),
+                    model_id: "fixture".into(),
+                    is_free_managed_route: trial,
+                    ..Default::default()
+                },
+                fallback_display_name: None,
+            }],
+            history: vec![], system_prompt: None, request_timeout: None, allow_tools: false,
+        };
+        assert!(engine.run_turn(turn(true), None, None, None).await.is_err());
+        assert_eq!(manager.trial_remaining().unwrap(), 5);
+        for n in (0..5).rev() {
+            engine.run_turn(turn(true), None, None, None).await.unwrap();
+            assert_eq!(manager.trial_remaining().unwrap(), n);
+        }
+        manager.reconcile_route(false, 2_000_000_000_000);
+        assert!(!manager.select_for_chat());
+        assert!(manager.ensure_free_token(true, 2_000_000_000_000).await.is_err());
+        assert!(matches!(engine.run_turn(turn(true), None, None, None).await,
+            Err(LlmError::QuotaExceeded { is_free_tier: true, resets_at: None, .. })));
+        engine.run_turn(turn(false), None, None, None).await.unwrap();
+        assert_eq!(manager.trial_remaining().unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn free_managed_cloud_provisions_tracks_quota_and_handles_402_lockout() {
         use crate::pro::{
             FREE_MANAGED_INSTANCE_ID, FREE_MANAGED_MODEL_ALIAS, FreeManagedCloudManager,
@@ -759,6 +872,7 @@ mod tests {
         let prov = ProKeyProvisioner::with_endpoints(reqwest::Client::new(), &prov_base, &prov_base);
         let free = Arc::new(FreeManagedCloudManager::new(settings.clone(), prov));
 
+        assert!(free.select_for_chat());
         let key = free.ensure_free_token(false, jan_ms).await.unwrap();
         assert_eq!(key, "free_vk_1");
         assert!(free.can_route(jan_ms));
@@ -771,6 +885,13 @@ mod tests {
         let rolled = roll_free_managed_quota_if_needed(&free.state().quota, feb_ms);
         assert_eq!(rolled.period_id, "2026-02");
         assert_eq!(rolled.used_tokens, 0);
+
+        let mut exhausted = free.state().quota;
+        exhausted.used_tokens = exhausted.limit_tokens;
+        free.adopt_quota(Some(&exhausted), 0, jan_ms);
+        assert!(free.state().quota.is_exhausted());
+        assert!(free.can_route(jan_ms));
+        assert!(settings.service_instance_enabled(FREE_MANAGED_INSTANCE_ID));
 
         // Simulated 402 QuotaExceeded from managed gateway triggers structured LlmError::QuotaExceeded
         // and updates FreeManagedCloudManager to QuotaExhausted (disabling the row).
@@ -964,7 +1085,10 @@ mod tests {
             });
         }
 
-        let engine = ChatTurnEngine::new(reqwest::Client::new(), None).with_dry_run(true);
+        let trace_tmp = std::env::temp_dir().join(format!("gestu-engine-trace-{}", uuid::Uuid::new_v4()));
+        let engine = ChatTurnEngine::new(reqwest::Client::new(), None)
+            .with_dry_run(true)
+            .with_trace_dir(&trace_tmp);
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let final_history = engine
@@ -1059,6 +1183,35 @@ mod tests {
         let stats = completed_stats.expect("completed event with stats");
         assert_eq!(stats.cache_hit_tokens, 600);
         assert_eq!(stats.cache_miss_tokens, 1_600);
+
+        // Verify structured JSONL trace captured every step & tool call verbatim without leaking secrets.
+        let trace_path = crate::trace_log::daily_trace_path(&trace_tmp);
+        let trace_raw = std::fs::read_to_string(&trace_path).expect("trace jsonl written");
+        assert!(!trace_raw.contains("sk-test"), "trace must never leak API keys");
+        let events: Vec<serde_json::Value> = trace_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid jsonl line"))
+            .collect();
+        let names: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e["event"].as_str())
+            .collect();
+        assert!(names.contains(&"turn_start"), "missing turn_start: {names:?}");
+        assert!(names.contains(&"compaction"), "missing compaction: {names:?}");
+        assert!(names.contains(&"llm_response"), "missing llm_response: {names:?}");
+        assert!(names.contains(&"tool_start"), "missing tool_start: {names:?}");
+        assert!(names.contains(&"tool_end"), "missing tool_end: {names:?}");
+        assert!(names.contains(&"steering"), "missing steering: {names:?}");
+        assert!(names.contains(&"turn_complete"), "missing turn_complete: {names:?}");
+        assert!(
+            events.iter().any(|e| e["event"] == "tool_end" && e["name"] == "fs_read" && e["mode"] == "exec"),
+            "missing exec fs_read tool_end in {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e["event"] == "tool_end" && e["name"] == "fs_write" && e["mode"] == "dry_run"),
+            "missing dry_run fs_write tool_end in {events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&trace_tmp);
     }
 
     #[test]
@@ -1070,9 +1223,10 @@ mod tests {
         use crate::prompt_ui::{UI_NO_TOOL_LOOKUP_RULE, compact_local_ui_section};
         use gestu_storage::models::{MemoryCategory, MemoryEntry};
 
-        assert_eq!(REMOTE_MEMORY_BUDGET_CHARS, 8_000);
+        assert_eq!(REMOTE_MEMORY_BUDGET_CHARS, 3_200);
         assert!(DEFAULT_TOOL_USE_SECTION.contains("NEVER call file, web, memory, or tool-search"));
         assert!(DEFAULT_STRUCTURED_LEARNING_SECTION.contains("memory_store"));
+        assert!(DEFAULT_STRUCTURED_LEARNING_SECTION.contains("skill_create"));
         assert!(DEFAULT_STRUCTURED_LEARNING_SECTION.contains("memory_log"));
         assert!(DEFAULT_STRUCTURED_LEARNING_SECTION.contains("memory_search"));
 

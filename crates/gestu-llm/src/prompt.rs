@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
 use gestu_storage::models::{MemoryEntry, ScheduledTask};
 
-pub const REMOTE_MEMORY_BUDGET_CHARS: usize = 8_000;
-pub const LOCAL_MEMORY_BUDGET_CHARS: usize = 2_000;
+pub const REMOTE_MEMORY_BUDGET_CHARS: usize = 3_200;
+pub const LOCAL_MEMORY_BUDGET_CHARS: usize = 1_200;
+pub const PROMPT_MEMORY_ENTRY_MAX_CHARS: usize = 260;
 
 pub const DEFAULT_HONESTY_RULE: &str =
     "Do not fabricate tool outputs, file contents, citations, or completed work.";
@@ -26,24 +27,25 @@ Check for a tool before saying a capability is unavailable. \
 Built-in Gestu UI response fences (`gestu-ui`, `gestu-widget`, `gestu-art`) are defined directly \
 in this prompt — NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget \
 documentation or schemas. \
-When calling a tool, include a short `summary` in plain layman English explaining what the call does for the user. \
+For interactive websites in the built-in browser: call `browser_navigate`, read the numbered `[N]` \
+elements returned inline, then act with `browser_click(index=N)`, `browser_type(index=N, text=..., submit=true)`, \
+or `browser_scroll(direction=\"down\")`. On long or noisy pages, call `browser_snapshot(filter=\"keyword\")` \
+to locate matching links/buttons/text directly instead of blind scrolling or guessing URLs. \
+When waiting for animations, deals, or async UI updates, pass `wait_ms` (e.g. `wait_ms=1000`–`3000`) on `browser_screenshot`, `browser_snapshot`, or `browser_click` instead of rapid back-to-back polling. \
+For canvas controls, custom widgets, dragging, text selection, or keyboard input inside the built-in browser, ALWAYS use `browser_click(x, y, coord_space=\"screenshot\")` (with optional `end_x`/`end_y`) and `browser_type` — NEVER call `desktop_click`/`desktop_type_text`/`desktop_press_keys` on the built-in browser so the user keeps full control of their mouse and keyboard. \
+To save vision tokens on repeated visual steps, prefer `browser_snapshot` / `browser_eval` whenever DOM text has the state, or take one overview `browser_screenshot` first and then crop only the active area (`x`, `y`, `width`, `height`) on follow-up captures. \
 Summarize noisy output and state any uncertainty — don't dump raw logs.";
 
 pub const LOCAL_TOOL_USE_SECTION: &str = "## Tool Use\n\
 Only call `web_search` or `web_fetch` when the user asks for live, current, or time-sensitive \
-facts (today's weather, live news, current prices, hours, or a specific URL). For general \
-recommendations, comparisons, plans, or choice prompts (hikes, meals, itineraries, picking \
-between options), answer DIRECTLY from your knowledge — do NOT call web tools. \
-Built-in Gestu UI response fences (`gestu-ui`, `gestu-widget`, `gestu-art`) are defined directly \
-in this prompt — NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget \
-documentation or schemas. \
-For arithmetic use the `calculate` tool (one expression) — NEVER call `execute_shell_command`, \
-PowerShell, or Python to compute numbers. Never write code or call shell tools for a chart, \
-calculator, or visualization and never ask the user to run Python or PowerShell for one: reply \
-directly with a `gestu-widget` JSON block (no tool calls needed) and the app draws the sliders, \
-numbers, and chart itself. \
-When you do call a tool, keep calls minimal, include a short `summary` in plain English, and \
-summarize results concisely.";
+facts (weather, news, prices, hours, or a specific URL). For general advice, comparisons, or \
+choices, answer DIRECTLY from your knowledge — do NOT call web tools. \
+Built-in `gestu-ui`, `gestu-widget`, `gestu-art` fences are defined below — NEVER call file, \
+web, memory, or tool-search tools to look up Gestu UI/card/widget docs. \
+For arithmetic use the `calculate` tool — NEVER call `execute_shell_command`, PowerShell, or \
+Python; for charts or calculators reply directly with `gestu-widget` JSON. \
+For interactive sites: `browser_navigate`, act via `browser_click` (by `[N]` or `x,y` on `browser_screenshot`, plus `end_x,end_y` to drag/select), `browser_type`, or `browser_scroll`; use `wait_ms` for animations and never use `desktop_*` on the built-in browser. \
+Use `find_tools`/`load_tools` for extra tools; keep calls minimal and concise.";
 
 pub const DEFAULT_ACTING_SECTION: &str = "## When to Act\n\
 Take the most reasonable interpretation and proceed. \
@@ -53,16 +55,12 @@ opens by asking for what you could have read is the wrong first move. \
 If a first attempt fails, try another approach or explain the blocker. \
 See work through to a usable result.";
 
-pub const DEFAULT_STRUCTURED_LEARNING_SECTION: &str = "## Structured Learning\n\
-Use `memory_store` with optional `category` to record concise, single-line facts (<= 200 chars):\n\
-- Record user corrections and preferences with `category: \"PREFERENCE\"`\n\
-- Record things that worked well with `category: \"LEARNING\"`\n\
-- Record error resolutions with `category: \"ERROR\"`\n\
-If the fact is already stored in the sections below, reuse its existing key and REWRITE it \
-cleanly in place — never append extra paragraphs.\n\
-Use `memory_reinforce` when a stored learning produced a good outcome.\n\
-Use `memory_log` for dated episodic events or session progress, and `memory_search` to recall \
-past logs or memories on demand.";
+pub const DEFAULT_STRUCTURED_LEARNING_SECTION: &str = "## Structured Learning & 3-Tier Memory\n\
+Keep context lean by putting each kind of knowledge in the right tier — NEVER duplicate across tiers:\n\
+1. **Core Memory (`memory_store` / `memory_learn`, single line <= 200 chars, always-on):** durable user identity, preferences (`PREFERENCE`), active project context (`GENERAL`), and brief cross-session gotchas (`LEARNING` / `ERROR`). Reuse the existing key and REWRITE cleanly in place — never append paragraphs.\n\
+2. **Skills (`skill_create`, on-demand 0-token body until triggered):** ANY multi-step workflow, site/app playbook, checklist, UI coordinate guide, or domain rulebook. NEVER store playbooks or duplicate an existing skill in `memory_store`.\n\
+3. **Episodic Log (`memory_log`, cold storage, 0 prompt tokens):** dated session outcomes, balances, scores, metrics, and one-off events; recall later with `memory_search`.\n\
+Use `memory_reinforce` when a stored learning produced a good outcome, and `memory_recall` to look up off-topic or archived memories on demand.";
 
 pub const DEFAULT_AUTOMATION_SECTION: &str = "## Automation\n\
 Every form of \"run something without the user typing it\" goes through `schedule_task`. \
@@ -120,6 +118,14 @@ pub struct ChatSystemPromptParams<'a> {
     pub last_ui_issues: Option<String>,
     /// Runtime/sanitizer issues from the previous assistant `gestu-widget` answer.
     pub last_widget_report: Option<String>,
+    /// Enabled skill IDs so memories duplicating a skill playbook can be deduplicated.
+    pub installed_skill_ids: &'a [String],
+    /// Auto-activated skill IDs for this turn (suppresses overlapping non-preference memories).
+    pub active_skill_ids: &'a [String],
+    /// Optional current user prompt for relevance-ranking `LEARNING` / `ERROR` memories.
+    pub user_prompt: Option<&'a str>,
+    /// Optional workspace path/name hint for relevance-ranking `LEARNING` / `ERROR` memories.
+    pub workspace_hint: Option<&'a str>,
 }
 
 fn append_section(out: &mut String, block: &str) {
@@ -187,19 +193,134 @@ Unread totals and sync state are not carried in this prompt — use the email to
     ))
 }
 
+fn normalize_identifier_slug(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Returns `true` when a memory key directly duplicates an installed/active skill ID
+/// (e.g. `olg_three_card_poker` ↔ `olg-three-card-poker`, or `blackjack_rules` ↔ `blackjack` when active).
+pub fn memory_key_overlaps_skill(memory_key: &str, skill_id: &str) -> bool {
+    let mk = normalize_identifier_slug(memory_key);
+    let sk = normalize_identifier_slug(skill_id);
+    if mk.is_empty() || sk.is_empty() {
+        return false;
+    }
+    if mk == sk {
+        return true;
+    }
+    // Match multi-token skill IDs embedded in the memory key (e.g. `olg-three-card-poker-notes`).
+    if sk.len() >= 5 && (mk.starts_with(&format!("{sk}-")) || mk.ends_with(&format!("-{sk}"))) {
+        return true;
+    }
+    false
+}
+
+fn memory_suppressed_by_skills(
+    entry: &MemoryEntry,
+    is_preference: bool,
+    installed_skills: &[String],
+    active_skills: &[String],
+) -> bool {
+    if is_preference {
+        return false;
+    }
+    if active_skills
+        .iter()
+        .any(|sid| memory_key_overlaps_skill(&entry.key, sid))
+    {
+        return true;
+    }
+    // Even when a skill isn't currently active, drop exact-slug duplicates whose content just
+    // repeats or points to the skill playbook so always-on memory doesn't echo SKILL.md.
+    let mk = normalize_identifier_slug(&entry.key);
+    installed_skills
+        .iter()
+        .any(|sid| normalize_identifier_slug(sid) == mk)
+}
+
+fn relevance_score(entry: &MemoryEntry, context_tokens: &[String]) -> usize {
+    if context_tokens.is_empty() {
+        return 0;
+    }
+    let hay = format!(
+        "{} {}",
+        entry.key.to_ascii_lowercase(),
+        entry.content.to_ascii_lowercase()
+    );
+    context_tokens
+        .iter()
+        .filter(|tok| hay.contains(tok.as_str()))
+        .count()
+}
+
+fn extract_context_tokens(user_prompt: Option<&str>, workspace_hint: Option<&str>) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for src in [user_prompt, workspace_hint].into_iter().flatten() {
+        for raw in src.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let t = raw.to_ascii_lowercase();
+            if t.len() >= 3
+                && !matches!(
+                    t.as_str(),
+                    "the" | "and" | "for" | "with" | "this" | "that" | "from" | "have" | "what"
+                        | "when" | "where" | "into" | "your" | "about" | "just" | "can" | "not"
+                        | "are" | "you" | "please" | "help" | "make" | "does" | "users"
+                )
+                && !tokens.contains(&t)
+            {
+                tokens.push(t);
+            }
+        }
+    }
+    tokens
+}
+
+fn truncate_memory_display(content: &str, max_chars: usize) -> String {
+    let single_line = content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let count = single_line.chars().count();
+    if count <= max_chars {
+        single_line
+    } else {
+        let mut cut: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    }
+}
+
 fn append_memory_category(
     out: &mut String,
     header: &str,
-    entries: &[MemoryEntry],
+    entries: &[&MemoryEntry],
     with_hit_count: bool,
     remaining_budget: usize,
+    overflow_keys: &mut Vec<String>,
 ) -> usize {
-    if entries.is_empty() || remaining_budget == 0 {
+    if entries.is_empty() {
         return remaining_budget;
+    }
+    if remaining_budget == 0 {
+        for e in entries {
+            overflow_keys.push(e.key.clone());
+        }
+        return 0;
     }
     let mut section = format!("## {header}\n");
     let mut included = 0usize;
-    for entry in entries {
+    for (idx, entry) in entries.iter().enumerate() {
         let start_len = section.len();
         section.push_str("- ");
         let ts = if entry.updated_at > 0 {
@@ -219,10 +340,16 @@ fn append_memory_category(
             section.push_str(&format!(" (reinforced {}x)", entry.hit_count));
         }
         section.push_str(": ");
-        section.push_str(&entry.content);
+        section.push_str(&truncate_memory_display(
+            &entry.content,
+            PROMPT_MEMORY_ENTRY_MAX_CHARS,
+        ));
         section.push('\n');
         if section.len() > remaining_budget {
             section.truncate(start_len);
+            for skipped in &entries[idx..] {
+                overflow_keys.push(skipped.key.clone());
+            }
             break;
         }
         included += 1;
@@ -299,6 +426,14 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
         append_section(&mut out, &context_block);
     }
 
+    // Place the static deferred tool catalog BEFORE volatile session memories so the entire
+    // invariant prefix stays cache-stable even when memory lists differ between conversations.
+    if params.has_tools
+        && let Some(catalog) = params.tool_catalog_section
+    {
+        append_section(&mut out, catalog);
+    }
+
     // ---- Session-state tail ----
     if variant == SystemPromptVariant::ChatRemote && !params.heartbeat_additions.is_empty() {
         let mut hb = String::from(
@@ -319,24 +454,124 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
         SystemPromptVariant::ChatRemote => REMOTE_MEMORY_BUDGET_CHARS,
         SystemPromptVariant::ChatLocal => LOCAL_MEMORY_BUDGET_CHARS,
     };
-    remaining = append_memory_category(&mut out, "Your Memories", params.general_memories, false, remaining);
-    remaining = append_memory_category(&mut out, "User Preferences", params.preference_memories, false, remaining);
-    remaining = append_memory_category(&mut out, "Learnings", params.learning_memories, true, remaining);
+    let mut overflow_keys: Vec<String> = Vec::new();
+    let context_tokens = extract_context_tokens(params.user_prompt, params.workspace_hint);
+
+    // Core always-on tier first (preferences & general profile/project facts), skipping any
+    // non-preference entry that directly duplicates an installed or auto-activated skill.
+    let pref_filtered: Vec<&MemoryEntry> = params.preference_memories.iter().collect();
+    let general_filtered: Vec<&MemoryEntry> = params
+        .general_memories
+        .iter()
+        .filter(|e| {
+            !memory_suppressed_by_skills(
+                e,
+                false,
+                params.installed_skill_ids,
+                params.active_skill_ids,
+            )
+        })
+        .collect();
+
+    // Rank domain-specific LEARNING & ERROR memories by prompt/workspace relevance (preserving
+    // reinforcement/recency order among ties) and demote off-topic excess to a 1-line index.
+    fn rank_domain<'a>(
+        entries: &'a [MemoryEntry],
+        installed_skills: &[String],
+        active_skills: &[String],
+        context_tokens: &[String],
+    ) -> (Vec<&'a MemoryEntry>, Vec<String>) {
+        let mut kept: Vec<(usize, &'a MemoryEntry)> = entries
+            .iter()
+            .filter(|e| !memory_suppressed_by_skills(e, false, installed_skills, active_skills))
+            .map(|e| (relevance_score(e, context_tokens), e))
+            .collect();
+        kept.sort_by(|a, b| b.0.cmp(&a.0));
+        // When there is a live prompt and >4 domain entries, inject matching entries + top 2
+        // reinforced entries inline, and put the rest in the compact recall index to avoid bloat.
+        if !context_tokens.is_empty() && kept.len() > 4 {
+            let mut inline = Vec::new();
+            let mut indexed = Vec::new();
+            let mut unaligned_kept = 0usize;
+            for (score, e) in kept {
+                if score > 0 || unaligned_kept < 2 {
+                    if score == 0 {
+                        unaligned_kept += 1;
+                    }
+                    inline.push(e);
+                } else {
+                    indexed.push(e.key.clone());
+                }
+            }
+            (inline, indexed)
+        } else {
+            (kept.into_iter().map(|(_, e)| e).collect(), Vec::new())
+        }
+    }
+    let (learn_inline, learn_indexed) = rank_domain(
+        params.learning_memories,
+        params.installed_skill_ids,
+        params.active_skill_ids,
+        &context_tokens,
+    );
+    let (err_inline, err_indexed) = rank_domain(
+        params.error_memories,
+        params.installed_skill_ids,
+        params.active_skill_ids,
+        &context_tokens,
+    );
+
+    remaining = append_memory_category(
+        &mut out,
+        "User Preferences",
+        &pref_filtered,
+        false,
+        remaining,
+        &mut overflow_keys,
+    );
+    remaining = append_memory_category(
+        &mut out,
+        "Your Memories",
+        &general_filtered,
+        false,
+        remaining,
+        &mut overflow_keys,
+    );
+    remaining = append_memory_category(
+        &mut out,
+        "Learnings",
+        &learn_inline,
+        true,
+        remaining,
+        &mut overflow_keys,
+    );
     let _ = append_memory_category(
         &mut out,
         "Known Issues & Resolutions",
-        params.error_memories,
+        &err_inline,
         false,
         remaining,
+        &mut overflow_keys,
     );
+    overflow_keys.extend(learn_indexed);
+    overflow_keys.extend(err_indexed);
+    if !overflow_keys.is_empty() {
+        overflow_keys.sort();
+        overflow_keys.dedup();
+        let preview: Vec<&str> = overflow_keys.iter().take(20).map(String::as_str).collect();
+        append_section(
+            &mut out,
+            &format!(
+                "## Additional Stored Memories (On-Demand)\nCall `memory_recall(query)` only if relevant: {}",
+                preview.join(", ")
+            ),
+        );
+    }
 
-    if params.has_tools {
-        if let Some(catalog) = params.tool_catalog_section {
-            append_section(&mut out, catalog);
-        }
-        if let Some(loaded) = params.loaded_tools_section {
-            append_section(&mut out, loaded);
-        }
+    if params.has_tools
+        && let Some(loaded) = params.loaded_tools_section
+    {
+        append_section(&mut out, loaded);
     }
 
     if params.dynamic_ui {
@@ -427,6 +662,101 @@ mod tests {
             "ChatLocal ({} B) should be substantially smaller than ChatRemote ({} B)",
             local.len(),
             remote.len()
+        );
+    }
+
+    #[test]
+    fn memory_prompt_deduplicates_skills_caps_verbose_entries_and_indexes_off_topic_learnings() {
+        use gestu_storage::models::MemoryCategory;
+        let mk = |key: &str, content: &str, cat: MemoryCategory| MemoryEntry {
+            key: key.into(),
+            content: content.into(),
+            category: cat,
+            created_at: 1_797_300_000_000,
+            updated_at: 1_797_300_000_000,
+            hit_count: 1,
+            source: None,
+        };
+        let general = vec![
+            mk("olg_three_card_poker", "Duplicate playbook that lives in SKILL.md", MemoryCategory::General),
+            mk("gestu_projects", &"x".repeat(450), MemoryCategory::General),
+        ];
+        let prefs = vec![
+            mk("blackjack_human_pacing", "Prefer natural pacing", MemoryCategory::Preference),
+        ];
+        let learnings = vec![
+            mk("rust_borrow_tip", "Use Arc for cross-thread sharing", MemoryCategory::Learning),
+            mk("hltv_workflow", "HLTV stats match URLs", MemoryCategory::Learning),
+            mk("cooking_pasta", "Salt water generously", MemoryCategory::Learning),
+            mk("garden_soil", "Use compost in spring", MemoryCategory::Learning),
+            mk("travel_packing", "Bring adapters", MemoryCategory::Learning),
+        ];
+        let installed = vec!["olg-three-card-poker".to_string(), "blackjack".to_string()];
+        let active = vec!["blackjack".to_string()];
+        let prompt = build_chat_system_prompt(&ChatSystemPromptParams {
+            variant: Some(SystemPromptVariant::ChatRemote),
+            soul: "You are Gestu.",
+            memory_enabled: true,
+            general_memories: &general,
+            preference_memories: &prefs,
+            learning_memories: &learnings,
+            installed_skill_ids: &installed,
+            active_skill_ids: &active,
+            user_prompt: Some("Help me fix a Rust borrow error"),
+            ..Default::default()
+        });
+
+        // 3-tier rule present.
+        assert!(prompt.contains("3-Tier Memory"));
+        assert!(prompt.contains("skill_create"));
+        // Exact skill-slug duplicate suppressed from general memories.
+        assert!(!prompt.contains("olg_three_card_poker"));
+        // Preferences are NEVER suppressed even when overlapping an active skill name.
+        assert!(prompt.contains("blackjack_human_pacing"));
+        // Legacy >260-char entry is truncated cleanly in display.
+        assert!(!prompt.contains(&"x".repeat(300)));
+        assert!(prompt.contains("gestu_projects"));
+        // Matching learning injected inline; off-topic overflow moved to compact recall index.
+        assert!(prompt.contains("Use Arc for cross-thread sharing"));
+        assert!(prompt.contains("## Additional Stored Memories (On-Demand)"));
+    }
+
+    #[test]
+    fn static_tool_catalog_precedes_volatile_memories_for_kv_cache_stability() {
+        use gestu_storage::models::MemoryCategory;
+        let mem = MemoryEntry {
+            key: "systemhealth_gc".into(),
+            content: "Watch for GC spikes".into(),
+            category: MemoryCategory::Learning,
+            created_at: 1_797_300_000_000,
+            updated_at: 1_797_300_000_000,
+            hit_count: 1,
+            source: None,
+        };
+        let prompt = build_chat_system_prompt(&ChatSystemPromptParams {
+            variant: Some(SystemPromptVariant::ChatRemote),
+            soul: "You are Gestu.",
+            has_tools: true,
+            memory_enabled: true,
+            learning_memories: std::slice::from_ref(&mem),
+            tool_catalog_section: Some(
+                "## Tool Catalog (not loaded yet)\n- `mcp_example`: example tool",
+            ),
+            loaded_tools_section: Some("## Loaded Tools\n- `mcp_loaded`"),
+            ..Default::default()
+        });
+        let catalog_pos = prompt
+            .find("## Tool Catalog (not loaded yet)")
+            .expect("tool catalog present");
+        let learnings_pos = prompt.find("## Learnings").expect("learnings present");
+        let loaded_pos = prompt.find("## Loaded Tools").expect("loaded tools present");
+        assert!(
+            catalog_pos < learnings_pos,
+            "static Tool Catalog ({catalog_pos}) must come before volatile Learnings ({learnings_pos})"
+        );
+        assert!(
+            learnings_pos < loaded_pos,
+            "dynamic Loaded Tools ({loaded_pos}) belongs in the session tail after Learnings ({learnings_pos})"
         );
     }
 }

@@ -494,6 +494,43 @@ pub fn discover_all_local_models_in(
             }
 
             if is_gguf_extension(file_name) && !is_mmproj_filename(file_name) {
+                // Multi-shard GGUF files (`*-00001-of-00004.gguf` .. `*-00004-of-00004.gguf`):
+                // skip secondary shards so they don't appear as broken duplicates, and sum total
+                // bytes across all shards onto shard 1.
+                if let Some((base, index, count, ext)) = parse_gguf_shard(file_name) {
+                    if index != 1 {
+                        continue;
+                    }
+                    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if !seen_paths.insert(canonical) {
+                        continue;
+                    }
+                    let size_bytes: u64 = (1..=count)
+                        .filter_map(|i| {
+                            let part = path.with_file_name(format!("{base}-{i:05}-of-{count:05}.{ext}"));
+                            std::fs::metadata(part).ok().map(|m| m.len())
+                        })
+                        .sum();
+                    let id = allocate_unique_id(base, &mut seen_ids);
+                    let quantization = extract_quant_from_filename(file_name);
+                    let mmproj_path = find_mmproj_file(&path);
+                    found.push(DiscoveredLocalModel {
+                        id,
+                        display_name: base.to_string(),
+                        file_name: file_name.to_string(),
+                        file_path: path,
+                        size_bytes,
+                        format: LocalModelFormat::Gguf,
+                        quantization,
+                        architecture: None,
+                        model_type: None,
+                        supports_vision: mmproj_path.is_some(),
+                        context_length: None,
+                        mmproj_path,
+                        sibling_basalt_path: None,
+                    });
+                    continue;
+                }
                 let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                 if !seen_paths.insert(canonical) {
                     continue;
@@ -559,6 +596,22 @@ pub fn discover_all_local_models_in(
             .cmp(&b.file_name.to_ascii_lowercase())
     });
     found
+}
+
+/// Parses a multi-shard GGUF filename (`<base>-00001-of-00004.gguf`).
+fn parse_gguf_shard(file_name: &str) -> Option<(&str, u32, u32, &str)> {
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    let (left, total) = stem.rsplit_once("-of-")?;
+    let (base, index) = left.rsplit_once('-')?;
+    if index.len() != 5 || total.len() != 5 {
+        return None;
+    }
+    let idx: u32 = index.parse().ok()?;
+    let cnt: u32 = total.parse().ok()?;
+    if idx == 0 || cnt == 0 || idx > cnt {
+        return None;
+    }
+    Some((base, idx, cnt, ext))
 }
 
 /// Converts unified discovered models (GGUF + Basalt + SafeTensors) into `LocalModelEntry` rows
@@ -809,6 +862,26 @@ mod tests {
         assert!(entries.iter().any(|e| e.model_format() == LocalModelFormat::Gguf));
         assert!(entries.iter().any(|e| e.model_format() == LocalModelFormat::Basalt));
         assert!(entries.iter().any(|e| e.model_format() == LocalModelFormat::SafeTensors));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_shard_gguf_deduplicates_to_first_shard_with_combined_size() {
+        let root = make_temp_dir("gestu-sharded-gguf");
+        let managed = root.join("managed");
+        let library = root.join("library");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+
+        std::fs::write(library.join("BigModel-Q4_K_M-00001-of-00003.gguf"), vec![1u8; 4096]).unwrap();
+        std::fs::write(library.join("BigModel-Q4_K_M-00002-of-00003.gguf"), vec![2u8; 4096]).unwrap();
+        std::fs::write(library.join("BigModel-Q4_K_M-00003-of-00003.gguf"), vec![3u8; 2048]).unwrap();
+
+        let found = discover_all_local_models_in(&managed, std::slice::from_ref(&library));
+        assert_eq!(found.len(), 1, "expected 1 combined shard entry, got {found:#?}");
+        assert_eq!(found[0].file_name, "BigModel-Q4_K_M-00001-of-00003.gguf");
+        assert_eq!(found[0].size_bytes, 4096 + 4096 + 2048);
 
         let _ = std::fs::remove_dir_all(&root);
     }

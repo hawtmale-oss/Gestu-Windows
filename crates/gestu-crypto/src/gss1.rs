@@ -3,7 +3,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use indexmap::IndexMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
 use windows::core::PCWSTR;
@@ -22,6 +22,8 @@ pub struct DpapiSettings {
     data_file: PathBuf,
     data_key: Zeroizing<[u8; KEY_BYTES]>,
     values: RwLock<IndexMap<String, String>>,
+    /// Serializes disk persistence without blocking concurrent in-memory `values.read()` callers.
+    persist_lock: Mutex<()>,
 }
 
 impl DpapiSettings {
@@ -46,6 +48,7 @@ impl DpapiSettings {
                 data_file,
                 data_key: raw_key,
                 values: RwLock::new(IndexMap::new()),
+                persist_lock: Mutex::new(()),
             });
         }
 
@@ -64,6 +67,7 @@ impl DpapiSettings {
                 data_file,
                 data_key: raw_key,
                 values: RwLock::new(IndexMap::new()),
+                persist_lock: Mutex::new(()),
             });
         }
 
@@ -91,6 +95,7 @@ impl DpapiSettings {
             data_file,
             data_key: raw_key,
             values: RwLock::new(decoded),
+            persist_lock: Mutex::new(()),
         })
     }
 
@@ -158,12 +163,22 @@ impl DpapiSettings {
 
     fn put_typed(&self, key: &str, tag: &str, value: &str) {
         let encoded = format!("{tag}:{value}");
-        let mut guard = write_recover(&self.values);
-        if guard.get(key).is_some_and(|existing| existing == &encoded) {
-            return;
-        }
-        guard.insert(key.to_string(), encoded);
-        if let Err(err) = self.persist_locked(&guard) {
+        // Acquire persist_lock first so on-disk ordering matches mutation order, while releasing
+        // `self.values.write()` BEFORE AES-GCM encryption and Windows atomic rename so UI readers
+        // never stall behind disk I/O.
+        let _disk_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = {
+            let mut guard = write_recover(&self.values);
+            if guard.get(key).is_some_and(|existing| existing == &encoded) {
+                return;
+            }
+            guard.insert(key.to_string(), encoded);
+            guard.clone()
+        };
+        if let Err(err) = self.persist_locked(&snapshot) {
             eprintln!("GestuSecureStore: persist failed for {key}: {err}");
         }
     }
@@ -183,18 +198,34 @@ impl SettingsStore for DpapiSettings {
     }
 
     fn remove(&self, key: &str) {
-        let mut guard = write_recover(&self.values);
-        if guard.shift_remove(key).is_some() {
-            let _ = self.persist_locked(&guard);
-        }
+        let _disk_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = {
+            let mut guard = write_recover(&self.values);
+            if guard.shift_remove(key).is_none() {
+                return;
+            }
+            guard.clone()
+        };
+        let _ = self.persist_locked(&snapshot);
     }
 
     fn clear(&self) {
-        let mut guard = write_recover(&self.values);
-        if !guard.is_empty() {
+        let _disk_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = {
+            let mut guard = write_recover(&self.values);
+            if guard.is_empty() {
+                return;
+            }
             guard.clear();
-            let _ = self.persist_locked(&guard);
-        }
+            guard.clone()
+        };
+        let _ = self.persist_locked(&snapshot);
     }
 
     fn get_string(&self, key: &str) -> Option<String> {
@@ -206,18 +237,26 @@ impl SettingsStore for DpapiSettings {
     }
 
     fn compare_and_set_string(&self, key: &str, expected: Option<&str>, value: &str) -> bool {
-        let mut values = write_recover(&self.values);
-        if values.get(key) != expected.map(|raw| format!("s:{raw}")).as_ref() {
-            return false;
-        }
-        if expected == Some(value) {
-            return true;
-        }
-        let previous = values.insert(key.to_owned(), format!("s:{value}"));
-        if self.persist_locked(&values).is_ok() {
+        let _disk_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (previous, snapshot) = {
+            let mut values = write_recover(&self.values);
+            if values.get(key) != expected.map(|raw| format!("s:{raw}")).as_ref() {
+                return false;
+            }
+            if expected == Some(value) {
+                return true;
+            }
+            let prev = values.insert(key.to_owned(), format!("s:{value}"));
+            (prev, values.clone())
+        };
+        if self.persist_locked(&snapshot).is_ok() {
             return true;
         }
         // Roll back the in-process view if the atomic file replacement failed.
+        let mut values = write_recover(&self.values);
         if let Some(old) = previous {
             values.insert(key.to_owned(), old);
         } else {

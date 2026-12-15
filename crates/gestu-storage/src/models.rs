@@ -128,7 +128,7 @@ pub enum ChatRole {
     Tool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MessagePart {
     Text(String),
     Reasoning(String),
@@ -147,7 +147,7 @@ pub enum MessagePart {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     pub role: ChatRole,
@@ -607,6 +607,10 @@ pub struct LocalEngineLaunchConfig {
     pub kv_cache_quant: String,
     #[serde(default)]
     pub kv_cache_in_ram: bool,
+    /// MoE expert CPU offload for GGUF models: 0 = Auto, -1 = All experts in RAM (-cmoe),
+    /// N > 0 = First N MoE layers in RAM (-ncmoe N) while keeping attention/KV/hot experts on GPU.
+    #[serde(default)]
+    pub moe_cpu_layers: i32,
     #[serde(default = "default_ram_cache_mb")]
     pub ram_cache_mb: i32,
     #[serde(alias = "cacheReuseTokens")]
@@ -614,8 +618,16 @@ pub struct LocalEngineLaunchConfig {
     pub mmproj_path: String,
     #[serde(alias = "externalServerUrl")]
     pub external_url: String,
+    #[serde(default, alias = "externalServerApiKey")]
+    pub external_api_key: String,
     #[serde(alias = "serverExecutablePath")]
     pub server_exe_path: String,
+    /// When true, binds the managed local `llama-server` to `0.0.0.0` (requiring `lan_api_key`
+    /// bearer auth) so thin office client PCs can share this workstation's local model over LAN.
+    #[serde(default)]
+    pub share_on_lan: bool,
+    #[serde(default)]
+    pub lan_api_key: String,
     pub idle_unload_minutes: i32,
     /// Folders searched in place for `.gguf` models, in addition to the app's own models folder.
     pub model_folders: Vec<String>,
@@ -661,11 +673,15 @@ impl LocalEngineLaunchConfig {
             flash_attn: self.flash_attn,
             kv_cache_quant: Self::normalize_kv_cache_quant(&self.kv_cache_quant),
             kv_cache_in_ram: self.kv_cache_in_ram,
+            moe_cpu_layers: self.moe_cpu_layers.clamp(-1, 256),
             ram_cache_mb: self.ram_cache_mb.clamp(0, Self::MAX_RAM_CACHE_MB),
             cache_reuse: self.cache_reuse.clamp(0, Self::MAX_CACHE_REUSE),
             mmproj_path: self.mmproj_path.trim().to_string(),
             external_url: self.external_url.trim().to_string(),
+            external_api_key: self.external_api_key.trim().to_string(),
             server_exe_path: self.server_exe_path.trim().to_string(),
+            share_on_lan: self.share_on_lan,
+            lan_api_key: self.lan_api_key.trim().to_string(),
             idle_unload_minutes: self
                 .idle_unload_minutes
                 .clamp(0, Self::MAX_IDLE_UNLOAD_MINUTES),
@@ -697,11 +713,15 @@ impl Default for LocalEngineLaunchConfig {
             flash_attn: true,
             kv_cache_quant: Self::DEFAULT_KV_CACHE_QUANT.to_string(),
             kv_cache_in_ram: false,
+            moe_cpu_layers: 0,
             ram_cache_mb: Self::DEFAULT_RAM_CACHE_MB,
             cache_reuse: Self::DEFAULT_CACHE_REUSE,
             mmproj_path: String::new(),
             external_url: String::new(),
+            external_api_key: String::new(),
             server_exe_path: String::new(),
+            share_on_lan: false,
+            lan_api_key: String::new(),
             idle_unload_minutes: Self::DEFAULT_IDLE_UNLOAD_MINUTES,
             model_folders: Vec::new(),
         }

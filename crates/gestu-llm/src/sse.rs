@@ -2,6 +2,7 @@ use futures::StreamExt;
 use reqwest::Response;
 use std::collections::HashSet;
 use std::time::Duration;
+use tokio::sync::watch;
 
 use crate::adapters::DEFAULT_SSE_CHUNK_IDLE_TIMEOUT;
 use crate::stream::LlmError;
@@ -78,18 +79,73 @@ pub async fn read_response_sse<F>(response: Response, on_event: F) -> Result<Sse
 where
     F: FnMut(SseEvent) -> Result<(), LlmError>,
 {
-    read_response_sse_with_idle_timeout(response, DEFAULT_SSE_CHUNK_IDLE_TIMEOUT, on_event).await
+    read_response_sse_with_idle_timeout_cancellable(
+        response,
+        DEFAULT_SSE_CHUNK_IDLE_TIMEOUT,
+        None,
+        on_event,
+    )
+    .await
+}
+
+/// Like [`read_response_sse`], aborting promptly when `cancel_rx` signals `true`.
+pub async fn read_response_sse_cancellable<F>(
+    response: Response,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    on_event: F,
+) -> Result<SseOrBody, LlmError>
+where
+    F: FnMut(SseEvent) -> Result<(), LlmError>,
+{
+    read_response_sse_with_idle_timeout_cancellable(
+        response,
+        DEFAULT_SSE_CHUNK_IDLE_TIMEOUT,
+        cancel_rx,
+        on_event,
+    )
+    .await
 }
 
 /// Like [`read_response_sse`] with a configurable per-chunk idle timeout.
 pub async fn read_response_sse_with_idle_timeout<F>(
     response: Response,
     chunk_idle_timeout: Duration,
+    on_event: F,
+) -> Result<SseOrBody, LlmError>
+where
+    F: FnMut(SseEvent) -> Result<(), LlmError>,
+{
+    read_response_sse_with_idle_timeout_cancellable(response, chunk_idle_timeout, None, on_event)
+        .await
+}
+
+async fn wait_for_cancel(cancel_rx: Option<&watch::Receiver<bool>>) {
+    match cancel_rx {
+        Some(rx) => {
+            if *rx.borrow() {
+                return;
+            }
+            let mut cloned = rx.clone();
+            let _ = cloned.wait_for(|v| *v).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Like [`read_response_sse_with_idle_timeout`] with cooperative cancellation via `cancel_rx`.
+pub async fn read_response_sse_with_idle_timeout_cancellable<F>(
+    response: Response,
+    chunk_idle_timeout: Duration,
+    cancel_rx: Option<&watch::Receiver<bool>>,
     mut on_event: F,
 ) -> Result<SseOrBody, LlmError>
 where
     F: FnMut(SseEvent) -> Result<(), LlmError>,
 {
+    if cancel_rx.is_some_and(|c| *c.borrow()) {
+        return Err(LlmError::Cancelled);
+    }
+
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -98,13 +154,17 @@ where
         .to_ascii_lowercase();
 
     if !content_type.contains("text/event-stream") {
-        let text = match tokio::time::timeout(chunk_idle_timeout, response.text()).await {
-            Ok(res) => res?,
-            Err(_) => {
-                return Err(LlmError::Connection(format!(
-                    "Stream stalled: response body idle for {}s",
-                    chunk_idle_timeout.as_secs()
-                )));
+        let text = tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel_rx) => return Err(LlmError::Cancelled),
+            res = tokio::time::timeout(chunk_idle_timeout, response.text()) => match res {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(LlmError::Connection(format!(
+                        "Stream stalled: response body idle for {}s",
+                        chunk_idle_timeout.as_secs()
+                    )));
+                }
             }
         };
         return Ok(SseOrBody::WholeBody(text));
@@ -115,13 +175,17 @@ where
     let mut decoder = SseDecoder::new();
 
     loop {
-        let next_chunk = match tokio::time::timeout(chunk_idle_timeout, byte_stream.next()).await {
-            Ok(item) => item,
-            Err(_) => {
-                return Err(LlmError::Connection(format!(
-                    "Stream stalled: no data received for {}s",
-                    chunk_idle_timeout.as_secs()
-                )));
+        let next_chunk = tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel_rx) => return Err(LlmError::Cancelled),
+            res = tokio::time::timeout(chunk_idle_timeout, byte_stream.next()) => match res {
+                Ok(item) => item,
+                Err(_) => {
+                    return Err(LlmError::Connection(format!(
+                        "Stream stalled: no data received for {}s",
+                        chunk_idle_timeout.as_secs()
+                    )));
+                }
             }
         };
         let Some(chunk_res) = next_chunk else {
@@ -130,12 +194,17 @@ where
         let chunk = chunk_res?;
         buffer.extend_from_slice(&chunk);
 
-        while let Some(nl_pos) = buffer.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = buffer.drain(..=nl_pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+        let mut consumed = 0usize;
+        while let Some(rel_nl) = buffer[consumed..].iter().position(|&b| b == b'\n') {
+            let line_end = consumed + rel_nl;
+            let line = String::from_utf8_lossy(&buffer[consumed..line_end]);
+            consumed = line_end + 1;
             if let Some(ev) = decoder.feed(&line) {
                 on_event(ev)?;
             }
+        }
+        if consumed > 0 {
+            buffer.drain(..consumed);
         }
     }
 

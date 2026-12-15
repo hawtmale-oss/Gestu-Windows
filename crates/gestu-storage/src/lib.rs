@@ -327,15 +327,22 @@ mod tests {
             flash_attn: false,
             kv_cache_quant: "Q4_0".into(),
             kv_cache_in_ram: true,
+            moe_cpu_layers: 16,
             ram_cache_mb: 99_999,
             cache_reuse: 512,
             mmproj_path: " C:\\models\\mmproj.gguf ".into(),
             external_url: " http://127.0.0.1:8080 ".into(),
+            external_api_key: " gestu-lan-secret ".into(),
             server_exe_path: " C:\\llama\\llama-server.exe ".into(),
+            share_on_lan: true,
+            lan_api_key: " gestu-lan-hostkey ".into(),
             idle_unload_minutes: 30,
             model_folders: vec![r" E:\Models\ ".into(), r"e:\models".into(), "  ".into()],
         };
         let saved = settings.set_local_engine_launch_config(&custom);
+        assert_eq!(saved.external_api_key, "gestu-lan-secret");
+        assert!(saved.share_on_lan);
+        assert_eq!(saved.lan_api_key, "gestu-lan-hostkey");
         assert_eq!(saved.selected_local_model_id, "qwen3-8b.gguf");
         assert_eq!(saved.model_folders, vec![r"E:\Models".to_string()]);
         assert_eq!(saved.gpu_layers, LocalEngineLaunchConfig::DEFAULT_GPU_LAYERS);

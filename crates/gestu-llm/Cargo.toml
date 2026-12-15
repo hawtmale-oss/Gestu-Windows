@@ -6,17 +6,28 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+calamine = "0.40"
 chrono.workspace = true
 futures.workspace = true
 gestu-storage = { path = "../gestu-storage" }
+gestu-model-fit = { path = "../gestu-model-fit" }
+image.workspace = true
+lopdf = "0.42"
+pdf-extract = "0.12"
+psd = "0.3"
+quick-xml = "0.41"
+rand.workspace = true
 reqwest.workspace = true
+rust_xlsxwriter = "0.82"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 gestu-crypto = { path = "../gestu-crypto" }

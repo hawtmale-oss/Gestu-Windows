@@ -1,13 +1,14 @@
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tracing::warn;
 
-use crate::adapters::StreamRequest;
+use crate::adapters::{StreamRequest, parse_retry_after_secs};
 use crate::messages::{
     MAX_REQUEST_MESSAGE_CHARS, build_gemini_contents, cap_for_request, with_current_time,
 };
-use crate::sse::{SseOrBody, read_response_sse};
+use crate::sse::{SseOrBody, read_response_sse_cancellable};
 use crate::stream::{
     LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkingDepth,
 };
@@ -60,11 +61,14 @@ struct GeminiUsageMetadata {
     prompt_token_count: Option<i64>,
     #[serde(default)]
     candidates_token_count: Option<i64>,
+    #[serde(default)]
+    cached_content_token_count: Option<i64>,
 }
 
 pub async fn stream_gemini<F>(
     client: &Client,
     req: StreamRequest<'_>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
     mut on_event: F,
 ) -> Result<StreamingChatResponse, LlmError>
 where
@@ -114,8 +118,13 @@ where
 
     let thinking = ThinkingDepth::from_wire(&req.credentials.thinking_effort);
     if let Some(budget) = thinking.gemini_budget_tokens() {
+        let thinking_cfg = if budget > 0 {
+            json!({ "thinkingBudget": budget, "includeThoughts": true })
+        } else {
+            json!({ "thinkingBudget": 0 })
+        };
         body["generationConfig"] = json!({
-            "thinkingConfig": { "thinkingBudget": budget }
+            "thinkingConfig": thinking_cfg
         });
     }
 
@@ -136,23 +145,28 @@ where
         .header("x-goog-api-key", key)
         .json(&body);
 
-
     let first_byte_timeout = crate::adapters::effective_first_byte_timeout(
         req.service.is_on_device,
         req.request_timeout,
     );
-    let resp = crate::adapters::send_with_first_byte_timeout(http_req, Some(first_byte_timeout)).await?;
+    let resp = crate::adapters::send_with_first_byte_timeout_cancellable(
+        http_req,
+        Some(first_byte_timeout),
+        cancel_rx,
+    )
+    .await?;
     let status = resp.status();
+    let retry_after = parse_retry_after_secs(resp.headers());
     if !status.is_success() {
         let code = status.as_u16();
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(LlmError::from_status(code, err_body));
+        return Err(LlmError::from_status_with_retry_after(code, err_body, retry_after));
     }
 
     let mut accumulator = StreamAccumulator::new();
     let mut calls_so_far = 0usize;
 
-    let sse_outcome = read_response_sse(resp, |ev| {
+    let sse_outcome = read_response_sse_cancellable(resp, cancel_rx, |ev| {
         if ev.data.trim().is_empty() {
             return Ok(());
         }
@@ -189,11 +203,13 @@ where
 fn chunk_to_events(chunk: GeminiChunkDto, calls_so_far: &mut usize) -> Vec<StreamEvent> {
     let mut out = Vec::new();
     if let Some(u) = chunk.usage_metadata {
+        let hit = u.cached_content_token_count;
+        let miss = hit.and_then(|h| u.prompt_token_count.map(|tot| (tot - h).max(0)));
         out.push(StreamEvent::Usage {
             input_tokens: u.prompt_token_count,
             output_tokens: u.candidates_token_count,
-            cache_hit_tokens: None,
-            cache_miss_tokens: None,
+            cache_hit_tokens: hit,
+            cache_miss_tokens: miss,
         });
     }
     if let Some(parts) = chunk

@@ -26,12 +26,77 @@ use crate::stream::{
     LlmError, ServiceCredentials, StreamEvent, StreamingChatResponse, ToolSchema,
 };
 
-pub const MAX_TOOL_ITERATIONS: usize = 35;
+pub const MAX_TOOL_ITERATIONS: usize = 80;
 pub const MAX_API_RETRIES: usize = 2;
 pub const MAX_OVERFLOW_RECOVERY_RETRIES: usize = 2;
 pub const MAX_REPEATED_TOOL_BATCHES: usize = 3;
-pub const MAX_SAME_TOOL_STREAK: usize = 6;
+pub const MAX_REPEATED_INTERACTIVE_BATCHES: usize = 12;
+
+/// Cache-aware batch window for inline `browser_screenshot` / `desktop_screenshot` frames inside
+/// a multi-step agent loop. Instead of evicting an image on every single step (which mutates the
+/// prompt prefix and busts DeepSeek / OpenAI / Anthropic / local KV caching every call), we let
+/// up to `TRIGGER` frames accumulate at 100% prefix-cache hit rate, then prune all older frames
+/// down to `KEEP` in a single batch.
+pub const INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE: usize = 5;
+pub const INLINE_SCREENSHOT_KEEP_REMOTE: usize = 2;
+pub const INLINE_SCREENSHOT_BATCH_TRIGGER_LOCAL: usize = 3;
+pub const INLINE_SCREENSHOT_KEEP_LOCAL: usize = 1;
+
+fn is_inline_tool_screenshot_msg(msg: &ChatMessage) -> bool {
+    msg.role == ChatRole::User
+        && msg.status_note
+        && !msg.attachments.is_empty()
+        && msg.attachments.iter().all(|a| {
+            matches!(
+                a.file_name.as_deref(),
+                Some("browser_screenshot.jpg") | Some("desktop_screenshot.jpg")
+            )
+        })
+}
+
+/// Strips older inline tool screenshot attachments in a single cache-friendly batch once the
+/// count reaches `trigger`, retaining the newest `keep_recent` screenshots and never touching
+/// user-uploaded images or `fs_read` files.
+pub fn prune_inline_screenshots_batch(
+    request_history: &mut [ChatMessage],
+    trigger: usize,
+    keep_recent: usize,
+) -> usize {
+    let shot_indices: Vec<usize> = request_history
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| is_inline_tool_screenshot_msg(m).then_some(idx))
+        .collect();
+    if shot_indices.len() < trigger || shot_indices.len() <= keep_recent {
+        return 0;
+    }
+    let prune_count = shot_indices.len() - keep_recent;
+    let first_pruned = shot_indices[0];
+    for &idx in &shot_indices[..prune_count] {
+        let msg = &mut request_history[idx];
+        let kind = msg
+            .attachments
+            .first()
+            .and_then(|a| a.file_name.as_deref())
+            .unwrap_or("screenshot.jpg")
+            .to_string();
+        msg.attachments.clear();
+        msg.parts = vec![MessagePart::Text(format!(
+            "[Earlier {kind} image pruned in batch to save vision tokens — only the newest screenshots remain attached.]"
+        ))];
+    }
+    // Clear any Responses API chain IDs from the first mutated position onward so follow-up calls
+    // replay the freshly pruned history cleanly.
+    for msg in &mut request_history[first_pruned..] {
+        msg.responses_id = None;
+    }
+    prune_count
+}
+pub const MAX_SAME_TOOL_STREAK: usize = 8;
 pub const MAX_EMPTY_SEARCH_STREAK: usize = 4;
+pub const MAX_LOCAL_RESEARCH_BATCHES: usize = 6;
+pub const MAX_REMOTE_RESEARCH_BATCHES: usize = 10;
+pub const RESEARCH_GRACE_BATCHES_AFTER_NUDGE: usize = 2;
 
 /// Returns `true` when `err` indicates the local or remote provider rejected the request
 /// because the prompt exceeded the model's context window (`exceed_context_size_error`,
@@ -60,6 +125,50 @@ pub fn is_context_overflow_error(err: &LlmError) -> bool {
         || (lower.contains("token limit")
             && (lower.contains("exceed") || lower.contains("reached")))
         || (lower.contains("n_ctx") && (lower.contains("exceed") || lower.contains("overflow")))
+}
+
+/// Extracts an explicit context window limit reported in a provider's 400 overflow error body
+/// (e.g., `"n_ctx":8192`, `available context size (8192 tokens)`, `maximum context length is 16384`).
+pub fn parse_context_limit_from_error(err: &LlmError) -> Option<usize> {
+    let msg = match err {
+        LlmError::BadRequest { message, .. } => message.as_str(),
+        LlmError::Generic(message) => message.as_str(),
+        _ => return None,
+    };
+    if let Ok(val) = serde_json::from_str::<Value>(msg.trim()) {
+        let json_ctx = val
+            .get("error")
+            .and_then(|e| e.get("n_ctx"))
+            .or_else(|| val.get("n_ctx"))
+            .and_then(|v| v.as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| (512..=4_000_000).contains(&n));
+        if json_ctx.is_some() {
+            return json_ctx;
+        }
+    }
+    let lower = msg.to_ascii_lowercase();
+    for marker in [
+        "\"n_ctx\":",
+        "available context size (",
+        "maximum context length is ",
+        "maximum context length: ",
+        "context length of ",
+        "context window of ",
+        "context window is ",
+        "context size (",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let tail = lower[pos + marker.len()..].trim_start();
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>()
+                && (512..=4_000_000).contains(&n)
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
 }
 
 /// Returns `true` when `tool_name` is a search, discovery, or directory/list lookup tool whose
@@ -131,10 +240,146 @@ pub fn is_empty_search_result(tool_name: &str, content: &str) -> bool {
         || compact.contains("\"entries\":[]")
 }
 
+/// Returns `true` for web-research / external-lookup tools whose runaway loops should be nudged
+/// to synthesize an answer. Local codebase exploration (`fs_list`, `fs_search`, `fs_read`,
+/// `git_*`, `todo_write`, `find_tools`, `load_tools`, `skill_*`, `bg_*`) is deliberately excluded
+/// so multi-step software engineering tasks can explore a repository freely before editing.
+pub fn is_research_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "fs_list"
+            | "fs_search"
+            | "fs_read"
+            | "find_tools"
+            | "load_tools"
+            | "skill_list"
+            | "skill_load"
+            | "todo_write"
+            | "bg_list"
+            | "bg_output"
+            | "list_tasks"
+            | "list_commitments"
+            | "list_email_accounts"
+            | "list_emails"
+            | "search_emails"
+            | "memory_search"
+            | "memory_recall"
+    ) || lower.starts_with("git_")
+        || lower.starts_with("doc_")
+        || lower.starts_with("lsp_")
+        || lower.starts_with("subagent")
+        || lower.starts_with("browser_")
+        || lower.starts_with("desktop_")
+    {
+        return false;
+    }
+    if is_search_or_list_tool(&lower) {
+        return true;
+    }
+    lower == "web_fetch"
+        || lower == "read_result"
+        || lower.contains("fetch")
+        || lower.contains("scrape")
+        || lower.contains("http_get")
+}
+
+/// Returns `true` for stateful interactive / observation tools (`browser_*`, `desktop_*`,
+/// background process/subagent polling, shell/git checks) where calling with identical arguments
+/// (e.g. repeated `browser_screenshot({})` or `browser_scroll({"direction":"down"})`) legitimately
+/// observes changing state over time and deserves output-change tracking plus a higher unchanged
+/// repeat ceiling.
+pub fn is_stateful_interactive_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    lower.starts_with("browser_")
+        || lower.starts_with("desktop_")
+        || matches!(
+            lower.as_str(),
+            "bg_output"
+                | "bg_list"
+                | "subagent_status"
+                | "subagent_list"
+                | "execute_shell_command"
+                | "git_status"
+                | "git_diff"
+        )
+}
+
+/// Returns `true` when a successful write tool call should be deduplicated against identical
+/// back-to-back repeats within the same turn (preventing accidental duplicate emails,
+/// notifications, or identical file rewrites).
+///
+/// Crucially, `execute_shell_command`, `bg_*`, `git_*`, `browser_*`, `desktop_*`, `fs_edit`,
+/// `apply_patch`, and `subagent` are NEVER deduplicated across iterations so coding verification
+/// loops (`cargo test` → edit → `cargo test`) and interactive browser/UI steps always execute
+/// fresh.
+pub fn should_dedupe_write_across_turn(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if lower == "execute_shell_command"
+        || lower == "fs_edit"
+        || lower == "apply_patch"
+        || lower == "subagent"
+        || lower.starts_with("subagent_")
+        || lower.starts_with("bg_")
+        || lower.starts_with("git_")
+        || lower.starts_with("browser_")
+        || lower.starts_with("desktop_")
+        || lower.starts_with("skill_")
+    {
+        return false;
+    }
+    true
+}
+
+fn strip_volatile_search_fields(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.retain(|k, _| {
+                !matches!(
+                    k.as_str(),
+                    "search_id"
+                        | "request_id"
+                        | "trace_id"
+                        | "query_id"
+                        | "timestamp"
+                        | "duration_ms"
+                        | "elapsed_ms"
+                )
+            });
+            for (k, v) in map.iter_mut() {
+                if k == "content"
+                    && let Value::String(inner_str) = v
+                    && let Ok(mut parsed) = serde_json::from_str::<Value>(inner_str.trim())
+                {
+                    strip_volatile_search_fields(&mut parsed);
+                    *inner_str = parsed.to_string();
+                } else {
+                    strip_volatile_search_fields(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                strip_volatile_search_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn search_output_hash(tool_name: &str, content: &str) -> u64 {
     let mut h = DefaultHasher::new();
     tool_name.to_ascii_lowercase().hash(&mut h);
-    content.trim().hash(&mut h);
+    let trimmed = content.trim();
+    if let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) {
+        strip_volatile_search_fields(&mut parsed);
+        parsed.to_string().hash(&mut h);
+    } else {
+        trimmed.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -187,6 +432,14 @@ pub struct ToolExecutionOutput {
 
 pub trait ToolExecutor: Send + Sync {
     fn tool_schemas(&self) -> Vec<ToolSchema>;
+
+    /// Returns tool schemas tailored to the target runtime. On-device local models receive a
+    /// compact core set plus `find_tools`/`load_tools` so prompt overhead stays low while every
+    /// specialized tool remains reachable on demand.
+    fn tool_schemas_for(&self, is_local: bool) -> Vec<ToolSchema> {
+        let _ = is_local;
+        self.tool_schemas()
+    }
 
     fn is_write_tool(&self, name: &str) -> bool;
 
@@ -344,6 +597,9 @@ pub enum TurnEvent {
         succeeded: bool,
     },
     MessageAppended(Box<ChatMessage>),
+    /// Emitted when context budgeting or overflow recovery compacts history so callers can
+    /// persist the non-destructive boundary across subsequent turns without mutating scrollback.
+    Compacted(Box<crate::compaction::CompactionCheckpoint>),
     Telemetry {
         input_tokens: i64,
         output_tokens: i64,
@@ -378,6 +634,9 @@ pub struct TurnOptions<'a> {
     pub steering_rx: Option<&'a mut mpsc::UnboundedReceiver<String>>,
     pub steering_queue: Option<&'a SteeringQueue>,
     pub context_window_override: Option<usize>,
+    /// Optional agent tag forwarded to Context Mind's `/tap/ingest` (`x-context-mind-agent`),
+    /// e.g. `"main"` or `"main/<subagent-role>"`.
+    pub wire_tap_agent: Option<String>,
 }
 
 #[derive(Clone)]
@@ -386,6 +645,8 @@ pub struct ChatTurnEngine {
     pro: Option<Arc<ProManager>>,
     free_cloud: Option<Arc<FreeManagedCloudManager>>,
     local_llama: Option<Arc<LocalLlamaEngine>>,
+    settings: Option<gestu_storage::settings::AppSettings>,
+    trace_dir: Option<std::path::PathBuf>,
     total_privacy: bool,
     dry_run: bool,
 }
@@ -397,9 +658,25 @@ impl ChatTurnEngine {
             pro,
             free_cloud: None,
             local_llama: None,
+            settings: None,
+            trace_dir: None,
             total_privacy: false,
             dry_run: false,
         }
+    }
+
+    pub fn with_settings(mut self, settings: gestu_storage::settings::AppSettings) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    pub fn with_trace_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.trace_dir = Some(dir.into());
+        self
+    }
+
+    pub fn http_client(&self) -> &Client {
+        &self.client
     }
 
     pub fn with_local_llama(mut self, local_llama: Arc<LocalLlamaEngine>) -> Self {
@@ -449,21 +726,31 @@ impl ChatTurnEngine {
         let mut working_history = params.history;
         let mut request_history = working_history.clone();
 
-        let schemas = if params.allow_tools {
-            executor.map(|e| e.tool_schemas()).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
         let effective_total_privacy = options.total_privacy.unwrap_or(self.total_privacy);
         let effective_dry_run = options.dry_run.unwrap_or(self.dry_run);
+        let turn_id: String = Uuid::new_v4().simple().to_string().chars().take(12).collect();
+        let trace_agent = options
+            .wire_tap_agent
+            .as_deref()
+            .unwrap_or("main")
+            .to_string();
+        let active_trace_dir = self.trace_dir.as_deref().filter(|_| {
+            !effective_total_privacy
+                && self
+                    .settings
+                    .as_ref()
+                    .is_none_or(|s| s.live_wire_tap_enabled())
+        });
 
         // Never auto-fallback into local/on-device inference.
         let mut remote_candidates: Vec<ProviderCandidate> = if params.candidates.len() > 1 {
             let primary = &params.candidates[0];
             let mut filtered = vec![primary.clone()];
             for c in params.candidates.iter().skip(1) {
-                if !c.service.is_on_device {
+                // Local requests stay on the PC. A trial is never a fallback,
+                // and a failed trial request must not charge a personal key.
+                if !primary.service.is_on_device && !primary.credentials.is_free_managed_route
+                    && !c.service.is_on_device && !c.credentials.is_free_managed_route {
                     filtered.push(c.clone());
                 }
             }
@@ -494,8 +781,54 @@ impl ChatTurnEngine {
             return Err(err);
         }
 
+        // All entry points (including voice and cached credentials) share this gate.
+        let first = &mut remote_candidates[0];
+        let trial = if first.credentials.is_free_managed_route {
+            Some(self.free_cloud.as_ref().ok_or_else(|| {
+                LlmError::Generic("Cloud trial is unavailable.".into())
+            })?)
+        } else {
+            None
+        };
+        let reserve = || -> Result<Option<crate::trial::Reply>, LlmError> {
+            trial.map(|manager| manager.reserve_reply()).transpose().map_err(|message| {
+                emit(events_tx, TurnEvent::Failed(message.clone()));
+                if message == crate::trial::ENDED {
+                    LlmError::QuotaExceeded {
+                        is_free_tier: true, resets_at: None, message, quota: None,
+                    }
+                } else {
+                    LlmError::Generic(message)
+                }
+            })
+        };
+        let mut reply = reserve()?;
+        if let Some(manager) = trial {
+            if first.credentials.api_key.is_empty() {
+                let key = match manager.ensure_free_token(false, Utc::now().timestamp_millis()).await {
+                    Ok(key) => key,
+                    Err(message) => {
+                        let err = LlmError::Generic(format!("Cloud trial could not connect. {message}"));
+                        emit(events_tx, TurnEvent::Failed(err.to_string()));
+                        return Err(err);
+                    }
+                };
+                first.credentials.base_url = manager.base_url();
+                first.credentials.api_key = key;
+            };
+            if manager.is_total_privacy() {
+                let err = LlmError::TotalPrivacyBlocked("Choose a local model to continue.".into());
+                emit(events_tx, TurnEvent::Failed(err.to_string()));
+                return Err(err);
+            }
+            if manager.state().quota.is_exhausted() {
+                first.credentials.thinking_effort = "off".into();
+            }
+        }
+
         let mut executed_write_ledger: HashMap<String, String> = HashMap::new();
         let mut last_batch_sig = String::new();
+        let mut last_batch_output_hash: Option<u64> = None;
         let mut repeated_batch_count = 0usize;
         let mut last_single_tool: Option<String> = None;
         let mut same_tool_streak = 0usize;
@@ -503,6 +836,10 @@ impl ChatTurnEngine {
         let mut empty_search_streak = 0usize;
         let mut search_stop_injected = false;
         let mut seen_search_output_hashes: HashSet<u64> = HashSet::new();
+        let mut consecutive_research_batches = 0usize;
+        let mut research_nudge_injected = false;
+        let mut force_final_answer = false;
+        let mut last_attached_screenshot_sig: HashMap<String, u64> = HashMap::new();
 
         let mut active_candidate_idx = 0usize;
 
@@ -517,21 +854,89 @@ impl ChatTurnEngine {
 
         let mut overflow_recovery_attempts = 0usize;
 
+        if let Some(dir) = active_trace_dir {
+            let primary = &remote_candidates[0];
+            let last_user_preview = working_history
+                .iter()
+                .rev()
+                .find(|m| m.role == ChatRole::User && !m.status_note)
+                .map(|m| crate::trace_log::truncate_trace_str(&m.text(), 400))
+                .unwrap_or_default();
+            crate::trace_log::append_trace_event(
+                dir,
+                json!({
+                    "event": "turn_start",
+                    "turn_id": turn_id,
+                    "agent": trace_agent,
+                    "service": primary.service.id,
+                    "model": primary.credentials.model_id,
+                    "is_local": crate::catalog::is_local_endpoint(&primary.service, &primary.credentials),
+                    "allow_tools": params.allow_tools,
+                    "dry_run": effective_dry_run,
+                    "history_msgs": working_history.len(),
+                    "system_prompt_chars": params.system_prompt.as_deref().map(|s| s.chars().count()).unwrap_or(0),
+                    "last_user_preview": last_user_preview,
+                }),
+            );
+        }
+
         for iteration in 0..MAX_TOOL_ITERATIONS {
             if cancel_rx.is_some_and(|c| *c.borrow()) {
+                if let Some(dir) = active_trace_dir {
+                    crate::trace_log::append_trace_event(
+                        dir,
+                        json!({
+                            "event": "turn_error",
+                            "turn_id": turn_id,
+                            "agent": trace_agent,
+                            "iter": iteration,
+                            "error": "cancelled",
+                            "elapsed_ms": turn_start.elapsed().as_millis() as i64,
+                        }),
+                    );
+                }
                 return Err(LlmError::Cancelled);
+            }
+            if trial.is_some() && reply.is_none() {
+                // A queued follow-up after an answer needs a new reservation.
+                reply = reserve()?;
             }
 
             // Drain any queued steering notes at the top of each iteration.
-            inject_steering_notes(
+            let steered = inject_steering_notes(
                 &mut options,
                 &mut working_history,
                 &mut request_history,
                 events_tx,
             );
+            if steered > 0
+                && let Some(dir) = active_trace_dir
+            {
+                crate::trace_log::append_trace_event(
+                    dir,
+                    json!({
+                        "event": "steering",
+                        "turn_id": turn_id,
+                        "agent": trace_agent,
+                        "iter": iteration,
+                        "count": steered,
+                    }),
+                );
+            }
 
             // Proactive context-window pruning & compaction before sending to the provider.
+            // Refresh schemas each iteration so tools dynamically loaded via `load_tools`
+            // become immediately available on the next step of the same turn.
             let target_cand = &remote_candidates[active_candidate_idx];
+            let target_is_local =
+                crate::catalog::is_local_endpoint(&target_cand.service, &target_cand.credentials);
+            let schemas = if params.allow_tools && !force_final_answer {
+                executor
+                    .map(|e| e.tool_schemas_for(target_is_local))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let local_ctx = self
                 .local_llama
                 .as_ref()
@@ -560,20 +965,77 @@ impl ChatTurnEngine {
                 &schemas,
                 ctx_window,
                 threshold,
-                target_cand.service.is_on_device,
+                target_is_local,
             );
             if compaction.compacted {
                 info!(
+                    ctx_window = ctx_window,
                     before = compaction.estimated_tokens_before,
                     after = compaction.estimated_tokens_after,
                     pruned_tools = compaction.pruned_tool_results,
                     dropped = compaction.dropped_messages,
                     "compacted conversation context"
                 );
+                let has_cp = compaction.checkpoint.is_some();
+                if let Some(dir) = active_trace_dir {
+                    crate::trace_log::append_trace_event(
+                        dir,
+                        json!({
+                            "event": "compaction",
+                            "turn_id": turn_id,
+                            "agent": trace_agent,
+                            "iter": iteration,
+                            "kind": "proactive",
+                            "ctx_window": ctx_window,
+                            "before_tokens": compaction.estimated_tokens_before,
+                            "after_tokens": compaction.estimated_tokens_after,
+                            "pruned_tools": compaction.pruned_tool_results,
+                            "dropped_msgs": compaction.dropped_messages,
+                            "checkpoint_emitted": has_cp,
+                        }),
+                    );
+                }
                 emit(events_tx, TurnEvent::Status("Compacting context...".to_string()));
+                if let Some(cp) = compaction.checkpoint {
+                    emit(events_tx, TurnEvent::Compacted(Box::new(cp)));
+                }
                 request_history = compaction.messages;
             }
             let effective_system_prompt = compaction.system_prompt;
+
+            // Transparently refresh an active Experimental OpenAI "Sign in with ChatGPT"
+            // Bearer token before dispatching the provider request (fails closed under
+            // Total Privacy Mode or when Experimental Subscription Sign-Ins are disabled).
+            if !effective_total_privacy
+                && let Some(settings) = self.settings.as_ref()
+            {
+                for (idx, cand) in remote_candidates.iter_mut().enumerate() {
+                    if cand.instance_id != crate::subscription_auth::OPENAI_SIWC_INSTANCE_ID {
+                        continue;
+                    }
+                    match crate::subscription_auth::ensure_fresh_openai_siwc_token(
+                        &self.client,
+                        settings,
+                    )
+                    .await
+                    {
+                        Ok(Some(token)) => {
+                            cand.credentials.api_key = token;
+                        }
+                        Ok(None) => {
+                            cand.credentials.api_key.clear();
+                        }
+                        Err(msg) => {
+                            warn!(error = %msg, "OpenAI SIWC token refresh failed");
+                            if idx == active_candidate_idx {
+                                let err = LlmError::Generic(msg);
+                                emit(events_tx, TurnEvent::Failed(err.to_string()));
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
 
             let iter_start = Instant::now();
             let (resp, iter_decode_elapsed) = loop {
@@ -608,6 +1070,7 @@ impl ChatTurnEngine {
                             0.35
                         };
                         let active_cand = &remote_candidates[active_candidate_idx];
+                        let reported_ctx = parse_context_limit_from_error(&e);
                         let active_ctx = options.context_window_override.unwrap_or_else(|| {
                             PromptBudgetArbitrator::resolve_context_window(
                                 &active_cand.service,
@@ -615,6 +1078,9 @@ impl ChatTurnEngine {
                                 local_ctx,
                             )
                         });
+                        let active_ctx = reported_ctx
+                            .map(|reported| active_ctx.min(reported))
+                            .unwrap_or(active_ctx);
                         let recovery = PromptBudgetArbitrator::compact_for_context_overflow(
                             &request_history,
                             effective_system_prompt.as_deref(),
@@ -642,6 +1108,33 @@ impl ChatTurnEngine {
                                 "Context full — compacting and retrying...".to_string(),
                             ),
                         );
+                        let has_cp = recovery.checkpoint.is_some();
+                        if let Some(dir) = active_trace_dir {
+                            crate::trace_log::append_trace_event(
+                                dir,
+                                json!({
+                                    "event": "compaction",
+                                    "turn_id": turn_id,
+                                    "agent": trace_agent,
+                                    "iter": iteration,
+                                    "kind": "overflow",
+                                    "attempt": overflow_recovery_attempts,
+                                    "ctx_window": active_ctx,
+                                    "before_tokens": recovery.estimated_tokens_before,
+                                    "after_tokens": recovery.estimated_tokens_after,
+                                    "pruned_tools": recovery.pruned_tool_results,
+                                    "dropped_msgs": recovery.dropped_messages,
+                                    "checkpoint_emitted": has_cp,
+                                }),
+                            );
+                        }
+                        if let Some(mut cp) = recovery.checkpoint {
+                            cp.is_local = crate::catalog::is_local_endpoint(
+                                &active_cand.service,
+                                &active_cand.credentials,
+                            );
+                            emit(events_tx, TurnEvent::Compacted(Box::new(cp)));
+                        }
                         request_history = recovery.messages;
                         for msg in &mut request_history {
                             msg.responses_id = None;
@@ -649,6 +1142,19 @@ impl ChatTurnEngine {
                         continue;
                     }
                     Err((e, _)) => {
+                        if let Some(dir) = active_trace_dir {
+                            crate::trace_log::append_trace_event(
+                                dir,
+                                json!({
+                                    "event": "turn_error",
+                                    "turn_id": turn_id,
+                                    "agent": trace_agent,
+                                    "iter": iteration,
+                                    "error": crate::trace_log::truncate_trace_str(&e.to_string(), 1_000),
+                                    "elapsed_ms": turn_start.elapsed().as_millis() as i64,
+                                }),
+                            );
+                        }
                         if let LlmError::QuotaExceeded {
                             is_free_tier,
                             ref quota,
@@ -678,6 +1184,15 @@ impl ChatTurnEngine {
             };
 
             let active = &remote_candidates[active_candidate_idx];
+            if (resp.tool_calls.is_empty() || executor.is_none())
+                && !resp.text.trim().is_empty()
+                && let Some(receipt) = reply.take()
+            {
+                receipt.complete().map_err(|message| {
+                    emit(events_tx, TurnEvent::Failed(message.clone()));
+                    LlmError::Generic(message)
+                })?;
+            }
             let iter_in = resp.usage.input_tokens.unwrap_or(0).max(0);
             let iter_out = resp.usage.output_tokens.unwrap_or(0).max(0);
             let iter_cache_hit = resp.usage.cache_hit_tokens.unwrap_or(0).max(0);
@@ -733,6 +1248,88 @@ impl ChatTurnEngine {
                         Utc::now().timestamp_millis(),
                     );
                 }
+            }
+
+            if let Some(settings) = self.settings.as_ref()
+                && !effective_total_privacy
+                && settings.live_wire_tap_enabled()
+            {
+                let endpoint = settings.live_wire_tap_endpoint();
+                crate::wire_tap::emit_exchange(
+                    true,
+                    &endpoint,
+                    crate::wire_tap::WireTapExchange {
+                        service: &active.service,
+                        model_id: &active.credentials.model_id,
+                        system_prompt: effective_system_prompt.as_deref(),
+                        schemas: &schemas,
+                        request_messages: &request_history,
+                        response_text: &resp.text,
+                        reasoning_chars: resp.reasoning.as_deref().map(|r| r.chars().count()).unwrap_or(0),
+                        tool_calls: &resp.tool_calls,
+                        input_tokens: iter_in,
+                        output_tokens: iter_out,
+                        cache_hit_tokens: iter_cache_hit,
+                        cache_miss_tokens: iter_cache_miss,
+                        duration_ms: iter_start.elapsed().as_millis() as u64,
+                        status: 200,
+                        agent: options.wire_tap_agent.as_deref().or(Some("main")),
+                    },
+                );
+            }
+
+            if let Some(dir) = active_trace_dir {
+                let cache_hit_pct = if iter_in > 0 {
+                    ((iter_cache_hit as f64) * 100.0 / (iter_in as f64)).round()
+                } else {
+                    0.0
+                };
+                let tc_list: Vec<Value> = resp
+                    .tool_calls
+                    .iter()
+                    .map(|tc| {
+                        json!({
+                            "id": tc.id,
+                            "name": tc.name,
+                            "arguments": crate::trace_log::truncate_trace_str(
+                                &tc.arguments,
+                                crate::trace_log::TRACE_ARGS_MAX_CHARS,
+                            ),
+                        })
+                    })
+                    .collect();
+                crate::trace_log::append_trace_event(
+                    dir,
+                    json!({
+                        "event": "llm_response",
+                        "turn_id": turn_id,
+                        "agent": trace_agent,
+                        "iter": iteration,
+                        "service": active.service.id,
+                        "model": active.credentials.model_id,
+                        "duration_ms": iter_start.elapsed().as_millis() as u64,
+                        "request_msgs": request_history.len(),
+                        "offered_tools": schemas.len(),
+                        "input_tokens": iter_in,
+                        "output_tokens": iter_out,
+                        "cache_hit_tokens": iter_cache_hit,
+                        "cache_miss_tokens": iter_cache_miss,
+                        "cache_hit_pct": cache_hit_pct,
+                        "reasoning_chars": resp.reasoning.as_deref().map(|r| r.chars().count()).unwrap_or(0),
+                        "reasoning_preview": resp.reasoning.as_deref().map(|r| {
+                            crate::trace_log::truncate_trace_str(
+                                r,
+                                crate::trace_log::TRACE_REASONING_MAX_CHARS,
+                            )
+                        }),
+                        "text_chars": resp.text.chars().count(),
+                        "text_preview": crate::trace_log::truncate_trace_str(
+                            &resp.text,
+                            crate::trace_log::TRACE_TEXT_MAX_CHARS,
+                        ),
+                        "tool_calls": tc_list,
+                    }),
+                );
             }
 
             let mut parts = Vec::new();
@@ -814,6 +1411,29 @@ impl ChatTurnEngine {
                     total_decode_ms,
                     turn_start.elapsed(),
                 );
+                if let Some(dir) = active_trace_dir {
+                    crate::trace_log::append_trace_event(
+                        dir,
+                        json!({
+                            "event": "turn_complete",
+                            "turn_id": turn_id,
+                            "agent": trace_agent,
+                            "iter": iteration,
+                            "reason": "completed",
+                            "used_service": active.service.id,
+                            "used_model": active.credentials.model_id,
+                            "elapsed_ms": turn_start.elapsed().as_millis() as i64,
+                            "total_input_tokens": total_input_tokens,
+                            "total_output_tokens": total_output_tokens,
+                            "total_cache_hit_tokens": total_cache_hit_tokens,
+                            "total_cache_miss_tokens": total_cache_miss_tokens,
+                            "final_text_preview": crate::trace_log::truncate_trace_str(
+                                &resp.text,
+                                crate::trace_log::TRACE_TEXT_MAX_CHARS,
+                            ),
+                        }),
+                    );
+                }
                 emit(
                     events_tx,
                     TurnEvent::Completed {
@@ -861,21 +1481,99 @@ impl ChatTurnEngine {
                     .await;
             }
 
-            // 1. Consecutive identical batch signature guard (max 3).
+            // 1. Consecutive identical batch signature guard.
+            // Stateful interactive / observation tools (e.g. `browser_screenshot`, `browser_scroll`,
+            // `desktop_screenshot`) get a generous unchanged cap (`MAX_REPEATED_INTERACTIVE_BATCHES`)
+            // AND automatically reset their counter whenever the observed screen/DOM/output changes.
             let batch_sig = calls
                 .iter()
                 .map(|c| format!("{}:{}", c.name, c.arguments))
                 .collect::<Vec<_>>()
                 .join("|");
+            let all_calls_are_interactive =
+                !calls.is_empty() && calls.iter().all(|c| is_stateful_interactive_tool(&c.name));
+            let repeated_batch_limit = if all_calls_are_interactive {
+                MAX_REPEATED_INTERACTIVE_BATCHES
+            } else {
+                MAX_REPEATED_TOOL_BATCHES
+            };
             if !batch_sig.is_empty() && batch_sig == last_batch_sig {
                 repeated_batch_count += 1;
             } else {
                 last_batch_sig = batch_sig;
+                last_batch_output_hash = None;
                 repeated_batch_count = 1;
             }
 
-            if repeated_batch_count >= MAX_REPEATED_TOOL_BATCHES {
-                warn!("aborting tool loop due to repeated identical tool batch");
+            let hit_repeat_limit = if all_calls_are_interactive {
+                repeated_batch_count > MAX_REPEATED_INTERACTIVE_BATCHES
+            } else {
+                repeated_batch_count >= MAX_REPEATED_TOOL_BATCHES
+            };
+
+            if hit_repeat_limit {
+                let stop_reason = if all_calls_are_interactive {
+                    format!(
+                        "Observed the same unchanged state across {MAX_REPEATED_INTERACTIVE_BATCHES} consecutive tool calls; stop polling and summarize current progress or tell the user what you need."
+                    )
+                } else {
+                    format!(
+                        "Repeated identical tool call batch {MAX_REPEATED_TOOL_BATCHES} times; stop calling tools and summarize progress."
+                    )
+                };
+                warn!(
+                    limit = repeated_batch_limit,
+                    interactive = all_calls_are_interactive,
+                    "tool loop hit repeated batch ceiling"
+                );
+                if all_calls_are_interactive && !force_final_answer {
+                    for call in &calls {
+                        let tool_msg = ChatMessage {
+                            id: Uuid::new_v4().to_string(),
+                            role: ChatRole::Tool,
+                            parts: vec![MessagePart::ToolResult {
+                                tool_call_id: Some(call.id.clone()),
+                                tool_name: Some(call.name.clone()),
+                                content: json!({
+                                    "success": false,
+                                    "error": stop_reason,
+                                })
+                                .to_string(),
+                                duration_ms: Some(0),
+                            }],
+                            attachments: Vec::new(),
+                            ui_submission: None,
+                            pending: false,
+                            fallback_service_name: None,
+                            status_note: false,
+                            responses_id: None,
+                            timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                            stat: None,
+                            created_files: Vec::new(),
+                        };
+                        working_history.push(tool_msg.clone());
+                        request_history.push(tool_msg.clone());
+                        emit(events_tx, TurnEvent::MessageAppended(Box::new(tool_msg)));
+                    }
+                    force_final_answer = true;
+                    request_history.push(ChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: ChatRole::User,
+                        parts: vec![MessagePart::Text(format!(
+                            "Tool calling is paused for this final response ({stop_reason}). Reply directly to the user with the latest observed state and next steps."
+                        ))],
+                        attachments: Vec::new(),
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: true,
+                        responses_id: None,
+                        timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                        stat: None,
+                        created_files: Vec::new(),
+                    });
+                    continue;
+                }
                 let stats = emit_turn_telemetry(
                     events_tx,
                     active,
@@ -892,7 +1590,7 @@ impl ChatTurnEngine {
                 return self
                     .finish_loop_limit(
                         &calls,
-                        "Repeated identical tool call batch 3 times; stop calling tools and summarize progress.",
+                        &stop_reason,
                         &mut working_history,
                         active,
                         fallback_label,
@@ -935,7 +1633,9 @@ impl ChatTurnEngine {
                 return self
                     .finish_loop_limit(
                         &calls,
-                        "Same tool called 6 times without progress; explain the blocker cleanly.",
+                        &format!(
+                            "Same tool called {MAX_SAME_TOOL_STREAK} times without progress; explain the blocker cleanly."
+                        ),
                         &mut working_history,
                         active,
                         fallback_label,
@@ -959,6 +1659,7 @@ impl ChatTurnEngine {
                     continue;
                 }
                 if exec.is_write_tool(&call.name)
+                    && should_dedupe_write_across_turn(&call.name)
                     && let Some(cached) = executed_write_ledger.get(&key)
                 {
                     planned_outputs[idx] = Some(ToolExecutionOutput {
@@ -980,10 +1681,29 @@ impl ChatTurnEngine {
 
             let mut any_progressed = false;
             let all_calls_are_search = calls.iter().all(|c| is_search_or_list_tool(&c.name));
+            let all_calls_are_research = calls.iter().all(|c| is_research_tool(&c.name));
 
             // Intercept write tools in dry-run mode without side effects.
             for &idx in &dry_run_indices {
                 let call = &calls[idx];
+                if let Some(dir) = active_trace_dir {
+                    crate::trace_log::append_trace_event(
+                        dir,
+                        json!({
+                            "event": "tool_start",
+                            "turn_id": turn_id,
+                            "agent": trace_agent,
+                            "iter": iteration,
+                            "tool_call_id": call.id,
+                            "name": call.name,
+                            "mode": "dry_run",
+                            "arguments": crate::trace_log::truncate_trace_str(
+                                &call.arguments,
+                                crate::trace_log::TRACE_ARGS_MAX_CHARS,
+                            ),
+                        }),
+                    );
+                }
                 emit(
                     events_tx,
                     TurnEvent::ToolCallStarted {
@@ -1013,6 +1733,27 @@ impl ChatTurnEngine {
                     duration_ms: 0,
                 };
                 any_progressed = true;
+                if let Some(dir) = active_trace_dir {
+                    crate::trace_log::append_trace_event(
+                        dir,
+                        json!({
+                            "event": "tool_end",
+                            "turn_id": turn_id,
+                            "agent": trace_agent,
+                            "iter": iteration,
+                            "tool_call_id": out.tool_call_id,
+                            "name": out.tool_name,
+                            "mode": "dry_run",
+                            "duration_ms": out.duration_ms,
+                            "succeeded": out.succeeded,
+                            "output_chars": out.content.chars().count(),
+                            "output_preview": crate::trace_log::truncate_trace_str(
+                                &out.content,
+                                crate::trace_log::TRACE_OUTPUT_MAX_CHARS,
+                            ),
+                        }),
+                    );
+                }
                 emit(
                     events_tx,
                     TurnEvent::ToolCallFinished {
@@ -1028,6 +1769,24 @@ impl ChatTurnEngine {
 
             for &idx in &exec_indices {
                 let call = &calls[idx];
+                if let Some(dir) = active_trace_dir {
+                    crate::trace_log::append_trace_event(
+                        dir,
+                        json!({
+                            "event": "tool_start",
+                            "turn_id": turn_id,
+                            "agent": trace_agent,
+                            "iter": iteration,
+                            "tool_call_id": call.id,
+                            "name": call.name,
+                            "mode": "exec",
+                            "arguments": crate::trace_log::truncate_trace_str(
+                                &call.arguments,
+                                crate::trace_log::TRACE_ARGS_MAX_CHARS,
+                            ),
+                        }),
+                    );
+                }
                 emit(
                     events_tx,
                     TurnEvent::ToolCallStarted {
@@ -1053,9 +1812,33 @@ impl ChatTurnEngine {
                         any_progressed = true;
                     }
                 }
-                if exec.is_write_tool(&output.tool_name) && output.succeeded {
+                if exec.is_write_tool(&output.tool_name)
+                    && should_dedupe_write_across_turn(&output.tool_name)
+                    && output.succeeded
+                {
                     let key = format!("{}\0{}", calls[idx].name, calls[idx].arguments);
                     executed_write_ledger.insert(key, output.content.clone());
+                }
+                if let Some(dir) = active_trace_dir {
+                    crate::trace_log::append_trace_event(
+                        dir,
+                        json!({
+                            "event": "tool_end",
+                            "turn_id": turn_id,
+                            "agent": trace_agent,
+                            "iter": iteration,
+                            "tool_call_id": output.tool_call_id,
+                            "name": output.tool_name,
+                            "mode": "exec",
+                            "duration_ms": output.duration_ms,
+                            "succeeded": output.succeeded,
+                            "output_chars": output.content.chars().count(),
+                            "output_preview": crate::trace_log::truncate_trace_str(
+                                &output.content,
+                                crate::trace_log::TRACE_OUTPUT_MAX_CHARS,
+                            ),
+                        }),
+                    );
                 }
                 emit(
                     events_tx,
@@ -1071,6 +1854,8 @@ impl ChatTurnEngine {
             }
             last_batch_progressed = any_progressed;
 
+            let mut batch_output_hasher = DefaultHasher::new();
+
             for idx in 0..calls.len() {
                 if let Some(orig) = reuse_from_batch[idx]
                     && let Some(orig_out) = &planned_outputs[orig]
@@ -1083,14 +1868,42 @@ impl ChatTurnEngine {
                         duration_ms: 0,
                     });
                 }
-                let out = planned_outputs[idx]
-                    .take()
-                    .expect("every planned slot populated");
-                let request_content = if active.service.is_on_device {
+                let out = planned_outputs[idx].take().unwrap_or_else(|| {
+                    ToolExecutionOutput {
+                        tool_call_id: calls[idx].id.clone(),
+                        tool_name: calls[idx].name.clone(),
+                        content: serde_json::json!({
+                            "success": false,
+                            "error": "Tool call was skipped or cancelled before completion."
+                        })
+                        .to_string(),
+                        succeeded: false,
+                        duration_ms: 0,
+                    }
+                });
+                let request_content = if target_is_local {
                     ToolResultPruner::cap_local_tool_result(&out.tool_name, &out.content, iteration)
                 } else {
                     out.content.clone()
                 };
+                let (inline_image_path, browser_shot_dims) =
+                    serde_json::from_str::<serde_json::Value>(&out.content)
+                        .ok()
+                        .map(|v| {
+                            let path = v
+                                .get("_inline_image_path")
+                                .and_then(|p| p.as_str())
+                                .map(str::to_string);
+                            let dims = (
+                                v.get("width").and_then(|n| n.as_u64()),
+                                v.get("height").and_then(|n| n.as_u64()),
+                                v.get("viewport_width").and_then(|n| n.as_u64()),
+                                v.get("viewport_height").and_then(|n| n.as_u64()),
+                            );
+                            (path, dims)
+                        })
+                        .unwrap_or((None, (None, None, None, None)));
+                let out_content_hash = search_output_hash(&out.tool_name, &out.content);
                 let tool_msg = ChatMessage {
                     id: Uuid::new_v4().to_string(),
                     role: ChatRole::Tool,
@@ -1110,8 +1923,9 @@ impl ChatTurnEngine {
                     stat: None,
                     created_files: Vec::new(),
                 };
+                let out_tool_name = out.tool_name.clone();
                 let mut request_tool_msg = tool_msg.clone();
-                if active.service.is_on_device {
+                if crate::catalog::is_local_endpoint(&active.service, &active.credentials) {
                     request_tool_msg.parts = vec![MessagePart::ToolResult {
                         tool_call_id: Some(out.tool_call_id),
                         tool_name: Some(out.tool_name),
@@ -1121,8 +1935,144 @@ impl ChatTurnEngine {
                 }
                 working_history.push(tool_msg.clone());
                 request_history.push(request_tool_msg);
+                let mut hashed_image = false;
+                if let Some(img_path) = inline_image_path
+                    && let Ok(img_bytes) = std::fs::read(&img_path)
+                    && !img_bytes.is_empty()
+                    && img_bytes.len() <= 4 * 1024 * 1024
+                {
+                    let mut single_img_hasher = DefaultHasher::new();
+                    img_bytes.hash(&mut single_img_hasher);
+                    let img_hash = single_img_hasher.finish();
+                    img_bytes.hash(&mut batch_output_hasher);
+                    hashed_image = true;
+
+                    let is_ephemeral_screen_shot = matches!(
+                        out_tool_name.as_str(),
+                        "browser_screenshot" | "desktop_screenshot"
+                    );
+                    let is_duplicate_frame = is_ephemeral_screen_shot
+                        && last_attached_screenshot_sig.get(&out_tool_name) == Some(&img_hash);
+
+                    if is_duplicate_frame {
+                        request_history.push(ChatMessage {
+                            id: Uuid::new_v4().to_string(),
+                            role: ChatRole::User,
+                            parts: vec![MessagePart::Text(format!(
+                                "[{out_tool_name} frame is pixel-identical to the previous attached screenshot — duplicate image omitted to save vision tokens. Pass wait_ms=1500..3000 if waiting for an animation, or act directly on the previous frame.]"
+                            ))],
+                            attachments: Vec::new(),
+                            ui_submission: None,
+                            pending: false,
+                            fallback_service_name: None,
+                            status_note: true,
+                            responses_id: None,
+                            timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                            stat: None,
+                            created_files: Vec::new(),
+                        });
+                    } else {
+                        if is_ephemeral_screen_shot {
+                            last_attached_screenshot_sig.insert(out_tool_name.clone(), img_hash);
+                        }
+                        use base64::Engine as _;
+                        let (img_name, img_note) = match out_tool_name.as_str() {
+                            "browser_screenshot" => {
+                                let dim_hint = match browser_shot_dims {
+                                    (Some(w), Some(h), Some(vw), Some(vh)) => format!(
+                                        " ({w}x{h} image, {vw}x{vh} CSS viewport)"
+                                    ),
+                                    (Some(w), Some(h), _, _) => format!(" ({w}x{h} image)"),
+                                    _ => String::new(),
+                                };
+                                (
+                                    "browser_screenshot.jpg".to_string(),
+                                    format!(
+                                        "Inline screenshot attached from browser_screenshot{dim_hint}. To click, select, hover, or drag inside this browser WITHOUT touching the user's mouse or keyboard, call browser_click(x, y, coord_space='screenshot') (add end_x/end_y to drag or select text) and browser_type for keys — never use desktop_click/desktop_type_text for the built-in browser."
+                                    ),
+                                )
+                            }
+                            "fs_read" => (
+                                std::path::Path::new(&img_path)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("image.jpg")
+                                    .to_string(),
+                                "Inline image attached from fs_read.".to_string(),
+                            ),
+                            _ => (
+                                "desktop_screenshot.jpg".to_string(),
+                                "Inline desktop screenshot attached from desktop_screenshot (use coord_space='screenshot' for pixels on this image, or screen coordinates from desktop_ui_tree).".to_string(),
+                            ),
+                        };
+                        let mime = if img_path.to_ascii_lowercase().ends_with(".png") {
+                            "image/png"
+                        } else if img_path.to_ascii_lowercase().ends_with(".webp") {
+                            "image/webp"
+                        } else {
+                            "image/jpeg"
+                        };
+                        let att = gestu_storage::models::Attachment {
+                            size_bytes: img_bytes.len() as i64,
+                            data: base64::engine::general_purpose::STANDARD.encode(&img_bytes),
+                            mime_type: mime.to_string(),
+                            file_name: Some(img_name),
+                            uri: Some(img_path),
+                        };
+                        request_history.push(ChatMessage {
+                            id: Uuid::new_v4().to_string(),
+                            role: ChatRole::User,
+                            parts: vec![MessagePart::Text(img_note)],
+                            attachments: vec![att],
+                            ui_submission: None,
+                            pending: false,
+                            fallback_service_name: None,
+                            status_note: true,
+                            responses_id: None,
+                            timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                            stat: None,
+                            created_files: Vec::new(),
+                        });
+                        if is_ephemeral_screen_shot {
+                            let (trigger, keep) = if target_is_local {
+                                (
+                                    INLINE_SCREENSHOT_BATCH_TRIGGER_LOCAL,
+                                    INLINE_SCREENSHOT_KEEP_LOCAL,
+                                )
+                            } else {
+                                (
+                                    INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE,
+                                    INLINE_SCREENSHOT_KEEP_REMOTE,
+                                )
+                            };
+                            let pruned =
+                                prune_inline_screenshots_batch(&mut request_history, trigger, keep);
+                            if pruned > 0 {
+                                debug!(
+                                    pruned_screenshots = pruned,
+                                    keep_recent = keep,
+                                    "batch-pruned older inline screenshots to reduce vision tokens"
+                                );
+                            }
+                        }
+                    }
+                }
+                if !hashed_image {
+                    out_content_hash.hash(&mut batch_output_hasher);
+                }
                 emit(events_tx, TurnEvent::MessageAppended(Box::new(tool_msg)));
             }
+
+            // If a repeated batch actually produced NEW output (e.g., new browser frame, updated
+            // DOM after animation, or fresh command stdout), it is making real progress — reset
+            // the unchanged-repeat counter so live visual polling never falsely trips.
+            let cur_batch_output_hash = batch_output_hasher.finish();
+            if repeated_batch_count > 1
+                && last_batch_output_hash.is_some_and(|prev| prev != cur_batch_output_hash)
+            {
+                repeated_batch_count = 1;
+            }
+            last_batch_output_hash = Some(cur_batch_output_hash);
 
             // Track consecutive empty / non-progressing search streaks (capped at 4).
             if all_calls_are_search && !any_progressed {
@@ -1155,15 +2105,97 @@ impl ChatTurnEngine {
                 empty_search_streak = 0;
                 search_stop_injected = false;
             }
+
+            // Track consecutive research-only iterations (search + fetch + read_result cycles).
+            // Nudge the model to synthesize after a sensible budget, and if it keeps fetching
+            // anyway, disable tools on the next iteration so it produces a real final answer.
+            if all_calls_are_research {
+                consecutive_research_batches += 1;
+                let research_limit = if target_is_local {
+                    MAX_LOCAL_RESEARCH_BATCHES
+                } else {
+                    MAX_REMOTE_RESEARCH_BATCHES
+                };
+                if consecutive_research_batches == research_limit && !research_nudge_injected {
+                    research_nudge_injected = true;
+                    info!(
+                        batches = consecutive_research_batches,
+                        "research tool streak reached synthesis threshold; nudging model to answer"
+                    );
+                    request_history.push(ChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: ChatRole::User,
+                        parts: vec![MessagePart::Text(
+                            "You have gathered enough search and page results across multiple tool calls. Stop calling search, fetch, or read tools now and write a clear, concise answer for the user from the results already collected.".to_string(),
+                        )],
+                        attachments: Vec::new(),
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: true,
+                        responses_id: None,
+                        timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                        stat: None,
+                        created_files: Vec::new(),
+                    });
+                } else if research_nudge_injected
+                    && consecutive_research_batches
+                        >= research_limit + RESEARCH_GRACE_BATCHES_AFTER_NUDGE
+                {
+                    warn!(
+                        batches = consecutive_research_batches,
+                        "research tool streak continued past nudge; forcing tool-less final synthesis"
+                    );
+                    force_final_answer = true;
+                    request_history.push(ChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: ChatRole::User,
+                        parts: vec![MessagePart::Text(
+                            "Tool calling is paused for this final response. Synthesize and deliver the best answer to the user now using the results already gathered above.".to_string(),
+                        )],
+                        attachments: Vec::new(),
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: true,
+                        responses_id: None,
+                        timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                        stat: None,
+                        created_files: Vec::new(),
+                    });
+                }
+            } else {
+                consecutive_research_batches = 0;
+                research_nudge_injected = false;
+                if iteration + 2 == MAX_TOOL_ITERATIONS && !force_final_answer {
+                    force_final_answer = true;
+                    request_history.push(ChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: ChatRole::User,
+                        parts: vec![MessagePart::Text(
+                            "Approaching the turn tool-call limit. Wrap up now with a concise summary of what you completed, verified, and any remaining next steps.".to_string(),
+                        )],
+                        attachments: Vec::new(),
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: true,
+                        responses_id: None,
+                        timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                        stat: None,
+                        created_files: Vec::new(),
+                    });
+                }
+            }
         }
 
-        // Hit 35-iteration ceiling.
+        // Hit iteration ceiling.
         let active = &remote_candidates[active_candidate_idx];
         let stop_msg = ChatMessage {
             id: Uuid::new_v4().to_string(),
             role: ChatRole::Assistant,
             parts: vec![MessagePart::Text(
-                "Reached maximum tool-call iterations (35). Stopping here.".to_string(),
+                format!("Reached maximum tool-call iterations ({MAX_TOOL_ITERATIONS}). Stopping here."),
             )],
             attachments: Vec::new(),
             ui_submission: None,
@@ -1190,6 +2222,25 @@ impl ChatTurnEngine {
             total_decode_ms,
             turn_start.elapsed(),
         );
+        if let Some(dir) = active_trace_dir {
+            crate::trace_log::append_trace_event(
+                dir,
+                json!({
+                    "event": "turn_complete",
+                    "turn_id": turn_id,
+                    "agent": trace_agent,
+                    "iter": MAX_TOOL_ITERATIONS,
+                    "reason": "max_tool_iterations",
+                    "used_service": active.service.id,
+                    "used_model": active.credentials.model_id,
+                    "elapsed_ms": turn_start.elapsed().as_millis() as i64,
+                    "total_input_tokens": total_input_tokens,
+                    "total_output_tokens": total_output_tokens,
+                    "total_cache_hit_tokens": total_cache_hit_tokens,
+                    "total_cache_miss_tokens": total_cache_miss_tokens,
+                }),
+            );
+        }
         emit(
             events_tx,
             TurnEvent::Completed {
@@ -1379,7 +2430,24 @@ impl ChatTurnEngine {
                             return Err((err, false));
                         }
                         if err.is_retryable() && attempt <= MAX_API_RETRIES {
-                            tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+                            let backoff_ms = 500u64.saturating_mul(1u64 << (attempt - 1).min(4));
+                            let wait = err
+                                .retry_after_duration()
+                                .unwrap_or_else(|| Duration::from_millis(backoff_ms))
+                                .min(Duration::from_secs(10));
+                            if let Some(rx) = cancel_rx {
+                                if *rx.borrow() {
+                                    return Err((LlmError::Cancelled, false));
+                                }
+                                let mut cloned = rx.clone();
+                                tokio::select! {
+                                    biased;
+                                    _ = cloned.wait_for(|v| *v) => return Err((LlmError::Cancelled, false)),
+                                    _ = tokio::time::sleep(wait) => {}
+                                }
+                            } else {
+                                tokio::time::sleep(wait).await;
+                            }
                             continue;
                         }
                         if !err.is_fallback_eligible() {
@@ -1726,5 +2794,284 @@ mod tests {
             }
         }
         assert!(saw_recovery_status, "expected overflow recovery status event");
+    }
+
+    #[test]
+    fn parses_context_limit_and_detects_loopback_local_endpoints() {
+        let llama_err = LlmError::BadRequest {
+            status: 400,
+            message: r#"{"error":{"code":400,"message":"request (8459 tokens) exceeds the available context size (8192 tokens)","n_ctx":8192}}"#.into(),
+        };
+        assert_eq!(parse_context_limit_from_error(&llama_err), Some(8192));
+
+        let vllm_err = LlmError::BadRequest {
+            status: 400,
+            message: "This model's maximum context length is 16384 tokens.".into(),
+        };
+        assert_eq!(parse_context_limit_from_error(&vllm_err), Some(16384));
+
+        let transient = LlmError::from_status_with_retry_after(529, "overloaded".into(), Some(4));
+        assert!(transient.is_retryable());
+        assert_eq!(transient.retry_after_duration(), Some(Duration::from_secs(4)));
+
+        let compat = service_by_id("openai-compatible");
+        assert!(crate::catalog::is_local_endpoint(
+            &compat,
+            &ServiceCredentials {
+                base_url: "http://localhost:11434/v1".into(),
+                ..Default::default()
+            }
+        ));
+        assert!(crate::catalog::is_local_endpoint(
+            &compat,
+            &ServiceCredentials {
+                base_url: "http://127.0.0.1:1234/v1".into(),
+                ..Default::default()
+            }
+        ));
+        assert!(!crate::catalog::is_local_endpoint(
+            &compat,
+            &ServiceCredentials {
+                base_url: "https://api.example.com/v1".into(),
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn search_output_hash_ignores_volatile_mcp_search_ids_and_detects_research_tools() {
+        let a = r#"{"success":true,"content":"{\"search_id\":\"search_aaa111\",\"results\":[{\"url\":\"https://example.com/ai\"}]}"}"#;
+        let b = r#"{"success":true,"content":"{\"search_id\":\"search_bbb222\",\"results\":[{\"url\":\"https://example.com/ai\"}]}"}"#;
+        assert_eq!(
+            search_output_hash("mcp__web__search", a),
+            search_output_hash("mcp__web__search", b)
+        );
+        assert!(is_research_tool("web_search"));
+        assert!(is_research_tool("web_fetch"));
+        assert!(is_research_tool("read_result"));
+        assert!(is_research_tool("mcp__parallel__web_search"));
+        assert!(!is_research_tool("write_file"));
+        // Codebase navigation & inspection must NEVER trigger the web-research loop breaker.
+        assert!(!is_research_tool("fs_list"));
+        assert!(!is_research_tool("fs_search"));
+        assert!(!is_research_tool("fs_read"));
+        assert!(!is_research_tool("git_status"));
+        assert!(!is_research_tool("git_diff"));
+        assert!(!is_research_tool("find_tools"));
+        // Shell, file, git, browser, and desktop tools must NEVER be deduplicated across turns so
+        // verification loops (cargo test -> edit -> cargo test) always re-execute fresh.
+        assert!(!should_dedupe_write_across_turn("execute_shell_command"));
+        assert!(!should_dedupe_write_across_turn("apply_patch"));
+        assert!(!should_dedupe_write_across_turn("fs_edit"));
+        assert!(!should_dedupe_write_across_turn("browser_click"));
+        assert!(should_dedupe_write_across_turn("send_email"));
+        assert!(should_dedupe_write_across_turn("send_notification"));
+        assert!(is_stateful_interactive_tool("browser_screenshot"));
+        assert!(is_stateful_interactive_tool("browser_scroll"));
+        assert!(is_stateful_interactive_tool("desktop_screenshot"));
+        assert!(is_stateful_interactive_tool("bg_output"));
+        assert!(!is_stateful_interactive_tool("fs_read"));
+    }
+
+    #[tokio::test]
+    async fn repeated_browser_screenshots_succeed_past_old_limit_of_three() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct ChangingScreenshotExecutor {
+            dir: std::path::PathBuf,
+            calls: AtomicUsize,
+            identical_frames: bool,
+        }
+
+        impl ToolExecutor for ChangingScreenshotExecutor {
+            fn tool_schemas(&self) -> Vec<ToolSchema> {
+                vec![ToolSchema {
+                    name: "browser_screenshot".into(),
+                    description: "screenshot".into(),
+                    parameters: json!({"type":"object","properties":{}}),
+                }]
+            }
+            fn is_write_tool(&self, _name: &str) -> bool {
+                false
+            }
+            fn execute_tool<'a>(
+                &'a self,
+                call: &'a ToolCallRecord,
+            ) -> Pin<Box<dyn Future<Output = ToolExecutionOutput> + Send + 'a>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let path = self.dir.join(format!("frame_{n}.jpg"));
+                let bytes = if self.identical_frames {
+                    b"SAME_FRAME_BYTES".to_vec()
+                } else {
+                    format!("ANIMATION_FRAME_{n}").into_bytes()
+                };
+                std::fs::write(&path, bytes).unwrap();
+                let content = json!({
+                    "success": true,
+                    "path": path.display().to_string(),
+                    "_inline_image_path": path.display().to_string(),
+                })
+                .to_string();
+                let id = call.id.clone();
+                let name = call.name.clone();
+                Box::pin(async move {
+                    ToolExecutionOutput {
+                        tool_call_id: id,
+                        tool_name: name,
+                        content,
+                        succeeded: true,
+                        duration_ms: 5,
+                    }
+                })
+            }
+        }
+
+        for (identical_frames, desired_calls) in [(false, 15usize), (true, 6usize)] {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "gestu-shot-loop-test-{}-{}",
+                identical_frames,
+                Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            tokio::spawn(async move {
+                for step in 0..=desired_calls {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut buf = vec![0u8; 65536];
+                    let _ = sock.read(&mut buf).await;
+                    let body = if step < desired_calls {
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{step}\",\"type\":\"function\",\"function\":{{\"name\":\"browser_screenshot\",\"arguments\":\"{{}}\"}}}}]}}}}]}}\n\ndata: {{\"choices\":[{{\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                        )
+                    } else {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Dealer finished drawing; ready for next hand.\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let exec = ChangingScreenshotExecutor {
+                dir: tmp_dir.clone(),
+                calls: AtomicUsize::new(0),
+                identical_frames,
+            };
+            let engine = ChatTurnEngine::new(reqwest::Client::new(), None);
+            let res = engine
+                .run_turn(
+                    TurnParams {
+                        candidates: vec![ProviderCandidate {
+                            instance_id: "test-inst".into(),
+                            service: service_by_id("openai-compatible"),
+                            credentials: ServiceCredentials {
+                                api_key: "sk-test".into(),
+                                base_url: format!("http://{addr}"),
+                                model_id: "test-vision".into(),
+                                ..Default::default()
+                            },
+                            fallback_display_name: None,
+                        }],
+                        history: vec![ChatMessage {
+                            id: "u1".into(),
+                            role: ChatRole::User,
+                            parts: vec![MessagePart::Text("Play next hand".into())],
+                            attachments: vec![],
+                            ui_submission: None,
+                            pending: false,
+                            fallback_service_name: None,
+                            status_note: false,
+                            responses_id: None,
+                            timestamp_epoch_ms: 1,
+                            stat: None,
+                            created_files: vec![],
+                        }],
+                        system_prompt: Some("You are Gestu.".into()),
+                        request_timeout: None,
+                        allow_tools: true,
+                    },
+                    Some(&exec),
+                    None,
+                    None,
+                )
+                .await
+                .expect("repeated browser_screenshot turn should succeed");
+
+            assert_eq!(exec.calls.load(Ordering::SeqCst), desired_calls);
+            assert_eq!(
+                res.last().unwrap().text(),
+                "Dealer finished drawing; ready for next hand."
+            );
+            assert!(!res.last().unwrap().status_note);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    #[test]
+    fn cache_aware_batch_screenshot_pruning_preserves_prefix_until_trigger_and_keeps_user_uploads() {
+        let mk_shot = |id: &str, name: &str, status_note: bool| ChatMessage {
+            id: id.into(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text(format!("msg {id}"))],
+            attachments: vec![gestu_storage::models::Attachment {
+                size_bytes: 100,
+                data: "AAAA".into(),
+                mime_type: "image/jpeg".into(),
+                file_name: Some(name.into()),
+                uri: None,
+            }],
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note,
+            responses_id: Some(format!("resp_{id}")),
+            timestamp_epoch_ms: 1,
+            stat: None,
+            created_files: vec![],
+        };
+
+        // 1 user upload + 4 inline browser screenshots (below remote trigger=5): NO pruning yet so
+        // prompt prefix cache stays 100% warm!
+        let mut hist = vec![
+            mk_shot("user-photo", "user_upload.jpg", false),
+            mk_shot("s1", "browser_screenshot.jpg", true),
+            mk_shot("s2", "browser_screenshot.jpg", true),
+            mk_shot("s3", "browser_screenshot.jpg", true),
+            mk_shot("s4", "browser_screenshot.jpg", true),
+        ];
+        assert_eq!(
+            prune_inline_screenshots_batch(
+                &mut hist,
+                INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE,
+                INLINE_SCREENSHOT_KEEP_REMOTE,
+            ),
+            0
+        );
+        assert_eq!(hist[1].attachments.len(), 1);
+
+        // 5th inline screenshot hits trigger -> prunes oldest 3 in ONE batch, keeping newest 2 AND
+        // never touching the user's own uploaded image.
+        hist.push(mk_shot("s5", "browser_screenshot.jpg", true));
+        let pruned = prune_inline_screenshots_batch(
+            &mut hist,
+            INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE,
+            INLINE_SCREENSHOT_KEEP_REMOTE,
+        );
+        assert_eq!(pruned, 3);
+        assert_eq!(hist[0].attachments.len(), 1, "user upload must never be pruned");
+        assert!(hist[1].attachments.is_empty());
+        assert!(hist[2].attachments.is_empty());
+        assert!(hist[3].attachments.is_empty());
+        assert_eq!(hist[4].attachments.len(), 1);
+        assert_eq!(hist[5].attachments.len(), 1);
+        assert!(hist[1].responses_id.is_none());
     }
 }

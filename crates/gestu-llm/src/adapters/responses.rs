@@ -3,15 +3,16 @@ use std::collections::HashSet;
 use gestu_storage::models::ChatMessage;
 use reqwest::Client;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 use tracing::warn;
 
-use crate::adapters::StreamRequest;
+use crate::adapters::{StreamRequest, parse_retry_after_secs};
 use crate::catalog::{ReasoningEffortScale, ReasoningRequestMode, responses_endpoint};
 use crate::messages::{
     MAX_REQUEST_MESSAGE_CHARS, OpenAIMessage, OpenAIToolCall, build_openai_chained_messages,
     build_openai_messages, cap_for_request, with_current_time,
 };
-use crate::sse::{ResponsesStreamState, SseOrBody, read_response_sse};
+use crate::sse::{ResponsesStreamState, SseOrBody, read_response_sse_cancellable};
 use crate::stream::{
     LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkingDepth, ToolSchema,
 };
@@ -21,6 +22,7 @@ const MAX_RESPONSES_RETRIES: usize = 3;
 pub async fn stream_responses<F>(
     client: &Client,
     req: StreamRequest<'_>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
     mut on_event: F,
 ) -> Result<StreamingChatResponse, LlmError>
 where
@@ -43,6 +45,7 @@ where
             &req,
             active_prev_id.as_deref(),
             include_summary,
+            cancel_rx,
             &mut on_event,
         )
         .await
@@ -72,6 +75,7 @@ async fn stream_responses_once<F>(
     req: &StreamRequest<'_>,
     previous_response_id: Option<&str>,
     include_reasoning_summary: bool,
+    cancel_rx: Option<&watch::Receiver<bool>>,
     on_event: &mut F,
 ) -> Result<StreamingChatResponse, LlmError>
 where
@@ -97,7 +101,7 @@ where
             ThinkingDepth::Low => scale.low(),
             ThinkingDepth::Medium => scale.medium(),
             ThinkingDepth::High => scale.high(),
-            ThinkingDepth::Max => scale.max().unwrap_or(""),
+            ThinkingDepth::Max => scale.max().unwrap_or_else(|| scale.high()),
         };
         if s.is_empty() { None } else { Some(s.to_string()) }
     };
@@ -135,7 +139,7 @@ where
         "input": input_items,
     });
     if !model_id.is_empty() {
-        body["model"] = Value::String(model_id);
+        body["model"] = Value::String(model_id.clone());
     }
     if chained {
         if let Some(pid) = previous_response_id {
@@ -172,6 +176,18 @@ where
         body["tools"] = Value::Array(convert_tools(req.tools));
     }
 
+    // OpenAI Responses prompt caching: supply a stable prompt_cache_key scoped to model +
+    // static system prompt prefix so multi-turn coding sessions stay hot on the same cache shard.
+    if req.service.id == "openai" && !model_id.is_empty() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        model_id.hash(&mut h);
+        if let Some(sys) = req.system_prompt {
+            sys.chars().take(1024).collect::<String>().hash(&mut h);
+        }
+        body["prompt_cache_key"] = Value::String(format!("gestu-{:016x}", h.finish()));
+    }
+
     let url = responses_endpoint(req.service, req.credentials);
     let key = req.credentials.api_key.trim();
     let mut http_req = client.post(&url).json(&body);
@@ -184,17 +200,27 @@ where
         req.service.is_on_device,
         req.request_timeout,
     );
-    let resp = crate::adapters::send_with_first_byte_timeout(http_req, Some(first_byte_timeout)).await?;
+    let resp = crate::adapters::send_with_first_byte_timeout_cancellable(
+        http_req,
+        Some(first_byte_timeout),
+        cancel_rx,
+    )
+    .await?;
     let status = resp.status();
+    let retry_after = parse_retry_after_secs(resp.headers());
     if !status.is_success() {
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(LlmError::from_status(status.as_u16(), err_body));
+        return Err(LlmError::from_status_with_retry_after(
+            status.as_u16(),
+            err_body,
+            retry_after,
+        ));
     }
 
     let mut decoder_state = ResponsesStreamState::default();
     let mut accumulator = StreamAccumulator::new();
 
-    let outcome = read_response_sse(resp, |ev| {
+    let outcome = read_response_sse_cancellable(resp, cancel_rx, |ev| {
         if ev.data.trim() == "[DONE]" {
             return Ok(());
         }

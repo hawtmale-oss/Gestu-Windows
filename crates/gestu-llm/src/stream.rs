@@ -183,8 +183,16 @@ pub enum LlmError {
     },
     #[error("Total Privacy Mode blocked outbound request: {0}")]
     TotalPrivacyBlocked(String),
+    #[error("{0}")]
+    MemoryPressure(String),
     #[error("Bad request ({status}): {message}")]
     BadRequest { status: u16, message: String },
+    #[error("Temporary server error ({status}): {message}")]
+    TransientServer {
+        status: u16,
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
     #[error("Connection failed: {0}")]
     Connection(String),
     #[error("Cancelled")]
@@ -195,6 +203,21 @@ pub enum LlmError {
 
 impl LlmError {
     pub fn from_status(status: u16, body: String) -> Self {
+        Self::from_status_with_retry_after(status, body, None)
+    }
+
+    pub fn from_status_with_retry_after(
+        status: u16,
+        body: String,
+        retry_after_secs: Option<u64>,
+    ) -> Self {
+        if let Some(siwc_msg) = crate::subscription_auth::friendly_openai_siwc_error(status, &body) {
+            return if status == 429 {
+                Self::RateLimited(siwc_msg)
+            } else {
+                Self::Generic(siwc_msg)
+            };
+        }
         let lower = body.to_ascii_lowercase();
         if status == 401
             || status == 403
@@ -220,15 +243,39 @@ impl LlmError {
                 message: body,
             };
         }
+        if matches!(status, 500 | 502 | 503 | 504 | 529) {
+            return Self::TransientServer {
+                status,
+                message: if body.is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    body
+                },
+                retry_after_secs,
+            };
+        }
         Self::Generic(format!("HTTP {status}: {body}"))
     }
 
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::RateLimited(_) | Self::Connection(_))
+        matches!(
+            self,
+            Self::RateLimited(_) | Self::TransientServer { .. } | Self::Connection(_)
+        )
+    }
+
+    pub fn retry_after_duration(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::TransientServer {
+                retry_after_secs: Some(s),
+                ..
+            } => Some(std::time::Duration::from_secs((*s).clamp(1, 15))),
+            _ => None,
+        }
     }
 
     pub fn is_fallback_eligible(&self) -> bool {
-        !matches!(self, Self::Cancelled | Self::TotalPrivacyBlocked(_))
+        !matches!(self, Self::Cancelled | Self::TotalPrivacyBlocked(_) | Self::MemoryPressure(_))
     }
 
     pub fn rejected_previous_response_id(&self) -> bool {
@@ -497,4 +544,228 @@ pub struct ServiceCredentials {
     pub thinking_effort: String,
     pub is_managed_route: bool,
     pub is_free_managed_route: bool,
+}
+
+const THINK_TAG_PAIRS: &[(&str, &str)] = &[
+    ("<think>", "</think>"),
+    ("<thought>", "</thought>"),
+    ("[THINK]", "[/THINK]"),
+    ("<|thought|>", "<|/thought|>"),
+];
+
+/// Streaming inline reasoning-tag extractor (`<think>`, `<thought>`, `[THINK]`, `<|thought|>`).
+///
+/// Separates inline chain-of-thought tags emitted by OpenRouter, Groq, Ollama, vLLM, and local
+/// chat templates into [`StreamEvent::Reasoning`] while preserving fenced markdown code blocks
+/// verbatim and holding only the minimal suffix needed to avoid leaking partial tag tokens.
+#[derive(Debug, Default)]
+pub struct ThinkTagExtractor {
+    pending: String,
+    active_close_tag: Option<&'static str>,
+    in_code_fence: bool,
+    strip_leading_newlines: bool,
+}
+
+impl ThinkTagExtractor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, chunk: &str) -> Vec<StreamEvent> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        self.pending.push_str(chunk);
+        self.drain(false)
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamEvent> {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, eof: bool) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        loop {
+            if let Some(close_tag) = self.active_close_tag {
+                if let Some(pos) = self.pending.find(close_tag) {
+                    if pos > 0 {
+                        out.push(StreamEvent::Reasoning(self.pending[..pos].to_string()));
+                    }
+                    self.pending.drain(..pos + close_tag.len());
+                    self.active_close_tag = None;
+                    self.strip_leading_newlines = true;
+                    continue;
+                }
+                if eof {
+                    if !self.pending.is_empty() {
+                        out.push(StreamEvent::Reasoning(std::mem::take(&mut self.pending)));
+                    }
+                    self.active_close_tag = None;
+                    break;
+                }
+                let keep = partial_suffix_len(&self.pending, &[close_tag]);
+                let emit_len = self.pending.len().saturating_sub(keep);
+                if emit_len > 0 {
+                    out.push(StreamEvent::Reasoning(self.pending[..emit_len].to_string()));
+                    self.pending.drain(..emit_len);
+                }
+                break;
+            } else {
+                if self.strip_leading_newlines {
+                    let trimmed_start = self
+                        .pending
+                        .bytes()
+                        .take_while(|&b| b == b'\r' || b == b'\n')
+                        .count();
+                    if trimmed_start > 0 {
+                        self.pending.drain(..trimmed_start);
+                    }
+                    if !self.pending.is_empty() {
+                        self.strip_leading_newlines = false;
+                    }
+                }
+                if self.pending.is_empty() {
+                    break;
+                }
+
+                // Track ``` fenced code blocks outside reasoning so examples containing `<think>`
+                // are not stripped.
+                if let Some(fence_pos) = self.pending.find("```") {
+                    let earliest_tag = if self.in_code_fence {
+                        None
+                    } else {
+                        find_earliest_open_tag(&self.pending[..fence_pos])
+                    };
+                    if let Some((tag_pos, open_tag, close_tag)) = earliest_tag {
+                        if tag_pos > 0 {
+                            out.push(StreamEvent::Text(self.pending[..tag_pos].to_string()));
+                        }
+                        self.pending.drain(..tag_pos + open_tag.len());
+                        self.active_close_tag = Some(close_tag);
+                        continue;
+                    }
+                    let after_fence = fence_pos + 3;
+                    out.push(StreamEvent::Text(self.pending[..after_fence].to_string()));
+                    self.pending.drain(..after_fence);
+                    self.in_code_fence = !self.in_code_fence;
+                    continue;
+                }
+
+                if self.in_code_fence {
+                    if eof {
+                        out.push(StreamEvent::Text(std::mem::take(&mut self.pending)));
+                        break;
+                    }
+                    let keep = partial_suffix_len(&self.pending, &["```"]);
+                    let emit_len = self.pending.len().saturating_sub(keep);
+                    if emit_len > 0 {
+                        out.push(StreamEvent::Text(self.pending[..emit_len].to_string()));
+                        self.pending.drain(..emit_len);
+                    }
+                    break;
+                }
+
+                if let Some((tag_pos, open_tag, close_tag)) = find_earliest_open_tag(&self.pending) {
+                    if tag_pos > 0 {
+                        out.push(StreamEvent::Text(self.pending[..tag_pos].to_string()));
+                    }
+                    self.pending.drain(..tag_pos + open_tag.len());
+                    self.active_close_tag = Some(close_tag);
+                    continue;
+                }
+
+                if eof {
+                    if !self.pending.is_empty() {
+                        out.push(StreamEvent::Text(std::mem::take(&mut self.pending)));
+                    }
+                    break;
+                }
+
+                let open_candidates = ["<think>", "<thought>", "[THINK]", "<|thought|>", "```"];
+                let keep = partial_suffix_len(&self.pending, &open_candidates);
+                let emit_len = self.pending.len().saturating_sub(keep);
+                if emit_len > 0 {
+                    out.push(StreamEvent::Text(self.pending[..emit_len].to_string()));
+                    self.pending.drain(..emit_len);
+                }
+                break;
+            }
+        }
+        out
+    }
+}
+
+fn find_earliest_open_tag(haystack: &str) -> Option<(usize, &'static str, &'static str)> {
+    let mut best: Option<(usize, &'static str, &'static str)> = None;
+    for &(open, close) in THINK_TAG_PAIRS {
+        if let Some(pos) = haystack.find(open)
+            && best.is_none_or(|(bpos, _, _)| pos < bpos)
+        {
+            best = Some((pos, open, close));
+        }
+    }
+    best
+}
+
+fn partial_suffix_len(haystack: &str, patterns: &[&str]) -> usize {
+    let bytes = haystack.as_bytes();
+    let mut best = 0usize;
+    for pat in patterns {
+        let p = pat.as_bytes();
+        let max_len = (p.len().saturating_sub(1)).min(bytes.len());
+        for len in (best + 1..=max_len).rev() {
+            if bytes[bytes.len() - len..] == p[..len] {
+                best = len;
+                break;
+            }
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod think_tag_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_split_think_and_thought_tags_without_leaking() {
+        let mut ex = ThinkTagExtractor::new();
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        for piece in ["<thi", "nk>step ", "1</th", "ink>\n\nHello ", "[THI", "NK]more[/THINK]\nworld!"] {
+            for ev in ex.push(piece) {
+                match ev {
+                    StreamEvent::Text(t) => text.push_str(&t),
+                    StreamEvent::Reasoning(r) => reasoning.push_str(&r),
+                    _ => {}
+                }
+            }
+        }
+        for ev in ex.finish() {
+            match ev {
+                StreamEvent::Text(t) => text.push_str(&t),
+                StreamEvent::Reasoning(r) => reasoning.push_str(&r),
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, "step 1more");
+        assert_eq!(text, "Hello world!");
+    }
+
+    #[test]
+    fn preserves_think_tag_examples_inside_fenced_code_blocks() {
+        let mut ex = ThinkTagExtractor::new();
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let sample = "Example:\n```xml\n<think>keep me</think>\n```\nDone.";
+        for ev in ex.push(sample).into_iter().chain(ex.finish()) {
+            match ev {
+                StreamEvent::Text(t) => text.push_str(&t),
+                StreamEvent::Reasoning(r) => reasoning.push_str(&r),
+                _ => {}
+            }
+        }
+        assert!(reasoning.is_empty());
+        assert_eq!(text, sample);
+    }
 }

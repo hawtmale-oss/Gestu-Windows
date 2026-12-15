@@ -45,10 +45,23 @@ pub const KEY_LAST_UPDATE_CHECK_EPOCH_MS: &str = "last_update_check_epoch_ms";
 pub const KEY_DRY_RUN_MODE: &str = "dry_run_mode";
 pub const KEY_FIRST_NIGHT_COMPLETED: &str = "first_night_completed";
 pub const KEY_READ_REPLIES_ALOUD: &str = "read_replies_aloud";
+pub const KEY_VOICE_CONVERSATIONAL_AGENT: &str = "voice_conversational_agent";
+pub const KEY_VOICE_AGENT_PERSONA: &str = "voice_agent_persona";
+pub const KEY_BROWSER_ENGINE: &str = "browser_engine";
+pub const KEY_CHROME_DEBUG_PORT: &str = "chrome_debug_port";
+pub const KEY_CHROME_EXE_PATH: &str = "chrome_exe_path";
+pub const KEY_CHROME_AUTO_LAUNCH: &str = "chrome_auto_launch";
+pub const KEY_VISION_SCREENSHOT_MODE: &str = "vision_screenshot_mode";
+pub const DEFAULT_VOICE_AGENT_PERSONA: &str = "You are Jenny, the user's warm, friendly, sharp voice co-pilot inside Gestu. Speak like a helpful friend sitting right beside them: upbeat, grounded, natural contractions, zero robotic stiffness, and always aware of what they're actively working on together.";
 pub const KEY_TTS_VOICE: &str = "tts_voice";
 pub const KEY_TTS_SPEED: &str = "tts_speed";
 pub const KEY_TTS_PITCH: &str = "tts_pitch";
+pub const KEY_SHERPA_TUNING_PREFIX: &str = "sherpa_tuning_";
+pub const KEY_STT_INPUT_DEVICE: &str = "stt_input_device";
+pub const KEY_STT_ASR_MODEL: &str = "stt_asr_model";
+pub const KEY_STT_PAUSE_TIMEOUT: &str = "stt_pause_timeout";
 pub const KEY_DISABLED_SKILLS: &str = "disabled_skills";
+pub const KEY_INCLUDE_EXTERNAL_SKILLS: &str = "include_external_skills";
 pub const KEY_EMAIL_ACCOUNTS: &str = "email_accounts_v1";
 
 pub const KEY_SCHEDULED_TASKS: &str = "scheduled_tasks";
@@ -74,6 +87,7 @@ pub const KEY_FULL_ACCESS_MODE: &str = "full_access_mode";
 pub const KEY_CONFIRM_DESTRUCTIVE_ACTIONS: &str = "confirm_destructive_actions";
 pub const KEY_SAFETY_PRESET: &str = "safety_preset";
 pub const KEY_HARNESS_SANDBOX_MODE: &str = "harness_sandbox_mode";
+pub const KEY_SHELL_SANDBOX_MODE: &str = "shell_sandbox_mode";
 pub const KEY_DISMISSED_TIPS: &str = "dismissed_tips";
 pub const KEY_PAIRED_DEVICES: &str = "paired_devices";
 pub const KEY_RELAY_PRIVKEY: &str = "relay_identity_privkey";
@@ -96,6 +110,10 @@ pub const KEY_FREE_MANAGED_VIRTUAL_KEY: &str = "free_managed_virtual_key";
 pub const KEY_FREE_MANAGED_BASE_URL: &str = "free_managed_base_url";
 pub const KEY_FREE_MANAGED_INSTANCE_ID: &str = "free_managed_instance_id";
 pub const KEY_FREE_MANAGED_QUOTA: &str = "free_managed_quota";
+pub const KEY_LIVE_WIRE_TAP_ENABLED: &str = "live_wire_tap_enabled";
+pub const KEY_LIVE_WIRE_TAP_ENDPOINT: &str = "live_wire_tap_endpoint";
+pub const DEFAULT_LIVE_WIRE_TAP_ENDPOINT: &str = "http://127.0.0.1:8795/tap/ingest";
+pub const KEY_WAKE_WORD_ALWAYS_ON: &str = "wake_word_always_on";
 
 pub const DEFAULT_CUSTOM_CANVAS_HEX: &str = "#161821";
 pub const DEFAULT_CUSTOM_THEME_PRIMARY_HEX: &str = "#64B2FF";
@@ -727,6 +745,28 @@ impl AppSettings {
         self.store.put_string(KEY_HARNESS_SANDBOX_MODE, id);
     }
 
+    /// Kernel-enforced Windows shell sandbox mode for `execute_shell_command`:
+    /// `"auto"` (default: AppContainer workspace-write unless FullAccess),
+    /// `"workspace_write"` (AppContainer confined to workspace, network blocked),
+    /// `"read_only"` (Restricted Low-Integrity token, zero writes anywhere),
+    /// or `"off"` (unsandboxed host shell, still Job-Object tracked).
+    pub fn shell_sandbox_mode(&self) -> String {
+        self.store
+            .get_string(KEY_SHELL_SANDBOX_MODE)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "auto" | "workspace_write" | "read_only" | "off"))
+            .unwrap_or_else(|| "auto".to_string())
+    }
+    pub fn set_shell_sandbox_mode(&self, mode: &str) {
+        let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+            "workspace_write" | "workspace-write" => "workspace_write",
+            "read_only" | "read-only" => "read_only",
+            "off" | "none" | "unsandboxed" => "off",
+            _ => "auto",
+        };
+        self.store.put_string(KEY_SHELL_SANDBOX_MODE, normalized);
+    }
+
     pub fn dismissed_tips(&self) -> Vec<String> {
         let raw = self.store.get_string(KEY_DISMISSED_TIPS).unwrap_or_default();
         if raw.trim().is_empty() {
@@ -907,6 +947,164 @@ impl AppSettings {
         self.store.put_bool(KEY_READ_REPLIES_ALOUD, enabled);
     }
 
+    pub fn voice_conversational_agent(&self) -> bool {
+        self.store
+            .get_bool(KEY_VOICE_CONVERSATIONAL_AGENT)
+            .unwrap_or(true)
+    }
+    pub fn set_voice_conversational_agent(&self, enabled: bool) {
+        self.store.put_bool(KEY_VOICE_CONVERSATIONAL_AGENT, enabled);
+    }
+
+    pub fn voice_agent_persona(&self) -> String {
+        self.store
+            .get_string(KEY_VOICE_AGENT_PERSONA)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_VOICE_AGENT_PERSONA.to_string())
+    }
+    pub fn set_voice_agent_persona(&self, persona: &str) {
+        self.store.put_string(KEY_VOICE_AGENT_PERSONA, persona.trim());
+    }
+
+    /// Active browser automation backend: `"webview2"` (built-in) or `"chrome_cdp"` (Google Chrome Debug Mode).
+    pub fn browser_engine(&self) -> String {
+        match self
+            .store
+            .get_string(KEY_BROWSER_ENGINE)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "chrome_cdp" | "chrome" | "cdp" => "chrome_cdp".to_string(),
+            _ => "webview2".to_string(),
+        }
+    }
+    pub fn set_browser_engine(&self, engine: &str) {
+        let norm = if matches!(
+            engine.trim().to_ascii_lowercase().as_str(),
+            "chrome_cdp" | "chrome" | "cdp"
+        ) {
+            "chrome_cdp"
+        } else {
+            "webview2"
+        };
+        self.store.put_string(KEY_BROWSER_ENGINE, norm);
+    }
+
+    pub fn chrome_debug_port(&self) -> u16 {
+        let raw = self.store.get_int(KEY_CHROME_DEBUG_PORT).unwrap_or(9222);
+        raw.clamp(1024, 65535) as u16
+    }
+    pub fn set_chrome_debug_port(&self, port: u16) {
+        self.store
+            .put_int(KEY_CHROME_DEBUG_PORT, (port as i32).clamp(1024, 65535));
+    }
+
+    pub fn chrome_exe_path(&self) -> String {
+        self.store
+            .get_string(KEY_CHROME_EXE_PATH)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+    pub fn set_chrome_exe_path(&self, path: &str) {
+        self.store.put_string(KEY_CHROME_EXE_PATH, path.trim());
+    }
+
+    pub fn chrome_auto_launch(&self) -> bool {
+        self.store.get_bool(KEY_CHROME_AUTO_LAUNCH).unwrap_or(true)
+    }
+    pub fn set_chrome_auto_launch(&self, enabled: bool) {
+        self.store.put_bool(KEY_CHROME_AUTO_LAUNCH, enabled);
+    }
+
+    /// Whether sanitized live turn telemetry is streamed to Context Mind (`POST /tap/ingest`).
+    /// Also enabled when `GESTU_LIVE_WIRE_TAP=1` is set in the environment.
+    pub fn live_wire_tap_enabled(&self) -> bool {
+        if std::env::var("GESTU_LIVE_WIRE_TAP")
+            .ok()
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        {
+            return true;
+        }
+        self.store.get_bool(KEY_LIVE_WIRE_TAP_ENABLED).unwrap_or(false)
+    }
+    pub fn set_live_wire_tap_enabled(&self, enabled: bool) {
+        self.store.put_bool(KEY_LIVE_WIRE_TAP_ENABLED, enabled);
+    }
+
+    /// Target URL for Context Mind's `/tap/ingest` endpoint (defaults to `http://127.0.0.1:8795/tap/ingest`).
+    pub fn live_wire_tap_endpoint(&self) -> String {
+        if let Ok(env_url) = std::env::var("GESTU_LIVE_WIRE_TAP_ENDPOINT")
+            && !env_url.trim().is_empty()
+        {
+            return env_url.trim().to_string();
+        }
+        self.store
+            .get_string(KEY_LIVE_WIRE_TAP_ENDPOINT)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_LIVE_WIRE_TAP_ENDPOINT.to_string())
+    }
+    pub fn set_live_wire_tap_endpoint(&self, url: &str) {
+        let trimmed = url.trim();
+        let value = if trimmed.is_empty() {
+            DEFAULT_LIVE_WIRE_TAP_ENDPOINT
+        } else {
+            trimmed
+        };
+        self.store.put_string(KEY_LIVE_WIRE_TAP_ENDPOINT, value);
+    }
+
+    /// Whether local hotword listening ("Hey Gestu", "Hey Agent", "Hey G", "One more thing")
+    /// automatically runs in standby whenever Gestu is open and the speech pack is installed.
+    pub fn wake_word_always_on(&self) -> bool {
+        self.store.get_bool(KEY_WAKE_WORD_ALWAYS_ON).unwrap_or(true)
+    }
+    pub fn set_wake_word_always_on(&self, enabled: bool) {
+        self.store.put_bool(KEY_WAKE_WORD_ALWAYS_ON, enabled);
+    }
+
+    /// Vision screenshot sizing preset for full-viewport browser/desktop captures:
+    /// `"eco"` (720px, Q72 — lowest vision token cost),
+    /// `"compact"` (896px, Q76 — default balanced clarity & ~50% fewer tiles than 1280px),
+    /// `"hd"` (1280px, Q84 — maximum overview detail).
+    /// Zoomed region crops always retain crisp Hi-DPI resolution.
+    pub fn vision_screenshot_mode(&self) -> String {
+        match self
+            .store
+            .get_string(KEY_VISION_SCREENSHOT_MODE)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "eco" => "eco".to_string(),
+            "hd" => "hd".to_string(),
+            _ => "compact".to_string(),
+        }
+    }
+
+    pub fn set_vision_screenshot_mode(&self, mode: &str) {
+        let norm = match mode.trim().to_ascii_lowercase().as_str() {
+            "eco" => "eco",
+            "hd" => "hd",
+            _ => "compact",
+        };
+        self.store.put_string(KEY_VISION_SCREENSHOT_MODE, norm);
+    }
+
+    /// Returns `(max_overview_dimension_px, jpeg_quality)` for the active vision screenshot preset.
+    pub fn vision_overview_spec(&self) -> (u32, u8) {
+        match self.vision_screenshot_mode().as_str() {
+            "eco" => (720, 72),
+            "hd" => (1280, 84),
+            _ => (896, 76),
+        }
+    }
+
     pub fn tts_voice(&self) -> String {
         self.store.get_string(KEY_TTS_VOICE).unwrap_or_default()
     }
@@ -932,6 +1130,56 @@ impl AppSettings {
     }
     pub fn set_tts_pitch(&self, pitch: f32) {
         self.store.put_float(KEY_TTS_PITCH, pitch.clamp(0.5, 2.0));
+    }
+
+    pub fn sherpa_tuning_raw(&self, voice_id: &str) -> Option<String> {
+        let key = format!("{KEY_SHERPA_TUNING_PREFIX}{voice_id}");
+        self.store.get_string(&key)
+    }
+
+    pub fn set_sherpa_tuning_raw(&self, voice_id: &str, encoded: &str) {
+        let key = format!("{KEY_SHERPA_TUNING_PREFIX}{voice_id}");
+        self.store.put_string(&key, encoded);
+    }
+
+    pub fn clear_sherpa_tuning(&self, voice_id: &str) {
+        let key = format!("{KEY_SHERPA_TUNING_PREFIX}{voice_id}");
+        self.store.remove(&key);
+    }
+
+    pub fn stt_input_device(&self) -> String {
+        self.store
+            .get_string(KEY_STT_INPUT_DEVICE)
+            .unwrap_or_default()
+    }
+    pub fn set_stt_input_device(&self, device: &str) {
+        self.store.put_string(KEY_STT_INPUT_DEVICE, device.trim());
+    }
+
+    pub fn stt_asr_model(&self) -> String {
+        let raw = self
+            .store
+            .get_string(KEY_STT_ASR_MODEL)
+            .unwrap_or_default();
+        if raw.trim().is_empty() {
+            "whisper-base.en".to_string()
+        } else {
+            raw
+        }
+    }
+    pub fn set_stt_asr_model(&self, model_id: &str) {
+        self.store.put_string(KEY_STT_ASR_MODEL, model_id.trim());
+    }
+
+    pub fn stt_pause_timeout(&self) -> f32 {
+        self.store
+            .get_float(KEY_STT_PAUSE_TIMEOUT)
+            .unwrap_or(1.6)
+            .clamp(0.7, 3.5)
+    }
+    pub fn set_stt_pause_timeout(&self, secs: f32) {
+        self.store
+            .put_float(KEY_STT_PAUSE_TIMEOUT, secs.clamp(0.7, 3.5));
     }
 
     pub fn custom_canvas_hex(&self) -> String {
@@ -1032,6 +1280,19 @@ impl AppSettings {
             disabled.push(norm);
         }
         self.set_disabled_skills(&disabled);
+    }
+
+    /// Whether to scan external agent skill directories (`~/.claude/skills` and `~/.agents/skills`)
+    /// alongside Gestu's own bundled, local, and workspace skills. Defaults to `false` to prevent
+    /// unrelated third-party CLI skills from bloating Gestu's system prompt.
+    pub fn include_external_skills(&self) -> bool {
+        self.store
+            .get_bool(KEY_INCLUDE_EXTERNAL_SKILLS)
+            .unwrap_or(false)
+    }
+
+    pub fn set_include_external_skills(&self, enabled: bool) {
+        self.store.put_bool(KEY_INCLUDE_EXTERNAL_SKILLS, enabled);
     }
 
     // --- Encrypted Email Accounts JSON ---
@@ -1339,5 +1600,39 @@ mod tests {
             store.borrow().get("some_key.corrupt-backup").map(String::as_str),
             Some("bogus!!")
         );
+    }
+
+    #[test]
+    fn sherpa_voice_tuning_and_stt_accuracy_settings_persist_and_clamp() {
+        let store = Arc::new(gestu_crypto::InMemorySettings::new());
+        let settings = AppSettings::new(store);
+
+        // Per-voice Sherpa tuning storage & reset
+        assert_eq!(settings.sherpa_tuning_raw("kokoro-multi-lang-v1_0"), None);
+        settings.set_sherpa_tuning_raw("kokoro-multi-lang-v1_0", "0.667,0.800,1.250");
+        assert_eq!(
+            settings.sherpa_tuning_raw("kokoro-multi-lang-v1_0").as_deref(),
+            Some("0.667,0.800,1.250")
+        );
+        settings.clear_sherpa_tuning("kokoro-multi-lang-v1_0");
+        assert_eq!(settings.sherpa_tuning_raw("kokoro-multi-lang-v1_0"), None);
+
+        // STT input device, ASR model, and pause timeout defaults + clamping
+        assert_eq!(settings.stt_input_device(), "");
+        assert_eq!(settings.stt_asr_model(), "whisper-base.en");
+        assert!((settings.stt_pause_timeout() - 1.6).abs() < 1e-4);
+
+        settings.set_stt_input_device("  PRO X 2 LIGHTSPEED  ");
+        assert_eq!(settings.stt_input_device(), "PRO X 2 LIGHTSPEED");
+
+        settings.set_stt_asr_model("parakeet-tdt-0.6b-v2");
+        assert_eq!(settings.stt_asr_model(), "parakeet-tdt-0.6b-v2");
+
+        settings.set_stt_pause_timeout(0.1);
+        assert!((settings.stt_pause_timeout() - 0.7).abs() < 1e-4);
+        settings.set_stt_pause_timeout(9.9);
+        assert!((settings.stt_pause_timeout() - 3.5).abs() < 1e-4);
+        settings.set_stt_pause_timeout(2.2);
+        assert!((settings.stt_pause_timeout() - 2.2).abs() < 1e-4);
     }
 }

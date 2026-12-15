@@ -104,9 +104,14 @@ pub fn cap_for_request(messages: &[ChatMessage], max_chars: usize) -> Vec<ChatMe
         .collect()
 }
 
-/// Appends deterministic local + UTC timestamps to USER turns matching `withCurrentTime`.
+/// Appends deterministic local + UTC timestamps to real USER turns matching `withCurrentTime`.
+/// Synthetic status notes (such as compaction summaries at `msg[0]`) are intentionally skipped
+/// so they never carry mutable timestamps that invalidate provider KV prefix caches.
 pub fn with_current_time(messages: &[ChatMessage], now_epoch_ms: Option<i64>) -> Vec<ChatMessage> {
-    let Some(last_user_idx) = messages.iter().rposition(|m| m.role == ChatRole::User) else {
+    let Some(last_user_idx) = messages
+        .iter()
+        .rposition(|m| m.role == ChatRole::User && !m.status_note)
+    else {
         return messages.to_vec();
     };
     let fallback_ms = now_epoch_ms.unwrap_or_else(|| Utc::now().timestamp_millis());
@@ -115,7 +120,7 @@ pub fn with_current_time(messages: &[ChatMessage], now_epoch_ms: Option<i64>) ->
         .iter()
         .enumerate()
         .map(|(idx, msg)| {
-            if msg.role != ChatRole::User {
+            if msg.role != ChatRole::User || msg.status_note {
                 return msg.clone();
             }
             let epoch_ms = if msg.timestamp_epoch_ms > 0 {
@@ -174,11 +179,150 @@ pub fn is_text_mime_type(mime: &str) -> bool {
         )
 }
 
+/// Maximum Unicode scalar values extracted from a single PDF attachment for local/text-only models.
+pub const MAX_EXTRACTED_PDF_CHARS: usize = 300_000;
+
+/// Extracts readable text from raw PDF bytes locally (pure Rust, panic-guarded) so on-device
+/// models (`llama-server`, `basalt`, SafeTensors) and OpenAI-compatible endpoints without native
+/// binary PDF input can read attached PDF documents directly.
+pub fn extract_pdf_text_from_bytes(bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("empty PDF file".into());
+    }
+    let extracted = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(bytes))
+        .map_err(|_| "PDF parser panicked on malformed structure".to_string())?
+        .map_err(|e| format!("{e}"))?;
+
+    let mut normalized = String::with_capacity(extracted.len().min(MAX_EXTRACTED_PDF_CHARS));
+    let mut consecutive_blanks = 0usize;
+    for raw_line in extracted.lines() {
+        let line = raw_line.trim_end();
+        if line.trim().is_empty() {
+            consecutive_blanks += 1;
+            if consecutive_blanks <= 1 && !normalized.is_empty() {
+                normalized.push('\n');
+            }
+        } else {
+            consecutive_blanks = 0;
+            if !normalized.is_empty() {
+                normalized.push('\n');
+            }
+            normalized.push_str(line);
+        }
+    }
+    let cleaned = normalized.trim();
+    if cleaned.is_empty() {
+        return Err("no selectable text found (possibly a scanned image-only PDF)".into());
+    }
+    let char_count = cleaned.chars().count();
+    if char_count > MAX_EXTRACTED_PDF_CHARS {
+        let prefix: String = cleaned.chars().take(MAX_EXTRACTED_PDF_CHARS).collect();
+        Ok(format!(
+            "{prefix}\n…[truncated after {MAX_EXTRACTED_PDF_CHARS} of {char_count} extracted PDF chars]"
+        ))
+    } else {
+        Ok(cleaned.to_string())
+    }
+}
+
+pub fn is_raster_image_mime(mime: &str) -> bool {
+    let lower = mime.trim().to_ascii_lowercase();
+    lower.starts_with("image/")
+        && !matches!(
+            lower.as_str(),
+            "image/svg+xml" | "image/vnd.adobe.photoshop" | "image/x-eps"
+        )
+}
+
+/// Extracts text (and optional raster JPEG previews, e.g. from `.psd`) from attached Microsoft
+/// Office and Adobe documents. When `include_pdfs` is false, `application/pdf` attachments are
+/// skipped so cloud providers can consume the native binary PDF part directly.
+pub fn extract_document_attachments_text(
+    attachments: &[Attachment],
+    include_pdfs: bool,
+) -> (String, Vec<Attachment>) {
+    let mut out = String::new();
+    let mut previews = Vec::new();
+    for att in attachments {
+        let Some(fmt) = crate::documents::detect_format(att.file_name.as_deref(), &att.mime_type)
+        else {
+            continue;
+        };
+        if fmt.is_pdf_native() && !include_pdfs {
+            continue;
+        }
+        let label = att.file_name.as_deref().unwrap_or(if fmt.is_pdf_native() {
+            "document.pdf"
+        } else {
+            "document"
+        });
+        match BASE64.decode(att.data.as_bytes()) {
+            Ok(bytes) => {
+                if fmt.is_pdf_native() {
+                    match extract_pdf_text_from_bytes(&bytes) {
+                        Ok(text) => {
+                            out.push_str(&format!("--- {label} (PDF extracted text) ---\n"));
+                            out.push_str(&text);
+                            out.push_str("\n\n");
+                        }
+                        Err(reason) => {
+                            out.push_str(&format!(
+                                "[Attached PDF: {label} — could not extract text ({reason})]\n"
+                            ));
+                        }
+                    }
+                } else {
+                    match crate::documents::extract_document_from_bytes(
+                        &bytes,
+                        att.file_name.as_deref(),
+                        &att.mime_type,
+                        None,
+                    ) {
+                        Ok(doc) => {
+                            out.push_str(&format!("--- {label} ({}) ---\n", doc.format_label));
+                            out.push_str(&doc.text);
+                            out.push_str("\n\n");
+                            if let Some(jpeg) = doc.preview_jpeg {
+                                previews.push(Attachment {
+                                    size_bytes: jpeg.len() as i64,
+                                    data: BASE64.encode(jpeg),
+                                    mime_type: "image/jpeg".to_string(),
+                                    file_name: Some(format!("{label}.preview.jpg")),
+                                    uri: None,
+                                });
+                            }
+                        }
+                        Err(reason) => {
+                            out.push_str(&format!(
+                                "[Attached {}: {label} — could not extract ({reason})]\n",
+                                fmt.label()
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                let kind = if fmt.is_pdf_native() { "PDF" } else { fmt.label() };
+                out.push_str(&format!(
+                    "[Attached {kind}: {label} — invalid base64 payload]\n"
+                ));
+            }
+        }
+    }
+    (out, previews)
+}
+
+/// Extracts text from all `application/pdf` attachments in `attachments` for models that do not
+/// accept raw binary PDF parts (`supports_pdfs == false`).
+pub fn extract_pdf_attachments_text(attachments: &[Attachment]) -> String {
+    extract_document_attachments_text(attachments, true).0
+}
+
 pub fn unconsumable_note(attachments: &[Attachment]) -> String {
     let mut out = String::new();
     for att in attachments {
-        if !att.mime_type.starts_with("image/")
-            && att.mime_type != "application/pdf"
+        if !is_raster_image_mime(&att.mime_type)
+            && !crate::documents::is_supported_document(att.file_name.as_deref(), &att.mime_type)
             && !is_text_mime_type(&att.mime_type)
         {
             let name = att
@@ -286,12 +430,14 @@ pub fn to_openai_message(
     match msg.role {
         ChatRole::User => {
             let split = split_attachments(&msg.attachments);
+            let (extracted_doc_text, doc_previews) =
+                extract_document_attachments_text(&msg.attachments, !supports_pdfs);
             let images: Vec<_> = if supports_images {
                 split
                     .binaries
                     .iter()
                     .copied()
-                    .filter(|a| a.mime_type.starts_with("image/"))
+                    .filter(|a| is_raster_image_mime(&a.mime_type))
                     .collect()
             } else {
                 Vec::new()
@@ -306,31 +452,15 @@ pub fn to_openai_message(
             } else {
                 Vec::new()
             };
-            let dropped_pdf_notes = if supports_pdfs {
-                String::new()
-            } else {
-                split
-                    .binaries
-                    .iter()
-                    .filter(|a| a.mime_type == "application/pdf")
-                    .map(|a| {
-                        let name = a
-                            .file_name
-                            .as_deref()
-                            .map(|n| format!("{n} "))
-                            .unwrap_or_default();
-                        format!("[Attached file: {name}({})]\n", a.mime_type)
-                    })
-                    .collect()
-            };
             let full_text = format!(
                 "{}{}{}{}",
                 split.text_prefix,
+                extracted_doc_text,
                 unconsumable_note(&msg.attachments),
-                dropped_pdf_notes,
                 msg.text()
             );
-            let content = if images.is_empty() && pdfs.is_empty() {
+            let include_previews = supports_images && !doc_previews.is_empty();
+            let content = if images.is_empty() && pdfs.is_empty() && !include_previews {
                 Value::String(full_text)
             } else {
                 let mut parts = Vec::new();
@@ -340,6 +470,14 @@ pub fn to_openai_message(
                         "type": "image_url",
                         "image_url": { "url": format!("data:{};base64,{}", att.mime_type, att.data) }
                     }));
+                }
+                if include_previews {
+                    for att in &doc_previews {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:{};base64,{}", att.mime_type, att.data) }
+                        }));
+                    }
                 }
                 for att in pdfs {
                     parts.push(json!({
@@ -691,18 +829,21 @@ fn to_anthropic_content_blocks(
     match msg.role {
         ChatRole::User => {
             let split = split_attachments(&msg.attachments);
+            let (extracted_doc_text, doc_previews) =
+                extract_document_attachments_text(&msg.attachments, false);
             let full_text = format!(
-                "{}{}{}",
+                "{}{}{}{}",
                 split.text_prefix,
+                extracted_doc_text,
                 unconsumable_note(&msg.attachments),
                 msg.text()
             );
             let consumable: Vec<_> = split
                 .binaries
                 .into_iter()
-                .filter(|a| a.mime_type.starts_with("image/") || a.mime_type == "application/pdf")
+                .filter(|a| is_raster_image_mime(&a.mime_type) || a.mime_type == "application/pdf")
                 .collect();
-            if consumable.is_empty() {
+            if consumable.is_empty() && doc_previews.is_empty() {
                 Value::String(full_text)
             } else {
                 let mut blocks = Vec::new();
@@ -727,6 +868,16 @@ fn to_anthropic_content_blocks(
                         }));
                     }
                 }
+                for att in &doc_previews {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": att.mime_type,
+                            "data": att.data,
+                        }
+                    }));
+                }
                 blocks.push(json!({ "type": "text", "text": full_text }));
                 Value::Array(blocks)
             }
@@ -736,6 +887,23 @@ fn to_anthropic_content_blocks(
             let text = msg.text();
             if !calls.is_empty() {
                 let mut blocks = Vec::new();
+                // Replay signed Anthropic `thinking` / `redacted_thinking` blocks verbatim before
+                // assistant `tool_use` blocks as required by Anthropic's extended thinking API.
+                for c in &calls {
+                    if let Some(items) = &c.responses_reasoning_items {
+                        for item in items {
+                            if matches!(
+                                item.get("type").and_then(|v| v.as_str()),
+                                Some("thinking" | "redacted_thinking")
+                            ) {
+                                blocks.push(Value::Object(item.clone()));
+                            }
+                        }
+                        if !blocks.is_empty() {
+                            break;
+                        }
+                    }
+                }
                 if !text.is_empty() {
                     blocks.push(json!({ "type": "text", "text": text }));
                 }
@@ -880,20 +1048,46 @@ fn to_gemini_content(msg: &ChatMessage) -> GeminiContent {
         }
         ChatRole::User => {
             let split = split_attachments(&msg.attachments);
+            let (extracted_doc_text, doc_previews) =
+                extract_document_attachments_text(&msg.attachments, false);
             for att in split.binaries {
+                if is_raster_image_mime(&att.mime_type)
+                    || att.mime_type == "application/pdf"
+                    || att.mime_type.starts_with("audio/")
+                    || att.mime_type.starts_with("video/")
+                {
+                    parts.push(GeminiPart {
+                        text: None,
+                        function_call: None,
+                        function_response: None,
+                        inline_data: Some(GeminiInlineData {
+                            mime_type: att.mime_type.clone(),
+                            data: att.data.clone(),
+                        }),
+                        thought_signature: None,
+                    });
+                }
+            }
+            for att in doc_previews {
                 parts.push(GeminiPart {
                     text: None,
                     function_call: None,
                     function_response: None,
                     inline_data: Some(GeminiInlineData {
-                        mime_type: att.mime_type.clone(),
-                        data: att.data.clone(),
+                        mime_type: att.mime_type,
+                        data: att.data,
                     }),
                     thought_signature: None,
                 });
             }
             parts.push(GeminiPart {
-                text: Some(format!("{}{}", split.text_prefix, msg.text())),
+                text: Some(format!(
+                    "{}{}{}{}",
+                    split.text_prefix,
+                    extracted_doc_text,
+                    unconsumable_note(&msg.attachments),
+                    msg.text()
+                )),
                 function_call: None,
                 function_response: None,
                 inline_data: None,
@@ -976,4 +1170,143 @@ fn drop_trailing_model_turns(mut contents: Vec<GeminiContent>) -> Vec<GeminiCont
         contents.pop();
     }
     contents
+}
+
+#[cfg(test)]
+mod pdf_extraction_tests {
+    use super::*;
+    use gestu_storage::models::{Attachment, ChatMessage, ChatRole, MessagePart};
+
+    fn minimal_valid_pdf_bytes(text: &str) -> Vec<u8> {
+        let escaped = text.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
+        let stream = format!("BT\n/F1 12 Tf\n72 720 Td\n({escaped}) Tj\nET\n");
+        let objs = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                stream.len(),
+                stream
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ];
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize];
+        for obj in &objs {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(obj.as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets.iter().skip(1) {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn local_openai_message_extracts_pdf_text_and_handles_corrupt_pdf_gracefully() {
+        let pdf_bytes = minimal_valid_pdf_bytes("Senior Rust Engineer - 8 years systems experience");
+        let good_att = Attachment {
+            file_name: Some("resume_v2.pdf".into()),
+            mime_type: "application/pdf".into(),
+            size_bytes: pdf_bytes.len() as i64,
+            data: BASE64.encode(&pdf_bytes),
+            uri: None,
+        };
+        let bad_att = Attachment {
+            file_name: Some("corrupt.pdf".into()),
+            mime_type: "application/pdf".into(),
+            size_bytes: 12,
+            data: BASE64.encode(b"not a pdf!!"),
+            uri: None,
+        };
+        let msg = ChatMessage {
+            id: "u1".into(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text("Summarize my resume.".into())],
+            attachments: vec![good_att.clone(), bad_att],
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 0,
+            stat: None,
+            created_files: Vec::new(),
+        };
+
+        // Local models (`supports_pdfs = false`) receive extracted PDF text inline.
+        let local_wire = to_openai_message(&msg, ReasoningRequestMode::None, false, false);
+        let text = local_wire
+            .content
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .expect("expected string content for local model");
+        assert!(text.contains("--- resume_v2.pdf (PDF extracted text) ---"), "{text}");
+        assert!(text.contains("Senior Rust Engineer"), "{text}");
+        assert!(text.contains("[Attached PDF: corrupt.pdf"), "{text}");
+        assert!(text.contains("Summarize my resume."), "{text}");
+
+        // Cloud models (`supports_pdfs = true`) still receive native binary PDF parts.
+        let cloud_msg = ChatMessage {
+            attachments: vec![good_att],
+            ..msg
+        };
+        let cloud_wire = to_openai_message(&cloud_msg, ReasoningRequestMode::None, true, true);
+        let parts = cloud_wire
+            .content
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .expect("expected multipart content for cloud PDF");
+        assert!(parts.iter().any(|p| p.get("type") == Some(&json!("file"))));
+    }
+
+    #[test]
+    fn with_current_time_skips_status_notes_to_preserve_kv_cache_prefix() {
+        let summary = ChatMessage {
+            id: "compaction-abc".into(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text("[Earlier conversation compacted]".into())],
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: true,
+            responses_id: None,
+            timestamp_epoch_ms: 1_700_000_999_000, // even if non-zero, status_note must be skipped
+            stat: None,
+            created_files: Vec::new(),
+        };
+        let real_user = ChatMessage {
+            id: "u1".into(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text("Hello there".into())],
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 1_700_000_123_000,
+            stat: None,
+            created_files: Vec::new(),
+        };
+        let stamped_t1 = with_current_time(&[summary.clone(), real_user.clone()], Some(1_800_000_000_000));
+        let stamped_t2 = with_current_time(&[summary.clone(), real_user.clone()], Some(1_900_000_000_000));
+        assert_eq!(stamped_t1[0].text(), "[Earlier conversation compacted]");
+        assert_eq!(stamped_t1[0], stamped_t2[0]);
+        assert!(stamped_t1[1].text().contains("## Current time"));
+        assert_eq!(stamped_t1[1].text(), stamped_t2[1].text());
+    }
 }

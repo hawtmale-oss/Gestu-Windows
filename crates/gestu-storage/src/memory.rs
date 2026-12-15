@@ -285,6 +285,75 @@ pub struct DailyMemoryEntry {
     pub tags: Vec<String>,
 }
 
+/// Snapshot of the specific row shown in Windows Settings. Keys and daily
+/// log IDs are in separate namespaces, even when imported from other devices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemoryRecord {
+    Saved(MemoryEntry),
+    Daily(DailyMemoryEntry),
+}
+
+pub enum MemoryChange<'a> {
+    Edit(&'a str),
+    Delete,
+}
+
+impl MemoryStore {
+    /// Apply a user-reviewed edit or deletion without rewriting unrelated
+    /// fields, accepting stale data, or treating an empty edit as deletion.
+    pub fn change_record(
+        &self,
+        expected: &MemoryRecord,
+        change: MemoryChange<'_>,
+    ) -> Result<(), &'static str> {
+        const CHANGED: &str = "This entry changed. Review the current version and try again.";
+        let _guard = lock_recover(&self.lock);
+        let (list, field, id) = match expected {
+            MemoryRecord::Saved(m) => (KEY_AGENT_MEMORIES, "key", m.key.as_str()),
+            MemoryRecord::Daily(e) => (KEY_DAILY_MEMORY_LOG, "id", e.id.as_str()),
+        };
+        let raw = self.settings.get_string(list).ok_or(CHANGED)?;
+        let mut rows: Vec<serde_json::Value> =
+            serde_json::from_str(&raw).map_err(|_| "This list could not be read. No changes made.")?;
+        let mut matching = rows.iter().enumerate()
+            .filter(|(_, row)| row.get(field).and_then(|v| v.as_str()) == Some(id));
+        let (index, row) = matching.next().ok_or(CHANGED)?;
+        if matching.next().is_some() {
+            return Err("More than one entry has this identifier. Nothing was changed.");
+        }
+        let same = match expected {
+            MemoryRecord::Saved(m) => serde_json::from_value::<MemoryEntry>(row.clone()).is_ok_and(|item| item == *m),
+            MemoryRecord::Daily(e) => serde_json::from_value::<DailyMemoryEntry>(row.clone()).is_ok_and(|item| item == *e),
+        };
+        if !same {
+            return Err(CHANGED);
+        }
+        match change {
+            MemoryChange::Delete => {
+                rows.remove(index);
+            }
+            MemoryChange::Edit(value) => {
+                let value = value.trim();
+                if value.is_empty() {
+                    return Err("Enter some text or use Delete to remove this entry.");
+                }
+                if matches!(expected, MemoryRecord::Daily(_)) && value.chars().count() > MAX_DAILY_LOG_ENTRY_CHARS {
+                    return Err("Daily entries can contain up to 500 characters. Shorten the text to save.");
+                }
+                rows[index]["content"] = value.into();
+                if matches!(expected, MemoryRecord::Saved(_)) {
+                    rows[index]["updatedAt"] = now_epoch_ms().into();
+                }
+            }
+        }
+        let next = serde_json::to_string(&rows).map_err(|_| "Could not prepare this change.")?;
+        if !self.settings.raw().compare_and_set_string(list, Some(&raw), &next) {
+            return Err("Could not save this change. Check that the entry still matches and try again.");
+        }
+        Ok(())
+    }
+}
+
 pub struct DailyMemoryLogStore {
     settings: AppSettings,
     lock: Mutex<()>,
@@ -803,6 +872,40 @@ mod tests {
             settings.get_string(backup).as_deref(),
             Some("corrupt-memories!!")
         );
+    }
+
+    #[test]
+    fn deleting_one_log_preserves_similar_rows_and_matching_saved_key() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = MemoryStore::new(settings.clone());
+        let log = DailyMemoryLogStore::new(settings.clone());
+        let date = Some(1_700_000_000_000);
+        let first = log.append("same", &["meeting".into()], date);
+        let other = log.append("same", &[], date);
+        let saved = store.store(&format!("daily:{}", first.id), "fact", MemoryCategory::General, None);
+        let row = MemoryRecord::Daily(first);
+        store.change_record(&row, MemoryChange::Delete).unwrap();
+        assert!(store.change_record(&row, MemoryChange::Delete).is_err());
+        assert_eq!(log.get_all(), vec![other.clone()]);
+        assert_eq!(store.get_all_memories(), vec![saved.clone()]);
+        store.change_record(&MemoryRecord::Saved(saved), MemoryChange::Delete).unwrap();
+        assert!(MemoryStore::new(settings.clone()).get_all_memories().is_empty());
+        assert_eq!(DailyMemoryLogStore::new(settings).get_all(), vec![other]);
+    }
+
+    #[test]
+    fn editing_a_log_makes_an_old_delete_confirmation_invalid() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = MemoryStore::new(settings.clone());
+        let log = DailyMemoryLogStore::new(settings);
+        let first = log.append("original", &["meeting".into()], None);
+        let row = MemoryRecord::Daily(first.clone());
+        for invalid in ["  ", &"x".repeat(MAX_DAILY_LOG_ENTRY_CHARS + 1)] {
+            assert!(store.change_record(&row, MemoryChange::Edit(invalid)).is_err());
+        }
+        store.change_record(&row, MemoryChange::Edit("updated")).unwrap();
+        assert!(store.change_record(&row, MemoryChange::Delete).is_err());
+        assert_eq!(log.get_all(), vec![DailyMemoryEntry { content: "updated".into(), ..first }]);
     }
 
     #[test]

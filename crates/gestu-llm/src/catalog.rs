@@ -765,7 +765,9 @@ pub fn all_services() -> Vec<ServiceDef> {
             models_url: Some("https://api.z.ai/api/paas/v4/models"),
             default_model: Some("glm-5.3"),
             default_models: ZAI_DEFAULTS,
-            reasoning_request_mode: ReasoningRequestMode::ReasoningContent
+            reasoning_request_mode: ReasoningRequestMode::ReasoningContent,
+            accepts_reasoning_effort: true,
+            reasoning_effort_scale: ReasoningEffortScale::Glm53
         ),
         // 19. Z.AI Coding Plan
         service_row!(
@@ -778,7 +780,9 @@ pub fn all_services() -> Vec<ServiceDef> {
             models_url: Some("https://api.z.ai/api/coding/paas/v4/models"),
             default_model: Some("glm-5.3"),
             default_models: ZAI_CODING_DEFAULTS,
-            reasoning_request_mode: ReasoningRequestMode::ReasoningContent
+            reasoning_request_mode: ReasoningRequestMode::ReasoningContent,
+            accepts_reasoning_effort: true,
+            reasoning_effort_scale: ReasoningEffortScale::Glm53
         ),
         // 20. MiniMax
         service_row!(
@@ -1001,6 +1005,38 @@ fn path_for_overridden_host(path: &str) -> &str {
     match after_scheme.find('/') {
         None => "/",
         Some(idx) => &after_scheme[idx..],
+    }
+}
+
+/// Returns `true` when the target is an on-device engine (`litert`) or an OpenAI-compatible
+/// server hosted on loopback (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0` — e.g. Ollama, LM Studio,
+/// vLLM, or an external `llama-server`).
+pub fn is_local_endpoint(service: &ServiceDef, credentials: &ServiceCredentials) -> bool {
+    if service.is_on_device {
+        return true;
+    }
+    let raw = credentials.base_url.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let candidate = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    let Ok(parsed) = url::Url::parse(&candidate) else {
+        return false;
+    };
+    match parsed.host_str() {
+        Some(host) => {
+            let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+            h == "localhost"
+                || h == "127.0.0.1"
+                || h == "::1"
+                || h == "0.0.0.0"
+                || h.starts_with("127.")
+        }
+        None => false,
     }
 }
 

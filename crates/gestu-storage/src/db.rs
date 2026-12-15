@@ -8,6 +8,12 @@ use thiserror::Error;
 
 use crate::models::{Conversation, PersistedMessage, TerminalLine};
 
+pub enum PairedChatEdit<'a> {
+    Title(&'a str),
+    Append(&'a str, &'a str),
+    Message(usize, Option<&'a str>),
+}
+
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
 #[derive(Debug, Error)]
@@ -261,6 +267,74 @@ impl ConversationStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Apply one phone edit to the exact chat seen by the merge layer. Do not
+    /// rewrite the conversation, its local fields or unrelated message JSON.
+    pub fn apply_paired_edit(
+        &self,
+        expected: &Conversation,
+        edit: PairedChatEdit<'_>,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        let mut conn = lock_recover(&self.conn);
+        let tx = conn.transaction()?;
+        let chat = &expected.id;
+        let eligible: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversationEntity
+             WHERE id=?1 AND title=?2 AND type='chat' AND archived=0 AND createdAt=?3)",
+            params![chat,expected.title,expected.created_at],|row| row.get(0))?;
+        if !eligible { return Ok(false); }
+        let mut target = None;
+        {
+            // The normal history reader skips malformed rows. Reject those and
+            // gaps here so an index can never refer to the wrong message.
+            let mut q = tx.prepare(
+                "SELECT orderIndex,messageJson FROM messageEntity WHERE conversationId=?1 ORDER BY orderIndex")?;
+            let mut rows = q.query([chat])?;
+            for (i, previous) in expected.messages.iter().enumerate() {
+                let Some(row) = rows.next()? else {return Ok(false)};
+                let raw: String = row.get(1)?;
+                if row.get::<_,i64>(0)? != i as i64 ||
+                    serde_json::from_str::<PersistedMessage>(&raw)? != *previous {
+                    return Ok(false);
+                }
+                if matches!(edit, PairedChatEdit::Message(idx, _) if idx == i) {
+                    target = Some(raw);
+                }
+            }
+            if rows.next()?.is_some(){ return Ok(false); }
+        }
+        match edit {
+            PairedChatEdit::Title(title) => {
+                tx.execute("UPDATE conversationEntity SET title=?1 WHERE id=?2",params![title,chat])?;
+            }
+            PairedChatEdit::Append(id, text) => {
+                if expected.messages.iter().any(|m|m.id==id){return Ok(false);}
+                let raw = serde_json::json!({"id":id,"role":"user","content":text,"timestampEpochMs":now});
+                tx.execute("INSERT INTO messageEntity (conversationId, orderIndex, messageJson)
+                    VALUES (?1, ?2, ?3)", params![chat,expected.messages.len() as i64,raw.to_string()])?;
+            }
+            PairedChatEdit::Message(idx, text) => {
+                let Some(raw) = target else { return Ok(false); };
+                let i = idx as i64;
+                if let Some(text) = text {
+                    let mut value: serde_json::Value = serde_json::from_str(&raw)?;
+                    value["content"] = text.into();
+                    tx.execute("UPDATE messageEntity SET messageJson=?1 WHERE conversationId=?2 AND orderIndex=?3",
+                        params![value.to_string(),chat,i])?;
+                } else {
+                    tx.execute("DELETE FROM messageEntity WHERE conversationId=?1 AND orderIndex=?2",params![chat,i])?;
+                    // Move the tail through negative indices to avoid a
+                    // transient collision on the composite primary key.
+                    tx.execute("UPDATE messageEntity SET orderIndex=-orderIndex WHERE conversationId=?1 AND orderIndex>?2",params![chat,i])?;
+                    tx.execute("UPDATE messageEntity SET orderIndex=-orderIndex-1 WHERE conversationId=?1 AND orderIndex<0",[chat])?;
+                }
+            }
+        }
+        tx.execute("UPDATE conversationEntity SET updatedAt=?1 WHERE id=?2",params![now,chat])?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn upsert_message(

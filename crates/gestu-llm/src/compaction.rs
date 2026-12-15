@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 
-use chrono::Utc;
 use gestu_storage::models::{ChatMessage, ChatRole, MessagePart};
 use uuid::Uuid;
 
@@ -49,6 +48,11 @@ pub const LOCAL_PRIOR_TOOL_RESULT_MAX_CHARS: usize = 400;
 /// Per-tool-result character caps for local turns so verbose web/read outputs never blow `n_ctx`.
 pub const LOCAL_TOOL_RESULT_MAX_CHARS: usize = 6_000;
 pub const LOCAL_TOOL_RESULT_MULTI_ITER_MAX_CHARS: usize = 3_500;
+/// Native compact `browser_*` tools already return a dense, viewport-prioritized page digest
+/// (~2.5-4.5K chars). Keep their multi-iteration cap high enough that numbered `[N]` interactive
+/// elements are never sliced out mid-navigation.
+pub const LOCAL_BROWSER_TOOL_RESULT_MAX_CHARS: usize = 8_000;
+pub const LOCAL_BROWSER_TOOL_RESULT_MULTI_ITER_MAX_CHARS: usize = 6_400;
 pub const LOCAL_VERBOSE_TOOL_RESULT_MAX_CHARS: usize = 3_500;
 pub const LOCAL_VERBOSE_TOOL_RESULT_MULTI_ITER_MAX_CHARS: usize = 2_000;
 
@@ -93,9 +97,21 @@ impl ToolResultPruner {
         format!("{head}\n…[pruned {omitted} chars]…\n{tail}")
     }
 
+    /// Returns `true` for native compact `browser_*` tools whose output is already structured
+    /// with numbered interactive elements + compact text for local models.
+    pub fn is_native_browser_tool(tool_name: &str) -> bool {
+        tool_name
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("browser_")
+    }
+
     /// Returns `true` for high-volume web/read tools whose raw payloads routinely bloat local `n_ctx`.
     pub fn is_verbose_local_tool(tool_name: &str) -> bool {
         let lower = tool_name.trim().to_ascii_lowercase();
+        if lower.starts_with("browser_") {
+            return false;
+        }
         lower == "web_fetch"
             || lower == "read_result"
             || lower == "web_search"
@@ -110,7 +126,13 @@ impl ToolResultPruner {
     /// Caps an individual tool result payload for local on-device turns (tighter on multi-iteration
     /// turns and for verbose web/read tools such as `web_fetch`, `read_result`, `web_search`).
     pub fn cap_local_tool_result(tool_name: &str, content: &str, iteration: usize) -> String {
-        let max_chars = if Self::is_verbose_local_tool(tool_name) {
+        let max_chars = if Self::is_native_browser_tool(tool_name) {
+            if iteration == 0 {
+                LOCAL_BROWSER_TOOL_RESULT_MAX_CHARS
+            } else {
+                LOCAL_BROWSER_TOOL_RESULT_MULTI_ITER_MAX_CHARS
+            }
+        } else if Self::is_verbose_local_tool(tool_name) {
             if iteration == 0 {
                 LOCAL_VERBOSE_TOOL_RESULT_MAX_CHARS
             } else {
@@ -139,18 +161,15 @@ impl ToolResultPruner {
         Self::prune_tool_results_before(messages, cutoff_idx, max_chars)
     }
 
-    /// Prunes BOTH historic tool results (before the latest user turn) AND prior-iteration tool
-    /// results within the current user turn, keeping only the last `keep_recent_tool_batches`
-    /// contiguous `ChatRole::Tool` batches in the active turn untouched.
-    ///
-    /// Pass `keep_recent_tool_batches = 0` to prune every tool result in `messages`.
-    pub fn prune_prior_iteration_tool_results(
+    /// Computes the exclusive cutoff index for [`Self::prune_prior_iteration_tool_results`]:
+    /// messages at indices `0..cutoff` are eligible for tool-result pruning while the latest
+    /// `keep_recent_tool_batches` contiguous tool batches in the active user turn stay verbatim.
+    pub fn prior_iteration_cutoff(
         messages: &[ChatMessage],
         keep_recent_tool_batches: usize,
-        max_chars: usize,
-    ) -> (Vec<ChatMessage>, usize) {
+    ) -> usize {
         if keep_recent_tool_batches == 0 {
-            return Self::prune_tool_results_before(messages, messages.len(), max_chars);
+            return messages.len();
         }
 
         let last_user_idx = find_recent_user_cutoff(messages, 1);
@@ -170,19 +189,31 @@ impl ToolResultPruner {
             }
         }
 
-        let cutoff_idx = if active_batches.len() > keep_recent_tool_batches {
+        if active_batches.len() > keep_recent_tool_batches {
             active_batches[active_batches.len() - keep_recent_tool_batches].0
         } else {
             last_user_idx
-        };
+        }
+    }
 
+    /// Prunes BOTH historic tool results (before the latest user turn) AND prior-iteration tool
+    /// results within the current user turn, keeping only the last `keep_recent_tool_batches`
+    /// contiguous `ChatRole::Tool` batches in the active turn untouched.
+    ///
+    /// Pass `keep_recent_tool_batches = 0` to prune every tool result in `messages`.
+    pub fn prune_prior_iteration_tool_results(
+        messages: &[ChatMessage],
+        keep_recent_tool_batches: usize,
+        max_chars: usize,
+    ) -> (Vec<ChatMessage>, usize) {
+        let cutoff_idx = Self::prior_iteration_cutoff(messages, keep_recent_tool_batches);
         if cutoff_idx == 0 {
             return (messages.to_vec(), 0);
         }
         Self::prune_tool_results_before(messages, cutoff_idx, max_chars)
     }
 
-    fn prune_tool_results_before(
+    pub fn prune_tool_results_before(
         messages: &[ChatMessage],
         cutoff_idx: usize,
         max_chars: usize,
@@ -232,6 +263,83 @@ impl ToolResultPruner {
     }
 }
 
+/// Returns `true` when `msg` is a synthetic compaction summary injected at the head of a
+/// compacted request history by [`PromptBudgetArbitrator`].
+pub fn is_compaction_summary_message(msg: &ChatMessage) -> bool {
+    msg.role == ChatRole::User && msg.status_note && msg.id.starts_with("compaction-")
+}
+
+/// Non-destructive, persisted compaction boundary for a conversation.
+///
+/// Full scrollback remains intact in `conversations.db`, while subsequent LLM requests slice
+/// from `first_kept_msg_id`, deterministically replay Stage-1 tool-result pruning up through
+/// `pruned_through_msg_id`, and prepend `summary_message` (when present) at index 0. Keeping
+/// this boundary fixed across turns prevents per-turn re-compaction AND keeps the prompt prefix
+/// byte-identical for provider KV caching.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CompactionCheckpoint {
+    /// ID of the first real message from full conversation history retained verbatim.
+    pub first_kept_msg_id: String,
+    /// Deterministic synthetic summary prepended before `first_kept_msg_id` (when Stage 2 or
+    /// overflow compaction dropped earlier turns). Always has `timestamp_epoch_ms == 0` and
+    /// `status_note == true` so `with_current_time` never mutates it and breaks KV caches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_message: Option<ChatMessage>,
+    /// Inclusive ID of the last real message whose `ChatRole::Tool` results were pruned to
+    /// `tool_max_chars`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pruned_through_msg_id: Option<String>,
+    /// Character cap applied to pruned `ChatRole::Tool` results through `pruned_through_msg_id`.
+    pub tool_max_chars: usize,
+    /// Optional inclusive ID up through which non-essential assistant reasoning was stripped
+    /// (populated by emergency context-overflow compaction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_reasoning_through_msg_id: Option<String>,
+    /// Effective context window this checkpoint was computed for.
+    pub ctx_window: usize,
+    /// Whether this checkpoint was computed for a local/on-device endpoint.
+    #[serde(default)]
+    pub is_local: bool,
+}
+
+impl CompactionCheckpoint {
+    /// Reconstructs the compacted request history from the full persisted conversation history.
+    /// Returns `None` if any anchor message ID is missing (e.g., after edit/rewind/delete),
+    /// signaling the caller to discard the stale checkpoint and fall back to full history.
+    pub fn apply(&self, full_history: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
+        let start_idx = full_history
+            .iter()
+            .position(|m| m.id == self.first_kept_msg_id)?;
+        let mut kept = full_history[start_idx..].to_vec();
+
+        if let Some(ref strip_id) = self.strip_reasoning_through_msg_id {
+            let strip_idx = kept.iter().position(|m| m.id == *strip_id)?;
+            let (stripped, _) = strip_non_essential_reasoning(&kept[..=strip_idx], true);
+            kept.splice(..=strip_idx, stripped);
+        }
+
+        if let Some(ref prune_id) = self.pruned_through_msg_id
+            && self.tool_max_chars > 0
+        {
+            let prune_idx = kept.iter().position(|m| m.id == *prune_id)?;
+            let (pruned, _) =
+                ToolResultPruner::prune_tool_results_before(&kept, prune_idx + 1, self.tool_max_chars);
+            kept = pruned;
+        }
+
+        if let Some(mut summary) = self.summary_message.clone() {
+            summary.timestamp_epoch_ms = 0;
+            summary.status_note = true;
+            let mut out = Vec::with_capacity(1 + kept.len());
+            out.push(summary);
+            out.extend(kept);
+            Some(out)
+        } else {
+            Some(kept)
+        }
+    }
+}
+
 /// Result of running context budgeting & compaction before an LLM request.
 #[derive(Debug, Clone)]
 pub struct CompactionResult {
@@ -242,6 +350,7 @@ pub struct CompactionResult {
     pub pruned_tool_results: usize,
     pub dropped_messages: usize,
     pub compacted: bool,
+    pub checkpoint: Option<CompactionCheckpoint>,
 }
 
 /// Arbitrates prompt context budgets across on-device (local GGUF) and remote providers,
@@ -266,6 +375,10 @@ impl PromptBudgetArbitrator {
     /// Estimates tokens occupied by a single `ChatMessage` (text, reasoning, tool calls/results,
     /// image attachments, and wire JSON framing).
     pub fn estimate_message_tokens(msg: &ChatMessage) -> usize {
+        Self::estimate_message_tokens_with_reasoning(msg, true)
+    }
+
+    fn estimate_message_tokens_with_reasoning(msg: &ChatMessage, include_reasoning: bool) -> usize {
         let mut tokens = Self::estimate_tokens(
             &" ".repeat(MESSAGE_JSON_OVERHEAD_CHARS),
             true,
@@ -277,7 +390,9 @@ impl PromptBudgetArbitrator {
                     tokens += Self::estimate_tokens(t, structured);
                 }
                 MessagePart::Reasoning(r) => {
-                    tokens += Self::estimate_tokens(r, false);
+                    if include_reasoning {
+                        tokens += Self::estimate_tokens(r, false);
+                    }
                 }
                 MessagePart::ToolCall {
                     name, arguments, ..
@@ -313,6 +428,17 @@ impl PromptBudgetArbitrator {
         tokens
     }
 
+    fn estimate_history_tokens(messages: &[ChatMessage]) -> usize {
+        // Prior completed turns never replay `MessagePart::Reasoning` on the wire; only count
+        // reasoning tokens inside the active user turn (where intra-turn tool loops may replay).
+        let active_user_start = find_recent_user_cutoff(messages, 1);
+        messages
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| Self::estimate_message_tokens_with_reasoning(m, idx >= active_user_start))
+            .sum()
+    }
+
     /// Estimates tokens occupied by tool schema declarations.
     pub fn estimate_tool_schemas_tokens(tools: &[ToolSchema]) -> usize {
         if tools.is_empty() {
@@ -342,17 +468,73 @@ impl PromptBudgetArbitrator {
                 .map(|n| n as usize)
                 .unwrap_or(DEFAULT_CONTEXT_TOKENS as usize);
         }
+        if crate::catalog::is_local_endpoint(service, credentials) {
+            return DEFAULT_CONTEXT_TOKENS as usize;
+        }
         if let Some(limit) = service.request_input_token_limit {
             return limit;
         }
         let m = credentials.model_id.trim().to_ascii_lowercase();
-        if m.contains("gemini") {
+        let base = m.rsplit('/').next().unwrap_or(&m);
+        if base.starts_with("grok-4-fast") {
+            2_000_000
+        } else if base.contains("gemini")
+            || base.contains("deepseek")
+            || service.id == "deepseek"
+            || base.starts_with("gpt-4.1")
+            || base.starts_with("kimi-k3")
+            || base.starts_with("minimax-m3")
+            || base.starts_with("minimax-m1")
+            || base.starts_with("glm-4-long")
+            || base.starts_with("qwen-plus")
+            || base.starts_with("qwen-turbo")
+            || base.starts_with("qwen3-coder-plus")
+            || base.starts_with("qwen3.5-plus")
+            || base.starts_with("qwen3.7-max")
+            || base.starts_with("qwen3.8-max")
+            || base.starts_with("llama-4-scout")
+            || base.starts_with("llama-4-maverick")
+            || base.starts_with("muse-ember")
+            || base.starts_with("muse-wonder")
+            || base.starts_with("muse-spark-1.2")
+            || base.starts_with("muse-spark-1.3")
+            || base.starts_with("nova-premier")
+        {
             1_000_000
-        } else if m.contains("claude")
+        } else if base.starts_with("grok-4.5")
+            || base.starts_with("grok-4.6")
+            || base.starts_with("grok-4.7")
+            || base.starts_with("grok-4-5")
+            || base.starts_with("grok-4-6")
+            || base.starts_with("grok-4-7")
+            || base.starts_with("muse-spark")
+        {
+            500_000
+        } else if base.contains("gpt-5") || base.contains("gpt-6") {
+            400_000
+        } else if base.starts_with("nova-pro") || base.starts_with("nova-lite") {
+            300_000
+        } else if base.starts_with("grok-4")
+            || base.starts_with("kimi-k2.5")
+            || base.starts_with("kimi-k2.6")
+            || base.starts_with("kimi-k2-6")
+            || base.starts_with("kimi-k2-thinking")
+            || base.starts_with("kimi-k2-0905")
+            || base.starts_with("qwen3-coder")
+            || base.starts_with("mistral-large-3")
+            || base.starts_with("codestral")
+            || base.starts_with("command-a")
+            || base.starts_with("jamba")
+        {
+            256_000
+        } else if base.contains("claude")
             || service.id == "anthropic"
-            || m.contains("gpt-4.1")
-            || m.contains("gpt-5")
-            || m.contains("gpt-6")
+            || base.starts_with("glm-5")
+            || base.starts_with("glm-4.6")
+            || base.starts_with("kimi-k2")
+            || base.starts_with("kimi-k1.5")
+            || base.starts_with("minimax-m2")
+            || base.starts_with("sonar-pro")
         {
             200_000
         } else {
@@ -370,7 +552,7 @@ impl PromptBudgetArbitrator {
             || service.request_input_token_limit.is_some()
         {
             MANAGED_COMPACTION_THRESHOLD
-        } else if service.is_on_device {
+        } else if crate::catalog::is_local_endpoint(service, credentials) {
             LOCAL_COMPACTION_THRESHOLD
         } else {
             REMOTE_COMPACTION_THRESHOLD
@@ -421,8 +603,7 @@ impl PromptBudgetArbitrator {
         let tool_tokens = Self::estimate_tool_schemas_tokens(tools);
         let overhead_tokens = prompt_tokens + tool_tokens;
 
-        let history_tokens_before: usize =
-            messages.iter().map(Self::estimate_message_tokens).sum();
+        let history_tokens_before = Self::estimate_history_tokens(messages);
         let total_before = overhead_tokens + history_tokens_before;
 
         let early_threshold = if is_local {
@@ -440,6 +621,7 @@ impl PromptBudgetArbitrator {
                 pruned_tool_results: 0,
                 dropped_messages: 0,
                 compacted: false,
+                checkpoint: None,
             };
         }
 
@@ -449,13 +631,44 @@ impl PromptBudgetArbitrator {
         } else {
             HISTORIC_TOOL_RESULT_MAX_CHARS
         };
-        let (pruned_msgs, mut pruned_count) =
-            ToolResultPruner::prune_prior_iteration_tool_results(messages, 1, tool_max_chars);
-        let after_prune_total = overhead_tokens
-            + pruned_msgs
-                .iter()
-                .map(Self::estimate_message_tokens)
-                .sum::<usize>();
+        let stage1_cutoff_idx = ToolResultPruner::prior_iteration_cutoff(messages, 1);
+        let stage1_pruned_through_id = (stage1_cutoff_idx > 0)
+            .then(|| messages[stage1_cutoff_idx - 1].id.clone());
+        let (pruned_msgs, mut pruned_count) = if stage1_cutoff_idx == 0 {
+            (messages.to_vec(), 0)
+        } else {
+            ToolResultPruner::prune_tool_results_before(messages, stage1_cutoff_idx, tool_max_chars)
+        };
+        let stage1_checkpoint = if pruned_count > 0 {
+            let (existing_summary, real_slice) =
+                if pruned_msgs.first().is_some_and(is_compaction_summary_message) {
+                    (Some(pruned_msgs[0].clone()), &pruned_msgs[1..])
+                } else {
+                    (None, pruned_msgs.as_slice())
+                };
+            real_slice.first().map(|first_real| {
+                let pruned_through = stage1_pruned_through_id
+                    .as_ref()
+                    .filter(|id| real_slice.iter().any(|m| m.id == **id))
+                    .cloned();
+                CompactionCheckpoint {
+                    first_kept_msg_id: first_real.id.clone(),
+                    summary_message: existing_summary.map(|mut s| {
+                        s.timestamp_epoch_ms = 0;
+                        s.status_note = true;
+                        s
+                    }),
+                    pruned_through_msg_id: pruned_through,
+                    tool_max_chars,
+                    strip_reasoning_through_msg_id: None,
+                    ctx_window: context_window,
+                    is_local,
+                }
+            })
+        } else {
+            None
+        };
+        let after_prune_total = overhead_tokens + Self::estimate_history_tokens(&pruned_msgs);
         if after_prune_total <= trigger_tokens {
             return CompactionResult {
                 messages: pruned_msgs,
@@ -465,6 +678,7 @@ impl PromptBudgetArbitrator {
                 pruned_tool_results: pruned_count,
                 dropped_messages: 0,
                 compacted: pruned_count > 0,
+                checkpoint: stage1_checkpoint,
             };
         }
 
@@ -473,21 +687,24 @@ impl PromptBudgetArbitrator {
         let history_budget = retention_target.saturating_sub(overhead_tokens);
         let mut working = pruned_msgs;
         let mut dropped_messages = 0usize;
+        let mut stage2_checkpoint: Option<CompactionCheckpoint> = None;
 
         let compacted_turns = {
             let segments = split_into_user_segments(&working);
             if segments.len() > 1 {
-                // Decide how many trailing segments to keep verbatim (at least 1, up to COMPACTION_KEEP_RECENT).
+                // Keep as many trailing user exchanges verbatim as fit inside `verbatim_budget`
+                // (always at least 1). Do NOT artificially truncate to 4 turns when a large window
+                // (e.g. 200K–1M tokens) has plenty of room — throwing away dozens of turns on a
+                // 1M model destroys context continuity and busts KV prefix caches unnecessarily.
                 let mut kept_segments: VecDeque<&[ChatMessage]> = VecDeque::new();
                 let mut kept_tokens = 0usize;
-                let summary_reserve = (history_budget / 4).min(800);
+                let summary_reserve = (history_budget / 4).min(2_400);
                 let verbatim_budget = history_budget.saturating_sub(summary_reserve);
 
                 for seg in segments.iter().rev() {
                     let seg_tokens: usize = seg.iter().map(Self::estimate_message_tokens).sum();
                     let would_exceed = kept_tokens + seg_tokens > verbatim_budget;
-                    let hit_recent_cap = kept_segments.len() >= COMPACTION_KEEP_RECENT;
-                    if !kept_segments.is_empty() && (would_exceed || hit_recent_cap) {
+                    if !kept_segments.is_empty() && would_exceed {
                         break;
                     }
                     kept_segments.push_front(seg);
@@ -509,12 +726,13 @@ impl PromptBudgetArbitrator {
                     let mut final_messages = Vec::with_capacity(
                         1 + kept_segments.iter().map(|s| s.len()).sum::<usize>(),
                     );
+                    let mut built_summary: Option<ChatMessage> = None;
                     if remaining_for_summary_chars >= 120 {
                         let summary_text = build_deterministic_compaction_summary(
                             &dropped_slice,
                             remaining_for_summary_chars,
                         );
-                        final_messages.push(ChatMessage {
+                        let summary_msg = ChatMessage {
                             id: format!("compaction-{}", Uuid::new_v4()),
                             role: ChatRole::User,
                             parts: vec![MessagePart::Text(summary_text)],
@@ -524,9 +742,37 @@ impl PromptBudgetArbitrator {
                             fallback_service_name: None,
                             status_note: true,
                             responses_id: None,
-                            timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                            // Keep timestamp 0 so `with_current_time` never stamps a fresh
+                            // wall-clock string onto msg[0] and busts provider KV caches.
+                            timestamp_epoch_ms: 0,
                             stat: None,
                             created_files: Vec::new(),
+                        };
+                        built_summary = Some(summary_msg.clone());
+                        final_messages.push(summary_msg);
+                    }
+                    if let Some(first_kept) = kept_segments
+                        .front()
+                        .and_then(|seg| seg.first())
+                        .filter(|m| !is_compaction_summary_message(m))
+                    {
+                        let pruned_through = stage1_pruned_through_id
+                            .as_ref()
+                            .filter(|id| {
+                                kept_segments
+                                    .iter()
+                                    .flat_map(|s| s.iter())
+                                    .any(|m| m.id == **id)
+                            })
+                            .cloned();
+                        stage2_checkpoint = Some(CompactionCheckpoint {
+                            first_kept_msg_id: first_kept.id.clone(),
+                            summary_message: built_summary,
+                            pruned_through_msg_id: pruned_through,
+                            tool_max_chars,
+                            strip_reasoning_through_msg_id: None,
+                            ctx_window: context_window,
+                            is_local,
                         });
                     }
                     for seg in kept_segments {
@@ -547,11 +793,7 @@ impl PromptBudgetArbitrator {
         // Stage 3: if a single active multi-iteration tool loop still exceeds `trigger_tokens`,
         // compact older intra-turn tool iterations & verbose reasoning while keeping the user
         // prompt and latest tool batch intact.
-        let mut after_total = overhead_tokens
-            + working
-                .iter()
-                .map(Self::estimate_message_tokens)
-                .sum::<usize>();
+        let mut after_total = overhead_tokens + Self::estimate_history_tokens(&working);
         if after_total > trigger_tokens {
             let (intra_msgs, extra_pruned, extra_dropped) = compact_single_turn_tool_iterations(
                 &working,
@@ -578,6 +820,7 @@ impl PromptBudgetArbitrator {
             pruned_tool_results: pruned_count,
             dropped_messages,
             compacted,
+            checkpoint: stage2_checkpoint.or(stage1_checkpoint),
         }
     }
 
@@ -615,19 +858,23 @@ impl PromptBudgetArbitrator {
         let (mut working, _) = strip_non_essential_reasoning(messages, true);
 
         // 2. Aggressively prune all historic and prior-iteration tool results.
-        let (pruned, mut pruned_count) = ToolResultPruner::prune_prior_iteration_tool_results(
-            &working,
-            1,
-            OVERFLOW_PRIOR_TOOL_MAX_CHARS,
-        );
+        let step2_cutoff_idx = ToolResultPruner::prior_iteration_cutoff(&working, 1);
+        let step2_pruned_through_id = (step2_cutoff_idx > 0)
+            .then(|| working[step2_cutoff_idx - 1].id.clone());
+        let (pruned, mut pruned_count) = if step2_cutoff_idx == 0 {
+            (working.clone(), 0)
+        } else {
+            ToolResultPruner::prune_tool_results_before(
+                &working,
+                step2_cutoff_idx,
+                OVERFLOW_PRIOR_TOOL_MAX_CHARS,
+            )
+        };
         working = pruned;
 
         let mut dropped_messages = 0usize;
-        let mut after_total = overhead_tokens
-            + working
-                .iter()
-                .map(Self::estimate_message_tokens)
-                .sum::<usize>();
+        let mut after_total = overhead_tokens + Self::estimate_history_tokens(&working);
+        let mut overflow_checkpoint: Option<CompactionCheckpoint> = None;
 
         // 3. If still above target and multiple user turns exist, keep only the latest exchange
         //    plus a compact digest of earlier turns.
@@ -641,10 +888,11 @@ impl PromptBudgetArbitrator {
                 dropped_messages += dropped_slice.len();
                 let summary_chars = (history_budget / 4).min(200).saturating_mul(3);
                 let mut rebuilt = Vec::new();
+                let mut built_summary: Option<ChatMessage> = None;
                 if summary_chars >= 120 {
                     let summary_text =
                         build_deterministic_compaction_summary(&dropped_slice, summary_chars);
-                    rebuilt.push(ChatMessage {
+                    let summary_msg = ChatMessage {
                         id: format!("compaction-overflow-{}", Uuid::new_v4()),
                         role: ChatRole::User,
                         parts: vec![MessagePart::Text(summary_text)],
@@ -654,12 +902,32 @@ impl PromptBudgetArbitrator {
                         fallback_service_name: None,
                         status_note: true,
                         responses_id: None,
-                        timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                        timestamp_epoch_ms: 0,
                         stat: None,
                         created_files: Vec::new(),
-                    });
+                    };
+                    built_summary = Some(summary_msg.clone());
+                    rebuilt.push(summary_msg);
                 }
                 if let Some(last_seg) = segments.last() {
+                    if let Some(first_kept) = last_seg
+                        .first()
+                        .filter(|m| !is_compaction_summary_message(m))
+                    {
+                        let pruned_through = step2_pruned_through_id
+                            .as_ref()
+                            .filter(|id| last_seg.iter().any(|m| m.id == **id))
+                            .cloned();
+                        overflow_checkpoint = Some(CompactionCheckpoint {
+                            first_kept_msg_id: first_kept.id.clone(),
+                            summary_message: built_summary,
+                            pruned_through_msg_id: pruned_through,
+                            tool_max_chars: OVERFLOW_PRIOR_TOOL_MAX_CHARS,
+                            strip_reasoning_through_msg_id: last_seg.last().map(|m| m.id.clone()),
+                            ctx_window: window,
+                            is_local: false,
+                        });
+                    }
                     rebuilt.extend(last_seg.iter().cloned());
                 }
                 working = rebuilt;
@@ -720,6 +988,7 @@ impl PromptBudgetArbitrator {
             pruned_tool_results: pruned_count,
             dropped_messages,
             compacted,
+            checkpoint: overflow_checkpoint,
         }
     }
 }
@@ -767,6 +1036,8 @@ fn strip_non_essential_reasoning(messages: &[ChatMessage], strip_all: bool) -> (
         .collect();
     (out, stripped)
 }
+
+const INTRA_TURN_COMPACT_MARKER: &str = "\n\n[Earlier tool steps compacted]\n";
 
 /// Compacts a multi-iteration tool loop inside the latest user turn while preserving valid
 /// `User -> Assistant(ToolCall) -> Tool(ToolResult)` pairing.
@@ -821,14 +1092,33 @@ fn compact_single_turn_tool_iterations(
         }
 
         if groups.len() > 1 {
-            // Keep only the latest atomic iteration group verbatim; summarize older iterations.
-            let keep_start = groups.last().expect("non-empty").0;
+            let summary_max_chars = (history_budget / 4).clamp(160, 600);
+            let summary_reserve = (summary_max_chars / 3).max(80);
+            let prefix_tokens = current_tokens(&working[..=last_user_idx]);
+            // Drop only as many oldest atomic tool groups as needed to fit back within
+            // `history_budget`, always preserving at least the latest atomic group verbatim.
+            let mut keep_group_idx = groups.len() - 1;
+            let mut kept_tail_tokens =
+                current_tokens(&working[groups[keep_group_idx].0..]);
+            while keep_group_idx > 1 {
+                let prev = groups[keep_group_idx - 1];
+                let prev_tokens = current_tokens(&working[prev.0..prev.1]);
+                if prefix_tokens + summary_reserve + kept_tail_tokens + prev_tokens
+                    <= history_budget
+                {
+                    keep_group_idx -= 1;
+                    kept_tail_tokens += prev_tokens;
+                } else {
+                    break;
+                }
+            }
+
+            let keep_start = groups[keep_group_idx].0;
             let dropped_slice: Vec<&ChatMessage> = working[(last_user_idx + 1)..keep_start]
                 .iter()
                 .collect();
             dropped_count += dropped_slice.len();
 
-            let summary_max_chars = (history_budget / 4).clamp(160, 600);
             let summary_text =
                 build_deterministic_compaction_summary(&dropped_slice, summary_max_chars);
 
@@ -842,10 +1132,17 @@ fn compact_single_turn_tool_iterations(
                     .iter_mut()
                     .find(|p| matches!(p, MessagePart::Text(_)))
                 {
-                    existing.push_str("\n\n");
+                    // Replace any prior intra-turn compaction suffix instead of stacking
+                    // duplicate summaries across repeated tool iterations.
+                    if let Some(pos) = existing.find(INTRA_TURN_COMPACT_MARKER) {
+                        existing.truncate(pos);
+                    }
+                    existing.push_str(INTRA_TURN_COMPACT_MARKER);
                     existing.push_str(&summary_text);
                 } else {
-                    anchor_user.parts.push(MessagePart::Text(summary_text));
+                    anchor_user.parts.push(MessagePart::Text(format!(
+                        "{INTRA_TURN_COMPACT_MARKER}{summary_text}"
+                    )));
                 }
                 rebuilt.push(anchor_user);
             } else {
@@ -860,7 +1157,7 @@ fn compact_single_turn_tool_iterations(
                     fallback_service_name: None,
                     status_note: true,
                     responses_id: None,
-                    timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                    timestamp_epoch_ms: 0,
                     stat: None,
                     created_files: Vec::new(),
                 });
@@ -1219,6 +1516,16 @@ mod tests {
         assert!(read_res.chars().count() <= LOCAL_VERBOSE_TOOL_RESULT_MULTI_ITER_MAX_CHARS + 40);
         assert!(other.chars().count() <= LOCAL_TOOL_RESULT_MAX_CHARS + 40);
         assert!(second.chars().count() < first.chars().count());
+
+        // Native compact browser_* snapshots (~3.5-4.5K chars) must NOT be slashed down to
+        // LOCAL_VERBOSE_TOOL_RESULT_MULTI_ITER_MAX_CHARS (2000) on multi-iteration turns.
+        let compact_browser = "x".repeat(4_200);
+        let nav_iter3 = ToolResultPruner::cap_local_tool_result("browser_click", &compact_browser, 3);
+        assert_eq!(nav_iter3.chars().count(), 4_200);
+        assert!(!nav_iter3.contains("…[pruned "));
+        let huge_browser = "y".repeat(9_000);
+        let capped_browser = ToolResultPruner::cap_local_tool_result("browser_snapshot", &huge_browser, 2);
+        assert!(capped_browser.chars().count() <= LOCAL_BROWSER_TOOL_RESULT_MULTI_ITER_MAX_CHARS + 40);
     }
 
     #[test]
@@ -1311,5 +1618,299 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn repeated_intra_turn_compaction_replaces_digest_instead_of_stacking() {
+        let mut history = vec![make_msg(
+            "u0",
+            ChatRole::User,
+            vec![MessagePart::Text("Check AI news for today.".into())],
+        )];
+        for i in 0..8 {
+            history.push(make_msg(
+                &format!("a{i}"),
+                ChatRole::Assistant,
+                vec![MessagePart::ToolCall {
+                    id: format!("call_{i}"),
+                    name: "web_search".into(),
+                    arguments: format!(r#"{{"query":"AI news batch {i}"}}"#),
+                    thought_signature: None,
+                    responses_reasoning_items: None,
+                }],
+            ));
+            history.push(make_msg(
+                &format!("t{i}"),
+                ChatRole::Tool,
+                vec![MessagePart::ToolResult {
+                    tool_call_id: Some(format!("call_{i}")),
+                    tool_name: Some("web_search".into()),
+                    content: format!("Headline {i}: {}", "AI news summary item ".repeat(220)),
+                    duration_ms: Some(120),
+                }],
+            ));
+            let res = PromptBudgetArbitrator::compact_history_if_needed(
+                &history,
+                Some("You are Gestu."),
+                &[],
+                8_192,
+                0.85,
+                true,
+            );
+            if res.compacted {
+                history = res.messages;
+            }
+        }
+        let user_text = history[0].text();
+        assert!(user_text.contains("Check AI news for today."));
+        let marker_count = user_text.matches("[Earlier tool steps compacted]").count();
+        assert!(
+            marker_count <= 1,
+            "expected at most 1 intra-turn compaction digest, found {marker_count}: {user_text}"
+        );
+    }
+
+    #[test]
+    fn one_million_context_models_do_not_compact_prematurely_and_retain_full_budget() {
+        let deepseek = service_by_id("deepseek");
+        let fireworks = service_by_id("fireworksai");
+        let openai = service_by_id("openai");
+        let xai = service_by_id("xai");
+
+        let creds = |model: &str| ServiceCredentials {
+            model_id: model.to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            PromptBudgetArbitrator::resolve_context_window(&deepseek, &creds("deepseek-flash"), None),
+            1_000_000
+        );
+        assert_eq!(
+            PromptBudgetArbitrator::resolve_context_window(
+                &fireworks,
+                &creds("accounts/fireworks/models/deepseek-v4p1-flash-1017"),
+                None
+            ),
+            1_000_000
+        );
+        assert_eq!(
+            PromptBudgetArbitrator::resolve_context_window(&openai, &creds("gpt-4.1"), None),
+            1_000_000
+        );
+        assert_eq!(
+            PromptBudgetArbitrator::resolve_context_window(&openai, &creds("gpt-5"), None),
+            400_000
+        );
+        assert_eq!(
+            PromptBudgetArbitrator::resolve_context_window(&xai, &creds("grok-4.6"), None),
+            500_000
+        );
+        assert_eq!(
+            PromptBudgetArbitrator::resolve_context_window(&xai, &creds("grok-4-fast"), None),
+            2_000_000
+        );
+
+        // A ~150K-token conversation on a 1M DeepSeek model MUST NOT compact (previously triggered at 110.5K!).
+        let mut big_history = Vec::new();
+        for i in 0..15 {
+            big_history.push(make_msg(
+                &format!("u{i}"),
+                ChatRole::User,
+                vec![MessagePart::Text(format!("Turn {i}: {}", "word ".repeat(3_500)))],
+            ));
+            big_history.push(make_msg(
+                &format!("a{i}"),
+                ChatRole::Assistant,
+                vec![MessagePart::Text(format!("Reply {i}: {}", "answer ".repeat(3_500)))],
+            ));
+        }
+        let res = PromptBudgetArbitrator::compact_history_if_needed(
+            &big_history,
+            Some("System prompt"),
+            &[],
+            1_000_000,
+            REMOTE_COMPACTION_THRESHOLD,
+            false,
+        );
+        assert!(!res.compacted, "150K history must NOT compact on a 1M window");
+        assert_eq!(res.dropped_messages, 0);
+
+        // When Stage 2 DOES trigger on a 12-turn conversation that overflows by ~20%, it must
+        // keep as many recent turns as fit the 80% retention budget (more than the old cap of 4!).
+        let mut medium_history = Vec::new();
+        for i in 0..12 {
+            medium_history.push(make_msg(
+                &format!("mu{i}"),
+                ChatRole::User,
+                vec![MessagePart::Text(format!("Question {i}: {}", "hello ".repeat(300)))],
+            ));
+            medium_history.push(make_msg(
+                &format!("ma{i}"),
+                ChatRole::Assistant,
+                vec![MessagePart::Text(format!("Answer {i}: {}", "reply ".repeat(300)))],
+            ));
+        }
+        let stage2 = PromptBudgetArbitrator::compact_history_if_needed(
+            &medium_history,
+            Some("System prompt"),
+            &[],
+            12_000,
+            REMOTE_COMPACTION_THRESHOLD,
+            false,
+        );
+        assert!(stage2.compacted);
+        let kept_user_turns = stage2
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatRole::User && !m.status_note)
+            .count();
+        assert!(
+            kept_user_turns > COMPACTION_KEEP_RECENT,
+            "expected Stage 2 to keep > {COMPACTION_KEEP_RECENT} turns within retention budget, kept {kept_user_turns}"
+        );
+    }
+
+    #[test]
+    fn compaction_checkpoint_prevents_per_turn_recompaction_and_keeps_kv_prefix_identical() {
+        let mut full_history = Vec::new();
+        for i in 0..14 {
+            full_history.push(make_msg(
+                &format!("u{i}"),
+                ChatRole::User,
+                vec![MessagePart::Text(format!("Question {i}: {}", "hello ".repeat(320)))],
+            ));
+            full_history.push(make_msg(
+                &format!("ac{i}"),
+                ChatRole::Assistant,
+                vec![MessagePart::ToolCall {
+                    id: format!("tc{i}"),
+                    name: "fs_read".into(),
+                    arguments: "{}".into(),
+                    thought_signature: None,
+                    responses_reasoning_items: None,
+                }],
+            ));
+            full_history.push(make_msg(
+                &format!("tr{i}"),
+                ChatRole::Tool,
+                vec![MessagePart::ToolResult {
+                    tool_call_id: Some(format!("tc{i}")),
+                    tool_name: Some("fs_read".into()),
+                    content: format!("TOOL_{i}_DATA ").repeat(160),
+                    duration_ms: Some(8),
+                }],
+            ));
+            full_history.push(make_msg(
+                &format!("a{i}"),
+                ChatRole::Assistant,
+                vec![MessagePart::Text(format!("Answer {i}: {}", "reply ".repeat(260)))],
+            ));
+        }
+
+        // Turn 1: exceeds a 20K window -> compacts via Stage 1 + Stage 2 and emits checkpoint.
+        let turn1 = PromptBudgetArbitrator::compact_history_if_needed(
+            &full_history,
+            Some("System prompt"),
+            &[],
+            20_000,
+            REMOTE_COMPACTION_THRESHOLD,
+            false,
+        );
+        assert!(turn1.compacted);
+        assert!(turn1.dropped_messages > 0);
+        // Synthetic summary at msg[0] must carry timestamp_epoch_ms == 0 & status_note == true.
+        assert!(turn1.messages[0].status_note);
+        assert_eq!(turn1.messages[0].timestamp_epoch_ms, 0);
+
+        let cp = turn1
+            .checkpoint
+            .clone()
+            .expect("Stage 2 compaction must emit a reusable checkpoint");
+        // Verify JSON persistence round-trip.
+        let json = serde_json::to_string(&cp).expect("serialize checkpoint");
+        let cp_loaded: CompactionCheckpoint =
+            serde_json::from_str(&json).expect("deserialize checkpoint");
+        assert_eq!(cp_loaded, cp);
+
+        // Append Turn 1's reply and Turn 2's new user message to the FULL uncompacted history.
+        full_history.push(make_msg(
+            "a14_new",
+            ChatRole::Assistant,
+            vec![MessagePart::Text("Short follow-up answer.".into())],
+        ));
+        full_history.push(make_msg(
+            "u15_new",
+            ChatRole::User,
+            vec![MessagePart::Text("Quick follow-up question?".into())],
+        ));
+
+        // Turn 2: apply persisted checkpoint to full history.
+        let turn2_seed = cp_loaded
+            .apply(&full_history)
+            .expect("checkpoint must apply cleanly to appended history");
+        // Entire compacted prefix from Turn 1 is 100% byte-identical!
+        assert_eq!(&turn2_seed[..turn1.messages.len()], turn1.messages.as_slice());
+        assert_eq!(turn2_seed.len(), turn1.messages.len() + 2);
+
+        // Running `with_current_time` at two different wall-clock times leaves the prefix identical.
+        let wire_t1 = crate::messages::with_current_time(&turn1.messages, Some(1_800_000_000_000));
+        let wire_t2 = crate::messages::with_current_time(&turn2_seed, Some(1_900_000_000_000));
+        assert_eq!(&wire_t2[..wire_t1.len()], wire_t1.as_slice());
+
+        // Turn 2 MUST NOT re-compact!
+        let turn2 = PromptBudgetArbitrator::compact_history_if_needed(
+            &turn2_seed,
+            Some("System prompt"),
+            &[],
+            20_000,
+            REMOTE_COMPACTION_THRESHOLD,
+            false,
+        );
+        assert!(
+            !turn2.compacted,
+            "Turn 2 must NOT re-compact when checkpoint is applied (before={}, after={})",
+            turn2.estimated_tokens_before, turn2.estimated_tokens_after
+        );
+        assert_eq!(turn2.dropped_messages, 0);
+        assert_eq!(turn2.pruned_tool_results, 0);
+
+        // Second-generation compaction (growing Turn 2's already-compacted history past threshold)
+        // must produce a new valid checkpoint anchored on a real message from full_history.
+        for i in 16..28 {
+            full_history.push(make_msg(
+                &format!("u{i}"),
+                ChatRole::User,
+                vec![MessagePart::Text(format!("Round2 Q{i}: {}", "more ".repeat(320)))],
+            ));
+            full_history.push(make_msg(
+                &format!("a{i}"),
+                ChatRole::Assistant,
+                vec![MessagePart::Text(format!("Round2 A{i}: {}", "data ".repeat(320)))],
+            ));
+        }
+        let gen2_seed = cp_loaded.apply(&full_history).expect("apply gen1 checkpoint");
+        let gen2 = PromptBudgetArbitrator::compact_history_if_needed(
+            &gen2_seed,
+            Some("System prompt"),
+            &[],
+            20_000,
+            REMOTE_COMPACTION_THRESHOLD,
+            false,
+        );
+        assert!(gen2.compacted);
+        let cp2 = gen2.checkpoint.expect("gen2 must emit updated checkpoint");
+        assert!(
+            !cp2.first_kept_msg_id.starts_with("compaction-"),
+            "checkpoint anchor must be a real message id, got {}",
+            cp2.first_kept_msg_id
+        );
+        let gen2_reapplied = cp2
+            .apply(&full_history)
+            .expect("gen2 checkpoint must apply cleanly to full_history");
+        assert_eq!(gen2_reapplied, gen2.messages);
+
+        // If full history is truncated before the anchor (e.g. edit-and-resend), apply returns None.
+        assert!(cp2.apply(&full_history[..2]).is_none());
     }
 }

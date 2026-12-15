@@ -2,14 +2,16 @@ use gestu_storage::models::ToolCallRecord;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tracing::warn;
 
-use crate::adapters::{StreamRequest, extract_quota_from_response};
+use crate::adapters::{StreamRequest, extract_quota_from_response, parse_retry_after_secs};
 use crate::catalog::{ReasoningEffortScale, accepts_thinking_disable_toggle, resolve_url};
 use crate::messages::{MAX_REQUEST_MESSAGE_CHARS, build_openai_messages, cap_for_request, with_current_time};
-use crate::sse::{SseOrBody, read_response_sse};
+use crate::sse::{SseOrBody, read_response_sse_cancellable};
 use crate::stream::{
-    LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkingDepth, TokenUsage,
+    LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkTagExtractor,
+    ThinkingDepth, TokenUsage,
 };
 
 #[derive(Debug, Deserialize)]
@@ -18,6 +20,8 @@ struct ChatChunkDto {
     choices: Vec<ChunkChoice>,
     #[serde(default)]
     usage: Option<UsageDto>,
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +86,8 @@ struct WholeChatResponseDto {
     choices: Vec<WholeChoice>,
     #[serde(default)]
     usage: Option<UsageDto>,
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,6 +144,7 @@ fn flexible_content_to_string(v: Option<&Value>) -> String {
 pub async fn stream_chat_completions<F>(
     client: &Client,
     req: StreamRequest<'_>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
     mut on_event: F,
 ) -> Result<StreamingChatResponse, LlmError>
 where
@@ -173,11 +180,15 @@ where
         thinking,
     );
 
+    let is_local = crate::catalog::is_local_endpoint(req.service, req.credentials);
     let mut body = json!({
         "messages": wire_messages,
         "stream": true,
         "stream_options": { "include_usage": true },
     });
+    if is_local {
+        body["cache_prompt"] = Value::Bool(true);
+    }
     if !model_id.is_empty() {
         body["model"] = Value::String(model_id.clone());
     }
@@ -204,13 +215,30 @@ where
         ThinkingDepth::Low => scale.low(),
         ThinkingDepth::Medium => scale.medium(),
         ThinkingDepth::High => scale.high(),
-        ThinkingDepth::Max => scale.max().unwrap_or(""),
+        ThinkingDepth::Max => scale.max().unwrap_or("high"),
     };
-    if !effort.is_empty() && req.service.accepts_reasoning_effort {
-        body["reasoning_effort"] = Value::String(effort.to_string());
-    }
-    if thinking == ThinkingDepth::Off && can_disable {
-        body["thinking"] = json!({ "type": "disabled" });
+    if req.service.id == "openrouter" {
+        match thinking {
+            ThinkingDepth::Default => {}
+            ThinkingDepth::Off => {
+                body["reasoning"] = json!({ "enabled": false });
+            }
+            ThinkingDepth::Low | ThinkingDepth::Medium | ThinkingDepth::High | ThinkingDepth::Max => {
+                if !effort.is_empty() {
+                    body["reasoning"] = json!({ "effort": effort });
+                }
+            }
+        }
+    } else {
+        if !effort.is_empty() && req.service.accepts_reasoning_effort {
+            body["reasoning_effort"] = Value::String(effort.to_string());
+        }
+        if thinking == ThinkingDepth::Off && can_disable {
+            body["thinking"] = json!({ "type": "disabled" });
+        }
+        if is_local && thinking == ThinkingDepth::Off {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
     }
 
     let url = resolve_url(req.service, req.credentials, req.service.chat_url);
@@ -219,13 +247,18 @@ where
         http_req = http_req.bearer_auth(key);
     }
 
-
     let first_byte_timeout = crate::adapters::effective_first_byte_timeout(
         req.service.is_on_device,
         req.request_timeout,
     );
-    let resp = crate::adapters::send_with_first_byte_timeout(http_req, Some(first_byte_timeout)).await?;
+    let resp = crate::adapters::send_with_first_byte_timeout_cancellable(
+        http_req,
+        Some(first_byte_timeout),
+        cancel_rx,
+    )
+    .await?;
     let status = resp.status();
+    let retry_after = parse_retry_after_secs(resp.headers());
     let quota = extract_quota_from_response(resp.headers(), req.credentials);
 
     if !status.is_success() {
@@ -247,7 +280,7 @@ where
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
                     if is_free_tier {
-                        "Your monthly Gestu Free cloud allowance has been reached.".to_string()
+                        "The trial service is at its limit. Use a local model or your API key.".to_string()
                     } else {
                         "Your monthly Gestu Pro cloud allowance has been reached.".to_string()
                     }
@@ -259,19 +292,30 @@ where
                 quota: quota.map(Box::new),
             });
         }
-        return Err(LlmError::from_status(code, err_body));
+        return Err(LlmError::from_status_with_retry_after(code, err_body, retry_after));
     }
 
     let mut accumulator = StreamAccumulator::new();
-    let sse_outcome = read_response_sse(resp, |ev| {
+    let mut think_extractor = ThinkTagExtractor::new();
+    let sse_outcome = read_response_sse_cancellable(resp, cancel_rx, |ev| {
         if ev.data.trim() == "[DONE]" {
             return Ok(());
         }
         match serde_json::from_str::<ChatChunkDto>(&ev.data) {
             Ok(chunk) => {
+                if let Some(err_val) = chunk.error {
+                    return Err(parse_inline_error_value(&err_val));
+                }
                 for stream_ev in chunk_to_events(chunk) {
-                    accumulator.apply(&stream_ev);
-                    on_event(stream_ev);
+                    if let StreamEvent::Text(raw_text) = stream_ev {
+                        for split_ev in think_extractor.push(&raw_text) {
+                            accumulator.apply(&split_ev);
+                            on_event(split_ev);
+                        }
+                    } else {
+                        accumulator.apply(&stream_ev);
+                        on_event(stream_ev);
+                    }
                 }
             }
             Err(e) => {
@@ -283,18 +327,40 @@ where
     .await?;
 
     match sse_outcome {
-        SseOrBody::Streamed => Ok(accumulator.finish(true, None, quota)),
+        SseOrBody::Streamed => {
+            for tail_ev in think_extractor.finish() {
+                accumulator.apply(&tail_ev);
+                on_event(tail_ev);
+            }
+            Ok(accumulator.finish(true, None, quota))
+        }
         SseOrBody::WholeBody(raw) => {
             let whole: WholeChatResponseDto = serde_json::from_str(&raw)
                 .map_err(|e| LlmError::Generic(format!("Invalid chat response JSON: {e}")))?;
+            if let Some(err_val) = whole.error {
+                return Err(parse_inline_error_value(&err_val));
+            }
             let msg = whole.choices.into_iter().next().and_then(|c| c.message);
-            let text = flexible_content_to_string(msg.as_ref().and_then(|m| m.content.as_ref()));
-            let reasoning = msg.as_ref().and_then(|m| {
-                m.reasoning_content
-                    .clone()
-                    .or_else(|| m.reasoning.clone())
-                    .filter(|s| !s.is_empty())
-            });
+            let raw_text = flexible_content_to_string(msg.as_ref().and_then(|m| m.content.as_ref()));
+            let mut reasoning_buf = msg
+                .as_ref()
+                .and_then(|m| {
+                    m.reasoning_content
+                        .clone()
+                        .or_else(|| m.reasoning.clone())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+            let mut text = String::new();
+            let mut ex = ThinkTagExtractor::new();
+            for ev in ex.push(&raw_text).into_iter().chain(ex.finish()) {
+                match ev {
+                    StreamEvent::Text(t) => text.push_str(&t),
+                    StreamEvent::Reasoning(r) => reasoning_buf.push_str(&r),
+                    _ => {}
+                }
+            }
+            let reasoning = (!reasoning_buf.is_empty()).then_some(reasoning_buf);
             let tool_calls = msg
                 .and_then(|m| m.tool_calls)
                 .unwrap_or_default()
@@ -336,6 +402,24 @@ where
             })
         }
     }
+}
+
+fn parse_inline_error_value(err_val: &Value) -> LlmError {
+    let code = err_val
+        .get("code")
+        .and_then(|c| c.as_u64().or_else(|| c.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|c| u16::try_from(c).ok());
+    let msg = err_val
+        .get("message")
+        .and_then(|m| m.as_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| err_val.to_string());
+    if let Some(status) = code
+        && status >= 400
+    {
+        return LlmError::from_status(status, msg);
+    }
+    LlmError::Generic(msg)
 }
 
 fn chunk_to_events(chunk: ChatChunkDto) -> Vec<StreamEvent> {
