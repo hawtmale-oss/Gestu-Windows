@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 use crate::turn_runtime::{lock_recover};
 use std::ops::Range;
-use std::sync::{Mutex, OnceLock};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    AnyElement, ClipboardItem, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
-    InteractiveText, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    StrikethroughStyle, Styled, StyledText, UnderlineStyle, div, prelude::FluentBuilder as _, px,
+    AnyElement, ClipboardItem, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, StrikethroughStyle,
+    Styled, StyledText, UnderlineStyle, div, prelude::FluentBuilder as _, px,
 };
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
@@ -15,6 +16,13 @@ use crate::icons::{IconName, icon};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::dynamic_ui::{
     DynamicUiContext, parse_gestu_ui, render_gestu_ui_card_with_source,
+};
+use crate::ui::file_paths::{
+    detect_local_paths_in_text, extract_context_dirs_from_text, normalize_windows_path,
+    parse_file_url, resolve_candidate_path,
+};
+use crate::ui::selectable_text::{
+    FileContextMenuCallback, InteractiveRange, SelectableRichText, TextTarget,
 };
 use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing};
 use gpui_kit::StyledImage as _;
@@ -137,10 +145,24 @@ enum Block {
     Rule,
 }
 
+/// Rendering options for selectable markdown with local file-path right-click detection.
+#[derive(Clone, Default)]
+pub struct MarkdownRenderOptions {
+    /// Candidate base directories for resolving relative or listed filenames.
+    pub base_dirs: Vec<PathBuf>,
+    /// Callback invoked on right-clicking a detected local file or directory path.
+    pub on_file_context_menu: Option<FileContextMenuCallback>,
+    /// Starting document order for window-scoped text selection across blocks/messages.
+    pub doc_order_start: u64,
+}
+
 struct RenderCtx<'a, 'b> {
     palette: &'a GestuPalette,
     prefix: &'a str,
     next_id: usize,
+    next_doc_order: u64,
+    base_dirs: Vec<PathBuf>,
+    on_file_context_menu: Option<FileContextMenuCallback>,
     ui_ctx: Option<&'a mut DynamicUiContext<'b>>,
 }
 
@@ -150,6 +172,63 @@ impl<'a, 'b> RenderCtx<'a, 'b> {
         self.next_id += 1;
         SharedString::from(format!("{}-{kind}-{id}", self.prefix))
     }
+
+    fn alloc_doc_order(&mut self) -> u64 {
+        let order = self.next_doc_order;
+        self.next_doc_order = self.next_doc_order.saturating_add(1);
+        order
+    }
+}
+
+pub fn selection_highlight_color(palette: &GestuPalette) -> Hsla {
+    argb_alpha(palette.primary, if palette.dark { 0.34 } else { 0.24 })
+}
+
+/// Renders a plain text run with full drag-to-highlight selection, `Ctrl+C` copy,
+/// and right-click file-path reveal in Windows Explorer.
+pub fn render_selectable_text(
+    id: impl Into<SharedString>,
+    text: impl Into<String>,
+    palette: &GestuPalette,
+    base_dirs: &[PathBuf],
+    allow_bare_names: bool,
+    doc_order: u64,
+    on_file_context_menu: Option<FileContextMenuCallback>,
+) -> AnyElement {
+    let text = text.into();
+    if text.is_empty() {
+        return StyledText::new(text).into_any_element();
+    }
+    let detected = detect_local_paths_in_text(&text, &[], &[], base_dirs, allow_bare_names);
+    let mut file_ranges: Vec<Range<usize>> = Vec::with_capacity(detected.len());
+    let mut interactive: Vec<InteractiveRange> = Vec::with_capacity(detected.len());
+    for span in detected.iter() {
+        file_ranges.push(span.range.clone());
+        interactive.push(InteractiveRange {
+            range: span.range.clone(),
+            target: TextTarget::LocalPath(span.resolved.clone()),
+        });
+    }
+    let styled = if file_ranges.is_empty() {
+        StyledText::new(text.clone())
+    } else {
+        let merged = merge_file_highlights(
+            &[],
+            &file_ranges,
+            argb_to_hsla(palette.primary),
+            file_underline_style(palette),
+        );
+        StyledText::new(text.clone()).with_highlights(merged)
+    };
+    SelectableRichText::new(
+        id.into(),
+        text,
+        styled,
+        doc_order,
+        selection_highlight_color(palette),
+    )
+    .with_interactive_ranges(interactive, on_file_context_menu)
+    .into_any_element()
 }
 
 #[allow(dead_code)]
@@ -167,25 +246,79 @@ pub fn render_markdown_with_ui<'a>(
     block_prefix: &str,
     ui_ctx: Option<&mut DynamicUiContext<'a>>,
 ) -> impl IntoElement {
-    // Finished messages reuse the full-document cache; the actively streaming reply
-    // caches its immutable completed-paragraph prefix so 3,000-word essays only re-parse
-    // the trailing active block on each tick instead of reparsing 20KB+ 40 times/sec.
-    let blocks = if block_prefix == "streaming" {
-        cached_streaming_blocks(markdown)
+    let (el, _) = render_markdown_with_options(
+        markdown,
+        palette,
+        block_prefix,
+        ui_ctx,
+        &MarkdownRenderOptions::default(),
+    );
+    el
+}
+
+pub fn render_markdown_with_options<'a>(
+    markdown: &str,
+    palette: &GestuPalette,
+    block_prefix: &str,
+    ui_ctx: Option<&mut DynamicUiContext<'a>>,
+    opts: &MarkdownRenderOptions,
+) -> (gpui_kit::Div, u64) {
+    // Extract directory context from the whole message once so bullet lists / tables underneath
+    // a heading like "Files in C:\Users\...\Desktop:" automatically resolve bare filenames.
+    // Skip re-scanning giant streaming widget/code payloads on every token frame.
+    let mut base_dirs = if block_prefix == "streaming" && markdown.len() > 8_192 {
+        Vec::new()
     } else {
-        cached_blocks(markdown)
+        cached_context_dirs_from_text(markdown)
     };
+    let mut seen: HashSet<String> = base_dirs
+        .iter()
+        .map(|d| normalize_windows_path(d).to_ascii_lowercase())
+        .collect();
+    for d in &opts.base_dirs {
+        let key = normalize_windows_path(d).to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            base_dirs.push(d.clone());
+        }
+    }
+
+    // Finished messages reuse the full-document Arc cache (zero deep clones per frame); the
+    // actively streaming reply caches its immutable completed-paragraph prefix so 3,000-word
+    // essays only re-parse the trailing active block on each tick.
     let mut ctx = RenderCtx {
         palette,
         prefix: block_prefix,
         next_id: 0,
+        next_doc_order: opts.doc_order_start.max(1),
+        base_dirs,
+        on_file_context_menu: opts.on_file_context_menu.clone(),
         ui_ctx,
     };
-    render_blocks(blocks, &mut ctx, 0)
+    let rendered = if block_prefix == "streaming" {
+        let (prefix_blocks, tail_blocks) = cached_streaming_blocks_split(markdown);
+        render_blocks_split(&prefix_blocks, &tail_blocks, &mut ctx, 0)
+    } else {
+        let blocks = cached_blocks(markdown);
+        render_blocks(&blocks, &mut ctx, 0)
+    };
+    (rendered, ctx.next_doc_order)
+}
+
+fn render_blocks_split(
+    prefix: &[Block],
+    tail: &[Block],
+    ctx: &mut RenderCtx<'_, '_>,
+    list_depth: usize,
+) -> gpui_kit::Div {
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
+    for block in prefix.iter().chain(tail.iter()) {
+        container = container.child(render_block(block, ctx, list_depth));
+    }
+    container
 }
 
 fn render_blocks(
-    blocks: Vec<Block>,
+    blocks: &[Block],
     ctx: &mut RenderCtx<'_, '_>,
     list_depth: usize,
 ) -> gpui_kit::Div {
@@ -196,19 +329,20 @@ fn render_blocks(
     container
 }
 
-fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -> AnyElement {
+fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -> AnyElement {
     let palette = ctx.palette;
     let line = hairline(palette);
 
     match block {
         Block::Heading(level, text) => {
+            let level = *level;
             let (size, top_pad) = match level {
                 1 => (px(20.0), px(8.0)),
                 2 => (px(17.5), px(6.0)),
                 3 => (px(15.5), px(4.0)),
                 _ => (px(14.5), px(2.0)),
             };
-            let rt_el = render_rich_text(&text, ctx);
+            let rt_el = render_rich_text(text, ctx, false);
             div()
                 .w_full()
                 .min_w_0()
@@ -222,7 +356,7 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
                 .into_any_element()
         }
         Block::Paragraph(text) => {
-            let rt_el = render_rich_text(&text, ctx);
+            let rt_el = render_rich_text(text, ctx, false);
             div()
                 .w_full()
                 .min_w_0()
@@ -233,7 +367,17 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
                 .into_any_element()
         }
         Block::Math { raw, formatted } => {
+            let math_id = ctx.alloc_id("math-text");
+            let math_order = ctx.alloc_doc_order();
             let copy_id = ctx.alloc_id("math-copy");
+            let raw_copy = raw.clone();
+            let math_el = SelectableRichText::new(
+                math_id,
+                formatted.clone(),
+                StyledText::new(formatted.clone()),
+                math_order,
+                selection_highlight_color(palette),
+            );
             div()
                 .w_full()
                 .min_w_0()
@@ -259,7 +403,7 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
                         .text_size(px(14.5))
                         .line_height(px(22.0))
                         .text_color(argb_to_hsla(palette.on_background))
-                        .child(formatted),
+                        .child(math_el),
                 )
                 .child(
                     div()
@@ -275,7 +419,7 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
                         .text_size(px(11.0))
                         .text_color(argb_to_hsla(palette.on_surface_variant))
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(raw.clone()));
+                            cx.write_to_clipboard(ClipboardItem::new_string(raw_copy.clone()));
                         })
                         .child("TeX"),
                 )
@@ -314,7 +458,7 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
             } else {
                 lang_trimmed.to_string()
             };
-            let code_el = render_highlighted_code(&code, lang_trimmed, palette);
+            let code_el = render_highlighted_code(&code, lang_trimmed, ctx);
             div()
                 .w_full()
                 .min_w_0()
@@ -448,7 +592,7 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
 
                 let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(5.0));
                 if !item.content.is_blank() {
-                    let rt_el = render_rich_text(&item.content, ctx);
+                    let rt_el = render_rich_text(&item.content, ctx, true);
                     body = body.child(
                         div()
                             .w_full()
@@ -460,7 +604,7 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
                     );
                 }
                 if !item.children.is_empty() {
-                    body = body.child(render_blocks(item.children, ctx, list_depth + 1));
+                    body = body.child(render_blocks(&item.children, ctx, list_depth + 1));
                 }
 
                 list = list.child(
@@ -543,7 +687,12 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
                         && !rt.is_blank()
                     {
                         // The text takes the cell width so long cells wrap rather than run off.
-                        cell = cell.child(div().flex_1().min_w_0().child(render_rich_text(rt, ctx)));
+                        cell = cell.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(render_rich_text(rt, ctx, true)),
+                        );
                     }
                     hdr_row = hdr_row.child(cell);
                 }
@@ -551,7 +700,7 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
             }
 
             let row_count = rows.len();
-            for (row_idx, row) in rows.into_iter().enumerate() {
+            for (row_idx, row) in rows.iter().enumerate() {
                 let mut body_row = div().w_full().flex().flex_row();
                 if row_idx % 2 == 1 {
                     body_row = body_row.bg(argb_alpha(
@@ -587,7 +736,12 @@ fn render_block(block: Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) ->
                         && !rt.is_blank()
                     {
                         // The text takes the cell width so long cells wrap rather than run off.
-                        cell = cell.child(div().flex_1().min_w_0().child(render_rich_text(rt, ctx)));
+                        cell = cell.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(render_rich_text(rt, ctx, true)),
+                        );
                     }
                     body_row = body_row.child(cell);
                 }
@@ -623,16 +777,85 @@ fn apply_table_alignment(cell: gpui_kit::Div, align: TableAlign) -> gpui_kit::Di
     }
 }
 
-fn render_rich_text(rt: &RichText, ctx: &mut RenderCtx<'_, '_>) -> AnyElement {
-    let palette = ctx.palette;
-    if rt.runs.is_empty() {
-        return StyledText::new(rt.text.clone()).into_any_element();
+fn file_underline_style(palette: &GestuPalette) -> UnderlineStyle {
+    UnderlineStyle {
+        thickness: px(1.0),
+        color: Some(argb_alpha(palette.primary, 0.55)),
+        wavy: false,
     }
+}
 
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(rt.runs.len());
+/// Safely merges detected local-file underlines into sorted, non-overlapping base highlights
+/// so `StyledText::with_highlights` always receives strictly ordered, disjoint ranges.
+fn merge_file_highlights(
+    base_runs: &[(Range<usize>, HighlightStyle)],
+    file_ranges: &[Range<usize>],
+    file_color: Hsla,
+    file_underline: UnderlineStyle,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if file_ranges.is_empty() {
+        return base_runs.to_vec();
+    }
+    let mut points: Vec<usize> = Vec::with_capacity((base_runs.len() + file_ranges.len()) * 2);
+    for (r, _) in base_runs {
+        if r.start < r.end {
+            points.push(r.start);
+            points.push(r.end);
+        }
+    }
+    for r in file_ranges {
+        if r.start < r.end {
+            points.push(r.start);
+            points.push(r.end);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+
+    let mut merged: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(points.len());
+    for pair in points.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if a >= b {
+            continue;
+        }
+        let base_hl = base_runs
+            .iter()
+            .find(|(r, _)| r.start <= a && b <= r.end)
+            .map(|(_, hl)| *hl);
+        let in_file = file_ranges.iter().any(|r| r.start <= a && b <= r.end);
+        if base_hl.is_none() && !in_file {
+            continue;
+        }
+        let mut hl = base_hl.unwrap_or_default();
+        if in_file {
+            if hl.color.is_none() {
+                hl.color = Some(file_color);
+            }
+            if hl.underline.is_none() {
+                hl.underline = Some(file_underline);
+            }
+        }
+        merged.push((a..b, hl));
+    }
+    merged
+}
+
+fn render_rich_text(
+    rt: &RichText,
+    ctx: &mut RenderCtx<'_, '_>,
+    allow_bare_names: bool,
+) -> AnyElement {
+    let palette = ctx.palette;
+    let el_id = ctx.alloc_id("rt");
+    let doc_order = ctx.alloc_doc_order();
+
+    let mut base_highlights: Vec<(Range<usize>, HighlightStyle)> =
+        Vec::with_capacity(rt.runs.len());
     let mut font_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
-    let mut link_ranges: Vec<Range<usize>> = Vec::new();
-    let mut link_urls: Vec<String> = Vec::new();
+    let mut code_ranges: Vec<Range<usize>> = Vec::new();
+    let mut claimed_link_ranges: Vec<Range<usize>> = Vec::new();
+    let mut interactive_ranges: Vec<InteractiveRange> = Vec::new();
 
     for run in &rt.runs {
         let mut hl = HighlightStyle::default();
@@ -656,6 +879,7 @@ fn render_rich_text(rt: &RichText, ctx: &mut RenderCtx<'_, '_>) -> AnyElement {
                 if palette.dark { 0.10 } else { 0.07 },
             ));
             font_overrides.push((run.range.clone(), SharedString::from("JetBrains Mono")));
+            code_ranges.push(run.range.clone());
         }
         if run.style.math {
             hl.color = Some(argb_to_hsla(palette.secondary));
@@ -669,38 +893,77 @@ fn render_rich_text(rt: &RichText, ctx: &mut RenderCtx<'_, '_>) -> AnyElement {
                 color: Some(argb_alpha(palette.primary, 0.75)),
                 wavy: false,
             });
-            if let Some(prev_range) = link_ranges.last_mut()
-                && link_urls.last().map(String::as_str) == Some(url.as_str())
-                && prev_range.end == run.range.start
-            {
-                prev_range.end = run.range.end;
+            let resolved_target = if is_safe_external_url(url) {
+                Some(TextTarget::ExternalUrl(url.clone()))
+            } else if let Some(path) = parse_file_url(url) {
+                Some(TextTarget::LocalPath(path))
             } else {
-                link_ranges.push(run.range.clone());
-                link_urls.push(url.clone());
+                resolve_candidate_path(url, &ctx.base_dirs, true).map(TextTarget::LocalPath)
+            };
+            if let Some(target) = resolved_target {
+                if let Some(prev) = interactive_ranges.last_mut()
+                    && prev.target == target
+                    && prev.range.end == run.range.start
+                {
+                    prev.range.end = run.range.end;
+                    if let Some(last_claimed) = claimed_link_ranges.last_mut() {
+                        last_claimed.end = run.range.end;
+                    }
+                } else {
+                    claimed_link_ranges.push(run.range.clone());
+                    interactive_ranges.push(InteractiveRange {
+                        range: run.range.clone(),
+                        target,
+                    });
+                }
             }
         }
-        highlights.push((run.range.clone(), hl));
+        base_highlights.push((run.range.clone(), hl));
     }
 
-    let mut styled = StyledText::new(rt.text.clone()).with_highlights(highlights);
+    // Detect local file/folder paths in non-link spans (inline code, absolute paths,
+    // relative paths, and listed filenames/folders inside bullets & tables).
+    let detected = detect_local_paths_in_text(
+        &rt.text,
+        &claimed_link_ranges,
+        &code_ranges,
+        &ctx.base_dirs,
+        allow_bare_names,
+    );
+    let mut detected_ranges: Vec<Range<usize>> = Vec::with_capacity(detected.len());
+    for span in detected.iter() {
+        detected_ranges.push(span.range.clone());
+        interactive_ranges.push(InteractiveRange {
+            range: span.range.clone(),
+            target: TextTarget::LocalPath(span.resolved.clone()),
+        });
+    }
+    interactive_ranges.sort_by_key(|ir| ir.range.start);
+
+    let final_highlights = merge_file_highlights(
+        &base_highlights,
+        &detected_ranges,
+        argb_to_hsla(palette.primary),
+        file_underline_style(palette),
+    );
+
+    let mut styled = StyledText::new(rt.text.clone());
+    if !final_highlights.is_empty() {
+        styled = styled.with_highlights(final_highlights);
+    }
     if !font_overrides.is_empty() {
         styled = styled.with_font_family_overrides(font_overrides);
     }
 
-    if link_ranges.is_empty() {
-        styled.into_any_element()
-    } else {
-        let el_id = ctx.alloc_id("link");
-        InteractiveText::new(el_id, styled)
-            .on_click(link_ranges, move |clicked_idx, _, cx| {
-                if let Some(url) = link_urls.get(clicked_idx)
-                    && is_safe_external_url(url)
-                {
-                    cx.open_url(url.trim());
-                }
-            })
-            .into_any_element()
-    }
+    SelectableRichText::new(
+        el_id,
+        rt.text.clone(),
+        styled,
+        doc_order,
+        selection_highlight_color(palette),
+    )
+    .with_interactive_ranges(interactive_ranges, ctx.on_file_context_menu.clone())
+    .into_any_element()
 }
 
 fn is_safe_external_url(raw: &str) -> bool {
@@ -1208,9 +1471,19 @@ fn render_widget_card(
     streaming: bool,
 ) -> AnyElement {
     let sem = GestuSemantics::for_palette(palette);
-    let w = crate::live_widget::sanitize(code);
-    let title = w.title.clone().unwrap_or_else(|| "Live Widget".to_string());
-    let notes: Vec<&'static str> = w.findings.iter().map(|f| f.note()).collect();
+    let (title, notes): (String, Vec<&'static str>) = if streaming {
+        // Never run the full HTML sanitizer or JSON spec expander mid-stream on every token.
+        (
+            crate::live_widget::peek_title(code).unwrap_or_else(|| "Live Widget".to_string()),
+            Vec::new(),
+        )
+    } else {
+        let w = crate::live_widget::sanitize_cached(code);
+        (
+            w.title.clone().unwrap_or_else(|| "Live Widget".to_string()),
+            w.findings.iter().map(|f| f.note()).collect(),
+        )
+    };
     let id_str = id.to_string();
     let show_code = !streaming
         && lock_recover(&widget_code_open()
@@ -1708,36 +1981,40 @@ fn render_art_card(code: &str, palette: &GestuPalette, line: gpui_kit::Hsla) -> 
 }
 
 /// Highlight spans by (language, code), so a finished code block is tokenised once rather than on
-/// every streaming frame.
-fn cached_highlight(code: &str, lang: &str) -> Vec<SyntaxSpan> {
+/// every streaming frame (returns a shared `Arc<[SyntaxSpan]>` to avoid per-frame deep clones).
+fn cached_highlight(code: &str, lang: &str) -> Arc<[SyntaxSpan]> {
     use std::collections::HashMap;
     use std::hash::{Hash, Hasher};
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<u64, Vec<SyntaxSpan>>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<HashMap<u64, Arc<[SyntaxSpan]>>>> = Mutex::new(None);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     lang.hash(&mut h);
     code.hash(&mut h);
     let key = h.finish();
     if let Some(hit) = lock_recover(&CACHE).as_ref().and_then(|m| m.get(&key)) {
-        return hit.clone();
+        return Arc::clone(hit);
     }
-    let spans = highlight_code(code, lang);
+    let spans: Arc<[SyntaxSpan]> = Arc::from(highlight_code(code, lang));
     let mut guard = lock_recover(&CACHE);
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= 256 {
         map.clear();
     }
-    map.insert(key, spans.clone());
+    map.insert(key, Arc::clone(&spans));
     spans
 }
 
-fn render_highlighted_code(code: &str, lang: &str, palette: &GestuPalette) -> AnyElement {
+fn render_highlighted_code(
+    code: &str,
+    lang: &str,
+    ctx: &mut RenderCtx<'_, '_>,
+) -> AnyElement {
+    let palette = ctx.palette;
+    let el_id = ctx.alloc_id("code-text");
+    let doc_order = ctx.alloc_doc_order();
     let spans = cached_highlight(code, lang);
-    if spans.is_empty() {
-        return StyledText::new(code.to_string()).into_any_element();
-    }
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = spans
-        .into_iter()
+    let base_highlights: Vec<(Range<usize>, HighlightStyle)> = spans
+        .iter()
         .map(|s| {
             let mut hl = HighlightStyle::default();
             match s.kind {
@@ -1756,12 +2033,49 @@ fn render_highlighted_code(code: &str, lang: &str, palette: &GestuPalette) -> An
                     hl.color = Some(argb_to_hsla(palette.secondary));
                 }
             }
-            (s.range, hl)
+            (s.range.clone(), hl)
         })
         .collect();
-    StyledText::new(code.to_string())
-        .with_highlights(highlights)
-        .into_any_element()
+
+    // Detect file paths inside plain/console/shell code blocks (e.g. `dir`, `ls`, `tree`, `git status`)
+    // as well as absolute paths inside any code block so listed files are right-clickable.
+    let allow_bare = lang.trim().is_empty()
+        || matches!(
+            lang.trim().to_ascii_lowercase().as_str(),
+            "text" | "txt" | "plain" | "log" | "console" | "shell" | "powershell" | "ps1"
+                | "pwsh" | "bash" | "sh" | "cmd" | "bat" | "tree" | "diff"
+        );
+    let detected = detect_local_paths_in_text(code, &[], &[], &ctx.base_dirs, allow_bare);
+    let mut file_ranges: Vec<Range<usize>> = Vec::with_capacity(detected.len());
+    let mut interactive_ranges: Vec<InteractiveRange> = Vec::with_capacity(detected.len());
+    for span in detected.iter() {
+        file_ranges.push(span.range.clone());
+        interactive_ranges.push(InteractiveRange {
+            range: span.range.clone(),
+            target: TextTarget::LocalPath(span.resolved.clone()),
+        });
+    }
+
+    let final_highlights = merge_file_highlights(
+        &base_highlights,
+        &file_ranges,
+        argb_to_hsla(palette.primary),
+        file_underline_style(palette),
+    );
+    let mut styled = StyledText::new(code.to_string());
+    if !final_highlights.is_empty() {
+        styled = styled.with_highlights(final_highlights);
+    }
+
+    SelectableRichText::new(
+        el_id,
+        code.to_string(),
+        styled,
+        doc_order,
+        selection_highlight_color(palette),
+    )
+    .with_interactive_ranges(interactive_ranges, ctx.on_file_context_menu.clone())
+    .into_any_element()
 }
 
 // =============================================================================
@@ -2244,32 +2558,58 @@ fn append_inline(stack: &mut [Container], text: &str, style: &InlineStyle) {
 }
 
 /// Parsed blocks by markdown text. The transcript is redrawn up to 40 times a second while a
-/// reply streams; re-parsing every earlier message on each of those frames is what made long
-/// chats stall.
-fn cached_blocks(md: &str) -> Vec<Block> {
+/// reply streams; sharing an `Arc<[Block]>` avoids both re-parsing and deep-cloning every
+/// earlier message's AST on each frame.
+fn cached_context_dirs_from_text(md: &str) -> Vec<PathBuf> {
     use std::collections::HashMap;
     use std::hash::{Hash, Hasher};
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<u64, Vec<Block>>>> = Mutex::new(None);
-    const CAPACITY: usize = 512;
+    static CACHE: Mutex<Option<HashMap<(usize, u64), Vec<PathBuf>>>> = Mutex::new(None);
+    const CAPACITY: usize = 256;
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
     md.hash(&mut h);
-    let key = h.finish();
-    if let Some(hit) = lock_recover(&CACHE
-        )
+    let key = (md.len(), h.finish());
+    if let Some(hit) = lock_recover(&CACHE)
         .as_ref()
         .and_then(|m| m.get(&key))
+        .cloned()
     {
-        return hit.clone();
+        return hit;
     }
-    let blocks = parse_blocks(md);
+    let dirs = extract_context_dirs_from_text(md);
     let mut guard = lock_recover(&CACHE);
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= CAPACITY {
         map.clear();
     }
-    map.insert(key, blocks.clone());
+    map.insert(key, dirs.clone());
+    dirs
+}
+
+fn cached_blocks(md: &str) -> Arc<[Block]> {
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<u64, Arc<[Block]>>>> = Mutex::new(None);
+    const CAPACITY: usize = 512;
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    md.hash(&mut h);
+    let key = h.finish();
+    if let Some(hit) = lock_recover(&CACHE)
+        .as_ref()
+        .and_then(|m| m.get(&key))
+    {
+        return Arc::clone(hit);
+    }
+    let blocks: Arc<[Block]> = Arc::from(parse_blocks(md));
+    let mut guard = lock_recover(&CACHE);
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= CAPACITY {
+        map.clear();
+    }
+    map.insert(key, Arc::clone(&blocks));
     blocks
 }
 
@@ -2354,21 +2694,22 @@ fn split_stable_markdown_prefix(md: &str) -> usize {
 }
 
 /// Incrementally parses an actively streaming markdown reply by caching the completed
-/// top-level prefix and only re-parsing the small active trailing block on each tick.
-fn cached_streaming_blocks(md: &str) -> Vec<Block> {
+/// top-level prefix as a shared `Arc<[Block]>` and only re-parsing the small active trailing
+/// block on each tick (zero prefix deep clones per frame).
+fn cached_streaming_blocks_split(md: &str) -> (Arc<[Block]>, Vec<Block>) {
     use std::hash::{Hash, Hasher};
 
     struct StreamPrefixCache {
         prefix_len: usize,
         prefix_hash: u64,
-        blocks: Vec<Block>,
+        blocks: Arc<[Block]>,
     }
 
     static STREAM_CACHE: Mutex<Option<StreamPrefixCache>> = Mutex::new(None);
 
     let split = split_stable_markdown_prefix(md);
     if split == 0 {
-        return parse_blocks(md);
+        return (Arc::from(Vec::new()), parse_blocks(md));
     }
     let prefix = &md[..split];
     let tail = &md[split..];
@@ -2377,30 +2718,40 @@ fn cached_streaming_blocks(md: &str) -> Vec<Block> {
     prefix.hash(&mut h);
     let prefix_hash = h.finish();
 
-    let mut prefix_blocks = {
+    let prefix_blocks = {
         let guard = lock_recover(&STREAM_CACHE);
         if let Some(cached) = guard.as_ref()
             && cached.prefix_len == split
             && cached.prefix_hash == prefix_hash
         {
-            cached.blocks.clone()
+            Arc::clone(&cached.blocks)
         } else {
             drop(guard);
-            let parsed = parse_blocks(prefix);
+            let parsed: Arc<[Block]> = Arc::from(parse_blocks(prefix));
             let mut w = lock_recover(&STREAM_CACHE);
             *w = Some(StreamPrefixCache {
                 prefix_len: split,
                 prefix_hash,
-                blocks: parsed.clone(),
+                blocks: Arc::clone(&parsed),
             });
             parsed
         }
     };
 
-    if !tail.trim().is_empty() {
-        prefix_blocks.extend(parse_blocks(tail));
-    }
-    prefix_blocks
+    let tail_blocks = if !tail.trim().is_empty() {
+        parse_blocks(tail)
+    } else {
+        Vec::new()
+    };
+    (prefix_blocks, tail_blocks)
+}
+
+#[cfg(test)]
+fn cached_streaming_blocks(md: &str) -> Vec<Block> {
+    let (prefix, mut tail) = cached_streaming_blocks_split(md);
+    let mut out = prefix.to_vec();
+    out.append(&mut tail);
+    out
 }
 
 fn parse_blocks(md: &str) -> Vec<Block> {
@@ -2958,5 +3309,34 @@ mod tests {
         let split = split_stable_markdown_prefix(open_fence);
         assert!(split <= "Intro paragraph.\n\n".len());
         assert_eq!(cached_streaming_blocks(open_fence), parse_blocks(open_fence));
+    }
+
+    #[test]
+    fn merge_file_highlights_keeps_ranges_strictly_sorted_and_disjoint() {
+        let bold = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        let base = vec![(0..20, bold)];
+        let files = vec![5..15, 22..30];
+        let color = gpui_kit::hsla(0.5, 0.5, 0.5, 1.0);
+        let underline = UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(color),
+            wavy: false,
+        };
+        let merged = merge_file_highlights(&base, &files, color, underline);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].0, 0..5);
+        assert_eq!(merged[1].0, 5..15);
+        assert!(merged[1].1.font_weight == Some(FontWeight::BOLD));
+        assert!(merged[1].1.underline.is_some());
+        assert_eq!(merged[2].0, 15..20);
+        assert!(merged[2].1.underline.is_none());
+        assert_eq!(merged[3].0, 22..30);
+        assert!(merged[3].1.underline.is_some());
+        for w in merged.windows(2) {
+            assert!(w[0].0.end <= w[1].0.start, "ranges must be sorted & disjoint");
+        }
     }
 }

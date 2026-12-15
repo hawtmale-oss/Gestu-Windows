@@ -79,7 +79,18 @@ pub fn render_side_chat(
                 .child(SIDE_CHAT_EMPTY),
         );
     }
-    for (is_user, text) in &messages {
+    let ws_dirs = vec![ctrl.harness.workspace_root()];
+    for (msg_idx, (is_user, text)) in messages.iter().enumerate() {
+        let order = 100_000_u64.saturating_add(msg_idx as u64);
+        let txt_el = crate::ui::markdown::render_selectable_text(
+            format!("side-chat-msg-{msg_idx}"),
+            text.clone(),
+            palette,
+            &ws_dirs,
+            false,
+            order,
+            None,
+        );
         if *is_user {
             list = list.child(
                 div()
@@ -95,7 +106,7 @@ pub fn render_side_chat(
                             .py(px(6.0))
                             .text_size(px(GestuTypeScale::SMALL))
                             .text_color(argb_to_hsla(palette.on_secondary_container))
-                            .child(text.clone()),
+                            .child(txt_el),
                     ),
             );
         } else {
@@ -104,17 +115,26 @@ pub fn render_side_chat(
                     .w_full()
                     .text_size(px(GestuTypeScale::BODY))
                     .text_color(argb_to_hsla(palette.on_background))
-                    .child(text.clone()),
+                    .child(txt_el),
             );
         }
     }
     if !streaming.is_empty() {
+        let stream_el = crate::ui::markdown::render_selectable_text(
+            "side-chat-streaming",
+            streaming,
+            palette,
+            &ws_dirs,
+            false,
+            199_999,
+            None,
+        );
         list = list.child(
             div()
                 .w_full()
                 .text_size(px(GestuTypeScale::BODY))
                 .text_color(argb_to_hsla(palette.on_background))
-                .child(streaming),
+                .child(stream_el),
         );
     }
 

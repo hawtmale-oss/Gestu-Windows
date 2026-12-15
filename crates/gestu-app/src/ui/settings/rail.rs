@@ -44,9 +44,15 @@ pub fn section_meta(section: SettingsSection) -> SectionMeta {
             icon: IconName::Palette,
         },
         SettingsSection::Services => SectionMeta {
-            label: "Services & Local AI",
-            subtitle: "Providers, GGUF, Basalt & SafeTensors",
-            page_subtitle: "Providers, local models & Pro",
+            label: "Services",
+            subtitle: "API keys, providers & cloud plans",
+            page_subtitle: "Cloud plans, API keys and external providers",
+            icon: IconName::Cloud,
+        },
+        SettingsSection::LocalAi => SectionMeta {
+            label: "Local AI",
+            subtitle: "Local models & engine tuning",
+            page_subtitle: "On-device models and supporting engine settings",
             icon: IconName::Cpu,
         },
         SettingsSection::Agent => SectionMeta {
@@ -57,8 +63,8 @@ pub fn section_meta(section: SettingsSection) -> SectionMeta {
         },
         SettingsSection::Voice => SectionMeta {
             label: "Voice & Audio",
-            subtitle: "Windows TTS, speed & dictation",
-            page_subtitle: "Speech & dictation",
+            subtitle: "Voice chat, Jenny & dictation",
+            page_subtitle: "Hands-free chat and dictation",
             icon: IconName::Volume2,
         },
         SettingsSection::Tools => SectionMeta {

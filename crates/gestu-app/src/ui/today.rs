@@ -343,6 +343,12 @@ struct TodayViewState {
 
 static TODAY_STATE: OnceLock<Mutex<TodayViewState>> = OnceLock::new();
 
+pub fn open_upcoming(ctrl: &AppController) {
+    lock_recover(today_state()).active_tab = TodayTab::Upcoming;
+    ctrl.today_drawer_open.store(false, Ordering::SeqCst);
+    *write_recover(&ctrl.active_route) = AppRoute::Today;
+}
+
 fn today_state() -> &'static Mutex<TodayViewState> {
     TODAY_STATE.get_or_init(|| Mutex::new(TodayViewState::default()))
 }

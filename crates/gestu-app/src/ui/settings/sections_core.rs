@@ -61,6 +61,10 @@ fn format_multiplier(v: f32) -> String {
     format!("{base}x")
 }
 
+fn format_decimal(v: f32) -> String {
+    format!("{v:.2}")
+}
+
 // ============================================================================
 // 1. GENERAL (Shared Folders, Privacy & Display, Full Access, Startup & .gss1 Backup)
 // ============================================================================
@@ -393,6 +397,44 @@ pub fn render_general(
                         cx.refresh_windows();
                     },
                 ))
+                .child({
+                    let current_sb = ctrl.settings.shell_sandbox_mode();
+                    let sb_opts: &[(&str, &str)] = &[
+                        ("auto", "Auto (AppContainer)"),
+                        ("workspace_write", "Workspace-Write (No Net)"),
+                        ("read_only", "Read-Only (Low-IL)"),
+                        ("off", "Off"),
+                    ];
+                    let mut row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                    for &(id, label) in sb_opts {
+                        let active = current_sb == id;
+                        let c_sb = ctrl.clone();
+                        row = row.child(chip_pill(
+                            format!("gen-shell-sb-{id}"),
+                            label,
+                            active,
+                            palette,
+                            move |_, cx| {
+                                c_sb.settings.set_shell_sandbox_mode(id);
+                                cx.refresh_windows();
+                            },
+                        ));
+                    }
+                    div()
+                        .w_full()
+                        .pt(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(field_label("Windows Kernel Shell Sandbox", palette))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child("AppContainer confines shell writes to the active workspace and blocks outbound sockets in the Windows kernel; Read-Only enforces Low Integrity across the host."),
+                        )
+                        .child(row)
+                })
                 .when(full_access, |el| {
                     el.child(
                         div()
@@ -1128,9 +1170,7 @@ pub fn render_agent(
     let mem_enabled = ctrl.settings.is_memory_enabled();
     let daily_entries = DailyMemoryLogStore::new(ctrl.settings.clone()).get_all();
     let daily_count = daily_entries.len();
-    let editing_memory = read_recover(&inputs.editing_memory).clone();
-    let memory_edit_in = inputs.memory_edit_input.clone();
-    let editing_slot = inputs.editing_memory.clone();
+
     let consent_queue = MemoryConsentQueueStore::new(ctrl.settings.clone()).list();
     let hb = ctrl.heartbeat_store.config();
     let tasks = ctrl.task_store.list_tasks();
@@ -1276,250 +1316,7 @@ pub fn render_agent(
                             palette,
                         )),
                 )
-                .children(memories.into_iter().take(25).map(|m| {
-                    let key = m.key.clone();
-                    let label = format!(
-                        "[{:?}] {}: {} (x{})",
-                        m.category, m.key, m.content, m.hit_count
-                    );
-                    let content = m.content.clone();
-                    let c_del = ctrl.clone();
-                    if editing_memory.as_deref() == Some(key.as_str()) {
-                        let c_save = ctrl.clone();
-                        let save_key = key.clone();
-                        let save_in = memory_edit_in.clone();
-                        let save_slot = editing_slot.clone();
-                        let c_cancel = editing_slot.clone();
-                        return div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .p(px(10.0))
-                            .rounded(px(GestuRadius::CONTROL))
-                            .border_1()
-                            .border_color(line)
-                            .bg(argb_to_hsla(palette.surface_container))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(argb_to_hsla(palette.on_background))
-                                    .child(label),
-                            )
-                            .child(themed_textarea_box(
-                                palette,
-                                Textarea::new(&memory_edit_in),
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(action_pill(
-                                        format!("mem-save-{}", save_key),
-                                        "Save",
-                                        true,
-                                        false,
-                                        palette,
-                                        move |_, cx| {
-                                            let val =
-                                                save_in.read(cx).value().trim().to_string();
-                                            if !val.is_empty() {
-                                                c_save.memory_store.update_content(
-                                                    &save_key, &val,
-                                                );
-                                            }
-                                            *write_recover(&save_slot) = None;
-                                            cx.refresh_windows();
-                                        },
-                                    ))
-                                    .child(action_pill(
-                                        format!("mem-cancel-{}", key),
-                                        "Cancel",
-                                        false,
-                                        false,
-                                        palette,
-                                        move |_, cx| {
-                                            *write_recover(&c_cancel) = None;
-                                            cx.refresh_windows();
-                                        },
-                                    )),
-                            );
-                    }
-                    let edit_key = key.clone();
-                    let edit_content = content.clone();
-                    let edit_in = memory_edit_in.clone();
-                    let edit_slot = editing_slot.clone();
-                    let del_key = key.clone();
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .p(px(10.0))
-                        .rounded(px(GestuRadius::CONTROL))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.5))
-                                .text_color(argb_to_hsla(palette.on_background))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(6.0))
-                                .child(action_pill_icon(
-                                    format!("mem-edit-{}", edit_key),
-                                    Some(IconName::Pencil),
-                                    "Edit",
-                                    false,
-                                    false,
-                                    palette,
-                                    move |window, cx| {
-                                        edit_in.update(cx, |s, c| {
-                                            s.set_value(edit_content.clone(), window, c)
-                                        });
-                                        *write_recover(&edit_slot) = Some(edit_key.clone());
-                                        cx.refresh_windows();
-                                    },
-                                ))
-                                .child(action_pill_icon(
-                                    format!("mem-del-{}", del_key),
-                                    Some(IconName::Trash),
-                                    "Delete",
-                                    false,
-                                    true,
-                                    palette,
-                                    move |_, cx| {
-                                        c_del.memory_store.forget(&del_key);
-                                        cx.refresh_windows();
-                                    },
-                                )),
-                        )
-                }))
-                .children(daily_entries.into_iter().rev().take(25).map(|e| {
-                    let daily_key = format!("daily:{}", e.id);
-                    let mut label = format!("{}: {}", e.date, e.content);
-                    if !e.tags.is_empty() {
-                        label.push_str(&format!(" [{}]", e.tags.join(", ")));
-                    }
-                    let content = e.content.clone();
-                    let daily_id = e.id.clone();
-                    if editing_memory.as_deref() == Some(daily_key.as_str()) {
-                        let c_save = ctrl.clone();
-                        let save_id = daily_id.clone();
-                        let save_in = memory_edit_in.clone();
-                        let save_slot = editing_slot.clone();
-                        let c_cancel = editing_slot.clone();
-                        return div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .p(px(10.0))
-                            .rounded(px(GestuRadius::CONTROL))
-                            .border_1()
-                            .border_color(line)
-                            .bg(argb_to_hsla(palette.surface_container))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(argb_to_hsla(palette.on_background))
-                                    .child(label),
-                            )
-                            .child(themed_textarea_box(
-                                palette,
-                                Textarea::new(&memory_edit_in),
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(action_pill(
-                                        format!("daily-save-{}", save_id),
-                                        "Save",
-                                        true,
-                                        false,
-                                        palette,
-                                        move |_, cx| {
-                                            let val =
-                                                save_in.read(cx).value().trim().to_string();
-                                            if !val.is_empty() {
-                                                DailyMemoryLogStore::new(
-                                                    c_save.settings.clone(),
-                                                )
-                                                .update_daily_entry(&save_id, &val);
-                                            }
-                                            *write_recover(&save_slot) = None;
-                                            cx.refresh_windows();
-                                        },
-                                    ))
-                                    .child(action_pill(
-                                        format!("daily-cancel-{}", daily_id),
-                                        "Cancel",
-                                        false,
-                                        false,
-                                        palette,
-                                        move |_, cx| {
-                                            *write_recover(&c_cancel) = None;
-                                            cx.refresh_windows();
-                                        },
-                                    )),
-                            );
-                    }
-                    let edit_key = daily_key.clone();
-                    let edit_content = content.clone();
-                    let edit_in = memory_edit_in.clone();
-                    let edit_slot = editing_slot.clone();
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .p(px(10.0))
-                        .rounded(px(GestuRadius::CONTROL))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.5))
-                                .text_color(argb_to_hsla(palette.on_background))
-                                .child(label),
-                        )
-                        .child(action_pill_icon(
-                            format!("daily-edit-{}", daily_id),
-                            Some(IconName::Pencil),
-                            "Edit",
-                            false,
-                            false,
-                            palette,
-                            move |window, cx| {
-                                edit_in.update(cx, |s, c| {
-                                    s.set_value(edit_content.clone(), window, c)
-                                });
-                                *write_recover(&edit_slot) = Some(edit_key.clone());
-                                cx.refresh_windows();
-                            },
-                        ))
-                }))
+                .child(super::memory_panel::rows(ctrl, palette, inputs, memories, daily_entries))
             },
         ))
         // Heartbeat & Scheduled Tasks Card
@@ -1704,31 +1501,79 @@ pub fn render_voice(
     palette: &GestuPalette,
     inputs: &SettingsInputs,
 ) -> Div {
+    use gestu_win::speech::{catalog, store};
+
     let meta = section_meta(SettingsSection::Voice);
     let read_aloud = ctrl.settings.read_replies_aloud();
-    let cur_voice = ctrl.settings.tts_voice();
+    let cur_voice = ctrl.speech_voice();
+    let ready = ctrl.speech_pack.ready.load(Ordering::Acquire);
+    let installing = ctrl.speech_pack.installing.load(Ordering::Acquire);
+    let percent = ctrl.speech_pack.percent.load(Ordering::Acquire);
+    let active_sherpa = ctrl.active_sherpa_selection();
+    let is_sherpa = active_sherpa.is_some();
+    let active_voice_id = active_sherpa.map(|s| s.voice.id);
+    let active_speaker_idx = active_sherpa.map(|s| s.speaker_index).unwrap_or(0);
+    let live = ctrl.voice_mode();
+    let private = ctrl.settings.total_privacy_mode();
     let cur_speed = ctrl.settings.tts_speed();
     let cur_pitch = ctrl.settings.tts_pitch();
-    let voices = ctrl.list_tts_voices();
+
+    let installed_sherpa = store::installed_voices(&ctrl.data_dir);
+    let sapi_voices = ctrl.list_tts_voices();
+
+    // Dropdown entries: (display_label, storage_value, is_active)
+    let mut voice_entries: Vec<(String, String, bool)> = Vec::new();
+    voice_entries.push((
+        "System Default".to_string(),
+        String::new(),
+        cur_voice.trim().is_empty(),
+    ));
+    for sv in &installed_sherpa {
+        let sid = if active_voice_id == Some(sv.id) {
+            active_speaker_idx
+        } else {
+            0
+        };
+        let label = if sv.is_multi_speaker() {
+            format!("{} ({}) · Sherpa-ONNX", sv.display_name, sv.speaker_name(sid))
+        } else {
+            format!("{} · Sherpa-ONNX", sv.display_name)
+        };
+        let storage_val = if sv.id == catalog::FREE_VOICE_ID && sid == 0 {
+            gestu_win::speech::JENNY_LABEL.to_string()
+        } else {
+            sv.storage_key(sid)
+        };
+        let is_act = active_voice_id == Some(sv.id);
+        voice_entries.push((label, storage_val, is_act));
+    }
+    for v in &sapi_voices {
+        let is_act = !is_sherpa && cur_voice.eq_ignore_ascii_case(v);
+        voice_entries.push((v.clone(), v.clone(), is_act));
+    }
+
     let is_dictating = ctrl.is_dictating.load(Ordering::Relaxed);
+    let downloading_voice_id = read_recover(&ctrl.speech_pack.downloading_voice_id).clone();
+    let voice_dl_pct = ctrl.speech_pack.voice_percent.load(Ordering::Acquire);
 
     let c_aloud = ctrl.clone();
     let c_test = ctrl.clone();
     let c_stop = ctrl.clone();
     let c_dict = ctrl.clone();
 
-    // Slider ranges span the former preset chips exactly (speed 0.6–1.8,
-    // pitch 0.75–1.3); step 0.05 keeps every former preset value reachable.
-    // (The storage setters clamp wider — 0.5–2.0 — unchanged.)
     let voice_dropdown_open = *read_recover(&inputs.open_dropdown) == Some("voice");
+    let speaker_dropdown_open = *read_recover(&inputs.open_dropdown) == Some("voice-speaker");
     let voice_dropdown_slot = inputs.open_dropdown.clone();
-    let voice_current_label = if cur_voice.trim().is_empty() {
+    let voice_current_label = if let Some(sel) = active_sherpa {
+        sel.full_label()
+    } else if cur_voice.trim().is_empty() {
         "System Default".to_string()
     } else {
         cur_voice.clone()
     };
     let c_voice_spd = ctrl.clone();
     let c_voice_pitch = ctrl.clone();
+    let line = hairline(palette);
 
     div()
         .w_full()
@@ -1738,126 +1583,1207 @@ pub fn render_voice(
         .child(page_header(meta.label, meta.page_subtitle, palette))
         .child(settings_card_with(
             palette,
-            inputs.is_highlighted(card_ids::VOICE_TTS),
+            inputs.is_highlighted(card_ids::VOICE_STT),
             |card| {
+                let c = ctrl.clone();
+                let start = ctrl.clone();
+                let wake = ctrl.clone();
+                let preview = ctrl.clone();
+                let title = if let Some(sel) = active_sherpa {
+                    format!("{} · {}", sel.short_label(), sel.voice.language_tag)
+                } else {
+                    "Hands-free voice chat".to_string()
+                };
+                let status = if installing {
+                    format!("Preparing Jenny and English recognition · {percent}%")
+                } else if is_sherpa {
+                    "Sherpa-ONNX · Microphone audio and neural voice synthesis stay on this PC."
+                        .into()
+                } else if ready {
+                    "Jenny and English speech recognition are installed on this PC.".into()
+                } else if private {
+                    "Total Privacy is on. Downloading the Jenny pack requires a connection.".into()
+                } else {
+                    "Add Jenny and English speech recognition for on-device audio processing."
+                        .into()
+                };
+                let controls = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(9.0))
+                    .when(!ready && (!private || installing), |el| {
+                        el.child(action_pill_icon(
+                            "sherpa-setup",
+                            Some(if installing {
+                                IconName::X
+                            } else {
+                                IconName::AudioLines
+                            }),
+                            if installing {
+                                "Cancel download"
+                            } else {
+                                "Install Speech Pack · 301 MB"
+                            },
+                            !installing,
+                            false,
+                            palette,
+                            move |_, cx| {
+                                if installing {
+                                    c.speech_pack.cancel.store(true, Ordering::Release);
+                                } else {
+                                    c.install_speech_pack();
+                                }
+                                cx.refresh_windows();
+                            },
+                        ))
+                    })
+                    .when(ready && !is_sherpa, |el| {
+                        let c_use = ctrl.clone();
+                        el.child(action_pill_icon(
+                            "sherpa-use-jenny",
+                            Some(IconName::AudioLines),
+                            "Use Jenny",
+                            true,
+                            false,
+                            palette,
+                            move |_, cx| {
+                                c_use.select_sherpa_voice(catalog::FREE_VOICE_ID, 0);
+                                cx.refresh_windows();
+                            },
+                        ))
+                    })
+                    .when_some(active_sherpa, |el, sel| {
+                        let vid = sel.voice.id;
+                        let sid = sel.speaker_index;
+                        let label = format!("Preview {}", sel.short_label());
+                        el.child(action_pill_icon(
+                            "preview-sherpa-active",
+                            Some(IconName::Play),
+                            label,
+                            false,
+                            false,
+                            palette,
+                            move |_, _| preview.preview_sherpa_voice(vid, sid),
+                        ))
+                    })
+                    .child(action_pill_icon(
+                        "voice-live",
+                        Some(IconName::Mic),
+                        if live {
+                            "End voice chat"
+                        } else {
+                            "Start voice chat · F9"
+                        },
+                        !live,
+                        live,
+                        palette,
+                        move |_, cx| {
+                            start.toggle_voice_mode();
+                            cx.refresh_windows();
+                        },
+                    ))
+                    .when(ready && !live, |el| {
+                        el.child(action_pill_icon(
+                            "voice-wake",
+                            Some(IconName::AudioLines),
+                            "Start with Hey Gestu",
+                            false,
+                            false,
+                            palette,
+                            move |_, cx| {
+                                wake.start_with_wake_word();
+                                cx.refresh_windows();
+                            },
+                        ))
+                    });
+                let always_wake = ctrl.settings.wake_word_always_on();
+                let c_always_wake = ctrl.clone();
                 card.child(card_header(
-                    IconName::Volume2,
-                    "Windows Text-to-Speech (TTS)",
-                    Some("Offline Windows speech synthesis"),
+                    IconName::AudioLines,
+                    &title,
+                    Some(&status),
                     palette,
                 ))
-                .child(toggle_row(
-                    "voice-read-aloud",
-                    None,
-                    "Read Replies Aloud",
-                    "Automatically speak assistant responses aloud once generated.",
-                    read_aloud,
-                    palette,
-                    move |_, cx| {
-                        c_aloud.settings.set_read_replies_aloud(!read_aloud);
-                        cx.refresh_windows();
-                    },
-                ))
+                .child(controls)
+                .when(ready, |el| {
+                    el.child(toggle_row(
+                        "voice-always-on-wake-toggle",
+                        Some(IconName::Mic),
+                        "Always listen for hotwords while Gestu is running",
+                        "Local offline standby · wake anytime with “Hey Gestu”, “Hey Agent”, “Hey G”, or “One more thing”",
+                        always_wake,
+                        palette,
+                        move |_, cx| {
+                            let next = !always_wake;
+                            c_always_wake.settings.set_wake_word_always_on(next);
+                            if next {
+                                c_always_wake.start_background_wake_standby();
+                            } else if c_always_wake.capture.waiting.load(Ordering::SeqCst) {
+                                c_always_wake.end_voice_session();
+                            }
+                            cx.refresh_windows();
+                        },
+                    ))
+                })
                 .child(
                     div()
+                        .text_size(px(12.5))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child("Pause to send your words to the selected chat model. Press F9 to start or end a voice chat."),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(if ready {
+                            "Hey Gestu mode keeps the mic on locally, even during replies. Wake with “Hey Gestu”, “Hey G”, “Agent”, or “One more thing”. Interrupt with “Hold on” or “Stop talking”. Say “Go to sleep” to stand by or “Chill out” / “Stop listening” to turn the mic off."
+                        } else {
+                            "Install the speech pack to enable the optional “Hey Gestu” wake word and hands-free English recognition."
+                        }),
+                )
+            },
+        ))
+        .child(settings_card_with(
+            palette,
+            inputs.is_highlighted(card_ids::VOICE_TTS),
+            |card| {
+                let mut card = card
+                    .child(card_header(
+                        IconName::Volume2,
+                        "Spoken replies & Sherpa-ONNX adjustments",
+                        Some("Choose any installed neural or Windows voice and fine-tune speed, expressiveness, rhythm, and pauses."),
+                        palette,
+                    ))
+                    .child(toggle_row(
+                        "voice-read-aloud",
+                        None,
+                        "Read Replies Aloud",
+                        "Automatically speak assistant responses aloud once generated.",
+                        read_aloud,
+                        palette,
+                        move |_, cx| {
+                            c_aloud.settings.set_read_replies_aloud(!read_aloud);
+                            cx.refresh_windows();
+                        },
+                    ))
+                    .child({
+                        let conv_agent = ctrl.settings.voice_conversational_agent();
+                        let c_conv = ctrl.clone();
+                        toggle_row(
+                            "voice-conversational-agent",
+                            Some(IconName::Sparkles),
+                            "Conversational Voice Agent",
+                            "Narrate live thought flow during long tasks and rewrite dense reports, tables, and code into friendly spoken English using your fastest idle backend.",
+                            conv_agent,
+                            palette,
+                            move |_, cx| {
+                                c_conv.settings.set_voice_conversational_agent(!conv_agent);
+                                cx.refresh_windows();
+                            },
+                        )
+                    })
+                    .child(field_label("Voice Agent Persona Prompt", palette))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .child("Shapes the voice agent's spoken personality and live task narration. Say “Hold on” or “Hey Gestu” to interrupt mid-sentence, or “Chill out” to stop recording."),
+                    )
+                    .child(themed_textarea_box(
+                        palette,
+                        Textarea::new(&inputs.voice_agent_persona),
+                    ))
+                    .child({
+                        let persona_in = inputs.voice_agent_persona.clone();
+                        let persona_reset_in = inputs.voice_agent_persona.clone();
+                        let c_save_p = ctrl.clone();
+                        let c_reset_p = ctrl.clone();
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(action_pill_icon(
+                                "voice-persona-save",
+                                Some(IconName::Save),
+                                "Save Persona",
+                                true,
+                                false,
+                                palette,
+                                move |_, cx| {
+                                    let val = persona_in.read(cx).value().to_string();
+                                    c_save_p.settings.set_voice_agent_persona(&val);
+                                    let _ = c_save_p.ui_tx.send(UiNotification::StatusMessage(
+                                        "Voice agent persona saved.".into(),
+                                    ));
+                                    cx.refresh_windows();
+                                },
+                            ))
+                            .child(action_pill_icon(
+                                "voice-persona-reset",
+                                Some(IconName::RotateCcw),
+                                "Reset Friendly Default",
+                                false,
+                                false,
+                                palette,
+                                move |window, cx| {
+                                    let def = gestu_storage::settings::DEFAULT_VOICE_AGENT_PERSONA;
+                                    c_reset_p.settings.set_voice_agent_persona(def);
+                                    persona_reset_in.update(cx, |s, c| s.set_value(def, window, c));
+                                    let _ = c_reset_p.ui_tx.send(UiNotification::StatusMessage(
+                                        "Voice agent persona reset to friendly default.".into(),
+                                    ));
+                                    cx.refresh_windows();
+                                },
+                            ))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(action_pill_icon(
+                                "voice-test-speak",
+                                Some(IconName::Play),
+                                "Test Speak",
+                                true,
+                                false,
+                                palette,
+                                move |_, _| {
+                                    c_test.test_tts_speak("Hello from Gestu on Windows. Here is how your current voice adjustments sound.");
+                                },
+                            ))
+                            .child(action_pill_icon(
+                                "voice-stop-speak",
+                                Some(IconName::Square),
+                                "Stop",
+                                false,
+                                true,
+                                palette,
+                                move |_, cx| {
+                                    c_stop.stop_speaking();
+                                    cx.refresh_windows();
+                                },
+                            )),
+                    )
+                    .child(field_label("Active Voice", palette))
+                    .child(settings_dropdown(
+                        "voice",
+                        voice_current_label,
+                        voice_dropdown_open,
+                        voice_entries
+                            .iter()
+                            .map(|(label, _, active)| DropdownOption {
+                                label: label.clone(),
+                                active: *active,
+                            })
+                            .collect(),
+                        palette,
+                        dropdown_toggle(voice_dropdown_slot.clone(), "voice"),
+                        {
+                            let c_v = ctrl.clone();
+                            let slot = voice_dropdown_slot.clone();
+                            let values: Vec<String> =
+                                voice_entries.into_iter().map(|(_, val, _)| val).collect();
+                            Arc::new(move |i, _, cx| {
+                                c_v.end_voice_session();
+                                if let Some(val) = values.get(i) {
+                                    c_v.settings.set_tts_voice(val);
+                                }
+                                close_dropdown(&slot);
+                                cx.refresh_windows();
+                            })
+                        },
+                    ));
+
+                // Multi-speaker picker (Kokoro 54 speakers, VCTK 109, L2-ARCTIC 24, ARCTIC 18, LibriTTS-R 904)
+                if let Some(sel) = active_sherpa
+                    && sel.voice.is_multi_speaker()
+                {
+                    let total = sel.voice.speaker_names.len();
+                    let cur_sid = sel.speaker_index;
+                    let speaker_name = sel.voice.speaker_name(cur_sid);
+                    let lang_hint = sel.voice.language_for_speaker(cur_sid);
+                    let current_speaker_label = if lang_hint.is_empty() {
+                        format!("#{} · {} ({} of {})", cur_sid + 1, speaker_name, cur_sid + 1, total)
+                    } else {
+                        format!(
+                            "#{} · {} ({}) — {} of {}",
+                            cur_sid + 1,
+                            speaker_name,
+                            lang_hint,
+                            cur_sid + 1,
+                            total
+                        )
+                    };
+
+                    // Keep dropdown snappy even for 904-speaker LibriTTS-R by windowing around active index.
+                    let window_cap = 60usize;
+                    let win_start = if total <= window_cap {
+                        0
+                    } else {
+                        cur_sid.saturating_sub(window_cap / 2).min(total - window_cap)
+                    };
+                    let win_end = (win_start + window_cap).min(total);
+                    let speaker_opts: Vec<DropdownOption> = (win_start..win_end)
+                        .map(|idx| {
+                            let name = sel.voice.speaker_name(idx);
+                            let lg = sel.voice.language_for_speaker(idx);
+                            let label = if lg.is_empty() {
+                                format!("#{} · {name}", idx + 1)
+                            } else {
+                                format!("#{} · {name} ({lg})", idx + 1)
+                            };
+                            DropdownOption {
+                                label,
+                                active: idx == cur_sid,
+                            }
+                        })
+                        .collect();
+
+                    let c_prev = ctrl.clone();
+                    let c_next = ctrl.clone();
+                    let c_jump_back = ctrl.clone();
+                    let c_jump_fwd = ctrl.clone();
+                    let c_prev_spk = ctrl.clone();
+                    let c_pick = ctrl.clone();
+                    let spk_slot = voice_dropdown_slot.clone();
+                    let vid = sel.voice.id;
+
+                    card = card
+                        .child(field_label("Speaker", palette))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(action_pill_icon(
+                                    "voice-speaker-prev",
+                                    Some(IconName::ChevronLeft),
+                                    "Prev",
+                                    false,
+                                    false,
+                                    palette,
+                                    move |_, cx| {
+                                        let next = if cur_sid == 0 { total - 1 } else { cur_sid - 1 };
+                                        c_prev.select_sherpa_voice(vid, next);
+                                        cx.refresh_windows();
+                                    },
+                                ))
+                                .child(action_pill_icon(
+                                    "voice-speaker-next",
+                                    Some(IconName::ChevronRight),
+                                    "Next",
+                                    false,
+                                    false,
+                                    palette,
+                                    move |_, cx| {
+                                        let next = (cur_sid + 1) % total;
+                                        c_next.select_sherpa_voice(vid, next);
+                                        cx.refresh_windows();
+                                    },
+                                ))
+                                .when(total > 60, |row| {
+                                    row.child(action_pill_icon(
+                                        "voice-speaker-m25",
+                                        None,
+                                        "-25",
+                                        false,
+                                        false,
+                                        palette,
+                                        move |_, cx| {
+                                            let next = cur_sid.saturating_sub(25);
+                                            c_jump_back.select_sherpa_voice(vid, next);
+                                            cx.refresh_windows();
+                                        },
+                                    ))
+                                    .child(action_pill_icon(
+                                        "voice-speaker-p25",
+                                        None,
+                                        "+25",
+                                        false,
+                                        false,
+                                        palette,
+                                        move |_, cx| {
+                                            let next = (cur_sid + 25).min(total - 1);
+                                            c_jump_fwd.select_sherpa_voice(vid, next);
+                                            cx.refresh_windows();
+                                        },
+                                    ))
+                                })
+                                .child(action_pill_icon(
+                                    "voice-speaker-preview",
+                                    Some(IconName::Play),
+                                    "Preview speaker",
+                                    false,
+                                    false,
+                                    palette,
+                                    move |_, _| {
+                                        c_prev_spk.preview_sherpa_voice(vid, cur_sid);
+                                    },
+                                )),
+                        )
+                        .child(settings_dropdown(
+                            "voice-speaker",
+                            current_speaker_label,
+                            speaker_dropdown_open,
+                            speaker_opts,
+                            palette,
+                            dropdown_toggle(spk_slot.clone(), "voice-speaker"),
+                            Arc::new(move |rel_i, _, cx| {
+                                c_pick.select_sherpa_voice(vid, win_start + rel_i);
+                                close_dropdown(&spk_slot);
+                                cx.refresh_windows();
+                            }),
+                        ));
+                }
+
+                // Speech speed slider (drives Sherpa speed / length_scale and Windows SAPI rate)
+                card = card
+                    .child(field_label("Speech Speed", palette))
+                    .child(settings_slider(
+                        "voice-speed",
+                        cur_speed,
+                        0.6,
+                        1.8,
+                        0.05,
+                        format_multiplier,
+                        palette,
+                        slider_drag_state(&inputs.slider_drags, "voice-speed"),
+                        Arc::new(move |v| c_voice_spd.settings.set_tts_speed(v)),
+                    ));
+
+                // Sherpa-ONNX model-specific voice adjustments (Expressiveness, Rhythm, Pause Pacing)
+                if let Some(sel) = active_sherpa {
+                    let vid = sel.voice.id;
+                    let tuning = ctrl.sherpa_tuning(vid);
+
+                    if sel.voice.supports_noise_tuning() {
+                        let c_noise = ctrl.clone();
+                        card = card
+                            .child(field_label("Expressiveness (noise_scale)", palette))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                                    .child("Controls vocal inflection and prosody variation. Lower is calmer and steadier; higher is livelier."),
+                            )
+                            .child(settings_slider(
+                                "voice-noise",
+                                tuning.noise_scale,
+                                catalog::SherpaTuning::NOISE_MIN,
+                                catalog::SherpaTuning::NOISE_MAX,
+                                0.05,
+                                format_decimal,
+                                palette,
+                                slider_drag_state(&inputs.slider_drags, "voice-noise"),
+                                Arc::new(move |v| {
+                                    let mut t = c_noise.sherpa_tuning(vid);
+                                    t.noise_scale = v;
+                                    c_noise.set_sherpa_tuning(vid, t);
+                                }),
+                            ));
+                    } else {
+                        card = card.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child("Kokoro's expressiveness comes from its 54 distinct speakers — switch speakers above and tune speed or pause pacing below."),
+                        );
+                    }
+
+                    if sel.voice.supports_rhythm_tuning() {
+                        let c_rhythm = ctrl.clone();
+                        card = card
+                            .child(field_label("Rhythm Variation (noise_scale_w)", palette))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                                    .child("Controls phoneme-duration and cadence variability across sentences."),
+                            )
+                            .child(settings_slider(
+                                "voice-rhythm",
+                                tuning.noise_scale_w,
+                                catalog::SherpaTuning::NOISE_MIN,
+                                catalog::SherpaTuning::NOISE_MAX,
+                                0.05,
+                                format_decimal,
+                                palette,
+                                slider_drag_state(&inputs.slider_drags, "voice-rhythm"),
+                                Arc::new(move |v| {
+                                    let mut t = c_rhythm.sherpa_tuning(vid);
+                                    t.noise_scale_w = v;
+                                    c_rhythm.set_sherpa_tuning(vid, t);
+                                }),
+                            ));
+                    }
+
+                    let c_sil = ctrl.clone();
+                    let c_reset_t = ctrl.clone();
+                    let def_t = sel.voice.default_tuning;
+                    let default_hint = if sel.voice.supports_rhythm_tuning() {
+                        format!(
+                            "Model defaults: expressiveness {:.2}, rhythm {:.2}, pauses {:.2}x",
+                            def_t.noise_scale, def_t.noise_scale_w, def_t.silence_scale
+                        )
+                    } else if sel.voice.supports_noise_tuning() {
+                        format!(
+                            "Model defaults: expressiveness {:.2}, pauses {:.2}x",
+                            def_t.noise_scale, def_t.silence_scale
+                        )
+                    } else {
+                        format!("Model defaults: speed 1.00x, pauses {:.2}x", def_t.silence_scale)
+                    };
+                    card = card
+                        .child(field_label("Pause Pacing (silence_scale)", palette))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child("Scales natural breath pauses between clauses and sentences."),
+                        )
+                        .child(settings_slider(
+                            "voice-silence",
+                            tuning.silence_scale,
+                            catalog::SherpaTuning::SILENCE_MIN,
+                            catalog::SherpaTuning::SILENCE_MAX,
+                            0.05,
+                            format_multiplier,
+                            palette,
+                            slider_drag_state(&inputs.slider_drags, "voice-silence"),
+                            Arc::new(move |v| {
+                                let mut t = c_sil.sherpa_tuning(vid);
+                                t.silence_scale = v;
+                                c_sil.set_sherpa_tuning(vid, t);
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .pt(px(2.0))
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                                        .child(default_hint),
+                                )
+                                .child(action_pill_icon(
+                                    "voice-tuning-reset",
+                                    Some(IconName::RotateCcw),
+                                    "Reset Voice Defaults",
+                                    false,
+                                    false,
+                                    palette,
+                                    move |_, cx| {
+                                        c_reset_t.reset_sherpa_tuning(vid);
+                                        cx.refresh_windows();
+                                    },
+                                )),
+                        );
+                } else {
+                    card = card
+                        .child(field_label("Speech Pitch", palette))
+                        .child(settings_slider(
+                            "voice-pitch",
+                            cur_pitch,
+                            0.75,
+                            1.3,
+                            0.05,
+                            format_multiplier,
+                            palette,
+                            slider_drag_state(&inputs.slider_drags, "voice-pitch"),
+                            Arc::new(move |v| c_voice_pitch.settings.set_tts_pitch(v)),
+                        ));
+                }
+
+                card
+            },
+        ))
+        // 3. Full On-Device Sherpa-ONNX Neural Voice Catalog (18 models, 1,100+ speakers)
+        .child(settings_card_with(
+            palette,
+            inputs.is_highlighted(card_ids::VOICE_TTS),
+            |card| {
+                let installed_count = installed_sherpa.len();
+                let subtitle = format!(
+                    "{installed_count} of {} neural voice models installed on this PC. Shared eSpeak data is reused automatically so extra voices download fast.",
+                    catalog::VOICES.len()
+                );
+                let mut rows = div().w_full().flex().flex_col().gap(px(8.0));
+                for voice in catalog::VOICES {
+                    let is_inst = store::is_installed(&ctrl.data_dir, voice);
+                    let is_act = active_voice_id == Some(voice.id);
+                    let is_dl = downloading_voice_id.as_deref() == Some(voice.id);
+                    let other_dl = downloading_voice_id.is_some() && !is_dl;
+                    let removable = store::is_removable(&ctrl.data_dir, voice);
+                    let vid = voice.id;
+                    let size_lbl = catalog::format_bytes_mb(voice.total_download_bytes());
+                    let rate_khz = format!("{} kHz", voice.sample_rate / 1000);
+                    let meta_line = if voice.is_multi_speaker() {
+                        format!(
+                            "{} · {} speakers · {} · {}",
+                            voice.kind.badge(),
+                            voice.speaker_names.len(),
+                            rate_khz,
+                            size_lbl
+                        )
+                    } else {
+                        format!("{} · {} · {}", voice.kind.badge(), rate_khz, size_lbl)
+                    };
+
+                    let c_use = ctrl.clone();
+                    let c_prev = ctrl.clone();
+                    let c_dl = ctrl.clone();
+                    let c_cancel = ctrl.clone();
+                    let c_del = ctrl.clone();
+                    let prev_sid = if is_act { active_speaker_idx } else { 0 };
+
+                    let mut actions = div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .flex_wrap()
-                        .gap(px(8.0))
-                        .child(action_pill_icon(
-                            "voice-test-speak",
+                        .items_center()
+                        .gap(px(6.0));
+
+                    if is_inst {
+                        if is_act {
+                            actions = actions.child(status_badge(
+                                "Active",
+                                Some(IconName::Check),
+                                BadgeTone::Primary,
+                                palette,
+                            ));
+                        } else {
+                            actions = actions.child(action_pill_icon(
+                                format!("voice-use-{vid}"),
+                                Some(IconName::Check),
+                                "Use",
+                                true,
+                                false,
+                                palette,
+                                move |_, cx| {
+                                    c_use.select_sherpa_voice(vid, 0);
+                                    cx.refresh_windows();
+                                },
+                            ));
+                        }
+                        actions = actions.child(action_pill_icon(
+                            format!("voice-preview-{vid}"),
                             Some(IconName::Play),
-                            "Test Speak",
-                            true,
+                            "Preview",
+                            false,
                             false,
                             palette,
                             move |_, _| {
-                                c_test.test_tts_speak("Hello from Gestu on Windows.");
+                                c_prev.preview_sherpa_voice(vid, prev_sid);
                             },
-                        ))
-                        .child(action_pill_icon(
-                            "voice-stop-speak",
-                            Some(IconName::Square),
-                            "Stop",
+                        ));
+                        if removable {
+                            actions = actions.child(action_pill_icon(
+                                format!("voice-del-{vid}"),
+                                Some(IconName::Trash),
+                                "Remove",
+                                false,
+                                true,
+                                palette,
+                                move |_, cx| {
+                                    c_del.delete_sherpa_voice(vid);
+                                    cx.refresh_windows();
+                                },
+                            ));
+                        }
+                    } else if is_dl {
+                        actions = actions
+                            .child(status_badge(
+                                format!("Downloading · {voice_dl_pct}%"),
+                                Some(IconName::Download),
+                                BadgeTone::Secondary,
+                                palette,
+                            ))
+                            .child(action_pill_icon(
+                                format!("voice-cancel-{vid}"),
+                                Some(IconName::X),
+                                "Cancel",
+                                false,
+                                true,
+                                palette,
+                                move |_, cx| {
+                                    c_cancel.cancel_sherpa_voice_download();
+                                    cx.refresh_windows();
+                                },
+                            ));
+                    } else if !private && !other_dl {
+                        actions = actions.child(action_pill_icon(
+                            format!("voice-dl-{vid}"),
+                            Some(IconName::Download),
+                            format!("Download · {size_lbl}"),
                             false,
-                            true,
+                            false,
                             palette,
                             move |_, cx| {
-                                c_stop.stop_speaking();
+                                c_dl.download_sherpa_voice(vid);
                                 cx.refresh_windows();
                             },
-                        )),
-                )
-                .child(field_label("Installed Windows Voices:", palette))
-                .child(settings_dropdown(
-                    "voice",
-                    voice_current_label,
-                    voice_dropdown_open,
-                    {
-                        let mut opts = vec![DropdownOption {
-                            label: "System Default".to_string(),
-                            active: cur_voice.trim().is_empty(),
-                        }];
-                        opts.extend(voices.iter().map(|v| DropdownOption {
-                            label: v.clone(),
-                            active: cur_voice.eq_ignore_ascii_case(v),
-                        }));
-                        opts
-                    },
+                        ));
+                    } else if private {
+                        actions = actions.child(status_badge(
+                            "Offline",
+                            None,
+                            BadgeTone::Neutral,
+                            palette,
+                        ));
+                    } else {
+                        actions = actions.child(status_badge(
+                            "Queued",
+                            None,
+                            BadgeTone::Neutral,
+                            palette,
+                        ));
+                    }
+
+                    rows = rows.child(
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(GestuRadius::CONTROL))
+                            .bg(argb_to_hsla(if is_act {
+                                palette.surface_container_high
+                            } else {
+                                palette.surface_container_low
+                            }))
+                            .border_1()
+                            .border_color(if is_act {
+                                argb_alpha(palette.primary, 0.45)
+                            } else {
+                                line
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(argb_to_hsla(palette.on_background))
+                                                    .child(voice.display_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(GestuRadius::SNUG))
+                                                    .bg(argb_to_hsla(palette.surface_container))
+                                                    .font_family("JetBrains Mono")
+                                                    .text_size(px(10.5))
+                                                    .text_color(argb_to_hsla(
+                                                        palette.on_surface_variant,
+                                                    ))
+                                                    .child(meta_line),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                                            .child(voice.description),
+                                    ),
+                            )
+                            .child(actions),
+                    );
+                }
+
+                card.child(card_header(
+                    IconName::SlidersHorizontal,
+                    "Sherpa-ONNX Neural Voice Catalog",
+                    Some(&subtitle),
                     palette,
-                    dropdown_toggle(voice_dropdown_slot.clone(), "voice"),
-                    {
-                        let c_v = ctrl.clone();
-                        let slot = voice_dropdown_slot.clone();
-                        let voice_options: Vec<String> = voices.clone();
-                        Arc::new(move |i, _, cx| {
-                            match voice_options.get(i.wrapping_sub(1)) {
-                                // Index 0 = "System Default", 1.. = installed voices.
-                                _ if i == 0 => c_v.settings.set_tts_voice(""),
-                                Some(v) => c_v.settings.set_tts_voice(v),
-                                None => {}
-                            }
-                            close_dropdown(&slot);
-                            cx.refresh_windows();
-                        })
-                    },
                 ))
-                .child(field_label("Speech Speed:", palette))
-                .child(settings_slider(
-                    "voice-speed",
-                    cur_speed,
-                    0.6,
-                    1.8,
-                    0.05,
-                    format_multiplier,
-                    palette,
-                    slider_drag_state(&inputs.slider_drags, "voice-speed"),
-                    Arc::new(move |v| c_voice_spd.settings.set_tts_speed(v)),
-                ))
-                .child(field_label("Speech Pitch:", palette))
-                .child(settings_slider(
-                    "voice-pitch",
-                    cur_pitch,
-                    0.75,
-                    1.3,
-                    0.05,
-                    format_multiplier,
-                    palette,
-                    slider_drag_state(&inputs.slider_drags, "voice-pitch"),
-                    Arc::new(move |v| c_voice_pitch.settings.set_tts_pitch(v)),
-                ))
+                .child(rows)
             },
         ))
         .child(settings_card_with(
             palette,
             inputs.is_highlighted(card_ids::VOICE_STT),
             |card| {
+                use gestu_win::speech::asr_catalog;
+
+                let active_asr = ctrl.active_asr_model();
+                let asr_dl_id = read_recover(&ctrl.speech_pack.downloading_asr_id).clone();
+                let asr_dl_pct = ctrl.speech_pack.asr_percent.load(Ordering::Acquire);
+                let saved_mic = ctrl.settings.stt_input_device();
+                let default_mic = read_recover(&ctrl.speech_pack.default_input_device).clone();
+                let input_devices = read_recover(&ctrl.speech_pack.input_devices).clone();
+                let pause_timeout = ctrl.settings.stt_pause_timeout();
+                let live_partial = read_recover(&ctrl.dictation_partial).clone();
+
+                let default_mic_label = match default_mic.as_deref() {
+                    Some(name) if !name.trim().is_empty() => {
+                        format!("System Default ({name})")
+                    }
+                    _ => "System Default Microphone".to_string(),
+                };
+                let mut mic_entries: Vec<(String, String, bool)> = vec![(
+                    default_mic_label.clone(),
+                    String::new(),
+                    saved_mic.trim().is_empty(),
+                )];
+                for dev in &input_devices {
+                    let is_act = !saved_mic.trim().is_empty()
+                        && dev.eq_ignore_ascii_case(saved_mic.trim());
+                    mic_entries.push((dev.clone(), dev.clone(), is_act));
+                }
+                if !saved_mic.trim().is_empty()
+                    && !mic_entries.iter().any(|(_, v, _)| v.eq_ignore_ascii_case(saved_mic.trim()))
+                {
+                    mic_entries.push((
+                        format!("{saved_mic} (not currently detected)"),
+                        saved_mic.clone(),
+                        true,
+                    ));
+                }
+                let mic_current_label = mic_entries
+                    .iter()
+                    .find(|(_, _, a)| *a)
+                    .map(|(l, _, _)| l.clone())
+                    .unwrap_or(default_mic_label);
+                let mic_dropdown_open =
+                    *read_recover(&inputs.open_dropdown) == Some("voice-input-mic");
+                let mic_dropdown_slot = inputs.open_dropdown.clone();
+                let mic_values: Vec<String> =
+                    mic_entries.iter().map(|(_, v, _)| v.clone()).collect();
+                let c_refresh_mics = ctrl.clone();
+
+                let subtitle = if ready {
+                    format!(
+                        "Active recognizer: {} · beam search + noise/gain conditioning",
+                        active_asr.display_name
+                    )
+                } else {
+                    "Install the Speech Pack above for local Sherpa-ONNX recognition (currently using Windows SAPI)".to_string()
+                };
+
+                let mut pause_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0));
+                for (lbl, secs) in [
+                    ("Fast · 1.0s", 1.0f32),
+                    ("Balanced · 1.6s", 1.6f32),
+                    ("Patient · 2.2s", 2.2f32),
+                    ("Long · 3.0s", 3.0f32),
+                ] {
+                    let active_preset = (pause_timeout - secs).abs() < 0.15;
+                    let c_p = ctrl.clone();
+                    pause_row = pause_row.child(action_pill_icon(
+                        format!("stt-pause-{}", (secs * 10.0).round() as i32),
+                        None,
+                        lbl,
+                        active_preset,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            c_p.settings.set_stt_pause_timeout(secs);
+                            if c_p.voice_mode() || c_p.is_dictating.load(Ordering::SeqCst) {
+                                c_p.end_voice_session();
+                            }
+                            cx.refresh_windows();
+                        },
+                    ));
+                }
+
+                let mut asr_rows = div().w_full().flex().flex_col().gap(px(8.0));
+                let line = argb_alpha(palette.outline_variant, 0.72);
+                for model in asr_catalog::ASR_MODELS {
+                    let installed = asr_catalog::is_installed(&ctrl.data_dir, model);
+                    let removable = asr_catalog::is_removable(&ctrl.data_dir, model);
+                    let is_act = ready && active_asr.id == model.id;
+                    let is_dl = asr_dl_id.as_deref() == Some(model.id);
+                    let other_dl = asr_dl_id.is_some() && !is_dl;
+                    let mid = model.id;
+                    let size_lbl = if model.builtin_in_pack {
+                        format!("~{} MB · pack", model.approx_size_mb)
+                    } else {
+                        format!("~{} MB", model.approx_size_mb)
+                    };
+
+                    let mut actions = div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0));
+                    if installed {
+                        if is_act {
+                            actions = actions.child(status_badge(
+                                "Active",
+                                Some(IconName::Check),
+                                BadgeTone::Primary,
+                                palette,
+                            ));
+                        } else if ready {
+                            let c_use = ctrl.clone();
+                            actions = actions.child(action_pill_icon(
+                                format!("asr-use-{mid}"),
+                                Some(IconName::Check),
+                                "Use",
+                                true,
+                                false,
+                                palette,
+                                move |_, cx| {
+                                    c_use.select_asr_model(mid);
+                                    cx.refresh_windows();
+                                },
+                            ));
+                        }
+                        if removable {
+                            let c_del = ctrl.clone();
+                            actions = actions.child(action_pill_icon(
+                                format!("asr-del-{mid}"),
+                                Some(IconName::Trash),
+                                "Remove",
+                                false,
+                                true,
+                                palette,
+                                move |_, cx| {
+                                    c_del.delete_asr_model(mid);
+                                    cx.refresh_windows();
+                                },
+                            ));
+                        }
+                    } else if model.builtin_in_pack {
+                        actions = actions.child(status_badge(
+                            "In Speech Pack",
+                            None,
+                            BadgeTone::Neutral,
+                            palette,
+                        ));
+                    } else if is_dl {
+                        let c_cancel = ctrl.clone();
+                        actions = actions
+                            .child(status_badge(
+                                &format!("Downloading · {asr_dl_pct}%"),
+                                Some(IconName::Download),
+                                BadgeTone::Secondary,
+                                palette,
+                            ))
+                            .child(action_pill_icon(
+                                format!("asr-cancel-{mid}"),
+                                Some(IconName::X),
+                                "Cancel",
+                                false,
+                                true,
+                                palette,
+                                move |_, cx| {
+                                    c_cancel.cancel_asr_download();
+                                    cx.refresh_windows();
+                                },
+                            ));
+                    } else if !private && !other_dl {
+                        let c_dl = ctrl.clone();
+                        actions = actions.child(action_pill_icon(
+                            format!("asr-dl-{mid}"),
+                            Some(IconName::Download),
+                            format!("Download · ~{} MB", model.approx_size_mb),
+                            model.id == "parakeet-tdt-0.6b-v2",
+                            false,
+                            palette,
+                            move |_, cx| {
+                                c_dl.download_asr_model(mid);
+                                cx.refresh_windows();
+                            },
+                        ));
+                    } else if private {
+                        actions = actions.child(status_badge(
+                            "Offline",
+                            None,
+                            BadgeTone::Neutral,
+                            palette,
+                        ));
+                    } else {
+                        actions = actions.child(status_badge(
+                            "Queued",
+                            None,
+                            BadgeTone::Neutral,
+                            palette,
+                        ));
+                    }
+
+                    asr_rows = asr_rows.child(
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(GestuRadius::CONTROL))
+                            .bg(argb_to_hsla(if is_act {
+                                palette.surface_container_high
+                            } else {
+                                palette.surface_container_low
+                            }))
+                            .border_1()
+                            .border_color(if is_act {
+                                argb_alpha(palette.primary, 0.45)
+                            } else {
+                                line
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(argb_to_hsla(palette.on_background))
+                                                    .child(model.display_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(GestuRadius::SNUG))
+                                                    .bg(argb_to_hsla(palette.surface_container))
+                                                    .font_family("JetBrains Mono")
+                                                    .text_size(px(10.5))
+                                                    .text_color(argb_to_hsla(
+                                                        palette.on_surface_variant,
+                                                    ))
+                                                    .child(format!("{} · {size_lbl}", model.badge)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                                            .child(model.summary),
+                                    ),
+                            )
+                            .child(actions),
+                    );
+                }
+
                 card.child(card_header(
                     IconName::Mic,
-                    "Windows Dictation (STT)",
-                    Some("Mic & dictation test"),
+                    "Voice Input & Speech Recognition",
+                    Some(&subtitle),
                     palette,
                 ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(field_label("Input Microphone", palette))
+                                .child(settings_dropdown(
+                                    "voice-input-mic",
+                                    mic_current_label,
+                                    mic_dropdown_open,
+                                    mic_entries
+                                        .iter()
+                                        .map(|(label, _, active)| DropdownOption {
+                                            label: label.clone(),
+                                            active: *active,
+                                        })
+                                        .collect(),
+                                    palette,
+                                    dropdown_toggle(mic_dropdown_slot.clone(), "voice-input-mic"),
+                                    {
+                                        let c_m = ctrl.clone();
+                                        let slot = mic_dropdown_slot.clone();
+                                        Arc::new(move |idx, _, cx| {
+                                            if let Some(val) = mic_values.get(idx) {
+                                                c_m.settings.set_stt_input_device(val);
+                                                if c_m.voice_mode()
+                                                    || c_m.is_dictating.load(Ordering::SeqCst)
+                                                {
+                                                    c_m.end_voice_session();
+                                                }
+                                            }
+                                            close_dropdown(&slot);
+                                            cx.refresh_windows();
+                                        })
+                                    },
+                                )),
+                        )
+                        .child(action_pill_icon(
+                            "voice-refresh-mics",
+                            Some(IconName::RotateCcw),
+                            "Refresh Mics",
+                            false,
+                            false,
+                            palette,
+                            move |_, cx| {
+                                c_refresh_mics.refresh_input_devices();
+                                cx.refresh_windows();
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(field_label(
+                            "Silence Pause Before Sending (prevents mid-sentence cutoffs)",
+                            palette,
+                        ))
+                        .child(pause_row),
+                )
                 .child(
                     div()
                         .flex()
@@ -1873,12 +2799,17 @@ pub fn render_voice(
                             is_dictating,
                             palette,
                             move |_, cx| {
-                                c_dict.toggle_dictation();
+                                if c_dict.voice_mode() { c_dict.end_voice_session(); }
+                                else { c_dict.toggle_dictation(); }
                                 cx.refresh_windows();
                             },
                         ))
                         .child(status_badge(
-                            if is_dictating { "Listening" } else { "Idle" },
+                            if !is_dictating { "Idle" }
+                            else if ctrl.capture.waiting.load(Ordering::SeqCst) { "Wake word" }
+                            else if ctrl.capture.processing.load(Ordering::SeqCst) { "Transcribing" }
+                            else if ctrl.capture.ready.load(Ordering::SeqCst) { "Listening" }
+                            else { "Starting mic" },
                             Some(IconName::AudioLines),
                             if is_dictating {
                                 BadgeTone::Secondary
@@ -1891,12 +2822,31 @@ pub fn render_voice(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .child(if is_dictating {
-                                    "Listening via Windows microphone..."
+                                .child(if !live_partial.trim().is_empty() {
+                                    format!("Heard: “{live_partial}”")
+                                } else if is_dictating {
+                                    "Listening — speak naturally and pause when done.".to_string()
                                 } else {
-                                    "Make sure Windows Speech Recognition & microphone permission are enabled."
+                                    "Dictation fills your chat composer draft without auto-sending."
+                                        .to_string()
                                 }),
                         ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(field_label("On-Device Speech Recognition Models (ASR)", palette))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child("Upgrade from Whisper Base to NVIDIA Parakeet TDT 0.6B v2 for dramatically sharper accuracy, automatic punctuation, and long-utterance support on CPU."),
+                        )
+                        .child(asr_rows),
                 )
             },
         ))

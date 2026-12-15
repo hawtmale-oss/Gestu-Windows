@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{Bounds, Pixels, Window};
 
-use crate::live_widget::{WidgetTheme, document, host_shell, sanitize};
+use crate::live_widget::{WidgetTheme, document, host_shell, sanitize_cached};
 use crate::state::UiNotification;
 use crate::theme::GestuPalette;
 
@@ -60,6 +60,7 @@ static FRAME: Mutex<Vec<Placement>> = Mutex::new(Vec::new());
 /// What was last sent to the host, so an unchanged frame sends nothing.
 static LAST_SENT: Mutex<Vec<Placement>> = Mutex::new(Vec::new());
 static HOST: OnceLock<Mutex<Option<tao::event_loop::EventLoopProxy<HostCmd>>>> = OnceLock::new();
+static HOST_SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static UI_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<UiNotification>> = OnceLock::new();
 static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
@@ -121,15 +122,25 @@ pub fn height_for(key: &str) -> f32 {
 }
 
 fn ensure_page(key: &str, source: &str, palette: &GestuPalette) {
-    let mut guard = lock_recover(&PAGES);
-    let map = guard.get_or_insert_with(HashMap::new);
-    if map.contains_key(key) {
-        return;
+    {
+        let guard = lock_recover(&PAGES);
+        if guard.as_ref().is_some_and(|m| m.contains_key(key)) {
+            return;
+        }
     }
     let theme = WidgetTheme::from_palette(palette);
-    let widget = sanitize(source);
+    let widget = sanitize_cached(source);
     let token = uuid::Uuid::new_v4().simple().to_string();
     let page = host_shell(&document(&widget, &theme), &token, &theme.surface);
+    let mut guard = lock_recover(&PAGES);
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= 24 {
+        let keep: HashSet<String> = lock_recover(&LAST_SENT)
+            .iter()
+            .map(|p| p.key.clone())
+            .collect();
+        map.retain(|k, _| keep.contains(k));
+    }
     map.insert(
         key.to_string(),
         Pending {
@@ -213,23 +224,30 @@ pub fn end_frame(suppress: bool) {
     drop(last);
     if let Some(proxy) = host_proxy() {
         let _ = proxy.send_event(HostCmd::Frame(frame));
+    } else if !frame.is_empty() {
+        // Host thread is still warming up asynchronously — reset LAST_SENT so the
+        // Refresh triggered once the host is ready immediately delivers this frame.
+        lock_recover(&LAST_SENT).clear();
     }
 }
 
+/// Non-blocking accessor for the inline-widget host event loop proxy.
+/// Never blocks the GPUI UI thread on startup: spawns the host thread once and lets it
+/// request a UI refresh once its event loop is ready.
 fn host_proxy() -> Option<tao::event_loop::EventLoopProxy<HostCmd>> {
     let slot = HOST.get_or_init(|| Mutex::new(None));
-    let mut guard = lock_recover(&slot);
-    if guard.is_none() {
-        let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(proxy) = lock_recover(slot).clone() {
+        return Some(proxy);
+    }
+    if !HOST_SPAWNED.swap(true, std::sync::atomic::Ordering::AcqRel) {
         let spawned = std::thread::Builder::new()
             .name("gestu-inline-widgets".into())
-            .spawn(move || run_host(tx));
+            .spawn(run_host);
         if spawned.is_err() {
-            return None;
+            HOST_SPAWNED.store(false, std::sync::atomic::Ordering::Release);
         }
-        *guard = rx.recv_timeout(Duration::from_secs(5)).ok();
     }
-    guard.clone()
+    lock_recover(slot).clone()
 }
 
 type AppliedGeometry = ([i32; 4], [i32; 4], (i32, i32));
@@ -295,11 +313,27 @@ fn set_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
+fn hide_window(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as _), SW_HIDE);
+    }
+}
+
 impl Live {
     /// Moves and clips the window to its box; cheap when nothing changed.
     fn place(&mut self) {
         use tao::platform::windows::WindowExtWindows;
-        let Some(origin) = client_origin(self.owner) else { return };
+        let Some(origin) = client_origin(self.owner) else {
+            self.hide();
+            return;
+        };
+        let [cx, cy, cw, ch] = self.clip;
+        if cw <= 0 || ch <= 0 {
+            self.hide();
+            return;
+        }
         let state = (self.rect, self.clip, origin);
         if self.applied == Some(state) && self.visible {
             return;
@@ -313,13 +347,13 @@ impl Live {
             position: tao::dpi::PhysicalPosition::new(0, 0).into(),
             size: tao::dpi::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32).into(),
         });
-        let [cx, cy, cw, ch] = self.clip;
         set_region(self.window.hwnd(), cx - x, cy - y, cw, ch);
         if !self.visible {
             // Show without activating: appearing in the transcript must not take keyboard focus
             // from the composer (a click inside the widget still focuses it).
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+            let _ = self.webview.set_visible(true);
             unsafe {
                 let _ = ShowWindow(HWND(self.window.hwnd() as _), SW_SHOWNOACTIVATE);
             }
@@ -330,8 +364,12 @@ impl Live {
     }
 
     fn hide(&mut self) {
+        use tao::platform::windows::WindowExtWindows;
         if self.visible {
-            self.window.set_visible(false);
+            // Raw SW_HIDE: `place()` shows the HWND via raw `ShowWindow(SW_SHOWNOACTIVATE)`,
+            // so tao's cached VISIBLE flag stays false and `window.set_visible(false)` no-ops!
+            let _ = self.webview.set_visible(false);
+            hide_window(self.window.hwnd());
             self.visible = false;
             self.hidden_at = Some(Instant::now());
             self.applied = None;
@@ -339,7 +377,13 @@ impl Live {
     }
 }
 
-fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostCmd>>) {
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.hide();
+    }
+}
+
+fn run_host() {
     use tao::event::{Event, StartCause};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::platform::run_return::EventLoopExtRunReturn;
@@ -348,7 +392,11 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
     let mut event_loop = EventLoopBuilder::<HostCmd>::with_user_event()
         .with_any_thread(true)
         .build();
-    let _ = ready.send(event_loop.create_proxy());
+    let slot = HOST.get_or_init(|| Mutex::new(None));
+    *lock_recover(slot) = Some(event_loop.create_proxy());
+    if let Some(tx) = UI_TX.get() {
+        let _ = tx.send(UiNotification::Refresh);
+    }
 
     // CRITICAL MSI FIX: Keep WebView2's user-data folder under writable `data_dir/webview2`
     // rather than next to `Gestu.exe` (which fails with Access Denied under `C:\Program Files\Gestu\`).

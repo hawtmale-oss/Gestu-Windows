@@ -3805,7 +3805,7 @@ fn render_preview_pane(
                         let mut container = div().w_full().flex().flex_col().gap(px(GestuSpacing::MD));
 
                         if let Some(html) = p.widget_html.as_deref().filter(|h| !h.trim().is_empty()) {
-                            let w = crate::live_widget::sanitize(html);
+                            let w = crate::live_widget::sanitize_cached(html);
                             let html_open = html.to_string();
                             let ctrl_open = ctrl.clone();
                             let pal_open = palette.clone();

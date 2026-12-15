@@ -2494,7 +2494,7 @@ fn review_view(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
+                                    .whitespace_normal()
                                     .child(if l.content.is_empty() {
                                         " ".to_string()
                                     } else {

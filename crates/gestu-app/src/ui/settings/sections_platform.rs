@@ -35,6 +35,51 @@ use super::rail::section_meta;
 use super::search::card_ids;
 use super::{SettingsInputs, categorize_tool, parse_stdio_args};
 
+fn relay_controls(ctrl: &Arc<AppController>, palette: &GestuPalette, device: String) -> Div {
+    use crate::relay_client::{polling, start_relay_poller};
+    let layout = div().flex().flex_col().w_full().mt(px(10.)).gap(px(8.));
+    if ctrl.settings.total_privacy_mode() {
+        return layout.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child("Total Privacy pauses relay checks."),
+        );
+    }
+    let responsive = polling::responsive(&ctrl.settings, &device);
+    let check = ctrl.clone();
+    let change = ctrl.clone();
+    let cadence = match ctrl.relay_control.seconds() {
+        0 => "Checking relay…".to_string(),
+        2 => "Checking every 2 seconds".to_string(),
+        15 => "Checking every 15 seconds".to_string(),
+        300 => "Checking every 5 minutes".to_string(),
+        1800 => "Checking every 30 minutes".to_string(),
+        n => format!("Retry in about {n} seconds"),
+    };
+    layout.child(toggle_row("relay-responsive", Some(IconName::RefreshCw),
+        "Keep relay responsive",
+        if responsive {"Check every 2 seconds even when idle. This uses more data."}
+        else {"Adaptive checks save data. A phone request or bot job can wait up to 30 minutes when idle."},
+        responsive,palette,move|_,cx|{
+            if polling::set_responsive(&change.settings,&device,!responsive){
+                start_relay_poller(&change);
+            }else{
+                let _=change.ui_tx.send(UiNotification::StatusMessage("Could not update relay checks. Check the paired phone and try again.".into()));
+            }
+            cx.refresh_windows();
+        }))
+    .child(div().flex().flex_row().items_center().gap(px(10.))
+        .child(action_pill_icon("relay-check-now",Some(IconName::RefreshCw),"Check now",false,false,palette,move|_,cx|{
+            if !check.settings.total_privacy_mode() && check.settings.relay_pairing().is_some(){
+                start_relay_poller(&check);
+                let _=check.ui_tx.send(UiNotification::StatusMessage("Relay check requested.".into()));
+            }
+            cx.refresh_windows();
+        }))
+        .child(div().text_size(px(12.5)).text_color(argb_to_hsla(palette.on_surface_variant)).child(cadence)))
+}
+
 /// Async state for the GitHub Releases App Updates card.
 #[derive(Debug, Clone, Default)]
 pub enum UpdateUiState {
@@ -303,8 +348,368 @@ pub fn render_integrations(
         .flex_col()
         .gap(px(16.0))
         .child(page_header(meta.label, meta.page_subtitle, palette))
+        .child(render_browser_automation_card(ctrl, palette, inputs))
         .child(render_email_accounts_card(ctrl, palette, inputs, cx_app))
         .child(render_mcp_card(ctrl, palette, inputs))
+}
+
+fn render_browser_automation_card(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    inputs: &SettingsInputs,
+) -> Div {
+    let engine = ctrl.settings.browser_engine();
+    let is_chrome = engine == "chrome_cdp";
+    let auto_launch = ctrl.settings.chrome_auto_launch();
+    let vision_mode = ctrl.settings.vision_screenshot_mode();
+    let probe = read_recover(&inputs.chrome_probe_status).clone();
+    let line = hairline(palette);
+
+    let c_wv = ctrl.clone();
+    let c_ch = ctrl.clone();
+    let c_vis_eco = ctrl.clone();
+    let c_vis_cmp = ctrl.clone();
+    let c_vis_hd = ctrl.clone();
+    let c_auto = ctrl.clone();
+    let c_save = ctrl.clone();
+    let c_launch = ctrl.clone();
+    let c_probe = ctrl.clone();
+    let port_in_save = inputs.chrome_debug_port.clone();
+    let exe_in_save = inputs.chrome_exe_path.clone();
+    let port_in_launch = inputs.chrome_debug_port.clone();
+    let exe_in_launch = inputs.chrome_exe_path.clone();
+    let port_in_probe = inputs.chrome_debug_port.clone();
+    let exe_in_probe = inputs.chrome_exe_path.clone();
+    let probe_slot_launch = inputs.chrome_probe_status.clone();
+    let probe_slot_test = inputs.chrome_probe_status.clone();
+
+    let (status_label, status_tone, status_detail) = match probe {
+        Some(ref st) if st.connected => (
+            format!("Connected · {} tab{}", st.tabs.len(), if st.tabs.len() == 1 { "" } else { "s" }),
+            BadgeTone::Primary,
+            format!("{} listening on 127.0.0.1:{}", st.browser_version, st.port),
+        ),
+        Some(ref st) => (
+            "Not running".to_string(),
+            BadgeTone::Neutral,
+            st.error
+                .clone()
+                .unwrap_or_else(|| format!("Port {} is not listening.", st.port)),
+        ),
+        None => (
+            if is_chrome { "Chrome CDP" } else { "WebView2" }.to_string(),
+            if is_chrome { BadgeTone::Primary } else { BadgeTone::Neutral },
+            if is_chrome {
+                format!(
+                    "Ready to attach or auto-launch Chrome on 127.0.0.1:{} (dedicated persistent profile).",
+                    ctrl.settings.chrome_debug_port()
+                )
+            } else {
+                "Using Gestu's built-in WebView2 browser pane. Switch to Chrome Debug Mode or type /chrome in Chat for full Google Chrome CDP control.".to_string()
+            },
+        ),
+    };
+
+    settings_card_with(
+        palette,
+        inputs.is_highlighted(card_ids::INTEGRATIONS_BROWSER),
+        |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(card_header(
+                        IconName::Globe,
+                        "Browser Automation (WebView2 & Chrome Debug Mode)",
+                        Some("Control Chrome via --remote-debugging-port (CDP) with zero mouse/keyboard hijack"),
+                        palette,
+                    ))
+                    .child(status_badge(status_label, None, status_tone, palette)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(action_pill_icon(
+                        "browser-mode-webview2",
+                        Some(IconName::AppWindow),
+                        "Built-in WebView2",
+                        !is_chrome,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            c_wv.settings.set_browser_engine("webview2");
+                            cx.refresh_windows();
+                        },
+                    ))
+                    .child(action_pill_icon(
+                        "browser-mode-chrome",
+                        Some(IconName::Globe),
+                        "Google Chrome (Debug Mode / CDP)",
+                        is_chrome,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            c_ch.settings.set_browser_engine("chrome_cdp");
+                            cx.refresh_windows();
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(GestuRadius::CHIP))
+                    .bg(argb_to_hsla(palette.surface_container_low))
+                    .border_1()
+                    .border_color(line)
+                    .text_size(px(12.0))
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child(status_detail),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(130.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(field_label("Debug Port", palette))
+                            .child(themed_input_box(
+                                palette,
+                                Input::new(&inputs.chrome_debug_port),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(field_label("Chrome Executable (optional)", palette))
+                            .child(themed_input_box(
+                                palette,
+                                Input::new(&inputs.chrome_exe_path),
+                            )),
+                    ),
+            )
+            .child(toggle_row(
+                "chrome-auto-launch",
+                Some(IconName::Play),
+                "Auto-launch Chrome in Debug Mode if not running",
+                "Uses a dedicated persistent profile (<Gestu Data>\\chrome-debug-profile) so logins persist and your regular Chrome stays untouched.",
+                auto_launch,
+                palette,
+                move |_, cx| {
+                    c_auto.settings.set_chrome_auto_launch(!auto_launch);
+                    cx.refresh_windows();
+                },
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(GestuRadius::CHIP))
+                    .border_1()
+                    .border_color(line)
+                    .bg(argb_to_hsla(palette.surface_container))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(argb_to_hsla(palette.on_background))
+                                    .child("Vision Screenshot Size (Token Optimizer)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                                    .child("Controls full-viewport browser/desktop screenshot size (zoomed crops stay Hi-DPI). Unchanged frames are skipped automatically and older frames batch-prune to protect prompt caching."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(action_pill_icon(
+                                "vision-mode-eco",
+                                None,
+                                "Eco (720px · lowest cost)",
+                                vision_mode == "eco",
+                                false,
+                                palette,
+                                move |_, cx| {
+                                    c_vis_eco.settings.set_vision_screenshot_mode("eco");
+                                    cx.refresh_windows();
+                                },
+                            ))
+                            .child(action_pill_icon(
+                                "vision-mode-compact",
+                                None,
+                                "Compact (896px · balanced)",
+                                vision_mode == "compact",
+                                false,
+                                palette,
+                                move |_, cx| {
+                                    c_vis_cmp.settings.set_vision_screenshot_mode("compact");
+                                    cx.refresh_windows();
+                                },
+                            ))
+                            .child(action_pill_icon(
+                                "vision-mode-hd",
+                                None,
+                                "HD (1280px)",
+                                vision_mode == "hd",
+                                false,
+                                palette,
+                                move |_, cx| {
+                                    c_vis_hd.settings.set_vision_screenshot_mode("hd");
+                                    cx.refresh_windows();
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(action_pill_icon(
+                        "chrome-launch-debug-btn",
+                        Some(IconName::Play),
+                        "Launch Chrome (Debug)",
+                        true,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            let port = port_in_launch
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .parse::<u16>()
+                                .unwrap_or(9222);
+                            let exe = exe_in_launch.read(cx).value().trim().to_string();
+                            c_launch.settings.set_chrome_debug_port(port);
+                            c_launch.settings.set_chrome_exe_path(&exe);
+                            c_launch.settings.set_browser_engine("chrome_cdp");
+                            let c_bg = c_launch.clone();
+                            let slot = probe_slot_launch.clone();
+                            c_launch.runtime.spawn(async move {
+                                match crate::chrome_cdp::launch_chrome_debug(
+                                    port,
+                                    &c_bg.data_dir,
+                                    &exe,
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok(st) => {
+                                        let msg = format!(
+                                            "Connected to {} on 127.0.0.1:{} ({} tabs).",
+                                            st.browser_version,
+                                            st.port,
+                                            st.tabs.len()
+                                        );
+                                        *write_recover(&slot) = Some(st);
+                                        let _ = c_bg.ui_tx.send(UiNotification::StatusMessage(msg));
+                                    }
+                                    Err(e) => {
+                                        let _ = c_bg.ui_tx.send(UiNotification::StatusMessage(e));
+                                    }
+                                }
+                                let _ = c_bg.ui_tx.send(UiNotification::Refresh);
+                            });
+                            cx.refresh_windows();
+                        },
+                    ))
+                    .child(action_pill_icon(
+                        "chrome-probe-btn",
+                        Some(IconName::RefreshCw),
+                        "Test Connection",
+                        false,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            let port = port_in_probe
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .parse::<u16>()
+                                .unwrap_or(9222);
+                            let exe = exe_in_probe.read(cx).value().trim().to_string();
+                            c_probe.settings.set_chrome_debug_port(port);
+                            c_probe.settings.set_chrome_exe_path(&exe);
+                            let c_bg = c_probe.clone();
+                            let slot = probe_slot_test.clone();
+                            c_probe.runtime.spawn(async move {
+                                let st = crate::chrome_cdp::probe_chrome(port, &exe).await;
+                                let msg = if st.connected {
+                                    format!(
+                                        "Chrome CDP connected: {} ({} tabs on port {}).",
+                                        st.browser_version,
+                                        st.tabs.len(),
+                                        st.port
+                                    )
+                                } else {
+                                    st.error
+                                        .clone()
+                                        .unwrap_or_else(|| format!("Port {port} not responding."))
+                                };
+                                *write_recover(&slot) = Some(st);
+                                let _ = c_bg.ui_tx.send(UiNotification::StatusMessage(msg));
+                                let _ = c_bg.ui_tx.send(UiNotification::Refresh);
+                            });
+                        },
+                    ))
+                    .child(action_pill_icon(
+                        "chrome-save-btn",
+                        Some(IconName::Save),
+                        "Save Settings",
+                        false,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            let port = port_in_save
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .parse::<u16>()
+                                .unwrap_or(9222);
+                            let exe = exe_in_save.read(cx).value().trim().to_string();
+                            c_save.settings.set_chrome_debug_port(port);
+                            c_save.settings.set_chrome_exe_path(&exe);
+                            let _ = c_save.ui_tx.send(UiNotification::StatusMessage(format!(
+                                "Browser automation settings saved (Chrome CDP port {port})."
+                            )));
+                            cx.refresh_windows();
+                        },
+                    )),
+            )
+        },
+    )
 }
 
 fn render_email_accounts_card(
@@ -1035,7 +1440,11 @@ pub fn render_skills(
 ) -> Div {
     let meta = section_meta(SettingsSection::Skills);
     let skills = ctrl.skills.list_skills();
+    let enabled_count = skills.iter().filter(|s| s.enabled).count();
+    let approx_index_tok = (enabled_count * 96).div_ceil(4);
+    let include_external = ctrl.settings.include_external_skills();
     let line = hairline(palette);
+    let c_ext = ctrl.clone();
     let c_install = ctrl.clone();
 
     div()
@@ -1058,8 +1467,10 @@ pub fn render_skills(
                         .gap(px(10.0))
                         .child(card_header(
                             IconName::WandSparkles,
-                            &format!("Installed Skills ({})", skills.len()),
-                            Some("Workflows run via /skill"),
+                            &format!("Installed Skills ({} · {} enabled)", skills.len(), enabled_count),
+                            Some(&format!(
+                                "On-demand workflows via /skill (~{approx_index_tok} tok index)"
+                            )),
                             palette,
                         ))
                         .child(action_pill_icon(
@@ -1098,13 +1509,60 @@ pub fn render_skills(
                             },
                         )),
                 )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(12.0))
+                        .rounded(px(GestuRadius::CHIP))
+                        .border_1()
+                        .border_color(line)
+                        .bg(argb_to_hsla(palette.surface_container))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(argb_to_hsla(palette.on_background))
+                                        .child("Include external CLI skills (~/.claude/skills & ~/.agents/skills)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                                        .child("Off by default so third-party CLI skills don't bloat Gestu's prompt index. Gestu's own skills and active workspace skills stay enabled."),
+                                ),
+                        )
+                        .child(pill_switch(
+                            "skills-include-external",
+                            include_external,
+                            palette,
+                            move |_, cx| {
+                                c_ext.settings.set_include_external_skills(!include_external);
+                                cx.refresh_windows();
+                            },
+                        )),
+                )
                 .children(skills.into_iter().map(|sk| {
                     let sid_en = sk.id.clone();
                     let sid_del = sk.id.clone();
                     let enabled = sk.enabled;
-                    let can_delete = sk.source == SkillSource::LocalData;
+                    let is_external = ctrl.skills.is_external_home_skill(&sk);
+                    let can_delete = sk.source == SkillSource::LocalData && !is_external;
                     let (source_lbl, source_tone) = match sk.source {
                         SkillSource::Bundled => ("Bundled", BadgeTone::Neutral),
+                        SkillSource::LocalData if is_external => ("External", BadgeTone::Neutral),
                         SkillSource::LocalData => ("Local", BadgeTone::Primary),
                         SkillSource::Workspace => ("Workspace", BadgeTone::Secondary),
                     };
@@ -1212,6 +1670,9 @@ pub fn render_developer(
     let c_check_upd = ctrl.clone();
     let upd_auto_enabled = ctrl.settings.update_check_enabled();
     let c_upd_auto = ctrl.clone();
+    let wire_tap_enabled = ctrl.settings.live_wire_tap_enabled();
+    let wire_tap_endpoint = ctrl.settings.live_wire_tap_endpoint();
+    let c_wire_tap = ctrl.clone();
     let upd_slot = inputs.update_state.clone();
     let c_clear = ctrl.clone();
     let c_export = ctrl.clone();
@@ -1225,6 +1686,8 @@ pub fn render_developer(
         .flex_col()
         .gap(px(16.0))
         .child(page_header(meta.label, meta.page_subtitle, palette))
+        // Experimental: Subscription Sign-Ins (OpenAI OAuth PKCE + Official CLI Bridges)
+        .child(super::experimental_auth_panel::render(ctrl, palette, inputs))
         // Usage & Cost Telemetry Summary Card -> routes to AppRoute::Ledger
         .child(settings_card_with(
             palette,
@@ -1305,6 +1768,64 @@ pub fn render_developer(
                 )
             },
         ))
+        // Context Mind Live Wire Tap Card (streams sanitized turns to http://127.0.0.1:8795/tap/ingest)
+        .child(settings_card_with(palette, false, |card| {
+            card.child(card_header(
+                IconName::BrainCircuit,
+                "Context Mind Live Wire Tap",
+                Some("Stream sanitized turn prompts, tools, cache hits & subagents to Context Mind Studio"),
+                palette,
+            ))
+            .child(toggle_row(
+                "dev-wire-tap-toggle",
+                Some(IconName::Activity),
+                "Stream live turns to Context Mind",
+                "Localhost only (zero API keys, off under Total Privacy Mode)",
+                wire_tap_enabled,
+                palette,
+                move |_, cx| {
+                    let next = !wire_tap_enabled;
+                    c_wire_tap.settings.set_live_wire_tap_enabled(next);
+                    cx.refresh_windows();
+                },
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(GestuRadius::CHIP))
+                    .border_1()
+                    .border_color(line)
+                    .bg(argb_to_hsla(palette.surface_container))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_family("JetBrains Mono")
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .child(wire_tap_endpoint.clone()),
+                    )
+                    .child(status_badge(
+                        if wire_tap_enabled { "Streaming" } else { "Off" },
+                        Some(if wire_tap_enabled {
+                            IconName::CircleCheck
+                        } else {
+                            IconName::Circle
+                        }),
+                        if wire_tap_enabled {
+                            BadgeTone::Ok
+                        } else {
+                            BadgeTone::Neutral
+                        },
+                        palette,
+                    )),
+            )
+        }))
         // App Updates Card (GitHub Releases via gestu_win::updater)
         .child(settings_card_with(
             palette,
@@ -1638,7 +2159,7 @@ pub fn render_developer(
                     .child(card_header(
                         IconName::Key,
                         "Pair phone",
-                        Some("Enter the code in Gestu mobile."),
+                        Some("Use encrypted LAN for approvals. Relay also supports chat and memory sync."),
                         palette,
                     ))
                     .child({
@@ -1677,11 +2198,9 @@ pub fn render_developer(
                         palette,
                         move |_, cx| {
                             let text = match c_pair.start_mobile_pairing() {
-                                Ok((port, code, ip)) => format!(
-                                    "In Gestu mobile, connect to {}:{} and enter code {} (valid 3 minutes).",
-                                    ip.as_deref().unwrap_or("this PC"),
-                                    port,
-                                    code
+                                Ok(offer) => format!(
+                                    "On my network   ·   {}   ·   Code {}   ·   Valid for 3 minutes\nFingerprint   {}\nPair only if all eight groups match on your phone.",
+                                    offer.address, offer.code, offer.fingerprint
                                 ),
                                 Err(e) => e,
                             };
@@ -1699,6 +2218,9 @@ pub fn render_developer(
                         .text_color(argb_to_hsla(palette.on_surface_variant))
                         .child(info),
                 )
+            })
+            .when_some(ctrl.settings.relay_pairing(), |card, pair| {
+                card.child(relay_controls(ctrl, palette, pair.device_id))
             })
             .when(!paired_devices.is_empty(), |card| {
                 let mut col = card.child(
@@ -1767,6 +2289,7 @@ pub fn render_developer(
                 col
             })
         }))
+        .child(super::sync_panel::render(ctrl,palette,inputs))
         // Diagnostics Log Viewer Card
         .child(settings_card_with(
             palette,

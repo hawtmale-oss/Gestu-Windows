@@ -202,20 +202,62 @@ pub fn render_sidebar(
     let folders = ctrl.folders();
     let undo_title = ctrl.active_undo_delete_title();
 
-    // Full-text SQLCipher search when query is non-empty; otherwise zero-clone Arc snapshot
+    // Full-text SQLCipher search when query is non-empty; cache by (query, saved_conversations Arc
+    // identity) so streaming frames never repeat synchronous SQLite FTS queries 40x/sec.
     let all_cached = Arc::clone(&*read_recover(&ctrl.saved_conversations));
-    let search_results: Option<Vec<Conversation>> = if query.is_empty() {
+    let search_results: Option<Arc<Vec<Conversation>>> = if query.is_empty() {
         None
     } else {
-        Some(ctrl.search_conversations(&query))
+        struct SidebarSearchCache {
+            query: String,
+            source_ptr: usize,
+            source_len: usize,
+            results: Arc<Vec<Conversation>>,
+        }
+        static SEARCH_CACHE: std::sync::Mutex<Option<SidebarSearchCache>> =
+            std::sync::Mutex::new(None);
+        let source_ptr = Arc::as_ptr(&all_cached) as usize;
+        let source_len = all_cached.len();
+        let cached_hit = {
+            let guard = crate::turn_runtime::lock_recover(&SEARCH_CACHE);
+            guard.as_ref().and_then(|c| {
+                if c.query == query && c.source_ptr == source_ptr && c.source_len == source_len {
+                    Some(Arc::clone(&c.results))
+                } else {
+                    None
+                }
+            })
+        };
+        let resolved = match cached_hit {
+            Some(hit) => hit,
+            None => {
+                let fresh = Arc::new(ctrl.search_conversations(&query));
+                *crate::turn_runtime::lock_recover(&SEARCH_CACHE) = Some(SidebarSearchCache {
+                    query: query.clone(),
+                    source_ptr,
+                    source_len,
+                    results: Arc::clone(&fresh),
+                });
+                fresh
+            }
+        };
+        Some(resolved)
     };
     let source_slice: &[Conversation] = match &search_results {
         Some(v) => v.as_slice(),
         None => all_cached.as_slice(),
     };
 
+    // The app creates a draft database row before the first send. Keep it
+    // out of history until there is a message or a user-supplied title.
+    let in_history = |c: &Conversation| {
+        c.pinned || c.folder_id.is_some() || !c.messages.is_empty()
+            || c.r#type != Conversation::TYPE_CHAT
+            || (!c.title.trim().is_empty() && c.title != "New Chat")
+    };
     let mut filtered: Vec<&Conversation> = source_slice
         .iter()
+        .filter(|c| in_history(c))
         .filter(|c| match &selected_folder {
             Some(fid) => c.folder_id.as_deref() == Some(fid.as_str()),
             None => true,
@@ -232,7 +274,10 @@ pub fn render_sidebar(
                 Some(GestuFolderColor::resolve_for_stored(&f.color_hex, palette)),
             )
         })
-        .unwrap_or_else(|| (format!("All chats ({})", all_cached.len()), None));
+        .unwrap_or_else(|| {
+            let n = all_cached.iter().filter(|c| in_history(c)).count();
+            (if n == 0 { "All chats".into() } else { format!("All chats ({n})") }, None)
+        });
 
     let ctrl_new = ctrl.clone();
     let ctrl_collapse = ctrl.clone();
@@ -699,7 +744,9 @@ pub fn render_sidebar(
                             .py(px(16.0))
                             .text_size(px(12.5))
                             .text_color(argb_to_hsla(palette.on_surface_variant))
-                            .child(if query.is_empty() {
+                            .child(if query.is_empty() && selected_folder.is_none() {
+                                "Your chats will appear here."
+                            } else if query.is_empty() {
                                 "No chats in this folder"
                             } else {
                                 "No matching conversations"

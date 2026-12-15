@@ -18,7 +18,7 @@ use crate::icons::icon;
 use crate::model_picker::{
     LocalEngineBadge, ModelChoice, ModelChoiceKind, thinking_hint, thinking_label,
 };
-use crate::state::{AppController, AppRoute, SettingsSection};
+use crate::state::{AppController, AppRoute, SettingsSection, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::tokens::{GestuRadius, GestuSemantics, GestuSpacing};
 use gestu_llm::stream::ThinkingDepth;
@@ -283,9 +283,9 @@ fn menu_row(
         })
 }
 
-fn open_model_settings(ctrl: &Arc<AppController>) {
+fn open_settings_section(ctrl: &Arc<AppController>, section: SettingsSection) {
     ctrl.set_composer_menu(None);
-    *write_recover(&ctrl.active_settings_section) = SettingsSection::Services;
+    *write_recover(&ctrl.active_settings_section) = section;
     *write_recover(&ctrl.active_route) = AppRoute::Settings;
 }
 
@@ -333,14 +333,11 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
         .into_any_element()
     };
 
-    if !cloud.is_empty() {
-        list = list.child(section_label("Cloud", palette));
-        for (i, choice) in cloud.into_iter().enumerate() {
-            list = list.child(row_for(choice, i));
-        }
+    let suggestions = ctrl.suggested_model_folders();
+    if !local.is_empty() || suggestions.is_empty() {
+        list = list.child(section_label("On this PC · Recommended", palette));
     }
-    list = list.child(section_label("On this PC", palette));
-    if local.is_empty() {
+    if local.is_empty() && suggestions.is_empty() {
         list = list.child(
             div()
                 .px(px(10.0))
@@ -349,10 +346,10 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
                 .line_height(px(17.0))
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(if folders.is_empty() {
-                    "No local models yet. Add a folder that holds .gguf files — they run in place, nothing is copied."
+                    "Add a folder of local models to run them in place."
                         .to_string()
                 } else {
-                    format!("No .gguf files found in {}.", folders.join(", "))
+                    format!("No models found in {}.", folders.join(", "))
                 }),
         );
     } else {
@@ -362,7 +359,6 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
     }
 
     // Folders found to hold .gguf files that are not model folders yet: one click adds them.
-    let suggestions = ctrl.suggested_model_folders();
     if !suggestions.is_empty() {
         list = list.child(section_label("Found on this PC", palette));
         for (i, (dir, n)) in suggestions.into_iter().enumerate() {
@@ -387,8 +383,16 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
         }
     }
 
+    if !cloud.is_empty() {
+        list = list.child(section_label("Services", palette));
+        for (i, choice) in cloud.into_iter().enumerate() {
+            list = list.child(row_for(choice, i));
+        }
+    }
     let c_folder = ctrl.clone();
+    let c_local_settings = ctrl.clone();
     let c_settings = ctrl.clone();
+    let api = ctrl.clone();
     popover_panel(palette, 360.0)
         .child(list)
         .child(divider(palette))
@@ -397,7 +401,7 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
             IconName::FolderPlus,
             "Add model folder…".into(),
             Some(if folders.is_empty() {
-                "Scan a folder such as E:\\Models for .gguf files".into()
+                "GGUF, Basalt or SafeTensors".into()
             } else {
                 format!("Watching {}", folders.join(", "))
             }),
@@ -419,16 +423,43 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
                 cx.refresh_windows();
             },
         ))
-        .child(menu_row(
-            "model-manage".into(),
-            IconName::Settings2,
-            "Providers & local engine…".into(),
+        .when(!ctrl.settings.total_privacy_mode(), |panel| panel.child(menu_row(
+            "model-api".into(),
+            IconName::Key,
+            "Use my API key…".into(),
             None,
             false,
             false,
             palette,
             move |_, cx| {
-                open_model_settings(&c_settings);
+                api.set_composer_menu(None);
+                let _ = api.ui_tx.send(UiNotification::AddApiProvider);
+                cx.refresh_windows();
+            },
+        )))
+        .child(menu_row(
+            "model-local-settings".into(),
+            IconName::Cpu,
+            "Local AI settings…".into(),
+            None,
+            false,
+            false,
+            palette,
+            move |_, cx| {
+                open_settings_section(&c_local_settings, SettingsSection::LocalAi);
+                cx.refresh_windows();
+            },
+        ))
+        .child(menu_row(
+            "model-manage".into(),
+            IconName::Settings2,
+            "Services, cloud trial & plans…".into(),
+            None,
+            false,
+            false,
+            palette,
+            move |_, cx| {
+                open_settings_section(&c_settings, SettingsSection::Services);
                 cx.refresh_windows();
             },
         ))

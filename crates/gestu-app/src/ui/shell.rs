@@ -1,17 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use crate::turn_runtime::{lock_recover, write_recover, read_recover};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use chrono::{DateTime, Local};
 use gestu_storage::models::{ChatRole, SafetyPreset, TaskTrigger, WorkTaskStatus};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, Focusable as _,
-    FontWeight, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ObjectFit, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage as _, Window, WindowAppearance, div, img,
-    prelude::FluentBuilder as _, px,
+    FontWeight, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, PlatformInput,
+    Point, Render, ScrollDelta, ScrollEvent, ScrollSource, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, TouchPhase, Window, WindowAppearance,
+    div, img, point, prelude::FluentBuilder as _, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -63,6 +65,11 @@ enum ContextMenuKind {
         role: ChatRole,
         text: String,
         is_error: bool,
+        selected_text: Option<String>,
+    },
+    LocalFile {
+        path: std::path::PathBuf,
+        selected_text: Option<String>,
     },
 }
 
@@ -70,6 +77,123 @@ enum ContextMenuKind {
 struct ActiveContextMenu {
     position: Point<Pixels>,
     kind: ContextMenuKind,
+}
+
+/// Windows-style middle-mouse-click auto-scroll state (works across every scrollable pane).
+#[derive(Clone, Debug)]
+struct AutoScrollState {
+    anchor: Point<Pixels>,
+    cursor: Point<Pixels>,
+    last_tick: Instant,
+    middle_held: bool,
+    dragged_while_held: bool,
+}
+
+const AUTO_SCROLL_DEADZONE_PX: f32 = 12.0;
+
+/// Computes the per-frame GPUI scroll pixel delta for a single axis given `cursor - anchor`
+/// offset (in pixels) and frame elapsed `dt_secs`.
+///
+/// GPUI's `scroll_offset` decreases (becomes more negative) when scrolling down/right, so
+/// moving the cursor below the anchor (`offset_px > 0`) emits a negative `delta` to scroll down.
+pub(crate) fn auto_scroll_axis_delta(offset_px: f32, dt_secs: f32) -> f32 {
+    let abs = offset_px.abs();
+    if abs <= AUTO_SCROLL_DEADZONE_PX || dt_secs <= 0.0 {
+        return 0.0;
+    }
+    let excess = abs - AUTO_SCROLL_DEADZONE_PX;
+    let speed_px_per_sec = (excess * 4.5 + excess * excess * 0.045).min(3_600.0);
+    let step = speed_px_per_sec * dt_secs.clamp(0.001, 0.05);
+    if offset_px > 0.0 { -step } else { step }
+}
+
+fn schedule_auto_scroll_frame(
+    slot: Arc<Mutex<Option<AutoScrollState>>>,
+    running: Arc<AtomicBool>,
+    follow_lock: std::rc::Rc<std::cell::Cell<bool>>,
+    window: &mut Window,
+) {
+    if running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    window.request_animation_frame();
+    window.on_next_frame(move |window, app| {
+        running.store(false, Ordering::SeqCst);
+        let step = {
+            let mut guard = lock_recover(&slot);
+            if let Some(st) = guard.as_mut() {
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(st.last_tick).as_secs_f32();
+                st.last_tick = now;
+                let off_x = f32::from(st.cursor.x) - f32::from(st.anchor.x);
+                let off_y = f32::from(st.cursor.y) - f32::from(st.anchor.y);
+                let dx = auto_scroll_axis_delta(off_x, dt);
+                let dy = auto_scroll_axis_delta(off_y, dt);
+                Some((st.anchor, dx, dy))
+            } else {
+                None
+            }
+        };
+        if let Some((anchor, dx, dy)) = step {
+            if dy > 0.0 {
+                // Scrolling up releases chat follow-lock immediately so streaming doesn't fight it.
+                follow_lock.set(false);
+            }
+            if dx.abs() > 0.05 || dy.abs() > 0.05 {
+                let _ = window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: anchor,
+                        delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                        modifiers: Modifiers::default(),
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::Pointer,
+                    }),
+                    app,
+                );
+            }
+            // Keep ticking cleanly until the user cancels auto-scroll.
+            if lock_recover(&slot).is_some() {
+                schedule_auto_scroll_frame(slot, running, follow_lock, window);
+            }
+        }
+    });
+}
+
+fn render_auto_scroll_anchor(state: &AutoScrollState, palette: &GestuPalette) -> impl IntoElement {
+    let off_y = f32::from(state.cursor.y) - f32::from(state.anchor.y);
+    let off_x = f32::from(state.cursor.x) - f32::from(state.anchor.x);
+    let glyph = if off_y < -AUTO_SCROLL_DEADZONE_PX {
+        "↑"
+    } else if off_y > AUTO_SCROLL_DEADZONE_PX {
+        "↓"
+    } else if off_x < -AUTO_SCROLL_DEADZONE_PX {
+        "←"
+    } else if off_x > AUTO_SCROLL_DEADZONE_PX {
+        "→"
+    } else {
+        "↕"
+    };
+    let size_px = 28.0;
+    let left = (f32::from(state.anchor.x) - size_px * 0.5).max(0.0);
+    let top = (f32::from(state.anchor.y) - size_px * 0.5).max(0.0);
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(size_px))
+        .h(px(size_px))
+        .rounded(px(size_px * 0.5))
+        .bg(argb_alpha(palette.surface_container_high, 0.92))
+        .border_1()
+        .border_color(argb_alpha(palette.primary, 0.72))
+        .shadow_md()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(14.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(argb_to_hsla(palette.primary))
+        .child(glyph)
 }
 
 pub struct GestuShell {
@@ -95,14 +219,18 @@ pub struct GestuShell {
     expanded_reasoning: Arc<Mutex<HashSet<String>>>,
     expanded_runs: Arc<Mutex<HashSet<String>>>,
     dynamic_ui_inputs: Arc<Mutex<HashMap<String, Entity<InputState>>>>,
+    reply_review: crate::ui::follow_up::Review,
     editing_message: EditingSlot,
     renaming_conversation: RenamingSlot,
     lightbox_image: LightboxSlot,
     context_menu: Arc<Mutex<Option<ActiveContextMenu>>>,
+    auto_scroll: Arc<Mutex<Option<AutoScrollState>>>,
+    auto_scroll_running: Arc<AtomicBool>,
     status_banner: Option<String>,
     transcript_scroll: gpui_kit::ScrollHandle,
     scroll_memo: std::rc::Rc<std::cell::RefCell<(String, usize, bool)>>,
     follow_lock: std::rc::Rc<std::cell::Cell<bool>>,
+    transcript_window: std::rc::Rc<std::cell::Cell<usize>>,
     _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
@@ -120,7 +248,7 @@ impl GestuShell {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 5)
-                .placeholder("Message Gestu (Enter to send, Shift+Enter for newline)...")
+                .placeholder("Ask Gestu a question")
         });
         let side_chat_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -166,14 +294,17 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
 
         let settings_inputs = SettingsInputs::new(&ctrl, window, cx);
 
-        let initial_show_onboarding = !ctrl.settings.first_night_completed()
+        // Desktop starts on Home with a provider choice. The optional
+        // setup wizard remains available from Settings.
+        let initial_show_onboarding = cfg!(feature = "project-lab")
+            && !ctrl.settings.first_night_completed()
             && !ctrl.debug_server_enabled
             && ctrl.settings.configured_service_instances().is_empty();
         let initial_onboarding_draft = OnboardingDraft {
             total_privacy: ctrl.settings.total_privacy_mode(),
             read_replies_aloud: ctrl.settings.read_replies_aloud(),
             auto_update_check: ctrl.settings.update_check_enabled(),
-            prefer_local: ctrl.settings.total_privacy_mode(),
+            prefer_local: true,
             api_key_provider: None,
         };
 
@@ -189,8 +320,7 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                 } => {
                     let text = comp_clone.read(cx).value().to_string();
                     if !text.trim().is_empty() {
-                        comp_clone.update(cx, |st, c| st.set_value("", window, c));
-                        ctrl_enter.send_user_message(text);
+                        crate::ui::home::submit(&ctrl_enter, &comp_clone, text, window, cx);
                     }
                 }
                 InputEvent::Change => {
@@ -343,6 +473,33 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
         let init_pal = sync_dwm_to_window(&ctrl, window);
         sync_gpui_theme(&init_pal, cx);
 
+        // Calm ~8 FPS voice-orb animation ticker (only ticks when Voice Mode is actively
+        // Listening or Speaking) + calm ~1 FPS live subagent timer refresh when workers run.
+        {
+            let ctrl_pulse = ctrl.clone();
+            ctrl.runtime.spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(125));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut sub_tick_count: u8 = 0;
+                loop {
+                    tick.tick().await;
+                    let voice_active = ctrl_pulse.voice_mode()
+                        && matches!(
+                            ctrl_pulse.voice_phase(),
+                            crate::voice::VoicePhase::Listening
+                                | crate::voice::VoicePhase::Speaking
+                        );
+                    sub_tick_count = sub_tick_count.wrapping_add(1);
+                    let live_timer_tick = sub_tick_count.is_multiple_of(8)
+                        && (gestu_tools::subagent::SubagentManager::global().has_running()
+                            || ctrl_pulse.active_runtime().has_active_tools());
+                    if voice_active || live_timer_tick {
+                        let _ = ctrl_pulse.ui_tx.send(UiNotification::Refresh);
+                    }
+                }
+            });
+        }
+
         // Background async UI notification bridge (coalesces consecutive Refresh bursts)
         if let Some(mut ui_rx) = lock_recover(&ctrl.ui_rx).take() {
             let win_handle = gpui_kit::Window::window_handle(window);
@@ -381,13 +538,39 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                                 .ctrl
                                                 .settings
                                                 .update_check_enabled(),
-                                            prefer_local: this.ctrl.settings.total_privacy_mode(),
+                                            prefer_local: true,
                                             api_key_provider: None,
                                         };
                                     *lock_recover(&this.show_onboarding) = true;
                                 }
                                 UiNotification::StatusMessage(msg) => {
                                     this.status_banner = Some(msg.clone());
+                                }
+                                UiNotification::OpenLocalModels | UiNotification::AddApiProvider => {
+                                    use crate::ui::settings::search::card_ids;
+                                    let local = matches!(notif, UiNotification::OpenLocalModels);
+                                    let inputs = &this.settings_inputs;
+                                    let target = if local { card_ids::SERVICES_LOCAL_MODELS }
+                                        else { card_ids::SERVICES_PROVIDERS };
+                                    *write_recover(&inputs.highlighted_card) = Some((target.into(), std::time::Instant::now()));
+                                    *write_recover(&inputs.local_models_open) = true;
+                                    *write_recover(&inputs.provider_add_open) = !local;
+                                    *write_recover(&this.ctrl.active_settings_section) = if local {
+                                        SettingsSection::LocalAi
+                                    } else {
+                                        SettingsSection::Services
+                                    };
+                                    *write_recover(&this.ctrl.active_route) = AppRoute::Settings;
+                                    let _ = cx_view.update_window(win_handle, |_, win, app| {
+                                        inputs.search.update(app, |s, c| s.set_value("", win, c));
+                                    });
+                                }
+                                UiNotification::FreeSetupFinished(result) => {
+                                    let _ = cx_view.update_window(win_handle, |_, win, app| {
+                                        this.status_banner = crate::ui::home::finish_setup(
+                                            &this.ctrl, &this.composer, result, win, app,
+                                        );
+                                    });
                                 }
                                 UiNotification::DictationText(spoken) => {
                                     let comp = this.composer.clone();
@@ -470,6 +653,7 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                                 lock_recover(&this.projects_state);
                                             g.browser_open = false;
                                             g.browser_popped = false;
+                                            g.show_new_job_form = true;
                                             g.prompt.clone()
                                         };
                                         *write_recover(&this.ctrl.active_route) =
@@ -527,6 +711,10 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                         );
                                     }
                                 }
+                                UiNotification::BrowserClosed => {
+                                    let mut g = lock_recover(&this.projects_state);
+                                    g.browser_popped = false;
+                                }
                                 UiNotification::DebugOpenDialog => {
                                     crate::dialogs::run(
                                         cx_view,
@@ -573,14 +761,20 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
             expanded_reasoning: Arc::new(Mutex::new(HashSet::new())),
             expanded_runs: Arc::new(Mutex::new(HashSet::new())),
             dynamic_ui_inputs: Arc::new(Mutex::new(HashMap::new())),
+            reply_review: Default::default(),
             editing_message: Arc::new(Mutex::new(None)),
             renaming_conversation: Arc::new(Mutex::new(None)),
             lightbox_image: Arc::new(Mutex::new(None)),
             context_menu: Arc::new(Mutex::new(None)),
+            auto_scroll: Arc::new(Mutex::new(None)),
+            auto_scroll_running: Arc::new(AtomicBool::new(false)),
             status_banner: None,
             transcript_scroll: gpui_kit::ScrollHandle::new(),
             scroll_memo: Default::default(),
             follow_lock: std::rc::Rc::new(std::cell::Cell::new(true)),
+            transcript_window: std::rc::Rc::new(std::cell::Cell::new(
+                crate::ui::chat::DEFAULT_TRANSCRIPT_WINDOW,
+            )),
             _subscriptions: vec![
                 enter_sub,
                 hp_sub,
@@ -718,6 +912,12 @@ impl Render for GestuShell {
         let palette = self.ctrl.current_palette(sys_dark);
         let ui_scale = self.ctrl.settings.ui_scale().clamp(0.85, 1.35);
         let active_route = *read_recover(&self.ctrl.active_route);
+        if active_route != AppRoute::Chat
+            && self.ctrl.voice_mode()
+            && !self.ctrl.capture.hands_free.load(Ordering::SeqCst)
+        {
+            self.ctrl.end_voice_session();
+        }
 
         // Schedule debounced geometry persistence off the UI thread (>=400ms settle or on shutdown)
         let bounds = window.bounds();
@@ -744,26 +944,29 @@ impl Render for GestuShell {
         let renaming_snapshot = lock_recover(&self.renaming_conversation).clone();
         let lightbox_snapshot = lock_recover(&self.lightbox_image).clone();
         let help_open_snapshot = lock_recover(&self.help_state).open;
-        let help_query = self.help_search.read(cx).value().to_string();
-        let palette_open_snapshot = lock_recover(&self.palette_state).open;
-        let palette_query = self.palette_search.read(cx).value().to_string();
-        let palette_ranked = rank_entries(
-            &palette_query,
-            lock_recover(&self.palette_state).entries.clone(),
-        );
-        let palette_selected = if palette_ranked.is_empty() {
-            0
+        let help_query = if help_open_snapshot {
+            self.help_search.read(cx).value().to_string()
         } else {
-            lock_recover(&self.palette_state
-                )
-                .selected
-                .min(palette_ranked.len() - 1)
+            String::new()
         };
-        if palette_open_snapshot
-            && lock_recover(&self.palette_state).selected != palette_selected
-        {
-            lock_recover(&self.palette_state).selected = palette_selected;
-        }
+        let palette_open_snapshot = lock_recover(&self.palette_state).open;
+        let (palette_ranked, palette_selected) = if palette_open_snapshot {
+            let query = self.palette_search.read(cx).value().to_string();
+            let ranked = rank_entries(&query, lock_recover(&self.palette_state).entries.clone());
+            let selected = if ranked.is_empty() {
+                0
+            } else {
+                let mut st = lock_recover(&self.palette_state);
+                let clamped = st.selected.min(ranked.len() - 1);
+                if st.selected != clamped {
+                    st.selected = clamped;
+                }
+                clamped
+            };
+            (ranked, selected)
+        } else {
+            (Vec::new(), 0)
+        };
         let ctx_menu_snapshot = lock_recover(&self.context_menu).clone();
         let quota_lockout = read_recover(&self.ctrl.quota_lockout).clone();
 
@@ -847,8 +1050,6 @@ impl Render for GestuShell {
         let ctrl_edit_commit = ctrl.clone();
         let lb_slot_open = self.lightbox_image.clone();
         let ctx_slot_chat = self.context_menu.clone();
-        let help_slot_chat = self.help_state.clone();
-        let help_search_chat = self.help_search.clone();
 
         let chat_callbacks = ChatCallbacks {
             on_toggle_reasoning: Arc::new(move |msg_id| {
@@ -884,28 +1085,43 @@ impl Render for GestuShell {
                 *lock_recover(&lb_slot_open) = Some((label, img_h));
                 app.refresh_windows();
             }),
-            on_open_context_menu: Arc::new(move |pos, index, _id, role, text, is_error, app| {
-                *lock_recover(&ctx_slot_chat) = Some(ActiveContextMenu {
-                    position: pos,
-                    kind: ContextMenuKind::ChatMessage {
-                        index,
-                        role,
-                        text,
-                        is_error,
-                    },
-                });
-                app.refresh_windows();
-            }),
+            on_open_context_menu: Arc::new(
+                move |pos, index, _id, role, text, is_error, window, app| {
+                    let sel = gpui_kit::base::TextSelection::selected_text(window, app);
+                    let selected_text = (!sel.trim().is_empty()).then_some(sel);
+                    *lock_recover(&ctx_slot_chat) = Some(ActiveContextMenu {
+                        position: pos,
+                        kind: ContextMenuKind::ChatMessage {
+                            index,
+                            role,
+                            text,
+                            is_error,
+                            selected_text,
+                        },
+                    });
+                    app.refresh_windows();
+                },
+            ),
+            on_open_file_context_menu: {
+                let ctx_slot_file = self.context_menu.clone();
+                Arc::new(move |pos, path, window, app| {
+                    let sel = gpui_kit::base::TextSelection::selected_text(window, app);
+                    let selected_text = (!sel.trim().is_empty()).then_some(sel);
+                    *lock_recover(&ctx_slot_file) = Some(ActiveContextMenu {
+                        position: pos,
+                        kind: ContextMenuKind::LocalFile {
+                            path,
+                            selected_text,
+                        },
+                    });
+                    app.refresh_windows();
+                })
+            },
             transcript_scroll: self.transcript_scroll.clone(),
             scroll_memo: self.scroll_memo.clone(),
             follow_lock: self.follow_lock.clone(),
+            transcript_window: self.transcript_window.clone(),
             plan_editor: self.plan_editor.clone(),
-            on_open_help: Arc::new(move |window, app| {
-                lock_recover(&help_slot_chat).open = true;
-                let fh = help_search_chat.read(app).focus_handle(app);
-                fh.focus(window, app);
-                app.refresh_windows();
-            }),
         };
 
         // Projects callbacks: state-mutating actions against the shell-owned
@@ -1389,9 +1605,20 @@ impl Render for GestuShell {
                             g.annotation_target = None;
                         }
                         ReviewUiAction::OpenInHarness { conversation_id } => {
-                            // Chat→terminal flip: load the job's conversation, then
-                            // land on Harness (select_conversation alone goes to Chat).
+                            // Chat→terminal flip: point Harness at the job's actual git worktree,
+                            // load its conversation messages into the Harness transcript, and switch route.
+                            let wt_path = lock_recover(&slot_r)
+                                .review_task_id
+                                .as_deref()
+                                .and_then(|tid| ctrl_r.review_worktree_path(tid));
+                            if let Some(wt) = wt_path
+                                && wt.is_dir()
+                            {
+                                ctrl_r.harness.set_workspace_root(wt);
+                            }
                             ctrl_r.select_conversation(&conversation_id);
+                            let msgs = read_recover(&ctrl_r.chat_messages).as_ref().clone();
+                            ctrl_r.harness.load_conversation_messages(&msgs);
                             *write_recover(&ctrl_r.active_route) = AppRoute::Harness;
                             let _ = ctrl_r
                                 .ui_tx
@@ -1572,7 +1799,8 @@ impl Render for GestuShell {
                     PaletteAction::NewJob => {
                         *write_recover(&ctrl_a.active_route) = AppRoute::Projects;
                         let fh = {
-                            let g = lock_recover(&pj_slot_a);
+                            let mut g = lock_recover(&pj_slot_a);
+                            g.show_new_job_form = true;
                             g.prompt.read(app).focus_handle(app)
                         };
                         fh.focus(window, app);
@@ -1632,6 +1860,13 @@ impl Render for GestuShell {
         let lb_kb = self.lightbox_image.clone();
         let pj_slot_esc = self.projects_state.clone();
         let ctx_kb = self.context_menu.clone();
+        let auto_scroll_snapshot = lock_recover(&self.auto_scroll).clone();
+        let auto_scroll_esc = self.auto_scroll.clone();
+        let auto_scroll_down = self.auto_scroll.clone();
+        let auto_scroll_down_run = self.auto_scroll_running.clone();
+        let auto_scroll_down_lock = self.follow_lock.clone();
+        let auto_scroll_move = self.auto_scroll.clone();
+        let auto_scroll_up = self.auto_scroll.clone();
         let edit_kb = self.editing_message.clone();
         let ren_kb = self.renaming_conversation.clone();
         let help_kb = self.help_state.clone();
@@ -1679,6 +1914,7 @@ impl Render for GestuShell {
                 &expanded,
                 editing_snapshot.as_ref(),
                 &self.dynamic_ui_inputs,
+                &mut self.reply_review,
                 &chat_callbacks,
                 window,
                 cx,
@@ -2087,6 +2323,70 @@ impl Render for GestuShell {
             .text_size(px(14.0 * ui_scale))
             .bg(argb_to_hsla(palette.background))
             .text_color(argb_to_hsla(palette.on_background))
+            .capture_any_mouse_down(move |ev: &MouseDownEvent, window, app| {
+                let mut guard = lock_recover(&auto_scroll_down);
+                if ev.button == MouseButton::Middle {
+                    if guard.is_some() {
+                        *guard = None;
+                    } else {
+                        *guard = Some(AutoScrollState {
+                            anchor: ev.position,
+                            cursor: ev.position,
+                            last_tick: Instant::now(),
+                            middle_held: true,
+                            dragged_while_held: false,
+                        });
+                        drop(guard);
+                        schedule_auto_scroll_frame(
+                            auto_scroll_down.clone(),
+                            auto_scroll_down_run.clone(),
+                            auto_scroll_down_lock.clone(),
+                            window,
+                        );
+                    }
+                    app.refresh_windows();
+                    app.stop_propagation();
+                    return;
+                }
+                if guard.is_some() {
+                    *guard = None;
+                    app.refresh_windows();
+                    app.stop_propagation();
+                }
+            })
+            .capture_any_mouse_up(move |ev: &MouseUpEvent, _, app| {
+                if ev.button != MouseButton::Middle {
+                    return;
+                }
+                let mut guard = lock_recover(&auto_scroll_up);
+                if let Some(st) = guard.as_mut() {
+                    st.middle_held = false;
+                    if st.dragged_while_held {
+                        *guard = None;
+                        app.refresh_windows();
+                    }
+                }
+            })
+            .on_mouse_move(move |ev: &MouseMoveEvent, _, app| {
+                let mut guard = lock_recover(&auto_scroll_move);
+                if let Some(st) = guard.as_mut() {
+                    let prev_dir = (
+                        (f32::from(st.cursor.y) - f32::from(st.anchor.y)).abs()
+                            > AUTO_SCROLL_DEADZONE_PX,
+                        (f32::from(st.cursor.y) - f32::from(st.anchor.y)).signum() as i8,
+                    );
+                    st.cursor = ev.position;
+                    let dx = f32::from(st.cursor.x) - f32::from(st.anchor.x);
+                    let dy = f32::from(st.cursor.y) - f32::from(st.anchor.y);
+                    if st.middle_held && (dx * dx + dy * dy).sqrt() > AUTO_SCROLL_DEADZONE_PX + 2.0 {
+                        st.dragged_while_held = true;
+                    }
+                    let next_dir = (dy.abs() > AUTO_SCROLL_DEADZONE_PX, dy.signum() as i8);
+                    if next_dir != prev_dir {
+                        app.refresh_windows();
+                    }
+                }
+            })
             .capture_key_down(move |ev: &KeyDownEvent, window, app| {
                 let key = ev.keystroke.key.as_str();
                 let ctrl_mod = ev.keystroke.modifiers.control;
@@ -2221,6 +2521,15 @@ impl Render for GestuShell {
                             app.stop_propagation();
                             return;
                         }
+                        "c" => {
+                            let selected =
+                                gpui_kit::base::TextSelection::selected_text(window, app);
+                            if !selected.is_empty() {
+                                app.write_to_clipboard(ClipboardItem::new_string(selected));
+                                app.stop_propagation();
+                                return;
+                            }
+                        }
                         "v" => {
                             ctrl_kb.toggle_voice_mode();
                             app.refresh_windows();
@@ -2351,6 +2660,15 @@ impl Render for GestuShell {
                             app.stop_propagation();
                             return;
                         }
+                        "c" => {
+                            let selected =
+                                gpui_kit::base::TextSelection::selected_text(window, app);
+                            if !selected.is_empty() {
+                                app.write_to_clipboard(ClipboardItem::new_string(selected));
+                                app.stop_propagation();
+                                return;
+                            }
+                        }
                         "v" => {
                             if let Some(clip) = app.read_from_clipboard() {
                                 let mut attached_any = false;
@@ -2409,8 +2727,15 @@ impl Render for GestuShell {
                         app.stop_propagation();
                         return;
                     }
-                    if read_recover(&ctrl_kb.quota_lockout).is_some() {
+                    if lock_recover(&auto_scroll_esc).take().is_some() {
+                        app.refresh_windows();
+                        app.stop_propagation();
+                    } else if read_recover(&ctrl_kb.quota_lockout).is_some() {
                         ctrl_kb.dismiss_quota_lockout();
+                        app.refresh_windows();
+                        app.stop_propagation();
+                    } else if *read_recover(&ctrl_kb.active_route) == AppRoute::Chat
+                        && ctrl_kb.home.expanded.swap(false, Ordering::Relaxed) {
                         app.refresh_windows();
                         app.stop_propagation();
                     } else if ctrl_kb.composer_menu().is_some() {
@@ -2448,6 +2773,11 @@ impl Render for GestuShell {
                     {
                         app.refresh_windows();
                         app.stop_propagation();
+                    } else if read_recover(&ctrl_kb.is_speaking_msg_id).is_some() {
+                        ctrl_kb.stop_speaking();
+                        ctrl_kb.resume_voice_listening();
+                        app.refresh_windows();
+                        app.stop_propagation();
                     } else if {
                         // Esc leaves an open job review back to the Projects list —
                         // the header pill is the mouse path, this is the keyboard one.
@@ -2464,6 +2794,11 @@ impl Render for GestuShell {
                         app.stop_propagation();
                     } else if ctrl_kb.is_streaming.load(Ordering::SeqCst) {
                         ctrl_kb.stop_streaming();
+                        app.refresh_windows();
+                        app.stop_propagation();
+                    } else if !gpui_kit::base::TextSelection::selected_text(window, app).is_empty()
+                    {
+                        gpui_kit::base::TextSelection::clear(window, app);
                         app.refresh_windows();
                         app.stop_propagation();
                     }
@@ -2505,6 +2840,9 @@ impl Render for GestuShell {
             .when_some(help_el, |el, modal| el.child(modal))
             .when_some(palette_el, |el, modal| el.child(modal))
             .when_some(onboarding_el, |el, modal| el.child(modal))
+            .when_some(auto_scroll_snapshot.as_ref(), |el, st| {
+                el.child(render_auto_scroll_anchor(st, &palette))
+            })
             // Last in the frame: tells the inline-widget host which widgets were drawn and where.
             // S4: the browser pane flushes alongside it, under the same
             // covered rule (widgets_covered already includes the help
@@ -2517,9 +2855,10 @@ impl Render for GestuShell {
             // before hiding, and project switch docks without hiding.
             .child(
                 gpui_kit::canvas(
-                    move |_, _, _| {
+                    move |_, window, _| {
+                        crate::browser_pane::record_owner(window);
                         crate::inline_widget::end_frame(widgets_covered);
-                        if !browser_open_now {
+                        if !browser_open_now && !crate::browser_pane::is_agent_active() {
                             crate::browser_pane::hide();
                         }
                         crate::browser_pane::end_frame(widgets_covered);
@@ -2538,10 +2877,8 @@ fn render_quota_lockout_modal(
     ctrl: &Arc<AppController>,
 ) -> impl IntoElement {
     let line = hairline(palette);
-    // Desktop has no free managed tier, so a managed quota is always Pro's monthly allowance.
-    let _ = info.is_free_tier;
-    let title = "Monthly Pro Allowance Reached";
-    let reset_text = info.resets_at.and_then(|ms| {
+    let title = if info.is_free_tier { "Cloud trial limit reached" } else { "Monthly Pro allowance reached" };
+    let reset_text = info.resets_at.filter(|_| !info.is_free_tier).and_then(|ms| {
         DateTime::from_timestamp_millis(ms).map(|dt| {
             let local: DateTime<Local> = dt.into();
             format!("Resets around {}", local.format("%Y-%m-%d %H:%M"))
@@ -2795,12 +3132,113 @@ fn render_context_menu_overlay(
                 },
             ));
         }
+        ContextMenuKind::LocalFile {
+            path,
+            selected_text,
+        } => {
+            let file_label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::ui::file_paths::normalize_windows_path(&path));
+            let is_dir = path.is_dir();
+
+            card = card
+                .w(px(236.0))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .truncate()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(11.0))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(file_label),
+                )
+                .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(line));
+
+            let m_rev = menu_slot.clone();
+            let p_rev = path.clone();
+            card = card.child(ctx_menu_item(
+                SharedString::from("ctx-file-reveal"),
+                "Reveal in File Explorer",
+                false,
+                palette,
+                move |_, app| {
+                    *lock_recover(&m_rev) = None;
+                    let _ = crate::ui::file_paths::reveal_in_explorer(&p_rev);
+                    app.refresh_windows();
+                },
+            ));
+
+            let m_open = menu_slot.clone();
+            let p_open = path.clone();
+            card = card.child(ctx_menu_item(
+                SharedString::from("ctx-file-open"),
+                if is_dir { "Open folder" } else { "Open file" },
+                false,
+                palette,
+                move |_, app| {
+                    *lock_recover(&m_open) = None;
+                    let _ = crate::ui::file_paths::open_path_default(&p_open);
+                    app.refresh_windows();
+                },
+            ));
+
+            let m_copy_path = menu_slot.clone();
+            let norm_path = crate::ui::file_paths::normalize_windows_path(&path);
+            card = card.child(ctx_menu_item(
+                SharedString::from("ctx-file-copy-path"),
+                "Copy path",
+                false,
+                palette,
+                move |_, app| {
+                    *lock_recover(&m_copy_path) = None;
+                    app.write_to_clipboard(ClipboardItem::new_string(norm_path.clone()));
+                    app.refresh_windows();
+                },
+            ));
+
+            if let Some(sel) = selected_text {
+                let m_sel = menu_slot.clone();
+                card = card
+                    .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(line))
+                    .child(ctx_menu_item(
+                        SharedString::from("ctx-file-copy-sel"),
+                        "Copy selection",
+                        false,
+                        palette,
+                        move |_, app| {
+                            *lock_recover(&m_sel) = None;
+                            app.write_to_clipboard(ClipboardItem::new_string(sel.clone()));
+                            app.refresh_windows();
+                        },
+                    ));
+            }
+        }
         ContextMenuKind::ChatMessage {
             index,
             role,
             text,
             is_error,
+            selected_text,
         } => {
+            if let Some(sel) = selected_text {
+                let m_sel = menu_slot.clone();
+                card = card.child(ctx_menu_item(
+                    SharedString::from("ctx-msg-copy-sel"),
+                    "Copy selection",
+                    false,
+                    palette,
+                    move |_, app| {
+                        *lock_recover(&m_sel) = None;
+                        app.write_to_clipboard(ClipboardItem::new_string(sel.clone()));
+                        app.refresh_windows();
+                    },
+                ));
+            }
+
             let m1 = menu_slot.clone();
             let copy_txt = text.clone();
             card = card.child(ctx_menu_item(
@@ -2946,4 +3384,31 @@ fn settings_topbar_link(
         .on_click(move |_, _, app| on_press(app))
         .child(icon(ic, px(13.0), argb_to_hsla(palette.on_surface_variant)))
         .child(label)
+}
+
+#[cfg(test)]
+mod auto_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn middle_click_auto_scroll_respects_deadzone_direction_and_acceleration() {
+        let dt = 1.0 / 60.0;
+        assert_eq!(auto_scroll_axis_delta(0.0, dt), 0.0);
+        assert_eq!(auto_scroll_axis_delta(12.0, dt), 0.0);
+        assert_eq!(auto_scroll_axis_delta(-11.9, dt), 0.0);
+
+        // Moving cursor below anchor (+offset) produces negative delta (scroll down in GPUI).
+        let slow_down = auto_scroll_axis_delta(32.0, dt);
+        let fast_down = auto_scroll_axis_delta(160.0, dt);
+        assert!(slow_down < 0.0);
+        assert!(fast_down < slow_down * 4.0);
+
+        // Moving cursor above anchor (-offset) produces symmetric positive delta (scroll up).
+        let slow_up = auto_scroll_axis_delta(-32.0, dt);
+        assert!((slow_up + slow_down).abs() < 1e-5);
+
+        // Speed is capped cleanly at 3600 px/s.
+        let max_step = auto_scroll_axis_delta(10_000.0, dt);
+        assert!((max_step - (-3_600.0 * dt)).abs() < 1e-3);
+    }
 }

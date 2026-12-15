@@ -5,12 +5,16 @@
 
 pub mod backup_crypto;
 mod components;
-pub(crate) use components::{themed_input_box, themed_textarea_box};
+pub(crate) use components::themed_textarea_box;
+mod experimental_auth_panel;
+mod memory_panel;
 mod project_card;
 mod rail;
 pub mod search;
 mod sections_core;
+mod sections_local_ai;
 mod sections_platform;
+mod sync_panel;
 mod sections_services;
 mod theme_picker;
 
@@ -34,8 +38,9 @@ use crate::ui::tokens::GestuRadius;
 use rail::render_category_rail;
 use search::render_search_results;
 use sections_core::{render_agent, render_general, render_theme, render_voice};
+use sections_local_ai::{LocalEngineProbeSnapshot, render_local_ai};
 use sections_platform::{UpdateUiState, render_developer, render_integrations, render_skills, render_tools};
-use sections_services::{LocalEngineProbeSnapshot, render_services};
+use sections_services::render_services;
 
 #[cfg(test)]
 pub use search::{
@@ -54,18 +59,22 @@ pub struct SettingsInputs {
     pub provider_base_url: Entity<InputState>,
     pub local_server_exe: Entity<InputState>,
     pub local_external_url: Entity<InputState>,
+    pub local_external_api_key: Entity<InputState>,
     pub basalt_exe_path: Entity<InputState>,
     pub safetensors_runtime_cmd: Entity<InputState>,
     pub pro_key: Entity<InputState>,
     pub soul_editor: Entity<TextareaState>,
     pub heartbeat_prompt: Entity<TextareaState>,
+    pub voice_agent_persona: Entity<TextareaState>,
     /// Shared inline editor for one active memory / daily-log entry at a time.
     pub memory_edit_input: Entity<TextareaState>,
-    /// Key of the entry being edited: a memory `key`, or `daily:{id}` for a
-    /// daily-log entry. `None` = no editor open.
-    pub editing_memory: Arc<RwLock<Option<String>>>,
+    memory_panel: Arc<RwLock<memory_panel::MemoryPanel>>,
+    sync_panel: Arc<RwLock<sync_panel::Panel>>,
     pub email_address: Entity<InputState>,
     pub email_password: Entity<InputState>,
+    pub chrome_debug_port: Entity<InputState>,
+    pub chrome_exe_path: Entity<InputState>,
+    pub chrome_probe_status: Arc<RwLock<Option<crate::chrome_cdp::ChromeProbeStatus>>>,
     pub mcp_name: Entity<InputState>,
     pub mcp_url: Entity<InputState>,
     pub mcp_cmd: Entity<InputState>,
@@ -78,9 +87,10 @@ pub struct SettingsInputs {
     /// Services: explicitly expanded provider instance ids.
     /// `None` = default (only the active instance expanded).
     pub provider_expanded: Arc<RwLock<Option<std::collections::HashSet<String>>>>,
-    /// Services: Local Models / Local Engines cards start expanded.
+    /// Local AI: Local Models / Engine cards start expanded; advanced flags start collapsed.
     pub local_models_open: Arc<RwLock<bool>>,
     pub local_engines_open: Arc<RwLock<bool>>,
+    pub local_advanced_open: Arc<RwLock<bool>>,
     pub backup_sections: Arc<RwLock<BTreeSet<ImportSection>>>,
     pub backup_passphrase: Entity<InputState>,
     pub custom_canvas_hex: Entity<InputState>,
@@ -92,6 +102,10 @@ pub struct SettingsInputs {
     pub update_state: Arc<RwLock<UpdateUiState>>,
     pub pairing_info: Arc<RwLock<Option<String>>>,
     pub local_engine_probe: Arc<RwLock<Option<LocalEngineProbeSnapshot>>>,
+    pub runtime_install_status: Arc<RwLock<Option<String>>>,
+    pub runtime_installing: Arc<std::sync::atomic::AtomicBool>,
+    model_fit: Arc<RwLock<Option<sections_local_ai::ModelFitPreview>>>,
+    hardware_report: Arc<RwLock<Option<sections_local_ai::HardwareReportPreview>>>,
     /// Per-slider drag state (`components::settings_slider`), keyed by slider id.
     /// Must live here (not in a render-local Arc) so a drag survives the
     /// re-render that every quantized step triggers.
@@ -104,7 +118,9 @@ pub struct SettingsInputs {
 
 impl SettingsInputs {
     pub fn new(ctrl: &AppController, window: &mut Window, cx: &mut App) -> Self {
-        let active_inst = ctrl.active_service_instance();
+        let active_inst = ctrl.active_service_instance().filter(|inst| {
+            !gestu_llm::catalog::service_by_id(&inst.service_id).is_on_device
+        });
         let (init_key, init_model, init_base) = if let Some(inst) = active_inst {
             (
                 ctrl.settings.instance_api_key(&inst.instance_id),
@@ -120,6 +136,7 @@ impl SettingsInputs {
         let safetensors_initial = ctrl.settings.safetensors_runtime_cmd();
         let soul_initial = ctrl.settings.soul_text();
         let hb_prompt_initial = ctrl.heartbeat_store.prompt();
+        let voice_persona_initial = ctrl.settings.voice_agent_persona();
 
         let soul_editor = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -134,6 +151,13 @@ impl SettingsInputs {
                 .placeholder("Optional custom Heartbeat check-in instructions...")
         });
         heartbeat_prompt.update(cx, |s, c| s.set_value(hb_prompt_initial, window, c));
+
+        let voice_agent_persona = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder("Friendly voice agent persona prompt (used for live progress & spoken narration)...")
+        });
+        voice_agent_persona.update(cx, |s, c| s.set_value(voice_persona_initial, window, c));
 
         let memory_edit_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -175,7 +199,13 @@ impl SettingsInputs {
             local_external_url: cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(local_cfg.external_url)
-                    .placeholder("Optional external loopback URL (e.g. http://127.0.0.1:8080)")
+                    .placeholder("Optional LAN Hub or loopback URL (e.g. http://192.168.1.50:8089)")
+            }),
+            local_external_api_key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(local_cfg.external_api_key)
+                    .masked(true)
+                    .placeholder("Optional Bearer API key for LAN Hub / external server")
             }),
             basalt_exe_path: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -193,8 +223,10 @@ impl SettingsInputs {
             }),
             soul_editor,
             heartbeat_prompt,
+            voice_agent_persona,
             memory_edit_input,
-            editing_memory: Arc::new(RwLock::new(None)),
+            memory_panel: Arc::default(),
+            sync_panel: Arc::default(),
             email_address: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("you@gmail.com (auto-detects IMAP/SMTP)")
             }),
@@ -203,6 +235,17 @@ impl SettingsInputs {
                     .masked(true)
                     .placeholder("App Password / IMAP-SMTP Password")
             }),
+            chrome_debug_port: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(ctrl.settings.chrome_debug_port().to_string())
+                    .placeholder("9222")
+            }),
+            chrome_exe_path: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(ctrl.settings.chrome_exe_path())
+                    .placeholder(r#"Optional chrome.exe path (auto-detected if blank)"#)
+            }),
+            chrome_probe_status: Arc::new(RwLock::new(None)),
             mcp_name: cx.new(|cx| InputState::new(window, cx).placeholder("Server Name")),
             mcp_url: cx.new(|cx| InputState::new(window, cx).placeholder("https://.../mcp")),
             mcp_cmd: cx
@@ -216,6 +259,7 @@ impl SettingsInputs {
             provider_expanded: Arc::new(RwLock::new(None)),
             local_models_open: Arc::new(RwLock::new(true)),
             local_engines_open: Arc::new(RwLock::new(true)),
+            local_advanced_open: Arc::new(RwLock::new(false)),
             backup_sections: Arc::new(RwLock::new(all_backup)),
             backup_passphrase: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -247,6 +291,10 @@ impl SettingsInputs {
             update_state: Arc::new(RwLock::new(UpdateUiState::Idle)),
             pairing_info: Arc::new(RwLock::new(None)),
             local_engine_probe: Arc::new(RwLock::new(None)),
+            runtime_install_status: Arc::new(RwLock::new(None)),
+            runtime_installing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            model_fit: Arc::new(RwLock::new(None)),
+            hardware_report: Arc::new(RwLock::new(None)),
             slider_drags: Arc::new(RwLock::new(BTreeMap::new())),
             open_dropdown: Arc::new(RwLock::new(None)),
         }
@@ -406,6 +454,10 @@ pub fn render_settings(
                                             render_services(ctrl, palette, inputs)
                                                 .into_any_element()
                                         }
+                                        SettingsSection::LocalAi => {
+                                            render_local_ai(ctrl, palette, inputs)
+                                                .into_any_element()
+                                        }
                                         SettingsSection::Agent => {
                                             render_agent(ctrl, palette, inputs).into_any_element()
                                         }
@@ -456,17 +508,22 @@ mod tests {
         ));
         assert!(section_matches_query(
             SettingsSection::Services,
-            "Services & Local AI",
+            "Services",
+            "openai"
+        ));
+        assert!(section_matches_query(
+            SettingsSection::LocalAi,
+            "Local AI",
             "gguf"
         ));
         assert!(section_matches_query(
-            SettingsSection::Services,
-            "Services & Local AI",
+            SettingsSection::LocalAi,
+            "Local AI",
             "basalt"
         ));
         assert!(section_matches_query(
-            SettingsSection::Services,
-            "Services & Local AI",
+            SettingsSection::LocalAi,
+            "Local AI",
             "safetensors"
         ));
         assert!(section_matches_query(
@@ -516,7 +573,7 @@ mod tests {
         entries.push(SettingsSearchEntry {
             id: "dyn-local-inkling".into(),
             card_id: search::card_ids::SERVICES_LOCAL_MODELS.into(),
-            section: SettingsSection::Services,
+            section: SettingsSection::LocalAi,
             title: "Inkling-2-Mini-NVFP4-q8".into(),
             subtitle: "Local Basalt model · Inkling-2-Mini-NVFP4-q8.basalt".into(),
             keywords: "local model basalt inkling nvfp4".into(),
@@ -530,7 +587,7 @@ mod tests {
 
         let basalt_groups = search_settings(&entries, "basalt");
         assert_eq!(basalt_groups.len(), 1);
-        assert_eq!(basalt_groups[0].section, SettingsSection::Services);
+        assert_eq!(basalt_groups[0].section, SettingsSection::LocalAi);
         assert!(basalt_groups[0]
             .hits
             .iter()

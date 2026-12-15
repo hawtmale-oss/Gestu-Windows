@@ -111,7 +111,7 @@ struct OnboardingUiExtras {
 
 static ONBOARDING_EXTRAS: Mutex<OnboardingUiExtras> = Mutex::new(OnboardingUiExtras {
     depth: WorkspaceDepth::Everyday,
-    mode: ModelRunMode::Hybrid,
+    mode: ModelRunMode::Local,
 });
 
 fn current_extras(draft: &OnboardingDraft) -> OnboardingUiExtras {
@@ -641,7 +641,7 @@ fn render_privacy_step(
             "onboarding-privacy-hybrid",
             IconName::Globe,
             "Hybrid Local + Cloud",
-            Some("Recommended"),
+            None,
             "Use local tools and models alongside cloud providers or Gestu Pro whenever you choose.",
             !draft.total_privacy,
             palette,
@@ -750,8 +750,8 @@ fn render_model_step(
         .child(choice_card(
             "onboarding-model-local",
             IconName::Cpu,
-            "Local GGUF Engine",
-            Some("100% Offline"),
+            "Local AI on this PC",
+            Some("Recommended"),
             "Run .gguf models in place with GPU offload, Flash Attention, and KV-cache quantization.",
             extras.mode == ModelRunMode::Local,
             palette,
@@ -764,7 +764,7 @@ fn render_model_step(
             "onboarding-model-hybrid",
             IconName::Layers,
             "Hybrid Local + Cloud",
-            Some("Recommended"),
+            None,
             "Keep private tasks on a local model while tapping Gestu Pro or frontier APIs when needed.",
             extras.mode == ModelRunMode::Hybrid && !draft.prefer_local,
             palette,

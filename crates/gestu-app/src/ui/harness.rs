@@ -37,9 +37,6 @@ const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_TERMINAL_LINES: usize = 600;
 const SHELL_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessSandboxMode {
     ReadOnly,
@@ -596,8 +593,25 @@ impl HarnessWorkspaceState {
     fn reload_skills(&self) {
         let root = self.workspace_root();
         let ctx = read_recover(&self.skills_context).clone();
-        let list = if let Some((settings, data_dir)) = ctx {
-            SkillManager::new(settings, data_dir, Some(root)).list_skills()
+        let mut list = if let Some((settings, data_dir)) = ctx {
+            let local_dir = data_dir.join("skills");
+            let mut entries = SkillManager::new(settings, data_dir, Some(root)).list_skills();
+            entries.sort_by(|a, b| {
+                let rank = |s: &SkillEntry| -> u8 {
+                    match s.source {
+                        gestu_tools::skills::SkillSource::Workspace => 0,
+                        gestu_tools::skills::SkillSource::LocalData
+                            if s.path.as_ref().is_some_and(|p| p.starts_with(&local_dir)) =>
+                        {
+                            1
+                        }
+                        gestu_tools::skills::SkillSource::Bundled => 2,
+                        gestu_tools::skills::SkillSource::LocalData => 3,
+                    }
+                };
+                rank(a).cmp(&rank(b)).then_with(|| a.id.cmp(&b.id))
+            });
+            entries
         } else {
             gestu_tools::skills::bundled_skills()
                 .into_iter()
@@ -616,6 +630,7 @@ impl HarnessWorkspaceState {
                 })
                 .collect()
         };
+        list.truncate(40);
         *write_recover(&self.skills) = list;
     }
 
@@ -710,12 +725,42 @@ impl HarnessWorkspaceState {
         }
     }
 
-    #[allow(dead_code)]
-    fn record_modified_file(&self, path: PathBuf) {
+    pub fn record_modified_file(&self, path: PathBuf) {
         let mut mods = write_recover(&self.modified_files);
         if !mods.iter().any(|p| p == &path) {
-            mods.push(path);
+            mods.push(path.clone());
         }
+        drop(mods);
+        if self.follow_enabled() && path.is_file() {
+            self.apply_follow();
+        }
+        self.trigger_refresh();
+    }
+
+    /// Loads an existing conversation's messages into the Harness transcript (used when opening
+    /// a Projects dispatch job directly in Harness).
+    pub fn load_conversation_messages(&self, msgs: &[gestu_storage::models::ChatMessage]) {
+        let mut t = write_recover(&self.transcript);
+        t.clear();
+        for m in msgs {
+            let role = match m.role {
+                gestu_storage::models::ChatRole::User => HarnessEntryRole::User,
+                gestu_storage::models::ChatRole::Assistant => HarnessEntryRole::Assistant,
+                _ => continue,
+            };
+            let text = m.text();
+            if text.trim().is_empty() {
+                continue;
+            }
+            t.push(HarnessTranscriptEntry {
+                id: m.id.clone(),
+                role,
+                content: text,
+                timestamp_epoch_ms: m.timestamp_epoch_ms,
+            });
+        }
+        drop(t);
+        self.trigger_refresh();
     }
 
     /// Applies a Codex-style multi-file patch to the active workspace, enforcing `HarnessSandboxMode`.
@@ -1142,19 +1187,7 @@ fn format_size(bytes: u64) -> String {
 }
 
 pub fn reveal_in_explorer(path: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let arg = format!("/select,{}", path.display());
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(arg)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-    }
+    let _ = crate::ui::file_paths::reveal_in_explorer(path);
 }
 
 fn render_highlighted_preview(code: &str, lang: &str, palette: &GestuPalette) -> AnyElement {
@@ -1988,7 +2021,7 @@ fn render_left_explorer_pane(
                                     .text_color(argb_to_hsla(palette.on_surface_variant))
                                     .child(format!("SKILLS ({})", skills.len())),
                             )
-                            .children(skills.into_iter().take(12).enumerate().map(|(i, sk)| {
+                            .children(skills.into_iter().take(24).enumerate().map(|(i, sk)| {
                                 let st_sk = state.clone();
                                 let sk_summary = format!(
                                     "Skill **{}** (`/{}`): {}",

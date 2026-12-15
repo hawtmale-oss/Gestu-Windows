@@ -11,7 +11,7 @@ use gpui_kit::{AssetSource, Hsla, Pixels, SharedString, Styled};
 icon_assets!(
     GestuIcons,
     [
-        Activity, Archive, ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUp, AudioLines,
+        Activity, AppWindow, Archive, ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUp, AudioLines,
         Bell, BookOpen, Bookmark, Bot, Brain, BrainCircuit, Calendar, CalendarCheck, CalendarDays,
         ChartBar, ChartColumn, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
         ChevronsLeft, ChevronsRight, Circle, CircleAlert, CircleCheck, CirclePlus, CircleStop,

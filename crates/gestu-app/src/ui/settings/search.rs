@@ -1,4 +1,4 @@
-//! True cross-category `SettingsSearch` covering every static setting card/toggle across all 9
+//! True cross-category `SettingsSearch` covering every static setting card/toggle across all 10
 //! sections PLUS dynamic user entries (configured model instances, local models, MCP servers,
 //! installed skills, and built-in tools).
 
@@ -50,14 +50,17 @@ pub mod card_ids {
     pub const TOOLS_SWITCHES: &str = "tools.per_tool";
     pub const TOOLS_AUDIT: &str = "tools.audit_ledger";
 
+    pub const INTEGRATIONS_BROWSER: &str = "integrations.browser";
     pub const INTEGRATIONS_EMAIL: &str = "integrations.email";
     pub const INTEGRATIONS_MCP: &str = "integrations.mcp";
 
     pub const SKILLS_LIST: &str = "skills.installed";
 
+    pub const DEV_EXPERIMENTAL_AUTH: &str = "dev.experimental_auth";
     pub const DEV_TELEMETRY: &str = "dev.telemetry";
     pub const DEV_UPDATES: &str = "dev.updates";
     pub const DEV_LOGS: &str = "dev.diagnostics";
+    pub const DEV_SYNC: &str = "dev.sync";
     pub const DEV_ONBOARDING: &str = "dev.onboarding";
 }
 
@@ -79,7 +82,7 @@ pub struct SettingsSearchGroup {
     pub hits: Vec<SettingsSearchEntry>,
 }
 
-/// Complete static index covering every setting card, toggle, and control across all 9 sections.
+/// Complete static index covering every setting card, toggle, and control across all 10 sections.
 pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
     let raw: &[(&str, &str, SettingsSection, &str, &str, &str)] = &[
         // 1. General
@@ -180,38 +183,39 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             "Define custom Primary, Secondary, and Background hex values",
             "custom theme hex primary secondary background accent color wheel",
         ),
-        // 3. Services & Local AI
+        // 3. Services
         (
             "svc-providers",
             card_ids::SERVICES_PROVIDERS,
             SettingsSection::Services,
-            "Configured Providers & Fallback Order",
+            "Your API keys and providers",
             "Manage API keys, models, thinking depth, base URLs, and fallback order",
             "provider model api key fallback order openai anthropic gemini deepseek openrouter groq ollama custom",
-        ),
-        (
-            "svc-local-models",
-            card_ids::SERVICES_LOCAL_MODELS,
-            SettingsSection::Services,
-            "Local Models (GGUF, Basalt & SafeTensors)",
-            "In-place model discovery across GGUF, .basalt, and HuggingFace SafeTensors folders",
-            "local gguf basalt adamant safetensors hf huggingface inkling bonsai folder import weights",
-        ),
-        (
-            "svc-local-engines",
-            card_ids::SERVICES_LOCAL_ENGINES,
-            SettingsSection::Services,
-            "Local Engines (llama-server, Basalt & SafeTensors)",
-            "Configure llama-server.exe, basalt.exe, SafeTensors runtime, GPU layers, KV cache in RAM, VRAM headroom, RAM prompt cache",
-            "llama-server basalt.exe adamant mistralrs vllm sglang safetensors gpu layers flash attention kv cache nkvo ram prompt cache cache-ram vram headroom fitt context ctx 128k idle unload runtime engine",
         ),
         (
             "svc-free-pro",
             card_ids::SERVICES_PRO,
             SettingsSection::Services,
-            "Gestu Pro",
-            "Subscribe monthly or yearly, activate your code, and manage this PC's seat",
-            "pro subscribe subscription monthly yearly managed ai licence license activation code key quota seat upgrade buy",
+            "Gestu plans",
+            "Try 5 cloud replies once, choose monthly Pro or activate Pro Unlock",
+            "free cloud trial 5 replies pro unlock one time monthly subscription managed ai licence license activation code key quota seat upgrade buy",
+        ),
+        // 4. Local AI
+        (
+            "svc-local-models",
+            card_ids::SERVICES_LOCAL_MODELS,
+            SettingsSection::LocalAi,
+            "Local Models (GGUF, Basalt & SafeTensors)",
+            "Discover local models and select which model runs on this PC",
+            "local ai gguf basalt adamant safetensors hf huggingface inkling bonsai folder import weights check fit hardware ram vram gpu context memory",
+        ),
+        (
+            "svc-local-engines",
+            card_ids::SERVICES_LOCAL_ENGINES,
+            SettingsSection::LocalAi,
+            "Local AI Engine Settings (llama-server, Basalt & SafeTensors)",
+            "Configure the supporting runtime for your selected local model",
+            "local ai llama-server basalt.exe adamant mistralrs vllm sglang safetensors gpu layers flash attention kv cache nkvo ram prompt cache cache-ram vram headroom fitt context ctx 128k idle unload runtime engine",
         ),
         // 4. Agent, Soul & Memory
         (
@@ -251,17 +255,17 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             "voice-tts",
             card_ids::VOICE_TTS,
             SettingsSection::Voice,
-            "Windows Text-to-Speech (TTS)",
-            "Read replies aloud, choose installed Windows voices, speech speed & pitch",
-            "voice audio tts speech speak read aloud speed pitch sapi windows voices",
+            "Spoken replies & Sherpa-ONNX voices",
+            "Choose from 18 Sherpa-ONNX neural voices (Jenny, Kokoro, Piper, Matcha) or Windows voices and tune speed, expressiveness, rhythm, and pauses",
+            "voice audio tts speech speak read aloud speed pitch sapi windows voices jenny kokoro piper matcha ryan lessac bryce kristin alba cori vctk libritts arctic sherpa onnx expressiveness noise scale rhythm silence pause speaker catalog",
         ),
         (
             "voice-stt",
             card_ids::VOICE_STT,
             SettingsSection::Voice,
-            "Windows Dictation (STT)",
-            "Speech-to-text microphone dictation using native Windows Speech Recognition",
-            "stt dictation microphone mic speech recognition hands-free voice input",
+            "Voice Input & Speech Recognition",
+            "Choose microphone, silence pause timeout, and upgrade to NVIDIA Parakeet TDT or Whisper Small for higher voice input accuracy",
+            "stt dictation microphone mic input device speech recognition accuracy parakeet tdt whisper small distil base hands-free voice input live chat jenny sherpa onnx zipformer pause timeout f9",
         ),
         // 6. Tools & Permissions
         (
@@ -290,6 +294,14 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
         ),
         // 7. Integrations
         (
+            "int-browser",
+            card_ids::INTEGRATIONS_BROWSER,
+            SettingsSection::Integrations,
+            "Browser Automation (WebView2 & Chrome Debug Mode)",
+            "Choose built-in WebView2 or attach/launch Google Chrome with --remote-debugging-port (CDP)",
+            "browser chrome google cdp remote debug debugging port 9222 webview2 tabs antigravity",
+        ),
+        (
             "int-email",
             card_ids::INTEGRATIONS_EMAIL,
             SettingsSection::Integrations,
@@ -316,6 +328,14 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
         ),
         // 9. Developer & Diagnostics
         (
+            "dev-experimental-auth",
+            card_ids::DEV_EXPERIMENTAL_AUTH,
+            SettingsSection::Developer,
+            "Experimental: Subscription Sign-Ins",
+            "Sign in with ChatGPT (OAuth PKCE) and official Claude Code, Codex CLI, and Gemini CLI subscription bridges",
+            "experimental subscription sign in signin login oauth pkce chatgpt openai codex claude code anthropic google gemini cli account",
+        ),
+        (
             "dev-telemetry",
             card_ids::DEV_TELEMETRY,
             SettingsSection::Developer,
@@ -330,6 +350,14 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             "App Updates",
             "Check GitHub Releases for newer Gestu Windows versions and MSI downloads",
             "update updates version release github msi upgrade check",
+        ),
+        (
+            "dev-sync",
+            card_ids::DEV_SYNC,
+            SettingsSection::Developer,
+            "Chat & memory sync",
+            "Choose which chats and memories to share with a paired phone",
+            "sync pairing pair phone relay conflicts review shared conversations saved memories check now responsive adaptive polling data usage",
         ),
         (
             "dev-logs",
@@ -367,9 +395,29 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
 pub fn build_settings_search_index(ctrl: &AppController) -> Vec<SettingsSearchEntry> {
     let mut entries = static_search_entries();
 
-    // Dynamic: configured model instances
+    // Dynamic: configured cloud/external model instances
     for inst in ctrl.settings.configured_service_instances() {
         let def = service_by_id(&inst.service_id);
+        if def.is_on_device {
+            continue;
+        }
+        if let Some(sub_name) =
+            gestu_llm::subscription_auth::subscription_instance_display_name(&inst.instance_id)
+        {
+            entries.push(SettingsSearchEntry {
+                id: format!("dyn-sub-{}", inst.instance_id),
+                card_id: card_ids::DEV_EXPERIMENTAL_AUTH.to_string(),
+                section: SettingsSection::Developer,
+                title: sub_name.to_string(),
+                subtitle: "Experimental subscription connector".to_string(),
+                keywords: format!(
+                    "experimental subscription sign in oauth cli {} {}",
+                    sub_name, inst.instance_id
+                ),
+                is_dynamic: true,
+            });
+            continue;
+        }
         let model = ctrl.settings.instance_effective_model_id(&inst.instance_id);
         entries.push(SettingsSearchEntry {
             id: format!("dyn-svc-{}", inst.instance_id),
@@ -392,7 +440,7 @@ pub fn build_settings_search_index(ctrl: &AppController) -> Vec<SettingsSearchEn
         entries.push(SettingsSearchEntry {
             id: format!("dyn-local-{}", model.id),
             card_id: card_ids::SERVICES_LOCAL_MODELS.to_string(),
-            section: SettingsSection::Services,
+            section: SettingsSection::LocalAi,
             title: model.display_name.clone(),
             subtitle: format!("Local {} model · {}", model.format, model.file_name),
             keywords: format!(
@@ -577,7 +625,10 @@ pub fn render_search_results(
                 .child(page_header(
                     "Search Settings",
                     if total_hits == 0 {
-                        format!("No matches for \"{query}\" across all 9 categories")
+                        format!(
+                            "No matches for \"{query}\" across all {} categories",
+                            SettingsSection::ALL.len()
+                        )
                     } else {
                         format!(
                             "{total_hits} match{} for \"{query}\" across {} categor{}",

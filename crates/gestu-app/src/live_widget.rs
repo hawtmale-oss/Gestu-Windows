@@ -10,9 +10,10 @@
 //! The window runs on its own thread with its own event loop. WebView2 pumps Windows messages while
 //! it starts; doing that inside a gpui handler would re-enter gpui and abort the app.
 
-use std::collections::BTreeSet;
-use crate::turn_runtime::{write_recover};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
+use crate::turn_runtime::{lock_recover, write_recover};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::state::{AppController, AppRoute, UiNotification};
 use crate::theme::GestuPalette;
@@ -120,46 +121,65 @@ fn clean_css(css: &str, findings: &mut BTreeSet<WidgetFinding>) -> String {
 }
 
 fn parse_attrs(text: &str) -> Vec<(String, Option<String>)> {
-    let c: Vec<char> = text.chars().collect();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < c.len() {
-        while i < c.len() && (c[i].is_whitespace() || c[i] == '/') {
+    let mut i = 0usize;
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
+        }
+        if i >= len {
+            break;
         }
         let st = i;
-        while i < c.len() && !c[i].is_whitespace() && !matches!(c[i], '"' | '\'' | '<' | '>' | '/' | '=') {
-            i += 1;
+        while i < len {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'/' | b'=') {
+                break;
+            }
+            if b < 0x80 {
+                i += 1;
+            } else {
+                let ch = text[i..].chars().next().unwrap_or(' ');
+                if ch.is_whitespace() {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
         }
         if i == st {
-            i += 1;
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            i += ch.len_utf8();
             continue;
         }
-        let name: String = c[st..i].iter().collect();
-        while i < c.len() && c[i].is_whitespace() {
+        let name = text[st..i].to_string();
+        while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         let mut value = None;
-        if i < c.len() && c[i] == '=' {
+        if i < len && bytes[i] == b'=' {
             i += 1;
-            while i < c.len() && c[i].is_whitespace() {
+            while i < len && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if i < c.len() && (c[i] == '"' || c[i] == '\'') {
-                let q = c[i];
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
                 i += 1;
                 let vs = i;
-                while i < c.len() && c[i] != q {
+                while i < len && bytes[i] != q {
                     i += 1;
                 }
-                value = Some(c[vs..i.min(c.len())].iter().collect());
-                i += 1;
+                value = Some(text[vs..i.min(len)].to_string());
+                if i < len {
+                    i += 1;
+                }
             } else {
                 let vs = i;
-                while i < c.len() && !c[i].is_whitespace() && c[i] != '>' {
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
                     i += 1;
                 }
-                value = Some(c[vs..i].iter().collect());
+                value = Some(text[vs..i].to_string());
             }
         }
         out.push((name, value));
@@ -171,11 +191,117 @@ fn escape_attr(v: &str) -> String {
     v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;")
 }
 
+/// Zero-allocation ASCII case-insensitive substring search starting at byte offset `from`.
 fn find_ci(hay: &str, needle: &str, from: usize) -> Option<usize> {
-    hay.get(from..)?
-        .to_ascii_lowercase()
-        .find(&needle.to_ascii_lowercase())
-        .map(|p| p + from)
+    let hb = hay.as_bytes().get(from..)?;
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return Some(from);
+    }
+    if nb.len() > hb.len() {
+        return None;
+    }
+    let first_lo = nb[0].to_ascii_lowercase();
+    let first_hi = nb[0].to_ascii_uppercase();
+    let limit = hb.len() - nb.len();
+    let mut pos = 0usize;
+    while pos <= limit {
+        let b = hb[pos];
+        if (b == first_lo || b == first_hi)
+            && hb[pos..pos + nb.len()].eq_ignore_ascii_case(nb)
+        {
+            return Some(from + pos);
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Fast O(1) title peek for streaming widget cards (scans at most the first 4 KB without
+/// running full HTML sanitization or JSON spec expansion on every token).
+pub fn peek_title(source: &str) -> Option<String> {
+    let unwrapped = strip_wrapping_fence(source);
+    let prefix_end = unwrapped
+        .char_indices()
+        .take_while(|(idx, _)| *idx < 4096)
+        .last()
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .unwrap_or(0);
+    let head = &unwrapped[..prefix_end];
+
+    if let Some(open) = find_ci(head, "<title", 0)
+        && let Some(gt_rel) = head[open..].find('>')
+    {
+        let body_start = open + gt_rel + 1;
+        if let Some(close) = find_ci(head, "</title", body_start) {
+            let t = head[body_start..close].trim();
+            if !t.is_empty() {
+                return Some(t.chars().take(80).collect());
+            }
+        }
+    }
+
+    if crate::widget_spec::is_spec(head)
+        && let Some(key_pos) = head.find("\"title\"")
+        && let Some(colon_rel) = head[key_pos + 7..].find(':')
+    {
+        let after_colon = head[key_pos + 7 + colon_rel + 1..].trim_start();
+        if let Some(rest) = after_colon.strip_prefix('"') {
+            let mut val = String::new();
+            let mut esc = false;
+            for ch in rest.chars() {
+                if esc {
+                    val.push(ch);
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    let t = val.trim();
+                    if !t.is_empty() {
+                        return Some(t.chars().take(80).collect());
+                    }
+                    break;
+                } else {
+                    val.push(ch);
+                    if val.len() >= 120 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+const SANITIZE_CACHE_CAP: usize = 64;
+
+static SANITIZE_CACHE: OnceLock<Mutex<HashMap<(usize, u64), (String, Arc<SanitizedWidget>)>>> =
+    OnceLock::new();
+
+/// Cached `sanitize()` for repeated UI renders (finished chat cards, inline widgets, Studio).
+/// Avoids re-sanitizing large HTML/SVG widgets 60 times a second on scroll/hover/streaming.
+pub fn sanitize_cached(source: &str) -> Arc<SanitizedWidget> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    let key = (source.len(), hasher.finish());
+
+    let cache = SANITIZE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = lock_recover(cache);
+        if let Some((cached_src, sanitized)) = guard.get(&key)
+            && cached_src == source
+        {
+            return Arc::clone(sanitized);
+        }
+    }
+
+    let result = Arc::new(sanitize(source));
+    let mut guard = lock_recover(cache);
+    if guard.len() >= SANITIZE_CACHE_CAP {
+        guard.clear();
+    }
+    guard.insert(key, (source.to_string(), Arc::clone(&result)));
+    result
 }
 
 /// Strips an outer ```html / ```gestu-widget fence the model wrapped inside its own fence.
@@ -258,28 +384,29 @@ fn sanitize_html(source: &str) -> SanitizedWidget {
             continue;
         }
         let lower = name.to_ascii_lowercase();
-        // The tag's end, honouring quotes.
-        let mut j = name_start + name.len();
-        let mut quote: Option<char> = None;
-        let bytes: Vec<char> = input[j..].chars().collect();
-        let mut consumed = 0usize;
+        // The tag's end, honouring quotes — single linear scan (zero O(N^2) allocation).
+        let j = name_start + name.len();
+        let mut quote: Option<u8> = None;
+        let bytes = input.as_bytes();
+        let mut k = j;
         let mut ended = false;
-        for ch in &bytes {
-            consumed += ch.len_utf8();
+        while k < n {
+            let b = bytes[k];
+            k += 1;
             match quote {
-                Some(q) if *ch == q => quote = None,
+                Some(q) if b == q => quote = None,
                 Some(_) => {}
-                None if *ch == '"' || *ch == '\'' => quote = Some(*ch),
-                None if *ch == '>' => {
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
                     ended = true;
                     break;
                 }
                 None => {}
             }
         }
-        let attr_text = input[j..j + consumed - usize::from(ended)].to_string();
-        j += consumed;
-        i = j;
+        let attr_end = if ended { k - 1 } else { k };
+        let attr_text = &input[j..attr_end];
+        i = k;
         if !ended {
             findings.insert(WidgetFinding::Repaired);
         }
@@ -833,5 +960,34 @@ mod tests {
             format_widget_status_banner("   "),
             "Live widget encountered a script error."
         );
+    }
+
+    #[test]
+    fn sanitize_handles_large_widget_in_linear_time_and_peeks_title() {
+        let mut big = String::from("<html><head><title>Large Dashboard</title></head><body>");
+        for idx in 0..2_000 {
+            big.push_str(&format!(
+                "<div class=\"row\" data-idx=\"{idx}\"><span>Item {idx}</span></div>"
+            ));
+        }
+        big.push_str("</body></html>");
+
+        assert_eq!(peek_title(&big).as_deref(), Some("Large Dashboard"));
+        assert_eq!(
+            peek_title(r#"{"title":"Loan Simulator","inputs":[]"#).as_deref(),
+            Some("Loan Simulator")
+        );
+
+        let started = std::time::Instant::now();
+        let sanitized = sanitize_cached(&big);
+        let elapsed = started.elapsed();
+        assert_eq!(sanitized.title.as_deref(), Some("Large Dashboard"));
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "sanitize took {elapsed:?} on a 2,000-tag widget (regression to quadratic time)"
+        );
+        // Second call returns the cached Arc immediately.
+        let cached = sanitize_cached(&big);
+        assert!(Arc::ptr_eq(&sanitized, &cached));
     }
 }
