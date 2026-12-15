@@ -1,8 +1,10 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(any(not(debug_assertions), feature = "portable-preview"), windows_subsystem = "windows")]
 
 mod browser_pane;
+mod chrome_cdp;
 mod mobile_server;
 mod relay_client;
+mod personal_sync;
 mod dialogs;
 mod icons;
 mod inline_widget;
@@ -10,6 +12,7 @@ mod live_widget;
 mod model_picker;
 mod pro_checkout;
 mod project_memory;
+mod subscription_auth_flow;
 mod svg_art;
 mod voice;
 mod widget_spec;
@@ -156,6 +159,91 @@ impl<'a> MakeWriter<'a> for DailyLogWriter {
 }
 
 fn main() {
+    // Run native inference outside the UI process. Check this before startup,
+    // single-instance activation, background work or opening the user profile.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new(gestu_win::speech::WORKER_ARG)) {
+        let mode = args.next().unwrap_or_default();
+        let mode_str = mode.to_string_lossy().into_owned();
+        let root = PathBuf::from(args.next().unwrap_or_default());
+        let result = match mode_str.as_str() {
+            "listen" | "voice-chat" | "hands-free" => {
+                let pause_timeout_secs = args
+                    .next()
+                    .and_then(|s| s.to_string_lossy().parse::<f32>().ok())
+                    .filter(|s| s.is_finite())
+                    .unwrap_or(1.6)
+                    .clamp(0.7, 3.5);
+                let asr_model_id = args
+                    .next()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        gestu_win::speech::asr_catalog::DEFAULT_ASR_MODEL_ID.to_string()
+                    });
+                let device_name = args
+                    .next()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let opts = gestu_win::speech::ListenOptions {
+                    device_name,
+                    asr_model_id,
+                    pause_timeout_secs,
+                };
+                gestu_win::speech::run_listen_with_options(&mode_str, &root, &opts)
+            }
+            _ => {
+                let speed = args
+                    .next()
+                    .and_then(|s| s.to_string_lossy().parse::<f32>().ok())
+                    .filter(|s| s.is_finite())
+                    .unwrap_or(1.0);
+                let selection_key = args
+                    .next()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        gestu_win::speech::catalog::default_voice().selection_key(0)
+                    });
+                let default_tuning =
+                    gestu_win::speech::catalog::resolve_selection(&selection_key)
+                        .voice
+                        .default_tuning;
+                let noise_scale = args
+                    .next()
+                    .and_then(|s| s.to_string_lossy().parse::<f32>().ok())
+                    .filter(|s| s.is_finite())
+                    .unwrap_or(default_tuning.noise_scale);
+                let noise_scale_w = args
+                    .next()
+                    .and_then(|s| s.to_string_lossy().parse::<f32>().ok())
+                    .filter(|s| s.is_finite())
+                    .unwrap_or(default_tuning.noise_scale_w);
+                let silence_scale = args
+                    .next()
+                    .and_then(|s| s.to_string_lossy().parse::<f32>().ok())
+                    .filter(|s| s.is_finite())
+                    .unwrap_or(default_tuning.silence_scale);
+                let opts = gestu_win::speech::SpeakOptions {
+                    selection_key,
+                    speed,
+                    tuning: gestu_win::speech::catalog::SherpaTuning {
+                        noise_scale,
+                        noise_scale_w,
+                        silence_scale,
+                    }
+                    .clamped(),
+                };
+                gestu_win::speech::run_with_options(&mode_str, &root, &opts)
+            }
+        };
+        if let Err(error) = result {
+            println!("ERROR:{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let diagnostics = Arc::new(DiagnosticsLogBuffer::with_capacity(500));
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info"));

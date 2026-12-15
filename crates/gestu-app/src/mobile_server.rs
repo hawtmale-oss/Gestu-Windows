@@ -16,10 +16,9 @@
 //! - All operations go through the same `DebugBridge` surface as the
 //!   loopback CLI, so phone and CLI have identical semantics
 //!   (presets + gates included). No separate privileged path.
-//! Known limits: plain HTTP on the trusted LAN (use Tailscale/VPN
-//! for untrusted networks); no per-device scopes yet (approve +
-//! dispatch share one token); QR rendering is a follow-up — the
-//! desktop shows IP:port + code as text for manual entry.
+//! - Every window gets an in-memory TLS key. Compare its certificate
+//!   fingerprint on both screens before sending the six-digit code.
+//!   No HTTP fallback. The same certificate serves subsequent requests.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -34,6 +33,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::AbortHandle;
+use tokio_rustls::{TlsAcceptor, rustls};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 pub const MOBILE_PORT_FILENAME: &str = "mobile.port";
 pub const PAIR_WINDOW_SECS: u64 = 180;
@@ -137,20 +138,55 @@ struct ServerState {
     bridge: Arc<dyn DebugBridge>,
     settings: AppSettings,
     pairing: Arc<MobilePairing>,
+    window_expires: Instant,
+}
+
+pub struct LanOffer {
+    pub address: String,
+    pub code: String,
+    pub fingerprint: String,
+}
+
+// The displayed 128-bit prefix is for visual comparison. The phone
+// saves the full certificate and validates the IP subjectAltName.
+fn fingerprint(cert: &CertificateDer<'_>) -> String {
+    Sha256::digest(cert.as_ref())[..16]
+        .chunks_exact(2)
+        .map(hex::encode_upper)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn lan_tls(ip: &str) -> Result<(TlsAcceptor, CertificateDer<'static>), String> {
+    let identity = rcgen::generate_simple_self_signed(vec![ip.to_owned()])
+        .map_err(|e| format!("Couldn't create a pairing certificate: {e}"))?;
+    let cert = identity.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key.into())
+    .map_err(|e| e.to_string())?;
+    Ok((TlsAcceptor::from(Arc::new(config)), cert))
 }
 
 /// Start (or restart) pairing: bind 0.0.0.0 ephemeral, mint a code,
 /// write `mobile.port`, spawn the accept loop on the controller
-/// runtime. Returns (port, code, lan_ip).
+/// runtime. The certificate is scoped to the displayed IP and listener.
 pub fn start_pairing(
     ctrl: &Arc<crate::state::AppController>,
     bridge: Arc<dyn DebugBridge>,
     data_dir: &Path,
-) -> Result<(u16, String, Option<String>), String> {
+) -> Result<LanOffer, String> {
     let pairing = ctrl.mobile_pairing.clone();
     let settings = ctrl.settings.clone();
     let data_dir = data_dir.to_path_buf();
     ctrl.runtime.block_on(async move {
+        let ip = lan_ip().ok_or("Connect this PC to your local network and try again.")?;
+        let (tls, cert) = lan_tls(&ip)?;
         let listener = TcpListener::bind("0.0.0.0:0")
             .await
             .map_err(|e| format!("Couldn't start phone pairing: {e}"))?;
@@ -168,15 +204,11 @@ pub fn start_pairing(
                 attempts: 0,
             });
         }
-        let ip = lan_ip();
         let _ = std::fs::create_dir_all(&data_dir);
         let port_file = data_dir.join(MOBILE_PORT_FILENAME);
         if std::fs::write(
             &port_file,
-            format!(
-                "PORT={port}\nCODE={code}\nIP={}\n",
-                ip.as_deref().unwrap_or("")
-            ),
+            format!("PORT={port}\nIP={ip}\nTLS=1\n"),
         )
         .is_ok()
         {
@@ -186,14 +218,21 @@ pub fn start_pairing(
             bridge,
             settings,
             pairing: pairing.clone(),
+            window_expires: expires,
         });
         let join = tokio::spawn(async move {
+            let capacity = Arc::new(tokio::sync::Semaphore::new(16));
             loop {
                 let accepted = listener.accept().await;
                 match accepted {
                     Ok((stream, _)) => {
+                        let Ok(permit) = capacity.clone().try_acquire_owned() else { continue };
                         let st = state.clone();
-                        tokio::spawn(handle_connection(stream, st));
+                        let acceptor = tls.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_connection(stream, st, acceptor).await;
+                        });
                     }
                     Err(_) => break,
                 }
@@ -248,17 +287,27 @@ pub fn start_pairing(
                 tracing::info!("mobile listener closed (pairing window expired)");
             }
         });
-        Ok((port, code, ip))
+        Ok(LanOffer {
+            address: format!("{ip}:{port}"),
+            code,
+            fingerprint: fingerprint(&cert),
+        })
     })
 }
 
-async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
+async fn handle_connection(stream: TcpStream, state: Arc<ServerState>, tls: TlsAcceptor) {
     let _ = stream.set_nodelay(true);
-    let (status, body) = match read_request(&mut stream).await {
+    let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await else {
+        return;
+    };
+    let Ok(request) = tokio::time::timeout(Duration::from_secs(10), read_request(&mut stream)).await else {
+        return;
+    };
+    let (status, body) = match request {
         Some(req) => route(&req, &state).await,
         None => (400, json!({ "error": "bad request" }).to_string()),
     };
-    write_response(&mut stream, status, &body).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), write_response(&mut stream, status, &body)).await;
 }
 
 #[derive(Debug)]
@@ -270,7 +319,7 @@ struct Request {
     body: Vec<u8>,
 }
 
-async fn read_request(stream: &mut TcpStream) -> Option<Request> {
+async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -> Option<Request> {
     let mut reader = tokio::io::BufReader::new(stream);
     let mut first = String::new();
     if reader.read_line(&mut first).await.ok()? == 0 {
@@ -439,6 +488,10 @@ async fn handle_pair(req: &Request, state: &Arc<ServerState>) -> (u16, String) {
         .unwrap_or("Phone")
         .to_string();
     let mut guard = state.pairing.window.lock().await;
+    // A handshake begun on a previous listener cannot consume the new window.
+    if guard.as_ref().is_none_or(|w| w.expires != state.window_expires) {
+        return (404, json!({ "error": "pairing window closed" }).to_string());
+    }
     let Some(mut window) = guard.take() else {
         return (404, json!({ "error": "pairing window closed" }).to_string());
     };
@@ -463,7 +516,7 @@ async fn handle_pair(req: &Request, state: &Arc<ServerState>) -> (u16, String) {
     }
 }
 
-async fn write_response(stream: &mut TcpStream, status: u16, body: &str) {
+async fn write_response(stream: &mut tokio_rustls::server::TlsStream<TcpStream>, status: u16, body: &str) {
     let status_text = match status {
         200 => "OK",
         202 => "Accepted",
@@ -619,8 +672,9 @@ mod tests {
         }
     }
 
-    async fn raw_request(port: u16, req: &str) -> (u16, String) {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    async fn raw_request(connector: &tokio_rustls::TlsConnector, port: u16, req: &str) -> (u16, String) {
+        let socket = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+        let mut s = connector.connect("127.0.0.1".try_into().unwrap(), socket).await.expect("TLS");
         s.write_all(req.as_bytes()).await.expect("write");
         let mut resp = Vec::new();
         s.read_to_end(&mut resp).await.expect("read");
@@ -646,6 +700,7 @@ mod tests {
             bridge: Arc::new(FakeBridge),
             settings: settings.clone(),
             pairing,
+            window_expires: Instant::now(),
         };
         let token = "expired-token";
         let hash = hash_token(token);
@@ -682,49 +737,77 @@ mod tests {
                 attempts: 0,
             });
         }
+        let (tls, cert) = lan_tls("127.0.0.1").unwrap();
+        let (_, other_cert) = lan_tls("127.0.0.1").unwrap();
+        assert_ne!(fingerprint(&cert), fingerprint(&other_cert));
+        assert_eq!(fingerprint(&cert).split(' ').count(), 8);
+        let connector_for = |cert| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert).unwrap();
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions().unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            tokio_rustls::TlsConnector::from(Arc::new(config))
+        };
+        let connector = connector_for(cert);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().unwrap().port();
         let state = Arc::new(ServerState {
             bridge: Arc::new(FakeBridge),
             settings: settings.clone(),
             pairing: pairing.clone(),
+            window_expires: pairing.window.lock().await.as_ref().unwrap().expires,
         });
         let server = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
                         let st = state.clone();
-                        tokio::spawn(handle_connection(stream, st));
+                        tokio::spawn(handle_connection(stream, st, tls.clone()));
                     }
                     Err(_) => break,
                 }
             }
         });
 
+        // Neither plain HTTP nor a mismatched TLS peer can spend a code attempt.
+        let mut plain = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        plain.write_all(b"GET /needs-you HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut bytes = Vec::new();
+        let _ = plain.read_to_end(&mut bytes).await;
+        assert!(!bytes.starts_with(b"HTTP/"));
+        let socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        assert!(connector_for(other_cert)
+            .connect("127.0.0.1".try_into().unwrap(), socket).await.is_err());
+        assert_eq!(pairing.window.lock().await.as_ref().unwrap().attempts, 0);
+
         // No token -> 401 on protected route.
-        let (status, _) = raw_request(port, "GET /needs-you HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+        let (status, _) = raw_request(&connector, port, "GET /needs-you HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
         assert_eq!(status, 401);
         // Wrong code -> 401 with remaining attempts.
-        let (status, body) = raw_request(port, &post("/pair", None, r#"{"code":"000000","device_name":"Pixel"}"#)).await;
+        let (status, body) = raw_request(&connector, port, &post("/pair", None, r#"{"code":"000000","device_name":"Pixel"}"#)).await;
         assert_eq!(status, 401, "{body}");
         assert!(body.contains("attempts_remaining"), "{body}");
         // Right code -> token issued (window consumed).
-        let (status, body) = raw_request(port, &post("/pair", None, r#"{"code":"654321","device_name":"Pixel"}"#)).await;
+        let (status, body) = raw_request(&connector, port, &post("/pair", None, r#"{"code":"654321","device_name":"Pixel"}"#)).await;
         assert_eq!(status, 200, "{body}");
         let token = serde_json::from_str::<Value>(&body).unwrap()["token"].as_str().unwrap().to_string();
         assert_eq!(token.len(), 64);
         // Re-pair with same code -> window closed 404.
-        let (status, _) = raw_request(port, &post("/pair", None, r#"{"code":"654321","device_name":"Again"}"#)).await;
+        let (status, _) = raw_request(&connector, port, &post("/pair", None, r#"{"code":"654321","device_name":"Again"}"#)).await;
         assert_eq!(status, 404);
         // Authed needs-you works; bad token does not.
         let (status, body) = raw_request(
-            port,
+            &connector, port,
             &format!("GET /needs-you HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"),
         ).await;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("\"approvals\""), "{body}");
         let (status, _) = raw_request(
-            port,
+            &connector, port,
             "GET /needs-you HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer deadbeef\r\nConnection: close\r\n\r\n",
         ).await;
         assert_eq!(status, 401);

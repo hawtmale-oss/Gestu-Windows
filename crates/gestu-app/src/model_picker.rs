@@ -9,8 +9,8 @@
 
 use std::path::{Path, PathBuf};
 use crate::turn_runtime::{lock_recover, write_recover, read_recover};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gestu_llm::catalog::{
@@ -33,6 +33,10 @@ pub const LOCAL_SERVICE_ID: &str = "litert";
 
 /// When the current background load began, for the composer's "Loading… 12s" readout.
 static WARMUP_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+/// Monotonically increasing generation counter so rapid local model switches supersede stale warm-ups.
+static WARMUP_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Active warm-up cancellation sender so switching models aborts any prior in-flight load.
+static WARMUP_CANCEL: Mutex<Option<tokio::sync::watch::Sender<bool>>> = Mutex::new(None);
 
 /// How long a folder scan is reused before the disk is walked again.
 const MODEL_SCAN_TTL: Duration = Duration::from_secs(8);
@@ -44,25 +48,46 @@ struct ModelScanCache {
 }
 
 static MODEL_SCAN: Mutex<Option<ModelScanCache>> = Mutex::new(None);
+static MODEL_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Folders that commonly hold `.gguf` files and are not yet model folders, with how many
 /// models each holds. Filled once in the background at startup.
 static SUGGESTED_FOLDERS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
 
 /// Local models across the engine's folders, reusing a scan younger than [`MODEL_SCAN_TTL`]
-/// for the same folder set.
+/// for the same folder set. When a cached scan expires on the same folder set, returns the last
+/// known entries immediately and refreshes asynchronously off the UI thread so paint never stalls.
 pub fn cached_local_models(llama: &LocalLlamaEngine) -> Vec<LocalModelEntry> {
     let cfg = llama.config();
     let mut key = vec![cfg.effective_models_dir()];
     key.extend(cfg.extra_model_dirs.iter().cloned());
-    {
+    let stale_hit = {
         let guard = lock_recover(&MODEL_SCAN);
         if let Some(c) = guard.as_ref()
             && c.key == key
-            && c.at.elapsed() < MODEL_SCAN_TTL
         {
-            return c.entries.clone();
+            if c.at.elapsed() < MODEL_SCAN_TTL {
+                return c.entries.clone();
+            }
+            Some(c.entries.clone())
+        } else {
+            None
         }
+    };
+    if let Some(entries) = stale_hit {
+        if !MODEL_SCAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            let llama_bg = llama.clone();
+            std::thread::spawn(move || {
+                let fresh = llama_bg.discover_model_entries();
+                *lock_recover(&MODEL_SCAN) = Some(ModelScanCache {
+                    at: Instant::now(),
+                    key,
+                    entries: fresh,
+                });
+                MODEL_SCAN_IN_FLIGHT.store(false, Ordering::Release);
+            });
+        }
+        return entries;
     }
     let entries = llama.discover_model_entries();
     *lock_recover(&MODEL_SCAN) = Some(ModelScanCache {
@@ -359,11 +384,35 @@ impl AppController {
         let active_id = active.as_ref().map(|i| i.instance_id.clone()).unwrap_or_default();
         let local_active = self.active_is_local();
 
+        let exp_sub_enabled =
+            gestu_llm::subscription_auth::experimental_subscription_auth_enabled(&self.settings);
+
         let cloud = self
             .settings
             .configured_service_instances()
             .into_iter()
             .filter(|i| !service_by_id(&i.service_id).is_on_device)
+            .filter(|i| {
+                exp_sub_enabled
+                    || gestu_llm::subscription_auth::subscription_instance_display_name(
+                        &i.instance_id,
+                    )
+                    .is_none()
+            })
+            .filter(|i| !self.free_cloud.is_managed_instance(&i.instance_id)
+                || self.free_cloud.trial_remaining().is_ok_and(|n| n > 0))
+            .filter(|i| {
+                if !self.settings.total_privacy_mode() { return true; }
+                let url = self.settings.instance_base_url(&i.instance_id);
+                let base = if url.trim().is_empty() && i.service_id == "openai-compatible" {
+                    gestu_llm::catalog::DEFAULT_OPENAI_COMPATIBLE_BASE_URL
+                } else { url.as_str() };
+                !self.free_cloud.is_managed_instance(&i.instance_id)
+                    && i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
+                    && gestu_llm::engine::is_loopback_url(base)
+            })
+            .filter(|i| i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
+                || self.pro_manager.managed_base_url_for_instance(i).is_some())
             .map(|inst| {
                 let (title, subtitle) = self.instance_titles(&inst);
                 ModelChoice {
@@ -397,9 +446,29 @@ impl AppController {
     /// `(title, subtitle)` for a cloud instance row: the model is the title, the provider the
     /// caption; managed routes read as their tier.
     pub fn instance_titles(&self, inst: &ServiceInstance) -> (String, String) {
+        if self.free_cloud.is_managed_instance(&inst.instance_id) {
+            return ("Gestu Cloud trial".into(), self.free_cloud.trial_label());
+        }
+        if inst.instance_id == gestu_llm::subscription_auth::OPENAI_SIWC_INSTANCE_ID {
+            let model = self.settings.instance_effective_model_id(&inst.instance_id);
+            let title = if model.is_empty() {
+                gestu_llm::subscription_auth::OPENAI_SIWC_DEFAULT_MODEL.to_string()
+            } else {
+                model
+            };
+            let ident = gestu_llm::subscription_auth::load_openai_siwc_session(&self.settings)
+                .map(|s| s.display_identity())
+                .unwrap_or_else(|| "ChatGPT OAuth".into());
+            return (title, format!("ChatGPT Subscription · {ident}"));
+        }
+        if let Some(sub_label) =
+            gestu_llm::subscription_auth::subscription_instance_display_name(&inst.instance_id)
+        {
+            return (sub_label.to_string(), "Official CLI Subscription".into());
+        }
         let provider = self.pro_manager.display_name_for_instance(inst);
         let svc = service_by_id(&inst.service_id);
-        if self.pro_manager.managed_base_url_for_service(&svc).is_some() {
+        if self.pro_manager.managed_base_url_for_instance(inst).is_some() {
             return ("Pro Tier".into(), provider);
         }
         let model = self.settings.instance_effective_model_id(&inst.instance_id);
@@ -413,6 +482,11 @@ impl AppController {
 
     /// Makes a cloud instance current.
     pub fn select_service_instance(&self, instance_id: &str) {
+        if self.free_cloud.is_managed_instance(instance_id) {
+            self.select_trial();
+            return;
+        }
+        if self.voice_mode() { self.end_voice_session(); }
         self.settings.set_current_service_id(instance_id);
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
@@ -432,6 +506,7 @@ impl AppController {
 
     /// Points chat at a local model (`.gguf`, `.basalt`, or SafeTensors directory) and starts loading it.
     pub fn select_local_model(self: &Arc<Self>, path: &Path) {
+        if self.voice_mode() { self.end_voice_session(); }
         let selector = path
             .to_string_lossy()
             .trim()
@@ -476,11 +551,16 @@ impl AppController {
     }
 
     /// Loads the selected local model in the background and keeps the composer's readout ticking
-    /// while it loads.
+    /// while it loads. Cancels and supersedes any earlier in-flight warm-up when switching rapidly.
     pub fn warm_up_local_model(self: &Arc<Self>) {
         let Some(path) = self.selected_local_model_path() else {
             return;
         };
+        let warmup_gen = WARMUP_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        if let Some(prev) = lock_recover(&WARMUP_CANCEL).replace(cancel_tx) {
+            let _ = prev.send(true);
+        }
         *lock_recover(&WARMUP_STARTED) = Some(Instant::now());
         let llama = self.local_llama.clone();
         let ui_tx = self.ui_tx.clone();
@@ -488,9 +568,12 @@ impl AppController {
         let ticker_llama = self.local_llama.clone();
         let ticker_tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            // Refresh the readout while the load runs; stop as soon as it settles.
+            // Refresh the readout while the load runs; stop as soon as it settles or is superseded.
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
+                if WARMUP_GENERATION.load(Ordering::SeqCst) != warmup_gen {
+                    break;
+                }
                 let _ = ticker_tx.send(UiNotification::Refresh);
                 if ticker_llama.status_snapshot().state != LocalEngineState::Initializing
                     && lock_recover(&WARMUP_STARTED).is_none()
@@ -500,9 +583,14 @@ impl AppController {
             }
         });
         self.runtime.spawn(async move {
-            let res = llama.ensure_started(&selector, None).await;
+            let res = llama.ensure_started(&selector, Some(&cancel_rx)).await;
+            if WARMUP_GENERATION.load(Ordering::SeqCst) != warmup_gen {
+                return;
+            }
             *lock_recover(&WARMUP_STARTED) = None;
-            if let Err(e) = res {
+            if let Err(e) = res
+                && !matches!(e, gestu_llm::local_llama::LocalLlamaError::Cancelled)
+            {
                 let _ = ui_tx.send(UiNotification::StatusMessage(format!(
                     "Local model failed to load: {e}"
                 )));
@@ -569,7 +657,7 @@ impl AppController {
             };
         }
 
-        let is_pro = self.pro_manager.managed_base_url_for_service(&svc).is_some();
+        let is_pro = self.pro_manager.managed_base_url_for_instance(&inst).is_some();
         let model_id = self
             .pro_manager
             .managed_prompt_alias(&inst)
@@ -643,6 +731,10 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             c.add_model_folder(Path::new(&arg("path")));
             json!({ "ok": true, "folders": c.model_folders() })
         }
+        "remove_model_folder" => {
+            c.remove_model_folder(&arg("path"));
+            json!({ "ok": true, "folders": c.model_folders() })
+        }
         "select_local_model" => {
             let p = PathBuf::from(arg("path"));
             c.select_local_model(&p);
@@ -668,9 +760,49 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             c.reload_local_llama_config();
             json!({ "ok": true, "ctx_size": next.normalized().ctx_size })
         }
+        "set_vram_headroom" => {
+            let mut next = c.settings.local_engine_launch_config();
+            next.vram_headroom_mb = arg("mb").parse().unwrap_or(1536);
+            c.settings.set_local_engine_launch_config(&next);
+            c.reload_local_llama_config();
+            json!({ "ok": true, "vram_headroom_mb": next.normalized().vram_headroom_mb })
+        }
+        "set_shell_sandbox" => {
+            c.settings.set_shell_sandbox_mode(&arg("mode"));
+            refresh();
+            json!({ "ok": true, "mode": c.settings.shell_sandbox_mode() })
+        }
+        "set_kv_in_ram" => {
+            let mut next = c.settings.local_engine_launch_config();
+            next.kv_cache_in_ram = matches!(arg("enabled").as_str(), "true" | "1" | "on");
+            c.settings.set_local_engine_launch_config(&next);
+            c.reload_local_llama_config();
+            json!({ "ok": true, "kv_cache_in_ram": next.kv_cache_in_ram })
+        }
+        "set_llama_server_exe" => {
+            let mut next = c.settings.local_engine_launch_config();
+            next.server_exe_path = arg("path");
+            c.settings.set_local_engine_launch_config(&next);
+            c.reload_local_llama_config();
+            json!({ "ok": true, "server_exe_path": next.server_exe_path })
+        }
+        "set_kv_quant" => {
+            let mut next = c.settings.local_engine_launch_config();
+            next.kv_cache_quant = arg("quant");
+            c.settings.set_local_engine_launch_config(&next);
+            c.reload_local_llama_config();
+            json!({ "ok": true, "kv_cache_quant": next.normalized().kv_cache_quant })
+        }
         "send" => {
             c.send_user_message(arg("text"));
             json!({ "ok": true })
+        }
+        "attach_file" => {
+            let p = PathBuf::from(arg("path"));
+            match c.add_attachment_from_path(&p) {
+                Ok(()) => json!({ "ok": true, "path": p.display().to_string() }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
         }
         "open_widget" => {
             // Debug path: assume a dark system theme (only matters for the System theme mode).
@@ -731,6 +863,13 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
         "open_services" => {
             *write_recover(&c.active_settings_section) =
                 crate::state::SettingsSection::Services;
+            *write_recover(&c.active_route) = crate::state::AppRoute::Settings;
+            refresh();
+            json!({ "ok": true })
+        }
+        "open_local_ai" => {
+            *write_recover(&c.active_settings_section) =
+                crate::state::SettingsSection::LocalAi;
             *write_recover(&c.active_route) = crate::state::AppRoute::Settings;
             refresh();
             json!({ "ok": true })

@@ -1,23 +1,13 @@
-//! Gestu Pro on desktop: the only managed-AI option.
-//!
-//! The Windows app is free to use with the user's own API keys or local models, but it offers no
-//! free managed inference: Gestu's managed AI comes with Pro, billed monthly or yearly. Buying opens
-//! Stripe checkout (through the entitlement service) in the browser; the welcome page then shows a
-//! one-time activation code the user redeems in Settings.
-
-use std::sync::Arc;
-
-use gestu_llm::catalog::service_by_id;
-use gestu_llm::pro::{ENTITLEMENT_BASE_URL, is_managed_gateway_url};
-use gestu_storage::settings::KEY_FREE_MANAGED_INSTANCE_ID;
-
+//! Desktop checkout for monthly Pro and the one-time Pro Unlock.
 use crate::state::{AppController, UiNotification};
+use gestu_llm::pro::ENTITLEMENT_BASE_URL;
+use std::sync::Arc;
 
 /// How Pro is billed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProBilling {
     Monthly,
-    Yearly,
+    Unlock,
 }
 
 impl ProBilling {
@@ -25,15 +15,15 @@ impl ProBilling {
     pub fn plan_param(self) -> &'static str {
         match self {
             Self::Monthly => "monthly",
-            Self::Yearly => "yearly",
+            Self::Unlock => "lifetime",
         }
     }
 
     /// The price as the pricing page states it (USD).
     pub fn price_label(self) -> &'static str {
         match self {
-            Self::Monthly => "$14.99 / month",
-            Self::Yearly => "$149.99 / year",
+            Self::Monthly => "$7.99 / month",
+            Self::Unlock => "$29.99 once",
         }
     }
 }
@@ -48,16 +38,15 @@ pub fn checkout_request_body(billing: ProBilling) -> serde_json::Value {
     })
 }
 
-/// True for a provider row that is the old Gestu Free managed route.
-pub fn is_free_tier_row(instance_id: &str, service_id: &str, base_url: &str, free_id: &str) -> bool {
-    (!free_id.trim().is_empty() && instance_id == free_id)
-        || service_id == "gestu-free"
-        || (service_id == "openai-compatible" && is_managed_gateway_url(base_url))
-}
-
 impl AppController {
     /// Opens Stripe checkout for Pro in the browser.
     pub fn start_pro_checkout(self: &Arc<Self>, billing: ProBilling) {
+        if self.settings.total_privacy_mode() {
+            let _ = self.ui_tx.send(UiNotification::StatusMessage(
+                "Total Privacy is on. Online checkout is disabled.".into(),
+            ));
+            return;
+        }
         let this = Arc::clone(self);
         let _ = self.ui_tx.send(UiNotification::StatusMessage(format!(
             "Opening checkout for Gestu Pro ({})…",
@@ -91,41 +80,6 @@ impl AppController {
             let _ = this.ui_tx.send(UiNotification::Refresh);
         });
     }
-
-    /// Removes the old Gestu Free managed route, if an earlier build set one up: desktop has no
-    /// free managed inference. Run once at startup.
-    pub fn remove_free_tier_rows(&self) {
-        let free_id = self
-            .settings
-            .get_string(KEY_FREE_MANAGED_INSTANCE_ID)
-            .unwrap_or_default();
-        let mut list = self.settings.configured_service_instances();
-        let before = list.len();
-        let mut removed = Vec::new();
-        list.retain(|i| {
-            let base = self.settings.instance_base_url(&i.instance_id);
-            let free = is_free_tier_row(&i.instance_id, &i.service_id, &base, &free_id)
-                && !service_by_id(&i.service_id).is_on_device;
-            if free {
-                removed.push(i.instance_id.clone());
-            }
-            !free
-        });
-        if list.len() == before {
-            return;
-        }
-        self.settings.set_configured_service_instances(&list);
-        for id in &removed {
-            self.settings.remove_instance_settings(id);
-        }
-        self.settings.put_string(KEY_FREE_MANAGED_INSTANCE_ID, "");
-        if removed.contains(&self.settings.current_service_id())
-            && let Some(first) = list.first()
-        {
-            self.settings.set_current_service_id(&first.instance_id);
-        }
-        tracing::info!(count = removed.len(), "removed the retired Gestu Free managed route");
-    }
 }
 
 #[cfg(test)]
@@ -134,16 +88,15 @@ mod tests {
 
     #[test]
     fn checkout_asks_for_the_right_plan() {
-        assert_eq!(checkout_request_body(ProBilling::Monthly)["plan"], "monthly");
-        assert_eq!(checkout_request_body(ProBilling::Yearly)["plan"], "yearly");
-        assert_eq!(ProBilling::Yearly.price_label(), "$149.99 / year");
-    }
-
-    #[test]
-    fn recognises_free_tier_rows_only() {
-        assert!(is_free_tier_row("gestu-free-cloud", "openai-compatible", "", "gestu-free-cloud"));
-        assert!(is_free_tier_row("x", "gestu-free", "", ""));
-        assert!(!is_free_tier_row("openai-1", "openai", "https://api.openai.com/v1", ""));
-        assert!(!is_free_tier_row("custom", "openai-compatible", "http://localhost:1234/v1", ""));
+        assert_eq!(
+            checkout_request_body(ProBilling::Monthly)["plan"],
+            "monthly"
+        );
+        assert_eq!(
+            checkout_request_body(ProBilling::Unlock)["plan"],
+            "lifetime"
+        );
+        assert_eq!(ProBilling::Unlock.price_label(), "$29.99 once");
+        assert_eq!(ProBilling::Monthly.price_label(), "$7.99 / month");
     }
 }

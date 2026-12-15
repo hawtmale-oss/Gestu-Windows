@@ -77,6 +77,153 @@ pub fn runtime_for(
     )
 }
 
+/// Live metadata for an in-flight tool call (including exact shell commands, file paths,
+/// URLs, search queries, and elapsed execution time) shown in Chat while executing.
+#[derive(Debug, Clone)]
+pub struct LiveToolCall {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub subtitle: Option<String>,
+    pub is_shell: bool,
+    pub started_at: Instant,
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Extracts a clean, human-readable preview (`(detail, subtitle, is_shell)`) from a tool name
+/// and its raw JSON arguments so users can see the exact shell command or target while it runs.
+pub fn summarize_live_tool_call(name: &str, arguments: &str) -> (String, Option<String>, bool) {
+    let lower = name.trim().to_ascii_lowercase();
+    let parsed = serde_json::from_str::<serde_json::Value>(arguments).ok();
+    let str_field = |key: &str| -> Option<String> {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    if matches!(lower.as_str(), "execute_shell_command" | "bg_start") {
+        let cmd = str_field("command")
+            .or_else(|| str_field("cmd"))
+            .or_else(|| str_field("script"))
+            .unwrap_or_else(|| arguments.trim().to_string());
+        let cwd = str_field("cwd")
+            .or_else(|| str_field("working_directory"))
+            .map(|c| format!("cwd: {}", truncate_chars(&c, 90)));
+        return (truncate_chars(&cmd, 420), cwd, true);
+    }
+
+    if lower.starts_with("fs_") || lower == "apply_patch" || lower == "open_file" {
+        let target = str_field("path")
+            .or_else(|| str_field("file_path"))
+            .or_else(|| str_field("target"))
+            .or_else(|| str_field("pattern"));
+        let extra = str_field("query")
+            .or_else(|| str_field("pattern"))
+            .filter(|q| target.as_deref() != Some(q.as_str()))
+            .map(|q| format!("pattern: {}", truncate_chars(&q, 90)));
+        if let Some(t) = target {
+            return (truncate_chars(&t, 220), extra, false);
+        }
+    }
+
+    if matches!(lower.as_str(), "browser_navigate" | "web_fetch" | "open_url")
+        && let Some(url) = str_field("url")
+    {
+        return (truncate_chars(&url, 220), None, false);
+    }
+
+    if lower == "web_search"
+        && let Some(q) = str_field("query")
+    {
+        return (truncate_chars(&q, 200), None, false);
+    }
+
+    if lower == "browser_eval"
+        && let Some(expr) = str_field("expression").or_else(|| str_field("script"))
+    {
+        return (truncate_chars(&expr, 260), None, true);
+    }
+
+    if lower == "browser_click" {
+        if let Some(sel) = str_field("selector").or_else(|| str_field("text")) {
+            return (truncate_chars(&sel, 160), None, false);
+        }
+        if let (Some(x), Some(y)) = (
+            parsed.as_ref().and_then(|v| v.get("x")).and_then(|v| v.as_f64()),
+            parsed.as_ref().and_then(|v| v.get("y")).and_then(|v| v.as_f64()),
+        ) {
+            let cs = str_field("coord_space").unwrap_or_else(|| "screenshot".into());
+            return (format!("click ({x:.0}, {y:.0}) [{cs}]"), None, false);
+        }
+        if let Some(idx) = parsed.as_ref().and_then(|v| v.get("index")).and_then(|v| v.as_u64()) {
+            return (format!("click element [{idx}]"), None, false);
+        }
+    }
+
+    if lower == "browser_screenshot" {
+        if let (Some(x), Some(y)) = (
+            parsed.as_ref().and_then(|v| v.get("x")).and_then(|v| v.as_f64()),
+            parsed.as_ref().and_then(|v| v.get("y")).and_then(|v| v.as_f64()),
+        ) {
+            return (format!("region crop at ({x:.0}, {y:.0})"), None, false);
+        }
+        if let Some(wait) = parsed.as_ref().and_then(|v| v.get("wait_ms")).and_then(|v| v.as_u64())
+            && wait > 0
+        {
+            return (format!("viewport capture (wait {wait}ms)"), None, false);
+        }
+        return ("viewport capture".to_string(), None, false);
+    }
+
+    if lower.starts_with("subagent") {
+        let role = str_field("role").or_else(|| str_field("agent_id"));
+        let prompt = str_field("prompt")
+            .or_else(|| str_field("message"))
+            .map(|p| truncate_chars(&p, 160));
+        if let Some(r) = role {
+            return (r, prompt, false);
+        }
+    }
+
+    if let Some(obj) = parsed.as_ref().and_then(|v| v.as_object()) {
+        let parts: Vec<String> = obj
+            .iter()
+            .take(4)
+            .map(|(k, v)| {
+                let val = match v {
+                    serde_json::Value::String(s) => truncate_chars(s, 90),
+                    other => truncate_chars(&other.to_string(), 70),
+                };
+                format!("{k}={val}")
+            })
+            .collect();
+        if !parts.is_empty() {
+            return (truncate_chars(&parts.join(" · "), 240), None, false);
+        }
+    }
+
+    let raw = arguments.trim();
+    if raw.is_empty() || raw == "{}" {
+        (String::new(), None, false)
+    } else {
+        (truncate_chars(raw, 220), None, false)
+    }
+}
+
 /// All mutable state belonging to one conversation's in-flight turn.
 /// Field types/semantics mirror the former `AppController` singletons
 /// exactly (`AtomicBool` guard, `RwLock<String>` stream buffers,
@@ -86,7 +233,10 @@ pub struct TurnRuntime {
     pub stream_text: RwLock<String>,
     pub stream_reasoning: RwLock<String>,
     pub stream_status: RwLock<String>,
+    pub active_tools: RwLock<Vec<LiveToolCall>>,
     pub stream_started_at: Mutex<Option<Instant>>,
+    pub stream_first_token_at: Mutex<Option<Instant>>,
+    pub stream_emitted_chars: AtomicUsize,
     pub pending_steering_count: AtomicUsize,
     pub steering_queue: Arc<SteeringQueue>,
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
@@ -99,7 +249,10 @@ impl TurnRuntime {
             stream_text: RwLock::new(String::new()),
             stream_reasoning: RwLock::new(String::new()),
             stream_status: RwLock::new(String::new()),
+            active_tools: RwLock::new(Vec::new()),
             stream_started_at: Mutex::new(None),
+            stream_first_token_at: Mutex::new(None),
+            stream_emitted_chars: AtomicUsize::new(0),
             pending_steering_count: AtomicUsize::new(0),
             steering_queue: Arc::new(SteeringQueue::new()),
             cancel_tx: Mutex::new(None),
@@ -162,7 +315,10 @@ impl TurnRuntime {
         *write_recover(&self.stream_text) = String::new();
         *write_recover(&self.stream_reasoning) = String::new();
         *write_recover(&self.stream_status) = "Thinking...".into();
+        write_recover(&self.active_tools).clear();
         *lock_recover(&self.stream_started_at) = Some(Instant::now());
+        *lock_recover(&self.stream_first_token_at) = None;
+        self.stream_emitted_chars.store(0, Ordering::Relaxed);
         self.steering_queue.clear();
         self.pending_steering_count.store(0, Ordering::SeqCst);
     }
@@ -171,18 +327,97 @@ impl TurnRuntime {
     /// `spawn_turn_from_history`.
     pub fn finish_turn(&self) {
         self.is_streaming.store(false, Ordering::SeqCst);
+        write_recover(&self.active_tools).clear();
         *lock_recover(&self.stream_started_at) = None;
+        *lock_recover(&self.stream_first_token_at) = None;
+        self.stream_emitted_chars.store(0, Ordering::Relaxed);
         self.steering_queue.clear();
         self.pending_steering_count.store(0, Ordering::SeqCst);
         *write_recover(&self.stream_status) = String::new();
     }
 
+    pub fn start_tool(&self, id: String, name: String, arguments: &str) {
+        let (detail, subtitle, is_shell) = summarize_live_tool_call(&name, arguments);
+        let mut guard = write_recover(&self.active_tools);
+        if let Some(existing) = guard.iter_mut().find(|t| !id.is_empty() && t.id == id) {
+            existing.detail = detail;
+            existing.subtitle = subtitle;
+            existing.is_shell = is_shell;
+            return;
+        }
+        guard.push(LiveToolCall {
+            id,
+            name,
+            detail,
+            subtitle,
+            is_shell,
+            started_at: Instant::now(),
+        });
+    }
+
+    pub fn finish_tool(&self, id: &str, name: &str) {
+        let mut guard = write_recover(&self.active_tools);
+        if !id.is_empty()
+            && let Some(pos) = guard.iter().position(|t| t.id == id)
+        {
+            guard.remove(pos);
+            return;
+        }
+        if let Some(pos) = guard.iter().position(|t| t.name == name) {
+            guard.remove(pos);
+        }
+    }
+
+    pub fn active_tools_snapshot(&self) -> Vec<LiveToolCall> {
+        read_recover(&self.active_tools).clone()
+    }
+
+    pub fn has_active_tools(&self) -> bool {
+        !read_recover(&self.active_tools).is_empty()
+    }
+
+    fn note_stream_chars(&self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        {
+            let mut first = lock_recover(&self.stream_first_token_at);
+            if first.is_none() {
+                *first = Some(Instant::now());
+            }
+        }
+        self.stream_emitted_chars
+            .fetch_add(delta.chars().count(), Ordering::Relaxed);
+    }
+
     pub fn append_text(&self, delta: &str) {
+        self.note_stream_chars(delta);
         write_recover(&self.stream_text).push_str(delta);
     }
 
     pub fn append_reasoning(&self, delta: &str) {
+        self.note_stream_chars(delta);
         write_recover(&self.stream_reasoning).push_str(delta);
+    }
+
+    /// Returns `(live_estimated_tok_per_sec, ttft_secs)` for the active stream.
+    pub fn live_stream_metrics(&self) -> (Option<f64>, Option<f32>) {
+        let started = *lock_recover(&self.stream_started_at);
+        let first = *lock_recover(&self.stream_first_token_at);
+        let ttft = match (started, first) {
+            (Some(s), Some(f)) => Some(f.saturating_duration_since(s).as_secs_f32()),
+            _ => None,
+        };
+        let chars = self.stream_emitted_chars.load(Ordering::Relaxed);
+        let live_tps = first.and_then(|f| {
+            let decode_secs = f.elapsed().as_secs_f64();
+            if decode_secs >= 0.15 && chars >= 8 {
+                Some((chars as f64 / 3.8) / decode_secs)
+            } else {
+                None
+            }
+        });
+        (live_tps, ttft)
     }
 
     pub fn set_status(&self, status: impl Into<String>) {
@@ -645,5 +880,33 @@ mod tests {
         assert!(streaming.load(Ordering::SeqCst));
         let back_text: String = text.read().expect("st").clone();
         assert_eq!(back_text, "hello A");
+    }
+
+    #[test]
+    fn live_tool_tracking_extracts_shell_commands_and_clears_on_finish() {
+        let rt = TurnRuntime::new("conv-live-tools");
+        rt.start_tool(
+            "call-1".into(),
+            "execute_shell_command".into(),
+            r#"{"command":"cargo test -p gestu-app","cwd":"C:\\repo"}"#,
+        );
+        rt.start_tool(
+            "call-2".into(),
+            "browser_navigate".into(),
+            r#"{"url":"https://example.com/dashboard"}"#,
+        );
+        assert!(rt.has_active_tools());
+        let snap = rt.active_tools_snapshot();
+        assert_eq!(snap.len(), 2);
+        assert!(snap[0].is_shell);
+        assert_eq!(snap[0].detail, "cargo test -p gestu-app");
+        assert_eq!(snap[0].subtitle.as_deref(), Some("cwd: C:\\repo"));
+        assert!(!snap[1].is_shell);
+        assert_eq!(snap[1].detail, "https://example.com/dashboard");
+
+        rt.finish_tool("call-1", "execute_shell_command");
+        assert_eq!(rt.active_tools_snapshot().len(), 1);
+        rt.finish_turn();
+        assert!(!rt.has_active_tools());
     }
 }

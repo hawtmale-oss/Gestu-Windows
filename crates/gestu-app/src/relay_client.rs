@@ -11,6 +11,8 @@
 //! ever sees ciphertext and metadata.
 
 mod job_sync;
+pub(crate) mod polling;
+use tokio::time::Instant;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -37,9 +39,7 @@ pub const RELAY_BASE_URL: &str = "https://api.gestu.ca";
 const HKDF_INFO: &[u8] = b"gestu-relay-v1";
 const CLAIM_POLL_SECS: u64 = 5;
 const CLAIM_POLLS: u32 = 60;
-/// S54: 5s (was 20s) — approve round-trips were visibly spinning for up
-/// to two poll cycles; 12 tiny KV reads/min is negligible load.
-const INBOX_POLL_SECS: u64 = 2;
+
 
 fn relay_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -175,6 +175,9 @@ pub fn parse_claim(v: &Value, priv_bytes: &[u8; 32]) -> Option<ClaimData> {
 /// completion the claim poller stores the pairing and starts the
 /// inbox poller.
 pub async fn start_relay_pairing(ctrl: &Arc<AppController>) -> Result<String, String> {
+    if ctrl.settings.total_privacy_mode() {
+        return Err("Total Privacy pauses relay pairing.".into());
+    }
     let (priv_bytes, pub_b64) = identity_keys(ctrl)?;
     let code = gen_code();
     let code_hash = hash_token(&code);
@@ -199,6 +202,7 @@ pub async fn start_relay_pairing(ctrl: &Arc<AppController>) -> Result<String, St
         let client = relay_client();
         for _ in 0..CLAIM_POLLS {
             tokio::time::sleep(Duration::from_secs(CLAIM_POLL_SECS)).await;
+            if ctrl_claim.settings.total_privacy_mode() { break; }
             let Ok(resp) = client
                 .post(format!("{RELAY_BASE_URL}/relay/pair/claim"))
                 .json(&json!({ "code": code_for_poll }))
@@ -218,8 +222,10 @@ pub async fn start_relay_pairing(ctrl: &Arc<AppController>) -> Result<String, St
                 tracing::warn!("relay claim envelope did not decrypt");
                 continue;
             };
+            if ctrl_claim.settings.total_privacy_mode() { break; }
             let phone_name = claim.phone_name.clone();
             let secret = claim.secret.clone();
+            crate::personal_sync::disconnect(&ctrl_claim.settings);
             ctrl_claim.settings.set_relay_pairing(&RelayPairing {
                 device_id: claim.device_id,
                 secret: claim.secret,
@@ -295,8 +301,10 @@ fn handle_relay_command(
     ctrl: &Arc<AppController>,
     payload: &Value,
     sync: &mut job_sync::JobSync,
+    pairing: &RelayPairing,
 ) -> Option<Value> {
     match payload.get("type").and_then(|t| t.as_str()) {
+        Some("personal_sync") => crate::personal_sync::handle(ctrl, pairing, payload),
         Some("approve") => {
             let gate = payload.get("gate").and_then(|x| x.as_str()).unwrap_or("");
             let id = payload.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -564,135 +572,216 @@ fn new_pending_keys(
     out
 }
 
-/// Start the relay inbox poller (idempotent per controller).
+/// A single relay task owns all HTTP checks. Gate changes, pairing and
+/// explicit UI actions can wake it without starting a second poller.
 pub fn start_relay_poller(ctrl: &Arc<AppController>) {
     use std::sync::atomic::Ordering;
-    if ctrl
-        .relay_poller_running
-        .swap(true, Ordering::SeqCst)
-    {
+    if ctrl.relay_poller_running.swap(true, Ordering::SeqCst) {
+        ctrl.relay_control.request();
         return;
     }
-    let ctrl_poll = ctrl.clone();
-    ctrl.runtime.spawn(async move {
+    let runtime = ctrl.runtime.handle().clone();
+    let ctrl = ctrl.clone();
+    runtime.spawn(async move {
         let client = relay_client();
-        let mut prev_pending: HashSet<(String, u64)> = HashSet::new();
+        let control = &ctrl.relay_control;
+        let mut prev_pending = HashSet::new();
         let mut jobs = job_sync::JobSync::default();
-        loop {
-            tokio::time::sleep(Duration::from_secs(INBOX_POLL_SECS)).await;
-            let Some(pairing) = ctrl_poll.settings.relay_pairing() else {
+        let mut device = String::new();
+        let mut schedule = polling::Schedule::new(Instant::now());
+        let mut restart_if_repaired = true;
+        while let Some(pairing) = ctrl.settings.relay_pairing() {
+            if ctrl.settings.total_privacy_mode() {
+                control.publish(Duration::ZERO);
+                control.wait(None).await;
+                schedule.activate(Instant::now());
+                continue;
+            }
+            if device != pairing.device_id {
+                device.clone_from(&pairing.device_id);
+                prev_pending.clear();
+                jobs.bind(&device);
+                schedule = polling::Schedule::new(Instant::now());
+            }
+            if let Some(delay) = schedule.cooldown(Instant::now()) {
+                control.wait(Some(delay)).await;
+                continue;
+            }
+            let Ok((priv_bytes, _)) = identity_keys(&ctrl) else {
+                restart_if_repaired = false;
                 break;
             };
-            jobs.bind(&pairing.device_id);
-            let Ok((priv_bytes, _)) = identity_keys(&ctrl_poll) else { break };
-            let inbox = client
-                .get(format!(
-                    "{RELAY_BASE_URL}/relay/inbox?device_id={}&to=desktop",
-                    pairing.device_id
-                ))
-                .bearer_auth(&pairing.secret)
-                .send()
-                .await;
-            // Inbox handling is best-effort per cycle: a failed fetch/parse falls
-            // through to the push-notify check below (pending_queue() is local and
-            // infallible) instead of skipping it. The one exception is 401, which
-            // breaks out before notify, exactly as before.
-            if let Ok(resp) = inbox {
-                if resp.status().as_u16() == 401 {
-                    // Revoked server-side: forget the pairing locally and stop.
-                    tracing::warn!("relay: device revoked server-side; clearing local pairing");
-                    ctrl_poll.settings.clear_relay_pairing();
-                    break;
-                }
-                if resp.status().is_success() {
-                    if let Ok(v) = resp.json::<Value>().await {
-                        if let Some(messages) = v.get("messages").and_then(|m| m.as_array()) {
-                            let mut ack_ids: Vec<String> = Vec::new();
-                            for msg in messages {
-                                let Some(id) = msg.get("id").and_then(|x| x.as_str()) else { continue };
-                                let Some(envelope) = msg.get("envelope_b64").and_then(|x| x.as_str()) else { continue };
-                                match open_from(&priv_bytes, envelope) {
-                                    Ok(opened) => {
-                                        if let Ok(payload) = serde_json::from_slice::<Value>(&opened) {
-                                            if let Some(reply) = handle_relay_command(&ctrl_poll, &payload, &mut jobs) {
-                                                if let Ok(reply_bytes) =
-                                                    serde_json::to_vec(&reply)
-                                                {
-                                                    if let Ok(sealed) =
-                                                        seal_to(&pairing.phone_pubkey_b64, &reply_bytes)
-                                                    {
-                                                        let _ = relay_send(
-                                                            &client,
-                                                            &pairing.secret,
-                                                            &pairing.device_id,
-                                                            "phone",
-                                                            &sealed,
-                                                        )
-                                                        .await;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        ack_ids.push(id.to_string());
-                                    }
-                                    Err(e) => {
-                                        // Poison envelope: ack it away so it cannot loop forever.
-                                        tracing::warn!("relay: undecryptable message dropped: {e}");
-                                        ack_ids.push(id.to_string());
-                                    }
-                                }
-                            }
-                            if !ack_ids.is_empty() {
-                                let _ = client
-                                    .post(format!("{RELAY_BASE_URL}/relay/ack"))
-                                    .bearer_auth(&pairing.secret)
-                                    .json(&json!({ "device_id": pairing.device_id, "ids": ack_ids }))
-                                    .send()
-                                    .await;
-                            }
-                        }
-                    }
-                }
+            let outcome = poll_inbox(
+                &ctrl,
+                &client,
+                &pairing,
+                &priv_bytes,
+                &mut jobs,
+                &mut schedule,
+            )
+            .await;
+            if ctrl.settings.relay_pairing().as_ref() != Some(&pairing) {
+                continue;
             }
-            // Bot ingress (Slack/GitHub/generic): drain anything the Worker
-            // queued for our alias and turn each message into a PM job.
-            drain_bot_queue(&ctrl_poll, &client, &pairing).await;
-            // Edge-triggered phone push: notify only when a pending approval
-            // appears that was not in last cycle's snapshot. Best-effort and
-            // inline — a failed notify (including a non-configured relay, which
-            // answers 200 delivered:false) must never break the poll loop.
-            // prev_pending updates every cycle this point is reached, so a
-            // persisting approval notifies once, and a resolved-then-reappearing
-            // one (new id) notifies again.
-            let current_pending: HashSet<(String, u64)> = ctrl_poll
+            if matches!(outcome, Inbox::Revoked) {
+                crate::personal_sync::disconnect(&ctrl.settings);
+                ctrl.settings.clear_relay_pairing();
+                // A failed settings write must not immediately retry revoked credentials.
+                restart_if_repaired = ctrl.settings.relay_pairing().as_ref() != Some(&pairing);
+                let _ = ctrl.ui_tx.send(crate::state::UiNotification::Refresh);
+                break;
+            }
+            if ctrl.settings.total_privacy_mode() {
+                continue;
+            }
+            let limited = matches!(outcome, Inbox::Limited);
+            schedule.result(matches!(outcome, Inbox::Ok), limited, Instant::now());
+            let pending: HashSet<(String, u64)> = ctrl
                 .gates
                 .pending_queue()
                 .iter()
                 .map(|entry| (entry.kind.to_string(), entry.id))
                 .collect();
-            if !new_pending_keys(&prev_pending, &current_pending).is_empty() {
-                match client
-                    .post(format!("{RELAY_BASE_URL}/relay/push/notify"))
-                    .bearer_auth(&pairing.secret)
-                    .json(&json!({ "device_id": pairing.device_id }))
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => {}
-                    Ok(resp) => {
-                        tracing::warn!("relay: push notify HTTP {}", resp.status());
-                    }
-                    Err(e) => {
-                        tracing::warn!("relay: push notify failed: {e}");
-                    }
+            if !limited {
+                if !new_pending_keys(&prev_pending, &pending).is_empty() {
+                    schedule.activate(Instant::now());
+                    notify_phone(&client, &pairing).await;
+                }
+                prev_pending = pending;
+                // Both periodic endpoints follow the same cadence. Never run
+                // bot jobs for a phone revoked during the inbox or push call.
+                if !current_pair(&ctrl, &pairing) {
+                    continue;
+                }
+                if drain_bot_queue(&ctrl, &client, &pairing).await {
+                    schedule.activate(Instant::now());
                 }
             }
-            prev_pending = current_pending;
+            let delay = schedule.delay(
+                Instant::now(),
+                !prev_pending.is_empty(),
+                polling::responsive(&ctrl.settings, &device),
+            );
+            if control.publish(delay) {
+                let _ = ctrl.ui_tx.send(crate::state::UiNotification::Refresh);
+            }
+            if control.wait(Some(delay)).await {
+                schedule.activate(Instant::now());
+            }
         }
-        ctrl_poll
-            .relay_poller_running
-            .store(false, Ordering::SeqCst);
+        control.publish(Duration::ZERO);
+        ctrl.relay_poller_running.store(false, Ordering::SeqCst);
+        // A claim can finish between the last settings read and releasing
+        // the running guard. Hand it to a new task in that case.
+        if restart_if_repaired && ctrl.settings.relay_pairing().is_some() {
+            start_relay_poller(&ctrl);
+        }
     });
+}
+
+fn current_pair(ctrl: &AppController, pairing: &RelayPairing) -> bool {
+    !ctrl.settings.total_privacy_mode() && ctrl.settings.relay_pairing().as_ref() == Some(pairing)
+}
+
+enum Inbox {
+    Ok,
+    Failed,
+    Limited,
+    Revoked,
+}
+
+async fn poll_inbox(
+    ctrl: &Arc<AppController>,
+    client: &reqwest::Client,
+    pairing: &RelayPairing,
+    private: &[u8; 32],
+    jobs: &mut job_sync::JobSync,
+    schedule: &mut polling::Schedule,
+) -> Inbox {
+    let Ok(response) = client
+        .get(format!(
+            "{RELAY_BASE_URL}/relay/inbox?device_id={}&to=desktop",
+            pairing.device_id
+        ))
+        .bearer_auth(&pairing.secret)
+        .send()
+        .await
+    else {
+        return Inbox::Failed;
+    };
+    match response.status().as_u16() {
+        401 => return Inbox::Revoked,
+        429 => return Inbox::Limited,
+        200..=299 => {}
+        _ => return Inbox::Failed,
+    }
+    let Ok(data) = response.json::<Value>().await else {
+        return Inbox::Failed;
+    };
+    let Some(messages) = data.get("messages").and_then(Value::as_array) else {
+        return Inbox::Failed;
+    };
+    let mut ack_ids = Vec::new();
+    for msg in messages {
+        if !current_pair(ctrl, pairing) {
+            return Inbox::Failed;
+        }
+        let Some(id) = msg.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(envelope) = msg.get("envelope_b64").and_then(Value::as_str) else {
+            continue;
+        };
+        // A permanently unreadable envelope must not loop indefinitely or
+        // keep an otherwise idle PC in active mode.
+        ack_ids.push(id);
+        let Ok(opened) = open_from(private, envelope) else {
+            continue;
+        };
+        let Ok(payload) = serde_json::from_slice::<Value>(&opened) else {
+            continue;
+        };
+        let Some(reply) = handle_relay_command(ctrl, &payload, jobs, pairing) else {
+            continue;
+        };
+        schedule.command(payload["type"].as_str().unwrap_or_default(), Instant::now());
+        if let Ok(bytes) = serde_json::to_vec(&reply)
+            && let Ok(sealed) = seal_to(&pairing.phone_pubkey_b64, &bytes)
+            && current_pair(ctrl, pairing)
+        {
+            let _ = relay_send(
+                client,
+                &pairing.secret,
+                &pairing.device_id,
+                "phone",
+                &sealed,
+            )
+            .await;
+        }
+    }
+    if !ack_ids.is_empty() && current_pair(ctrl, pairing) {
+        let _ = client
+            .post(format!("{RELAY_BASE_URL}/relay/ack"))
+            .bearer_auth(&pairing.secret)
+            .json(&json!({"device_id":pairing.device_id,"ids":ack_ids}))
+            .send()
+            .await;
+    }
+    Inbox::Ok
+}
+
+async fn notify_phone(client: &reqwest::Client, pairing: &RelayPairing) {
+    match client
+        .post(format!("{RELAY_BASE_URL}/relay/push/notify"))
+        .bearer_auth(&pairing.secret)
+        .json(&json!({"device_id":pairing.device_id}))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => tracing::warn!("relay: push notify HTTP {}", resp.status()),
+        Err(e) => tracing::warn!("relay: push notify failed: {e}"),
+    }
 }
 
 /// Revoke a relay pairing server-side (desktop-initiated).
@@ -790,7 +879,7 @@ async fn post_bot_reply(
     }
 }
 
-async fn drain_bot_queue(ctrl: &Arc<AppController>, client: &reqwest::Client, pairing: &RelayPairing) {
+async fn drain_bot_queue(ctrl: &Arc<AppController>, client: &reqwest::Client, pairing: &RelayPairing) -> bool {
     let alias = match ctrl.settings.relay_bot_alias() {
         Some(a) if !a.is_empty() => a,
         _ => {
@@ -811,14 +900,15 @@ async fn drain_bot_queue(ctrl: &Arc<AppController>, client: &reqwest::Client, pa
         .bearer_auth(&pairing.secret)
         .send()
         .await;
-    let Ok(resp) = resp else { return };
-    if !resp.status().is_success() {
-        return;
+    let Ok(resp) = resp else { return false };
+    if !resp.status().is_success() { return false; }
+    let Ok(v) = resp.json::<Value>().await else { return false };
+    let messages = parse_bot_messages(&v);
+    if !current_pair(ctrl, pairing) { return false; }
+    for msg in &messages {
+        dispatch_bot_message(ctrl, client, pairing, msg);
     }
-    let Ok(v) = resp.json::<Value>().await else { return };
-    for msg in parse_bot_messages(&v) {
-        dispatch_bot_message(ctrl, client, pairing, &msg);
-    }
+    !messages.is_empty()
 }
 
 fn dispatch_bot_message(
