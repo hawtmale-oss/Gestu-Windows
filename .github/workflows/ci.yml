@@ -71,8 +71,10 @@ jobs:
   #   WIN_CERTIFICATE_BASE64    Base64-encoded .pfx/.p12 code-signing cert.
   #                             e.g. ([Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx")))
   #   WIN_CERTIFICATE_PASSWORD  Password for that .pfx file.
-  # Signing steps are each guarded by `secrets.WIN_CERTIFICATE_BASE64 != ''`,
-  # so no certificate configured means no signing attempt and no failure.
+  # The import step checks for WIN_CERTIFICATE_BASE64 via step env and sets an
+  # output flag (`steps.import-cert.outputs.enabled`) for the signing steps,
+  # because GitHub Actions does not allow `secrets` directly inside `if:`.
+  # No certificate configured means no signing attempt and no failure.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
@@ -139,12 +141,17 @@ jobs:
       # Import the optional code-signing certificate into the per-user cert
       # store and publish its thumbprint + the signtool path for later steps.
       - name: Import signing certificate (if configured)
-        if: secrets.WIN_CERTIFICATE_BASE64 != ''
+        id: import-cert
         shell: pwsh
         env:
           WIN_CERTIFICATE_BASE64: ${{ secrets.WIN_CERTIFICATE_BASE64 }}
           WIN_CERTIFICATE_PASSWORD: ${{ secrets.WIN_CERTIFICATE_PASSWORD }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:WIN_CERTIFICATE_BASE64)) {
+            Write-Host "No signing certificate configured; building unsigned MSI."
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
           $pfxPath = Join-Path $env:RUNNER_TEMP "gestu-signing.pfx"
           [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CERTIFICATE_BASE64))
           $password = ConvertTo-SecureString -String $env:WIN_CERTIFICATE_PASSWORD -AsPlainText -Force
@@ -158,12 +165,13 @@ jobs:
             throw "signtool.exe not found on this runner"
           }
           "SIGNTOOL_PATH=$signtool" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Signing certificate imported; thumbprint $($cert.Thumbprint)"
 
       # Sign the EXE before packaging so the signed binary is what lands
       # inside the MSI (signing the MSI afterwards does not sign its payload).
       - name: Sign Gestu.exe (if configured)
-        if: secrets.WIN_CERTIFICATE_BASE64 != ''
+        if: steps.import-cert.outputs.enabled == 'true'
         shell: pwsh
         run: |
           & $env:SIGNTOOL_PATH sign /fd SHA256 /sha1 $env:SIGN_THUMBPRINT /tr http://timestamp.digicert.com /td SHA256 "dist\Gestu.exe"
@@ -208,7 +216,7 @@ jobs:
           Write-Host "MSI: $($msis[0].FullName)"
 
       - name: Sign MSI (if configured)
-        if: secrets.WIN_CERTIFICATE_BASE64 != ''
+        if: steps.import-cert.outputs.enabled == 'true'
         shell: pwsh
         run: |
           & $env:SIGNTOOL_PATH sign /fd SHA256 /sha1 $env:SIGN_THUMBPRINT /tr http://timestamp.digicert.com /td SHA256 $env:MSI_PATH
@@ -239,7 +247,7 @@ jobs:
           if-no-files-found: error
 
       - name: Remove signing certificate (if configured)
-        if: ${{ always() && secrets.WIN_CERTIFICATE_BASE64 != '' }}
+        if: ${{ always() && steps.import-cert.outputs.enabled == 'true' }}
         shell: pwsh
         run: |
           if ($env:SIGN_THUMBPRINT) {

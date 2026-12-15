@@ -184,9 +184,9 @@ Actions** — and the `release` job signs automatically:
 | `WIN_CERTIFICATE_BASE64` | The `.pfx` (PKCS#12) code-signing certificate, base64-encoded so it fits in a secret. Produce it with: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx"))` |
 | `WIN_CERTIFICATE_PASSWORD` | The password protecting that `.pfx` |
 
-How the job uses them (each step guarded by
-`if: secrets.WIN_CERTIFICATE_BASE64 != ''`, so **absent secrets ⇒ unsigned
-build, green pipeline, no failure**):
+How the job uses them (the `import-cert` step checks
+`WIN_CERTIFICATE_BASE64` in step `env:` and sets `outputs.enabled`, so
+**absent secrets ⇒ unsigned build, green pipeline, no failure**):
 
 1. Decodes the base64 to `%RUNNER_TEMP%\gestu-signing.pfx` and imports it
    into `Cert:\CurrentUser\My` via `Import-PfxCertificate`, publishing the
