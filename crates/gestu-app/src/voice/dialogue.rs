@@ -350,6 +350,12 @@ impl AppController {
         if !self.dialogue_enabled() {
             return false;
         }
+        if !self.settings.local_voice_model().is_empty() && !self.local_voice_selected() {
+            self.end_voice_session();
+            let _ = self.ui_tx.send(UiNotification::StatusMessage(
+                "Local voice is paused. Select Load voice in Local AI.".into()));
+            return true;
+        }
         let utterance = text.trim().to_owned();
         let has_voice_context = !read_recover(&self.dialogue.memory).is_empty();
         let needs_context =
@@ -469,11 +475,6 @@ impl AppController {
             }
             let (tx, mut rx) = mpsc::unbounded_channel();
             let turn = async {
-                // A background local run can temporarily claim the GPU even
-                // with cloud chat selected. Reclaim it on the next idle turn.
-                if local && !this.active_is_local() && !this.local_llama.is_busy() {
-                    this.local_llama.prepare_voice_device(|| this.active_is_local()).await;
-                }
                 let res = route.engine
                     .run_turn_with_options(
                         TurnParams {

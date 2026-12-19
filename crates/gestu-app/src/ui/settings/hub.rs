@@ -36,7 +36,8 @@ impl Downloads {
         if v.busy {
             return;
         }
-        if ctrl.settings.total_privacy_mode() {
+        let cached = matches!(&action, Action::Download(m, _) if m.path(&ctrl.local_llama.config().effective_models_dir()).is_file());
+        if !cached && ctrl.settings.total_privacy_mode() {
             v.status =
                 "Total Privacy blocks Hugging Face downloads. You can still browse local files."
                     .into();
@@ -56,6 +57,7 @@ impl Downloads {
         let ui = self.clone();
         let c = ctrl.clone();
         let old_voice = c.settings.local_voice_model();
+        let generation = c.selection_generation();
         ctrl.runtime.spawn(async move {
             let run = async {
                 let client = hf::client()?;
@@ -69,11 +71,12 @@ impl Downloads {
                     Action::Download(m, for_voice) => {
                         let dir = c.local_llama.config().effective_models_dir();
                         let path = m
-                            .download(&client, &dir, |received| {
+                            .download(&client, &dir, !cached, |received| {
                                 let mut view = write_recover(&ui.view);
                                 view.fraction = Some(received as f32 / m.size as f32);
                                 view.status = format!(
-                                    "{} · {} of {}",
+                                    "{} {} · {} of {}",
+                                    if cached {"Verifying"} else {"Downloading"},
                                     m.file,
                                     format_bytes(received),
                                     format_bytes(m.size)
@@ -83,9 +86,10 @@ impl Downloads {
                             .await?;
                         crate::model_picker::invalidate_model_scan();
                         if for_voice
+                            && generation == c.selection_generation()
                             && c.settings.local_voice_model() == old_voice
                             && !ui.cancel.load(Ordering::Acquire)
-                            && !c.settings.total_privacy_mode()
+                            && (cached || !c.settings.total_privacy_mode())
                         {
                             c.select_voice_model(Some(path));
                             Ok(format!("Verified {} and selected it for voice.", m.file))
@@ -99,7 +103,7 @@ impl Downloads {
                 }
             };
             let cancelled = async {
-                while !ui.cancel.load(Ordering::Acquire) && !c.settings.total_privacy_mode() {
+                while !ui.cancel.load(Ordering::Acquire) && (cached || !c.settings.total_privacy_mode()) {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             };

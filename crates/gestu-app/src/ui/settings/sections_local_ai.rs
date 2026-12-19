@@ -316,6 +316,7 @@ pub fn render_local_ai(
         .flex_col()
         .gap(px(16.0))
         .child(page_header(meta.label, meta.page_subtitle, palette))
+        .child(local_session(ctrl, palette, selected_path.as_deref()))
         .child(voice_model_card(ctrl, palette, inputs, &models))
         .child(super::hub::card(ctrl, palette, inputs))
         .when(engines_first, |el| {
@@ -347,6 +348,46 @@ pub fn render_local_ai(
         })
 }
 
+fn local_session(ctrl: &Arc<AppController>, p: &GestuPalette, chat_path: Option<&Path>) -> Div {
+    let chat = ctrl.local_chat_selected();
+    let voice = ctrl.local_voice_selected();
+    let status = if voice {ctrl.voice_llama.status_snapshot()} else {ctrl.local_llama.status_snapshot()};
+    let owner = if chat {"Chat"} else if voice {"Voice"} else {"Local models"};
+    let text = if let Some(t)=ctrl.local_load_elapsed() {
+        if chat || voice {format!("{owner} · Switching models · {t}s")} else {format!("Unloading · {t}s")}
+    } else if !(chat || voice) {
+        "Local models unloaded".into()
+    } else if status.state == LocalEngineState::Ready {
+        let name=status.active_model_path.as_deref().and_then(Path::file_name)
+            .map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Connected".into());
+        format!("{owner} · {name}")
+    } else {format!("{owner} · Not loaded")};
+    let off=ctrl.clone();
+    let vc=ctrl.clone();
+    let cc=ctrl.clone();
+    let chat_path=chat_path.map(Path::to_path_buf);
+    let voice_path=PathBuf::from(ctrl.settings.local_voice_model());
+    let problem=ctrl.local_load_issue().or(status.last_error);
+    settings_card_with(p,false,|card|card.gap(px(9.))
+        .child(card_header(IconName::Cpu,"Local models",Some(
+            "Run one local model at a time. Switching unloads the other model. Local background jobs wait while local chat is paused."),p))
+        .child(field_label(&text,p))
+        .when_some(problem,|el,msg|el.child(div().text_size(px(12.)).text_color(argb_to_hsla(p.error)).child(msg)))
+        .child(div().flex().flex_wrap().gap(px(6.))
+            .when(!voice && voice_path.is_file(),|el|el.child(chip_pill("session-voice","Load voice",false,p,move |_,cx|{
+                vc.select_voice_model(Some(voice_path.clone()));
+                cx.refresh_windows();
+            })))
+            .when_some(chat_path.filter(|_|!chat),|el,path|el.child(chip_pill("session-chat","Load chat",false,p,move |_,cx|{
+                cc.select_local_model(&path);
+                cx.refresh_windows();
+            })))
+            .child(chip_pill("session-unload","Unload all",false,p,move |_,cx|{
+                off.unload_all_local();
+                cx.refresh_windows();
+            }))))
+}
+
 fn voice_model_card(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
@@ -355,6 +396,7 @@ fn voice_model_card(
 ) -> Div {
     let selected = ctrl.settings.local_voice_model();
     let enabled = ctrl.settings.voice_conversational_agent();
+    let armed = ctrl.local_voice_selected();
     let status = ctrl.voice_llama.status_snapshot();
     let open = *read_recover(&inputs.voice_models_open);
     let toggle = inputs.voice_models_open.clone();
@@ -370,6 +412,8 @@ fn voice_model_card(
     let (label, tone) = match (enabled, selected.is_empty(), status.state) {
         (false, _, _) => ("Voice agent off".to_string(), BadgeTone::Neutral),
         (_, true, _) => ("Shared".into(), BadgeTone::Neutral),
+        _ if !armed => ("Paused".into(), BadgeTone::Neutral),
+        _ if ctrl.local_load_elapsed().is_some() => ("Loading…".into(), BadgeTone::Info),
         (_, _, LocalEngineState::Ready) if status.active_model_id.as_deref() == Some(selected.as_str()) => {
             let device = if status.active_backend == Some(gestu_llm::local_llama::HardwareBackend::Gpu) { "GPU" } else { "CPU" };
             (format!("Ready · {device} · {}K", status.context_window_tokens / 1024), BadgeTone::Ok)
@@ -384,7 +428,7 @@ fn voice_model_card(
                 if selected.is_empty() {
                     "Automatic uses an available local model or your chat provider. Choose a GGUF to keep voice conversations on this PC."
                 } else {
-                    "Voice uses the GPU with cloud chat and moves to the CPU when local chat needs the GPU. Switching chat models keeps your voice conversation."
+                    "Local voice can use the GPU alongside cloud chat. Loading local chat pauses the dedicated voice model."
                 }), palette))
             .child(div().flex().items_center().gap(px(8.0)).min_w_0()
                 .child(div().flex_1().min_w_0().truncate().text_size(px(13.0))
@@ -408,7 +452,7 @@ fn voice_model_card(
                         auto.select_voice_model(None);
                         cx.refresh_windows();
                     })))
-                .when(!selected.is_empty() && (!enabled || matches!(status.state, LocalEngineState::Error | LocalEngineState::Uninitialized)), |row| {
+                .when(!selected.is_empty() && (!armed || matches!(status.state, LocalEngineState::Error | LocalEngineState::Uninitialized)), |row| {
                     let path = PathBuf::from(&selected);
                     row.child(chip_pill("retry-voice", if enabled { "Load" } else { "Enable" }, false, palette, move |_, cx| {
                         retry.select_voice_model(Some(path.clone()));
@@ -429,7 +473,7 @@ fn voice_model_card(
                                 .text_color(argb_to_hsla(palette.on_background))
                                 .child(p.file_name().unwrap_or_default().to_string_lossy().into_owned()))
                             .child(chip_pill(format!("voice-file-{}", p.display()),
-                                if current { "Selected" } else { "Use for voice" }, current, palette, move |_, cx| {
+                                if current && armed { "Selected" } else { "Use for voice" }, current && armed, palette, move |_, cx| {
                                     *write_recover(&close) = false;
                                     select.select_voice_model(Some(file.clone()));
                                     cx.refresh_windows();
@@ -839,7 +883,7 @@ fn render_local_models_card(
                         LocalModelFormat::Basalt => BadgeTone::Secondary,
                         LocalModelFormat::SafeTensors => BadgeTone::Info,
                     };
-                    let is_sel = match (selected_path, &m.file_path) {
+                    let is_sel = ctrl.local_chat_selected() && match (selected_path, &m.file_path) {
                         (Some(sel), Some(p)) => {
                             sel == p.as_path()
                                 || std::fs::canonicalize(sel).ok()
@@ -985,7 +1029,7 @@ fn render_local_models_card(
                                 })
                                 .child(chip_pill(
                                     format!("local-sel-{}", m.id),
-                                    if is_sel { "Selected" } else { "Select" },
+                                    if is_sel { "Chat" } else { "Use for chat" },
                                     is_sel,
                                     palette,
                                     move |_, cx| {

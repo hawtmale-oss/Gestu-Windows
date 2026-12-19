@@ -544,9 +544,11 @@ Des silences répétés mettent fin à la session.
 ### Choisir le modèle et le style de l’agent vocal
 
 Dans **Settings → Local AI**, utilisez **Download from Hugging Face** pour
-un modèle GGUF public en un seul fichier. Le modèle vocal dédié utilise le
-processeur quand le modèle local de Chat mobilise le GPU. Avec Chat dans
-le nuage, un moteur compatible peut utiliser le GPU pour la voix.
+un modèle GGUF public en un seul fichier. **Load voice** et **Load chat**
+permettent de choisir un seul modèle local à la fois. Le modèle vocal local
+reste compatible avec Chat dans le nuage. **Unload all** garde les modèles
+locaux désactivés même après un redémarrage, jusqu’au prochain chargement
+manuel. Les tâches locales planifiées attendent que Chat local soit actif.
 
 Dans **Settings → Local AI → Voice agent model**, cliquez sur **Choose local
 model**. Sélectionnez **Use for voice** à côté du modèle ou **Browse for

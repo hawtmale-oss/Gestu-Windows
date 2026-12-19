@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use crate::turn_runtime::{lock_recover, write_recover, read_recover};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,13 +30,6 @@ use crate::state::{AppController, UiNotification};
 
 /// The service id of the on-device (llama-server) provider.
 pub const LOCAL_SERVICE_ID: &str = "litert";
-
-/// When the current background load began, for the composer's "Loading… 12s" readout.
-static WARMUP_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
-/// Monotonically increasing generation counter so rapid local model switches supersede stale warm-ups.
-static WARMUP_GENERATION: AtomicU64 = AtomicU64::new(0);
-/// Active warm-up cancellation sender so switching models aborts any prior in-flight load.
-static WARMUP_CANCEL: Mutex<Option<tokio::sync::watch::Sender<bool>>> = Mutex::new(None);
 
 /// How long a folder scan is reused before the disk is walked again.
 const MODEL_SCAN_TTL: Duration = Duration::from_secs(8);
@@ -329,17 +322,12 @@ impl AppController {
             .is_some_and(|i| service_by_id(&i.service_id).is_on_device)
     }
 
-    /// The local model selector in force: the global selection, else the first discovered file.
+    /// Discovery lists options. Only an explicit selection can launch a server.
     pub fn selected_local_model(&self) -> String {
-        let cfg = self.settings.local_engine_launch_config();
-        if !cfg.selected_local_model_id.trim().is_empty() {
-            return cfg.selected_local_model_id;
-        }
-        self.list_local_gguf_models()
-            .into_iter()
-            .find_map(|m| m.file_path)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        let selected = self.settings.local_engine_launch_config().selected_local_model_id;
+        if !selected.trim().is_empty() {return selected;}
+        self.active_service_instance().filter(|i| service_by_id(&i.service_id).is_on_device)
+            .map(|i|self.settings.instance_effective_model_id(&i.instance_id)).unwrap_or_default()
     }
 
     /// Folders found to hold `.gguf` files that are not model folders yet.
@@ -520,24 +508,6 @@ impl AppController {
         self.settings.set_current_service_id(&inst.instance_id);
         self.update_local_engine_config(|cfg| cfg.selected_local_model_id = selector.clone());
         self.chat_model_changed();
-        self.warm_up_local_model();
-    }
-
-    pub(crate) fn chat_model_changed(&self) {
-        if !self.active_is_local() {
-            WARMUP_GENERATION.fetch_add(1, Ordering::SeqCst);
-            if let Some(prev) = lock_recover(&WARMUP_CANCEL).take() {
-                let _ = prev.send(true);
-            }
-            *lock_recover(&WARMUP_STARTED) = None;
-        }
-        // A dedicated voice session is independent of the worker, including
-        // its microphone, queued reports, spoken corrections and pending reply.
-        if self.settings.local_voice_model().is_empty() {
-            if self.voice_mode() { self.end_voice_session(); }
-        } else {
-            self.warm_voice_model();
-        }
     }
 
     /// Saves a change to the local engine configuration and applies it to the live engine.
@@ -567,66 +537,17 @@ impl AppController {
         });
     }
 
-    /// Loads the selected local model in the background and keeps the composer's readout ticking
-    /// while it loads. Cancels and supersedes any earlier in-flight warm-up when switching rapidly.
-    pub fn warm_up_local_model(self: &Arc<Self>) {
-        let Some(path) = self.selected_local_model_path() else {
-            return;
-        };
-        let warmup_gen = WARMUP_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        if let Some(prev) = lock_recover(&WARMUP_CANCEL).replace(cancel_tx) {
-            let _ = prev.send(true);
-        }
-        *lock_recover(&WARMUP_STARTED) = Some(Instant::now());
-        let llama = self.local_llama.clone();
-        let ui_tx = self.ui_tx.clone();
-        let selector = path.to_string_lossy().into_owned();
-        let ticker_llama = self.local_llama.clone();
-        let ticker_tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            // Refresh the readout while the load runs; stop as soon as it settles or is superseded.
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                if WARMUP_GENERATION.load(Ordering::SeqCst) != warmup_gen {
-                    break;
-                }
-                let _ = ticker_tx.send(UiNotification::Refresh);
-                if ticker_llama.status_snapshot().state != LocalEngineState::Initializing
-                    && lock_recover(&WARMUP_STARTED).is_none()
-                {
-                    break;
-                }
-            }
-        });
-        self.runtime.spawn(async move {
-            let res = llama.ensure_started(&selector, Some(&cancel_rx)).await;
-            if WARMUP_GENERATION.load(Ordering::SeqCst) != warmup_gen {
-                return;
-            }
-            *lock_recover(&WARMUP_STARTED) = None;
-            if let Err(e) = res
-                && !matches!(e, gestu_llm::local_llama::LocalLlamaError::Cancelled)
-            {
-                let _ = ui_tx.send(UiNotification::StatusMessage(format!(
-                    "Local model failed to load: {e}"
-                )));
-            }
-            let _ = ui_tx.send(UiNotification::Refresh);
-        });
-    }
-
     /// The local engine's state for the composer, when a local model is current.
     pub fn local_engine_badge(&self) -> LocalEngineBadge {
         if !self.active_is_local() {
             return LocalEngineBadge::Idle;
         }
         let status = self.local_llama.status_snapshot();
-        let started = *lock_recover(&WARMUP_STARTED);
+        if !self.local_chat_selected() { return LocalEngineBadge::Idle; }
+        if let Some(elapsed) = self.local_load_elapsed() {return LocalEngineBadge::Loading(elapsed);}
+        if let Some(reason) = self.local_load_issue() {return LocalEngineBadge::Error(reason);}
         match status.state {
-            LocalEngineState::Initializing => LocalEngineBadge::Loading(
-                started.map(|t| t.elapsed().as_secs()).unwrap_or(0),
-            ),
+            LocalEngineState::Initializing => LocalEngineBadge::Loading(0),
             LocalEngineState::Ready => LocalEngineBadge::Ready(
                 status
                     .last_timings
@@ -637,10 +558,7 @@ impl AppController {
             LocalEngineState::Error => {
                 LocalEngineBadge::Error(status.last_error.unwrap_or_else(|| "Load failed".into()))
             }
-            LocalEngineState::Uninitialized => match started {
-                Some(t) => LocalEngineBadge::Loading(t.elapsed().as_secs()),
-                None => LocalEngineBadge::Idle,
-            },
+            LocalEngineState::Uninitialized => LocalEngineBadge::Idle,
         }
     }
 

@@ -280,14 +280,20 @@ pub fn spawn_scheduler_with_callbacks(
             );
 
             // 2. Claim & run due scheduled tasks
-            let due_tasks = deps.task_store.claim_due_tasks(now_ms);
+            // Leave local jobs pending while their model is paused. Never send
+            // them to a cloud provider just because voice owns the local slot.
+            let paused = build_unattended_candidates(&deps).first().is_some_and(|c| {
+                c.service.is_on_device && deps.engine.local_llama()
+                    .is_some_and(|engine| !engine.permits(&c.credentials.model_id))
+            });
+            let due_tasks = deps.task_store.claim_runnable_tasks(now_ms, !paused);
             for task in due_tasks {
                 execute_scheduled_task(&deps, &task).await;
             }
 
             // 3. Check periodic heartbeat
             let hb_cfg = deps.heartbeat_store.config();
-            if hb_cfg.enabled {
+            if hb_cfg.enabled && !paused {
                 let local_hour = Local::now().hour() as i32;
                 let in_active_hours = if hb_cfg.active_hours_start <= hb_cfg.active_hours_end {
                     local_hour >= hb_cfg.active_hours_start && local_hour < hb_cfg.active_hours_end
@@ -309,7 +315,7 @@ pub fn spawn_scheduler_with_callbacks(
             }
 
             // Sleep until earliest task or commitment wake deadline, or task-revision change
-            let task_wake = deps.task_store.next_wake_epoch_ms();
+            let task_wake = if paused { Some(now_ms + 15_000) } else { deps.task_store.next_wake_epoch_ms() };
             let commitment_wake = if deps.settings.is_commitments_enabled() {
                 next_commitment_wake_epoch_ms(&deps.commitment_store)
             } else {
@@ -1112,7 +1118,10 @@ pub fn build_unattended_candidates_from_settings(
         } else {
             settings.instance_api_key(&inst.instance_id)
         };
-        let model_id = if managed_url.is_some() {
+        let model_id = if svc.is_on_device && inst.instance_id == settings.current_service_id()
+            && !settings.local_engine_launch_config().selected_local_model_id.is_empty() {
+            settings.local_engine_launch_config().selected_local_model_id
+        } else if managed_url.is_some() {
             pro.managed_prompt_alias(&inst)
                 .unwrap_or_else(|| settings.instance_effective_model_id(&inst.instance_id))
         } else {

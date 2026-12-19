@@ -223,6 +223,7 @@ impl Model {
         &self,
         client: &Client,
         dir: &Path,
+        allow_network: bool,
         mut progress: impl FnMut(u64),
     ) -> Result<PathBuf, String> {
         let dest = self.path(dir);
@@ -257,8 +258,16 @@ impl Model {
                 }
                 accumulate(&block[..n])?;
             }
-            self.verify(size, &header, hash)?;
-            return Ok(dest);
+            if self.verify(size, &header, hash).is_ok() {
+                return Ok(dest);
+            }
+            drop(existing);
+            let rejected = dest.with_extension(format!("{}.invalid", uuid::Uuid::new_v4()));
+            tokio::fs::rename(&dest, rejected).await.map_err(io)?;
+            return Err("The cached file was incomplete or damaged. It has been set aside. Click Download again to replace it.".into());
+        }
+        if !allow_network {
+            return Err("Cached model not found. Choose Download to fetch it.".into());
         }
         let mut response = client
             .get(self.url())
@@ -343,8 +352,11 @@ mod tests {
                 .iter()
                 .any(|m| m.digest == preset.digest && m.file == preset.file)
         );
-        let p = preset.download(&client, dir, |_| {}).await.unwrap();
+        let p = preset.download(&client, dir, true, |_| {}).await.unwrap();
         assert_eq!(p.metadata().unwrap().len(), preset.size);
-        assert_eq!(preset.download(&client, dir, |_| {}).await.unwrap(), p);
+        assert_eq!(
+            preset.download(&client, dir, false, |_| {}).await.unwrap(),
+            p
+        );
     }
 }

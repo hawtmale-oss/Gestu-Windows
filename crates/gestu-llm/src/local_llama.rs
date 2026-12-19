@@ -117,6 +117,9 @@ pub type ChildPidCallback = Arc<dyn Fn(u32) + Send + Sync>;
 
 #[derive(Debug, Error)]
 pub enum LocalLlamaError {
+    #[error("This local model is paused. Load it in Settings → Local AI to switch models.")]
+    Paused,
+
     #[error("llama-server executable not found. Choose llama-server.exe in Settings under Local AI or repair the installation.")]
     ExecutableNotFound,
 
@@ -577,7 +580,7 @@ pub fn discover_gguf_models(models_dir: &Path) -> Vec<DownloadedLocalModel> {
 pub fn discover_gguf_models_in(models_dir: &Path, extra_dirs: &[PathBuf]) -> Vec<DownloadedLocalModel> {
     let mut dirs_to_scan = Vec::new();
     if models_dir.is_dir() {
-        collect_scan_dirs(models_dir, 1, &mut dirs_to_scan);
+        collect_scan_dirs(models_dir, 2, &mut dirs_to_scan);
     }
     for extra in extra_dirs {
         collect_scan_dirs(extra, MODEL_FOLDER_SCAN_DEPTH, &mut dirs_to_scan);
@@ -1864,9 +1867,8 @@ struct LocalLlamaInner {
     /// Serializes concurrent local inference requests (e.g. parent chat + parallel subagents)
     /// so single-slot (`-np 1`) local servers never thrash KV cache or race restarts.
     inference_lock: AsyncMutex<()>,
-    voice_peer: std::sync::OnceLock<std::sync::Weak<LocalLlamaInner>>,
+    permitted_model: std::sync::RwLock<Option<String>>,
     dedicated_voice: AtomicBool,
-    voice_cpu_only: AtomicBool,
     active_requests: AtomicUsize,
     last_activity_epoch_ms: AtomicI64,
     status: StdRwLock<LocalEngineStatusSnapshot>,
@@ -1937,9 +1939,8 @@ impl LocalLlamaEngine {
                 idle_unload_override_ms: AtomicI64::new(0),
                 lifecycle: AsyncMutex::new(ManagedServerState::default()),
                 inference_lock: AsyncMutex::new(()),
-                voice_peer: Default::default(),
+                permitted_model: Default::default(),
                 dedicated_voice: AtomicBool::new(false),
-                voice_cpu_only: AtomicBool::new(false),
                 active_requests: AtomicUsize::new(0),
                 last_activity_epoch_ms: AtomicI64::new(Utc::now().timestamp_millis()),
                 status: StdRwLock::new(LocalEngineStatusSnapshot::default()),
@@ -2039,9 +2040,6 @@ impl LocalLlamaEngine {
 
     pub(crate) fn effective_launch_config(&self) -> LlamaLaunchConfig {
         let mut cfg = self.config();
-        if self.inner.voice_cpu_only.load(Ordering::Acquire) {
-            voice_device::cpu_config(&mut cfg);
-        }
         if self.is_cuda_safe_mode() {
             cfg.vram_headroom_mb = cfg.vram_headroom_mb.max(SAFE_MODE_VRAM_HEADROOM_MB);
             let has_ub = cfg.extra_args.iter().any(|a| {
@@ -2192,9 +2190,7 @@ impl LocalLlamaEngine {
         }
 
         let cfg = self.effective_launch_config();
-        if cfg.external_server_url.is_empty() {
-            self.reserve_chat_device().await;
-        }
+        self.check_selection(model_id_or_path)?;
 
         // Dispatch `.basalt` packs and HuggingFace SafeTensors directories to their dedicated
         // loopback engines (unless an external server URL is explicitly overriding local spawning).
@@ -2528,9 +2524,6 @@ impl LocalLlamaEngine {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
-                if self.inner.voice_cpu_only.load(Ordering::Acquire) {
-                    cmd.env("CUDA_VISIBLE_DEVICES", "-1");
-                }
                 if cuda_safe_mode && gpu_layers != 0 {
                     cmd.env("GGML_CUDA_DISABLE_GRAPHS", "1");
                 }
@@ -2956,6 +2949,7 @@ impl LocalLlamaEngine {
             self.inner.inference_lock.lock().await
         };
         let model_selector = req.credentials.model_id.trim();
+        self.check_selection(model_selector).map_err(|e| LlmError::Generic(e.to_string()))?;
 
         let cfg = self.config();
         if cfg.external_server_url.is_empty()
@@ -2968,7 +2962,6 @@ impl LocalLlamaEngine {
         {
             // Shut down any running llama-server before delegating to Basalt or SafeTensors so
             // two large local models never compete for VRAM/RAM simultaneously.
-            self.reserve_chat_device().await;
             self.shutdown_gguf_only().await;
             return match resolved.format {
                 LocalModelFormat::Basalt => {

@@ -753,6 +753,7 @@ pub struct AppController {
     pub free_cloud: Arc<FreeManagedCloudManager>,
     pub local_llama: Arc<LocalLlamaEngine>,
     pub voice_llama: Arc<LocalLlamaEngine>,
+    pub(crate) local_slot: Arc<crate::voice::local::LocalSlot>,
     pub(crate) local_voice_engine: Arc<ChatTurnEngine>,
     pub engine: Arc<ChatTurnEngine>,
     pub tts: Arc<WindowsTts>,
@@ -1683,6 +1684,7 @@ impl AppController {
             free_cloud,
             local_llama: local_llama.clone(),
             voice_llama,
+            local_slot: Default::default(),
             local_voice_engine,
             engine: engine.clone(),
             tts,
@@ -1800,7 +1802,11 @@ impl AppController {
         }));
 
         // Install the pairing before any scheduled task or warm-up can start.
-        arc_ctrl.local_llama.pair_voice(&arc_ctrl.voice_llama, arc_ctrl.active_is_local());
+        arc_ctrl.voice_llama.mark_voice();
+        arc_ctrl.local_llama.permit_only("");
+        arc_ctrl.voice_llama.permit_only("");
+        arc_ctrl.restore_local_slot(!arc_ctrl.start_minimized
+            && std::env::var("GESTU_NO_WARMUP").as_deref() != Ok("1"));
         // Spawn scheduler + MCP initial sync + TTS voice discovery + gate/tray/hotkey forwarders inside Tokio runtime
         let weak_sched_ctrl = Arc::downgrade(&arc_ctrl);
         let sched_dispatch: ScheduledDispatchFn = Arc::new(move |project_id, prompt, preset_id, title| {
@@ -1942,17 +1948,6 @@ impl AppController {
             arc_ctrl.local_llama.clone(),
             arc_ctrl.ui_tx.clone(),
         );
-        // A local model in force starts loading now, so the first message does not wait for it.
-        if !arc_ctrl.start_minimized && std::env::var("GESTU_NO_WARMUP").as_deref() != Ok("1") {
-            arc_ctrl.warm_voice_model();
-        }
-        if arc_ctrl.active_is_local()
-            && !arc_ctrl.start_minimized
-            && std::env::var("GESTU_NO_WARMUP").as_deref() != Ok("1")
-        {
-            arc_ctrl.warm_up_local_model();
-        }
-
         Ok(Some(arc_ctrl))
     }
 
@@ -2077,6 +2072,9 @@ impl AppController {
         };
         if self.free_cloud.is_managed_instance(&active.instance_id) {
             return self.free_cloud.check_trial().err();
+        }
+        if service_by_id(&active.service_id).is_on_device && !self.local_chat_selected() {
+            return Some("Local chat is paused. Load a chat model in Local AI or select a cloud provider.".into());
         }
         if service_by_id(&active.service_id).is_on_device
             && self.selected_local_model().is_empty()
@@ -4533,8 +4531,6 @@ impl AppController {
         }
 
         let has_local = ordered.iter().any(|i| service_by_id(&i.service_id).is_on_device);
-        // One local model is "the" local model: the picker's selection (a full path), else the
-        // first file found in any model folder.
         let local_selected = self.selected_local_model();
 
         if total_privacy && !has_local && !local_selected.is_empty() {

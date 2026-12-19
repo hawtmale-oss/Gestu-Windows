@@ -20,7 +20,8 @@ pub(crate) fn config(main: LlamaLaunchConfig) -> LlamaLaunchConfig {
         auto_context: false,
         max_output_tokens: 320,
         threads: std::thread::available_parallelism()
-            .map(|n| (n.get() / 2).clamp(1, 6) as u32).unwrap_or(4),
+            .map(|n| (n.get() / 2).clamp(1, 6) as u32)
+            .unwrap_or(4),
         idle_unload_minutes: 0,
         kv_cache_quant: KvCacheQuant::Q8_0,
         flash_attention: true,
@@ -42,12 +43,184 @@ pub(crate) fn voice_file(path: &std::path::Path) -> bool {
             .is_some_and(|s| s.to_ascii_lowercase().ends_with(".gguf") && !is_mmproj_filename(s))
 }
 
+const SLOT: &str = "windows_local_model_slot";
+#[derive(Default)]
+pub(crate) struct LocalSlot {
+    request: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    switching: tokio::sync::Mutex<()>,
+    started: std::sync::RwLock<Option<Instant>>,
+    issue: std::sync::RwLock<Option<String>>,
+    generation: AtomicU64,
+}
+
+impl AppController {
+    pub(crate) fn local_chat_selected(&self) -> bool {
+        self.active_is_local()
+            && !matches!(
+                self.settings.get_string(SLOT).as_deref(),
+                Some("voice" | "off" | "idle")
+            )
+    }
+    pub(crate) fn local_voice_selected(&self) -> bool {
+        self.settings.voice_conversational_agent()
+            && !self.settings.local_voice_model().is_empty()
+            && match self.settings.get_string(SLOT).as_deref() {
+                Some("voice") => true,
+                Some("off" | "chat" | "idle") => false,
+                _ => !self.active_is_local(),
+            }
+    }
+    pub(crate) fn local_load_elapsed(&self) -> Option<u64> {
+        read_recover(&self.local_slot.started)
+            .as_ref()
+            .map(|t| t.elapsed().as_secs())
+    }
+    pub(crate) fn local_load_issue(&self) -> Option<String> {
+        read_recover(&self.local_slot.issue).clone()
+    }
+    pub(crate) fn selection_generation(&self) -> u64 {
+        self.local_slot.generation.load(Ordering::SeqCst)
+    }
+    pub(crate) fn unload_all_local(&self) {
+        if self.voice_mode() && self.local_voice_selected() {
+            self.end_voice_session();
+        }
+        self.switch_local("off", String::new());
+    }
+    pub(crate) fn pause_local_voice(&self) {
+        if !self.local_chat_selected() {
+            self.switch_local("idle", String::new());
+        }
+    }
+    pub(crate) fn resume_local_voice(&self) {
+        let voice = self.settings.local_voice_model();
+        if !voice.is_empty() && self.settings.voice_conversational_agent() {
+            self.switch_local("voice", voice);
+        }
+    }
+    pub(crate) fn warm_voice_model(&self) {
+        if self.local_voice_selected() && self.local_load_elapsed().is_none() {
+            if self.voice_llama.status_snapshot().state == LocalEngineState::Ready
+                && self.voice_llama.permits(&self.settings.local_voice_model()) {
+                return;
+            }
+            self.resume_local_voice();
+        }
+    }
+    pub(crate) fn restore_local_slot(&self, warm: bool) {
+        if self.local_chat_selected() {
+            let path = self.selected_local_model();
+            if warm {
+                self.warm_up_local_model();
+            } else {
+                self.local_llama.permit_only(&path);
+            }
+        } else if self.local_voice_selected() {
+            if warm {
+                self.warm_voice_model();
+            } else {
+                self.voice_llama
+                    .permit_only(&self.settings.local_voice_model());
+            }
+        }
+    }
+    pub(crate) fn chat_model_changed(&self) {
+        if self.active_is_local() {
+            self.dialogue.interrupt();
+            self.warm_up_local_model();
+        } else if self.settings.get_string(SLOT).as_deref() != Some("off") {
+            if self.settings.voice_conversational_agent()
+                && !self.settings.local_voice_model().is_empty()
+            {
+                self.resume_local_voice();
+            } else {
+                self.switch_local("idle", String::new());
+            }
+        }
+        if self.settings.local_voice_model().is_empty() && self.voice_mode() {
+            self.end_voice_session();
+        }
+    }
+    pub fn warm_up_local_model(&self) {
+        if !self.active_is_local() {
+            return;
+        }
+        if self.voice_mode() && !self.settings.local_voice_model().is_empty() {
+            self.end_voice_session();
+        }
+        let path = self.selected_local_model();
+        self.switch_local("chat", path);
+    }
+    fn switch_local(&self, mode: &'static str, path: String) {
+        let slot = self.local_slot.clone();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let chat = self.local_llama.clone();
+        let voice = self.voice_llama.clone();
+        let ui = self.ui_tx.clone();
+        {
+            let mut request = crate::turn_runtime::lock_recover(&slot.request);
+            if let Some(last) = request.replace(tx) {
+                let _ = last.send(true);
+            }
+            slot.generation.fetch_add(1, Ordering::SeqCst);
+            // Close both gates synchronously. No pending call can resurrect
+            // the old model while the new process is being prepared.
+            chat.permit_only("");
+            voice.permit_only("");
+            self.settings.put_string(SLOT, mode);
+            *write_recover(&slot.started) = Some(Instant::now());
+            *write_recover(&slot.issue) = None;
+        }
+        let _ = ui.send(UiNotification::Refresh);
+        self.runtime.spawn(async move {
+            let _serial = slot.switching.lock().await;
+            if *rx.borrow() {return;}
+            let operation = async {
+                if mode != "voice" {voice.unload_when_idle().await;}
+                if mode != "chat" {chat.unload_when_idle().await;}
+                if mode=="idle" || mode=="off" {return Ok(());}
+                let engine = if mode=="voice" {&voice} else {&chat};
+                if path.is_empty() || (std::path::Path::new(&path).is_absolute() && !std::path::Path::new(&path).exists()) {
+                    engine.unload_when_idle().await;
+                    return Err(format!("Choose an existing local {mode} model."));
+                }
+                {
+                    let _request = crate::turn_runtime::lock_recover(&slot.request);
+                    if *rx.borrow() {return Ok(());}
+                    engine.permit_only(&path);
+                }
+                engine.ensure_started(&path,Some(&rx)).await.map(|_|()).map_err(|e|e.to_string())
+            };
+            tokio::pin!(operation);
+            let result = loop {
+                tokio::select! {
+                    result=&mut operation=>break result,
+                    _=tokio::time::sleep(Duration::from_millis(400))=>{let _=ui.send(UiNotification::Refresh);}
+                }
+            };
+            let _request=crate::turn_runtime::lock_recover(&slot.request);
+            if *rx.borrow() {return;}
+            *write_recover(&slot.started)=None;
+            if let Err(reason)=result {
+                let msg = format!("Local {mode} model unavailable. {reason}");
+                *write_recover(&slot.issue)=Some(msg.clone());
+                let _=ui.send(UiNotification::StatusMessage(msg));
+            }
+            let _=ui.send(UiNotification::Refresh);
+        });
+    }
+}
+
 impl AppController {
     pub(crate) fn voice_setup_issue(&self) -> Option<String> {
         if self.settings.voice_conversational_agent()
             && !self.settings.local_voice_model().is_empty()
         {
-            None
+            if self.local_voice_selected() {
+                None
+            } else {
+                Some("Local voice is paused. Load it in Settings → Local AI to switch from local chat.".into())
+            }
         } else {
             self.chat_setup_issue()
         }
@@ -61,6 +234,9 @@ impl AppController {
                 engine: self.engine.clone(),
                 local: false,
             });
+        }
+        if !self.local_voice_selected() {
+            return None;
         }
         Some(VoiceRoute {
             candidate: ProviderCandidate {
@@ -97,60 +273,12 @@ impl AppController {
         }
         self.settings.set_local_voice_model(&path);
         if path.is_empty() {
-            let this = self.clone();
-            self.runtime.spawn(async move {
-                if this.settings.local_voice_model().is_empty() {
-                    this.voice_llama.shutdown().await;
-                    let _ = this.ui_tx.send(UiNotification::Refresh);
-                }
-            });
+            self.pause_local_voice();
         } else {
             self.settings.set_voice_conversational_agent(true);
-            self.warm_voice_model();
+            self.resume_local_voice();
         }
         let _ = self.ui_tx.send(UiNotification::Refresh);
-    }
-
-    pub(crate) fn warm_voice_model(&self) {
-        let path = self.settings.local_voice_model();
-        if path.is_empty() || !self.settings.voice_conversational_agent() {
-            return;
-        }
-        let chat = self.local_llama.clone();
-        let voice = self.voice_llama.clone();
-        let settings = self.settings.clone();
-        let ui = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let selected = || settings.local_voice_model() == path && settings.voice_conversational_agent();
-            if !selected() {
-                return;
-            }
-            chat.prepare_voice_device(|| {
-                let instances = settings.configured_service_instances();
-                let id = settings.current_service_id();
-                instances.iter().find(|i| i.instance_id == id).or_else(|| instances.first())
-                    .is_some_and(|i| service_by_id(&i.service_id).is_on_device)
-            }).await;
-            if !selected() { return; }
-            let load = voice.ensure_started(&path, None);
-            tokio::pin!(load);
-            let status = loop {
-                tokio::select! {
-                    result = &mut load => break result,
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                        let _ = ui.send(UiNotification::Refresh);
-                    }
-                }
-            };
-            if let Err(error) = status
-                && selected()
-            {
-                let _ = ui.send(UiNotification::StatusMessage(format!(
-                    "Local voice model unavailable. {error}"
-                )));
-            }
-            let _ = ui.send(UiNotification::Refresh);
-        });
     }
 }
 

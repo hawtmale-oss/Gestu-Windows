@@ -431,7 +431,7 @@ pub fn discover_all_local_models_in(
 ) -> Vec<DiscoveredLocalModel> {
     let mut dirs_to_scan = Vec::new();
     if models_dir.is_dir() {
-        collect_unified_scan_dirs(models_dir, 1, &mut dirs_to_scan);
+        collect_unified_scan_dirs(models_dir, 2, &mut dirs_to_scan);
     }
     for extra in extra_dirs {
         collect_unified_scan_dirs(extra, MODEL_FOLDER_SCAN_DEPTH, &mut dirs_to_scan);

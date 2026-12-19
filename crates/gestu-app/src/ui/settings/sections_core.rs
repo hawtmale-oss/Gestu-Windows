@@ -1959,10 +1959,9 @@ pub fn render_voice(
                             move |_, cx| {
                                 c_conv.settings.set_voice_conversational_agent(!conv_agent);
                                 if conv_agent {
-                                    let voice = c_conv.voice_llama.clone();
-                                    c_conv.runtime.spawn(async move { voice.shutdown().await; });
+                                    c_conv.pause_local_voice();
                                 } else {
-                                    c_conv.warm_voice_model();
+                                    c_conv.resume_local_voice();
                                 }
                                 cx.refresh_windows();
                             },

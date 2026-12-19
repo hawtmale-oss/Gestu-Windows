@@ -499,8 +499,10 @@ best. After repeated silence, the microphone session ends.
 ### Choose a voice model and persona
 
 In **Settings → Local AI**, choose **Download from Hugging Face** for a
-public, single-file GGUF. The dedicated voice model uses CPU while local
-chat needs the GPU and can use a compatible GPU runner with cloud chat.
+public, single-file GGUF. **Load voice** and **Load chat** switch between
+local models. Only one can run at a time. Cloud chat works alongside local
+voice. **Unload all** leaves both local models off across restarts until you
+choose one again. Local scheduled tasks wait while local chat is paused.
 
 In **Settings → Local AI → Voice agent model**, click **Choose local model**.
 Click **Use for voice** next to a model or **Browse for GGUF…** to choose a

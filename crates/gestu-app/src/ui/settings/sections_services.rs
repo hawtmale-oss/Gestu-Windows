@@ -198,7 +198,7 @@ fn render_providers_card(
                                         argb_to_hsla(palette.on_background)
                                     })
                                     .on_click(move |_, window, cx| {
-                                        c_sel.settings.set_current_service_id(&iid_sel);
+                                        c_sel.select_service_instance(&iid_sel);
                                         let key = c_sel.settings.instance_api_key(&iid_sel);
                                         let model = c_sel.settings.instance_model_id(&iid_sel);
                                         let base = c_sel.settings.instance_base_url(&iid_sel);
@@ -282,7 +282,6 @@ fn render_providers_card(
                                             } else {
                                                 set.clear();
                                                 set.insert(iid_exp.clone());
-                                                c_exp.settings.set_current_service_id(&iid_exp);
                                                 let key = c_exp.settings.instance_api_key(&iid_exp);
                                                 let model = c_exp.settings.instance_model_id(&iid_exp);
                                                 let base = c_exp.settings.instance_base_url(&iid_exp);

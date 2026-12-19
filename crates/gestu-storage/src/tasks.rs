@@ -245,10 +245,17 @@ impl TaskStore {
     }
 
     pub fn claim_due_tasks(&self, now_epoch_ms: i64) -> Vec<ScheduledTask> {
+        self.claim_runnable_tasks(now_epoch_ms, true)
+    }
+
+    pub fn claim_runnable_tasks(&self, now_epoch_ms: i64, allow_unbound: bool) -> Vec<ScheduledTask> {
         let _g = lock_recover(&self.lock);
         let mut current = self.read_tasks();
         let mut claimed = Vec::new();
         for task in &mut current {
+            if !allow_unbound && task.project_id.is_none() {
+                continue;
+            }
             if task.status != TaskStatus::Pending || task.trigger == TaskTrigger::Heartbeat {
                 continue;
             }
