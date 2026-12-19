@@ -21,6 +21,8 @@ pub(super) enum SessionStart {
 enum Mode {
     Once,
     Waiting,
+    /// Wake-word only after silence. An outstanding reply can still take the floor.
+    Idle,
     Listening,
     Commands,
 }
@@ -246,6 +248,18 @@ fn strip_wake_prefix(text: &str) -> Option<String> {
 }
 
 impl Mode {
+    fn standby(self) -> bool {
+        matches!(self, Self::Waiting | Self::Idle)
+    }
+
+    fn enter_playback(&mut self) -> bool {
+        if !matches!(self, Self::Listening | Self::Idle) {
+            return false;
+        }
+        *self = Self::Commands;
+        true
+    }
+
     fn accepts_turn(self) -> bool {
         matches!(self, Self::Once | Self::Listening)
     }
@@ -278,7 +292,7 @@ impl Mode {
                 }
                 None
             })
-        } else if *self == Self::Waiting {
+        } else if self.standby() {
             let norm = normalize_phrase(text);
             control(&norm).or_else(|| {
                 let (first, rest) = norm.split_once(' ')?;
@@ -297,7 +311,7 @@ impl Mode {
         };
         match command? {
             Control::End => Some("CONTROL:END"),
-            Control::Wake if *self == Self::Waiting => {
+            Control::Wake if self.standby() => {
                 *self = Self::Listening;
                 Some("CONTROL:AWAKE")
             }
@@ -395,8 +409,8 @@ fn run_session(
                         resume = None;
                         interrupted_at = None;
                         keep_cue_audio = false;
-                        if mode == Mode::Listening {
-                            mode = Mode::Commands;
+                        if mode.enter_playback() {
+                            quiet = 0;
                             if let Some(eng) = listener.as_mut() {
                                 eng.reset();
                             }
@@ -578,12 +592,15 @@ fn run_session(
         if !continued && let Some(event) = mode.command(&text) {
             if !event.is_empty() {
                 emit(event);
+            } else if mode == Mode::Listening {
+                // A repeated wake word consumed the partial. Release the user's floor.
+                emit("READY");
             }
             if event == "CONTROL:END" {
                 return Ok(true);
             }
             quiet = 0;
-        } else if matches!(mode, Mode::Waiting | Mode::Commands) {
+        } else if mode.standby() || mode == Mode::Commands {
             // Streaming Zipformer often mishears short hotwords ("Hey G" -> "H G",
             // "One more ting" -> "ONE MORNING", "Chill out" -> "SHE'LL OUSE").
             // Verify short spoken bursts with our warm cached Whisper/Parakeet recognizer!
@@ -610,7 +627,7 @@ fn run_session(
                             return Ok(true);
                         }
                         quiet = 0;
-                    } else if mode == Mode::Waiting
+                    } else if mode.standby()
                         && let Some(one_breath) = strip_wake_prefix(&refined)
                     {
                         emit("CONTROL:AWAKE");
@@ -626,8 +643,8 @@ fn run_session(
                     quiet += 1;
                     if quiet >= 3 {
                         quiet = 0;
-                        mode = Mode::Waiting;
-                        emit("CONTROL:SLEEP");
+                        mode = Mode::Idle;
+                        emit("CONTROL:IDLE");
                     }
                 }
             } else {
@@ -763,6 +780,52 @@ pub(super) fn assert_spoken_control(text: &str, expected: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_standby_allows_a_report_but_explicit_sleep_stays_asleep() {
+        let mut mode = Mode::Idle;
+        assert!(!mode.accepts_turn());
+        assert_eq!(mode.command("ambient conversation"), None);
+        assert!(mode.enter_playback());
+        assert_eq!(mode, Mode::Commands);
+        assert_eq!(mode.command("Go to sleep"), Some("CONTROL:SLEEP"));
+        assert!(!mode.enter_playback());
+        assert_eq!(mode, Mode::Waiting);
+        assert_eq!(mode.command("Hey Gestu"), Some("CONTROL:AWAKE"));
+        assert!(mode.accepts_turn());
+        assert_eq!(Mode::Idle.command("Hey Gestu"), Some("CONTROL:AWAKE"));
+    }
+
+    #[test]
+    #[ignore = "requires the English speech pack, uses synthetic silence and no microphone"]
+    fn quiet_task_readback_and_resume() {
+        let root = std::path::PathBuf::from(std::env::var_os("GESTU_TEST_PACK").unwrap());
+        let (tx, rx) = mpsc::sync_channel(2);
+        let idle = std::cell::Cell::new(false);
+        let mut events = Vec::new();
+        run_session(
+            &root, Mode::Listening, true, &ListenOptions::default(), rx,
+            |accept| {
+                let mut now = Instant::now();
+                for _ in 0..6000 {
+                    now += Duration::from_millis(10);
+                    accept(16000, &[0.; 160], now)?;
+                    if idle.get() { break; }
+                }
+                assert!(idle.get(), "silence should return hands-free to wake-word standby");
+                tx.send(ParentCommand::EnterCommands).unwrap();
+                accept(16000, &[0.; 160], now)?;
+                tx.send(ParentCommand::Resume(now)).unwrap();
+                accept(16000, &[0.; 160], now + Duration::from_millis(10))?;
+                Ok(())
+            },
+            |line| {
+                if line == "CONTROL:IDLE" { idle.set(true); }
+                events.push(line.to_owned());
+            },
+        ).unwrap();
+        assert_eq!(events, ["READY", "CONTROL:IDLE", "CONTROL:AWAKE", "STOPPED"]);
+    }
 
     #[test]
     #[ignore = "requires the verified English pack; no microphone, chat requests or speakers"]

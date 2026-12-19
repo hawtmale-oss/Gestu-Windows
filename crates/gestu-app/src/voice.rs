@@ -7,7 +7,7 @@ pub use dialogue::Dialogue;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gestu_llm::catalog::service_by_id;
@@ -352,6 +352,8 @@ pub struct VoiceCapture {
     /// True when the local Sherpa worker stays alive across turns (both Hands-Free & Voice Chat).
     pub persistent_mic: AtomicBool,
     pub waiting: AtomicBool,
+    // Explicit sleep, leaving voice, and changing chat invalidate outstanding reports.
+    report_session: AtomicU64,
     /// True after a barge-in interrupt while an agent turn is still running so the mic listens
     /// immediately for the user's next / steering command.
     pub barge_in: AtomicBool,
@@ -362,7 +364,31 @@ pub struct VoiceCapture {
 }
 
 impl VoiceCapture {
+    /// Only work begun in an awake conversation can break automatic quiet standby.
+    pub(crate) fn report_session(&self) -> Option<u64> {
+        let session = self.report_session.load(Ordering::SeqCst);
+        (!self.waiting.load(Ordering::SeqCst)).then_some(session)
+    }
+
+    pub(crate) fn can_report(&self, session: Option<u64>) -> bool {
+        match session {
+            Some(id) => self.report_session.load(Ordering::SeqCst) == id,
+            None => !self.waiting.load(Ordering::SeqCst),
+        }
+    }
+
+    pub(crate) fn enter_standby(&self, explicit: bool) {
+        self.waiting.store(true, Ordering::SeqCst);
+        if explicit {
+            self.report_session.fetch_add(1, Ordering::SeqCst);
+        }
+        self.mark_ready(false);
+        self.barge_in.store(false, Ordering::SeqCst);
+        self.between_updates.store(false, Ordering::SeqCst);
+    }
+
     pub fn reset(&self) {
+        self.report_session.fetch_add(1, Ordering::SeqCst);
         self.meter.clear();
         self.ready.store(false, Ordering::SeqCst);
         self.processing.store(false, Ordering::SeqCst);
@@ -1421,6 +1447,24 @@ mod tests {
         assert_eq!(capture.phase(VoicePhase::Thinking), VoicePhase::Listening);
         capture.reset();
         assert_eq!(capture.phase(VoicePhase::Listening), VoicePhase::Starting);
+    }
+
+    #[test]
+    fn only_an_awake_tasks_reply_can_break_quiet_standby() {
+        let capture = VoiceCapture::default();
+        let session = capture.report_session();
+        capture.enter_standby(false);
+        assert!(capture.can_report(session));
+        assert!(!capture.can_report(capture.report_session()));
+        assert!(!capture.can_report(None));
+        assert!(capture.waiting.load(Ordering::SeqCst));
+        capture.enter_standby(true);
+        assert!(!capture.can_report(session));
+        capture.mark_ready(true);
+        assert!(!capture.can_report(session));
+        let next = capture.report_session();
+        capture.reset();
+        assert!(!capture.can_report(next));
     }
 
     #[test]

@@ -2366,13 +2366,25 @@ impl AppController {
         {
             self.end_voice_session();
         }
+        let owner = write_recover(&self.is_speaking_msg_id);
+        if self.capture.waiting.load(Ordering::SeqCst) || (progress && owner.is_some()) { return; }
+        self.speak_with_slot(owner, msg_id, text);
+    }
+
+    // A pending report is claimed under this same lock. A concurrent READY or
+    // playback completion must not claim a second report or replace the first.
+    pub(crate) fn speak_with_slot(
+        self: &Arc<Self>,
+        mut owner: std::sync::RwLockWriteGuard<'_, Option<String>>,
+        msg_id: String,
+        text: String,
+    ) {
+        let progress = msg_id.starts_with(crate::voice::LIVE_PROGRESS_SPEECH_PREFIX);
         let preview_clean = gestu_win::tts::prepare_conversational_speech(&text);
         if preview_clean.trim().is_empty() {
             return;
         }
         // Reserve the slot before spawning. Progress cannot replace a final reply.
-        let mut owner = write_recover(&self.is_speaking_msg_id);
-        if progress && owner.is_some() { return; }
         self.speech_epoch.send_modify(|v| *v = v.wrapping_add(1));
         let mut cancel_rx = self.speech_epoch.subscribe();
         let my_epoch = *cancel_rx.borrow();
@@ -2557,6 +2569,8 @@ impl AppController {
                 } else {
                     "Listening...".into()
                 };
+                // A noise burst can produce PROCESSING followed by READY with no FINAL.
+                this.play_waiting_result();
                 let _ = this.ui_tx.send(UiNotification::Refresh);
             }
             SttEvent::Processing => {
@@ -2565,17 +2579,22 @@ impl AppController {
                 *write_recover(&this.dictation_partial) = "Transcribing…".into();
                 let _ = this.ui_tx.send(UiNotification::Refresh);
             }
-            SttEvent::Sleep => {
-                this.dialogue.interrupt();
-                this.capture.waiting.store(true, Ordering::SeqCst);
-                this.capture.processing.store(false, Ordering::SeqCst);
-                this.capture.turn_dispatched.store(false, Ordering::SeqCst);
-                this.capture.ready.store(true, Ordering::SeqCst);
-                this.capture.barge_in.store(false, Ordering::SeqCst);
+            SttEvent::Idle | SttEvent::Sleep => {
+                let explicit = ev == SttEvent::Sleep;
+                {
+                    let owner = write_recover(&this.is_speaking_msg_id);
+                    // COMMANDS might already be on its way to the idle recognizer.
+                    if !explicit && owner.is_some() { return; }
+                    this.capture.enter_standby(explicit);
+                }
                 write_recover(&this.dictation_partial).clear();
-                this.capture.hearing_user.store(false, Ordering::SeqCst);
-                this.capture.between_updates.store(false, Ordering::SeqCst);
-                this.cancel_playback();
+                if explicit {
+                    this.dialogue.interrupt();
+                    this.cancel_playback();
+                } else {
+                    this.play_waiting_result();
+                    let _ = this.ui_tx.send(UiNotification::Refresh);
+                }
             }
             SttEvent::Interrupt => {
                 this.interrupt_and_listen();
@@ -3779,6 +3798,11 @@ impl AppController {
         // stays with the outer task for the engine call + teardown.
         let turn_rt = self.runtime_for(&conv_id);
         turn_rt.reset_for_turn();
+        let report_session = if self.voice_mode() && *read_recover(&self.current_conversation_id) == conv_id {
+            self.capture.report_session()
+        } else {
+            None
+        };
         *write_recover(&self.last_telemetry) = None;
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
@@ -4052,7 +4076,7 @@ impl AppController {
                                         let origin_is_active = *crate::turn_runtime::read_recover(
                                             &this_ev.current_conversation_id,
                                         ) == conv_id;
-                                        let speak_payload = if origin_is_active && !this_ev.capture.waiting.load(Ordering::SeqCst) {
+                                        let speak_payload = if origin_is_active && this_ev.capture.can_report(report_session) {
                                             crate::voice::should_auto_speak_message(
                                                 &msg,
                                                 this_ev.settings.read_replies_aloud(),
@@ -4098,7 +4122,7 @@ impl AppController {
                                             this_ev.report_db_error("save streamed message", &e);
                                         }
                                         if let Some((mid, mtxt)) = speak_payload {
-                                            this_ev.speak_worker_result(mid, mtxt);
+                                            this_ev.speak_worker_result(mid, mtxt, report_session);
                                         }
                                         immediate_refresh = true;
                                     }
@@ -4429,7 +4453,7 @@ impl AppController {
             this.refresh_saved_conversation(&conv_id_done);
             let _ = this.ui_tx.send(UiNotification::Refresh);
             // A turn that ended with nothing to read aloud still hands the floor back.
-            this.resume_voice_listening();
+            if !this.play_waiting_result() { this.resume_voice_listening(); }
         });
     }
 

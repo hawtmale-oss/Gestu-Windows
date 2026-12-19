@@ -3,8 +3,15 @@ mod handoff;
 use super::*;
 use gestu_llm::engine::TurnEvent;
 use handoff::Route;
+use std::collections::VecDeque;
 use std::sync::RwLock;
 use tokio::sync::{mpsc, watch};
+
+struct Report {
+    id: String,
+    text: String,
+    session: Option<u64>,
+}
 
 pub struct Dialogue {
     epoch: watch::Sender<u64>,
@@ -12,7 +19,7 @@ pub struct Dialogue {
     memory: RwLock<Vec<ChatMessage>>,
     pending_input: RwLock<Option<String>>,
     tail: RwLock<Option<String>>,
-    result: RwLock<Option<(String, String)>>,
+    results: RwLock<VecDeque<Report>>,
     last_heard: RwLock<Option<(Instant, String)>>,
     ticker: RwLock<Vec<(String, String)>>,
 }
@@ -25,7 +32,7 @@ impl Default for Dialogue {
             memory: Default::default(),
             pending_input: Default::default(),
             tail: Default::default(),
-            result: Default::default(),
+            results: Default::default(),
             last_heard: Default::default(),
             ticker: Default::default(),
         }
@@ -37,7 +44,26 @@ impl Dialogue {
     }
     pub fn interrupt(&self) {
         self.interrupt_speech();
-        write_recover(&self.result).take();
+        write_recover(&self.results).clear();
+    }
+    /// Called with the playback slot locked, after any previous speaker finished.
+    fn next_speech(&self, capture: &VoiceCapture) -> Option<(String, String)> {
+        if self.busy() || capture.user_has_floor() {
+            return None;
+        }
+        if !capture.waiting.load(Ordering::SeqCst)
+            && let Some(tail) = write_recover(&self.tail).take()
+        {
+            return Some((format!("dialogue-{}", uuid::Uuid::new_v4()), tail));
+        }
+        let mut pending = write_recover(&self.results);
+        while let Some(report) = pending.pop_front() {
+            if capture.can_report(report.session) {
+                capture.waiting.store(false, Ordering::SeqCst);
+                return Some((report.id, report.text));
+            }
+        }
+        None
     }
     /// Interrupt a conversational reply without erasing a completed worker
     /// report that has not yet been spoken. Session reset still clears both.
@@ -70,7 +96,7 @@ impl Dialogue {
     pub(crate) fn progress_blocked(&self) -> bool {
         self.busy()
             || read_recover(&self.tail).is_some()
-            || read_recover(&self.result).is_some()
+            || !read_recover(&self.results).is_empty()
             || read_recover(&self.last_heard)
                 .as_ref()
                 .is_some_and(|(when, _)| when.elapsed() < Duration::from_secs(3))
@@ -250,7 +276,13 @@ impl AppController {
     pub(crate) fn dialogue_enabled(&self) -> bool {
         self.voice_mode() && self.settings.voice_conversational_agent()
     }
-    pub(crate) fn speak_worker_result(self: &Arc<Self>, id: String, text: String) {
+    pub(crate) fn speak_worker_result(self: &Arc<Self>, id: String, text: String, session: Option<u64>) {
+        if !self.voice_mode() {
+            if session.is_none() {
+                self.speak_message(id, text);
+            }
+            return;
+        }
         if self.dialogue_enabled() {
             let request = self.active_voice_task_context().unwrap_or_default();
             let mut items = write_recover(&self.dialogue.ticker);
@@ -268,34 +300,18 @@ impl AppController {
                 items.push((request, excerpt(&text, 180)));
             }
         }
-        if self.dialogue_enabled()
-            && (self.dialogue.busy()
-                || self.capture.user_has_floor()
-                || read_recover(&self.is_speaking_msg_id).is_some())
-        {
-            *write_recover(&self.dialogue.result) = Some((id, text));
-        } else {
-            self.speak_message(id, text);
-        }
+        // Publish before checking the floor so a simultaneous handoff cannot miss us.
+        write_recover(&self.dialogue.results).push_back(Report { id, text, session });
+        self.play_waiting_result();
     }
     pub(crate) fn play_waiting_result(self: &Arc<Self>) -> bool {
-        if !self.dialogue_enabled()
-            || self.dialogue.busy()
-            || self.capture.user_has_floor()
-            || read_recover(&self.is_speaking_msg_id).is_some()
-        {
+        if !self.voice_mode() { return false; }
+        let owner = write_recover(&self.is_speaking_msg_id);
+        if owner.is_some() {
             return false;
         }
-        let tail = write_recover(&self.dialogue.tail).take();
-        if let Some(t) = tail {
-            self.say_dialogue(t);
-        } else {
-            let result = write_recover(&self.dialogue.result).take();
-            let Some((id, text)) = result else {
-                return false;
-            };
-            self.speak_message(id, text);
-        }
+        let Some((id, text)) = self.dialogue.next_speech(&self.capture) else { return false; };
+        self.speak_with_slot(owner, id, text);
         read_recover(&self.is_speaking_msg_id).is_some()
     }
     fn say_dialogue(self: &Arc<Self>, text: String) {
@@ -539,6 +555,53 @@ impl AppController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queue(d: &Dialogue, session: Option<u64>, text: &str) {
+        write_recover(&d.results).push_back(Report { id: text.into(), text: text.into(), session });
+    }
+
+    #[test]
+    fn pending_replies_survive_transcription_and_drain_once_in_order() {
+        let d = Dialogue::default();
+        let mic = VoiceCapture::default();
+        mic.mark_processing();
+        queue(&d, mic.report_session(), "first");
+        queue(&d, mic.report_session(), "second");
+        assert!(d.next_speech(&mic).is_none());
+        mic.mark_ready(false);
+        d.thinking.store(true, Ordering::SeqCst);
+        assert!(d.next_speech(&mic).is_none());
+        d.thinking.store(false, Ordering::SeqCst);
+        *write_recover(&d.tail) = Some("last sentence".into());
+        for expected in ["last sentence", "first", "second"] {
+            assert_eq!(d.next_speech(&mic).unwrap().1, expected);
+        }
+        assert!(d.next_speech(&mic).is_none());
+    }
+
+    #[test]
+    fn final_report_after_silence_resumes_the_mic_unless_user_slept_or_left() {
+        let d = Dialogue::default();
+        let mic = VoiceCapture::default();
+        mic.persistent_mic.store(true, Ordering::SeqCst);
+        let session = mic.report_session();
+        mic.hearing_user.store(true, Ordering::SeqCst);
+        queue(&d, session, "finished");
+        assert!(d.next_speech(&mic).is_none());
+        mic.enter_standby(false);
+        assert_eq!(d.next_speech(&mic).unwrap().1, "finished");
+        mic.playback_started();
+        assert!(mic.take_resume_needed());
+        assert!(d.next_speech(&mic).is_none());
+        mic.enter_standby(true);
+        queue(&d, session, "muted");
+        assert!(d.next_speech(&mic).is_none());
+        assert!(mic.waiting.load(Ordering::SeqCst));
+        mic.mark_ready(true);
+        queue(&d, mic.report_session(), "another chat");
+        mic.reset();
+        assert!(d.next_speech(&mic).is_none());
+    }
     #[test]
     fn ticker_keeps_two_exchanges_and_clears_when_chat_changes() {
         let d = Dialogue::default();
@@ -627,7 +690,7 @@ mod tests {
         d.reset();
         assert_eq!(d.caption(), None);
         assert!(!d.progress_blocked());
-        *write_recover(&d.result) = Some(("id".into(), "final".into()));
+        queue(&d, None, "final");
         assert!(d.progress_blocked());
     }
     #[test]
@@ -653,12 +716,12 @@ mod tests {
     fn spoken_interruption_keeps_an_unread_report_until_session_reset() {
         let d = Dialogue::default();
         *write_recover(&d.tail) = Some("stale second sentence".into());
-        *write_recover(&d.result) = Some(("work".into(), "Total is 32".into()));
+        queue(&d, None, "Total is 32");
         d.interrupt_speech();
         assert!(read_recover(&d.tail).is_none());
-        assert!(read_recover(&d.result).is_some());
+        assert!(!read_recover(&d.results).is_empty());
         d.reset();
-        assert!(read_recover(&d.result).is_none());
+        assert!(read_recover(&d.results).is_empty());
     }
 
     #[test]
@@ -671,10 +734,10 @@ mod tests {
         let epoch = d.epoch.subscribe();
         d.thinking.store(true, Ordering::SeqCst);
         *write_recover(&d.tail) = Some("old speech".into());
-        *write_recover(&d.result) = Some(("old".into(), "old result".into()));
+        queue(&d, None, "old result");
         d.interrupt();
         assert!(epoch.has_changed().unwrap() && !d.busy());
-        assert!(read_recover(&d.tail).is_none() && read_recover(&d.result).is_none());
+        assert!(read_recover(&d.tail).is_none() && read_recover(&d.results).is_empty());
         assert_eq!(d.caption().as_deref(), Some("reply 19"));
         d.reset();
         assert!(d.caption().is_none());
