@@ -1,5 +1,7 @@
 pub mod adapters;
 pub mod catalog;
+pub mod control;
+pub mod direct;
 pub mod compaction;
 pub mod documents;
 pub mod engine;

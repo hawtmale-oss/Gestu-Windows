@@ -174,6 +174,22 @@ pub fn summarize_live_tool_call(name: &str, arguments: &str) -> (String, Option<
         }
     }
 
+    if lower == "browser_tabs" {
+        let act = str_field("action").unwrap_or_else(|| "list".into());
+        let target = str_field("profile")
+            .or_else(|| str_field("url"))
+            .or_else(|| str_field("tab_id"))
+            .map(|t| truncate_chars(&t, 120));
+        return (
+            match target {
+                Some(t) => format!("{act}: {t}"),
+                None => act,
+            },
+            None,
+            false,
+        );
+    }
+
     if lower == "browser_screenshot" {
         if let (Some(x), Some(y)) = (
             parsed.as_ref().and_then(|v| v.get("x")).and_then(|v| v.as_f64()),

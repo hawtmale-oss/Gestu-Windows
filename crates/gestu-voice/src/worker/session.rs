@@ -69,6 +69,30 @@ fn is_standalone_single_word_trigger(normalized: &str) -> bool {
     is_standalone_interrupt(normalized) || normalized == "agent"
 }
 
+/// Called only after a leading interruption was verified by the streaming
+/// recognizer. The offline pass can merge the fast "stop talking" syllables.
+/// Never treat that homophone as an interruption on its own.
+fn after_verified_cue(transcript: &str) -> &str {
+    if let Some(rest) = crate::interruption_remainder(transcript) {
+        return rest;
+    }
+    if let Some((cue, rest)) = transcript.split_once(',')
+        && cue.trim().eq_ignore_ascii_case("stoking")
+    {
+        return rest.trim_start();
+    }
+    transcript
+}
+
+#[test]
+fn offline_merge_needs_a_verified_cue() {
+    let words = "Stoking, what is the capital of Italy?";
+    assert!(crate::interruption_remainder(words).is_none());
+    assert_eq!(after_verified_cue(words), "what is the capital of Italy?");
+    assert_eq!(after_verified_cue("Stoking the fire"), "Stoking the fire");
+    assert_eq!(after_verified_cue("What is the total?"), "What is the total?");
+}
+
 fn control(text: &str) -> Option<Control> {
     // The English recognizer spells this proper name phonetically. Only
     // accept the whole phrase, never a substring in an unrelated sentence.
@@ -102,7 +126,7 @@ fn control(text: &str) -> Option<Control> {
         | "stop gestu" | "jenny stop" | "stop jenny" | "be quiet" | "shut up" | "that s enough"
         | "thats enough" | "never mind" | "nevermind" | "hold on" | "wait a second"
         | "wait a sec" | "excuse me" | "skip that" | "next command" | "cut it out"
-        | "alright stop" | "all right stop" => Some(Control::Interrupt),
+        | "alright stop" | "all right stop" | "hang on" | "let me interrupt" => Some(Control::Interrupt),
         "go to sleep" => Some(Control::Sleep),
         "chill out" | "chill" | "chill out gestu" | "chill out jenny" | "stop recording"
         | "mute mic" | "stop listening" | "stopped listening" | "soft listening"
@@ -309,6 +333,8 @@ fn run_session(
     let mut quiet = 0;
     let mut start = None;
     let mut resume = None;
+    let mut interrupted_at = None;
+    let mut keep_cue_audio = false;
     let mut final_turn = None;
     let pause_ms = (opts.pause_timeout_secs.clamp(0.7, 3.5) * 1000.0).round() as u32;
     capture(&mut |rate, samples, captured| {
@@ -317,11 +343,15 @@ fn run_session(
                 match rx.try_recv() {
                     Ok(ParentCommand::Resume(when)) => {
                         if mode == Mode::Commands {
-                            resume = Some(when);
+                            // Keep packets spoken immediately after the cue while
+                            // the parent cancels TTS and sends RESUME.
+                            resume = Some(interrupted_at.take().unwrap_or(when));
                         }
                     }
                     Ok(ParentCommand::EnterCommands) => {
                         resume = None;
+                        interrupted_at = None;
+                        keep_cue_audio = false;
                         if mode == Mode::Listening {
                             mode = Mode::Commands;
                             if let Some(eng) = listener.as_mut() {
@@ -358,15 +388,18 @@ fn run_session(
             if captured < when {
                 return Ok(false);
             }
-            // Discard the reply and any queued speaker echo at the turn boundary.
-            engine.reset();
-            speech.clear();
-            pre_roll.clear();
-            speech_started = false;
-            speech_active_ms = 0;
-            trailing_quiet_ms = 0;
-            speech_peak_rms = 0.0;
-            last_partial_change = None;
+            // Only a leading, explicit cue can keep the current utterance.
+            // Ordinary playback boundaries must discard queued speaker echo.
+            if !keep_cue_audio {
+                engine.reset();
+                speech.clear();
+                pre_roll.clear();
+                speech_started = false;
+                speech_active_ms = 0;
+                trailing_quiet_ms = 0;
+                speech_peak_rms = 0.0;
+                last_partial_change = None;
+            }
             mode = Mode::Listening;
             start = None;
             resume = None;
@@ -436,11 +469,20 @@ fn run_session(
         // Waiting for silence while the speakers are playing can prevent a
         // barge-in or stop-recording command entirely. Fire immediately on a
         // complete command in a partial.
-        if changed && mode == Mode::Commands && !done {
+        if changed && mode == Mode::Commands && !done && !keep_cue_audio {
             let mut candidate = mode;
             match candidate.command(&engine.partial) {
-                Some("CONTROL:INTERRUPT") => {
+                Some("CONTROL:INTERRUPT") if normalize_phrase(&engine.partial) != "stop" => {
+                    interrupted_at = Some(captured);
                     emit("CONTROL:INTERRUPT");
+                    // A partial lags behind the audio. The first words of the
+                    // question may already be in the clip when the cue fires.
+                    // Keep known cue variants such as "stopped talking" too.
+                    // A command matched only at the end of echo must reset.
+                    if crate::interruption_remainder(&engine.partial).is_some() {
+                        keep_cue_audio = true;
+                        return Ok(false);
+                    }
                     engine.reset();
                     speech.clear();
                     pre_roll.clear();
@@ -466,6 +508,7 @@ fn run_session(
         //   feel instant and are always verified by Whisper/Parakeet.
         // - In Listening/Once, finalize after `pause_ms` of quiet if Zipformer missed an endpoint.
         let partial_settled = !mode.accepts_turn()
+            && (mode != Mode::Commands || trailing_quiet_ms >= 180)
             && !engine.partial.is_empty()
             && last_partial_change
                 .is_some_and(|t| captured.saturating_duration_since(t) >= Duration::from_millis(450));
@@ -485,7 +528,8 @@ fn run_session(
             final_turn = Some((text, rate));
             return Ok(true);
         }
-        if let Some(event) = mode.command(&text) {
+        let continued = std::mem::take(&mut keep_cue_audio);
+        if !continued && let Some(event) = mode.command(&text) {
             if !event.is_empty() {
                 emit(event);
             }
@@ -504,7 +548,15 @@ fn run_session(
                 if let Some(rec) = final_rec.as_ref()
                     && let Ok(refined) = rec.transcribe(&text, rate, &speech)
                 {
-                    if let Some(event) = mode.command(&refined) {
+                    if mode == Mode::Commands
+                        && let Some(rest) = crate::interruption_remainder(&refined)
+                        && !rest.is_empty()
+                    {
+                        // One continuous utterance, already transcribed. Do not
+                        // RESUME until its answer finishes or echo can leak in.
+                        emit(&format!("CONTROL:FOLLOWUP:{rest}"));
+                        quiet = 0;
+                    } else if !continued && let Some(event) = mode.command(&refined) {
                         if !event.is_empty() {
                             emit(event);
                         }
@@ -542,7 +594,12 @@ fn run_session(
                     .as_ref()
                     .unwrap()
                     .transcribe(&text, rate, &speech)?;
-                if let Some(event) = mode.command(&result) {
+                let result = if continued {
+                    after_verified_cue(&result)
+                } else {
+                    result.as_str()
+                };
+                if let Some(event) = mode.command(result) {
                     if !event.is_empty() {
                         emit(event);
                     } else {
@@ -588,6 +645,63 @@ fn run_session(
     }
     emit("STOPPED");
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires GESTU_TEST_PACK and Parakeet v3, uses no microphone"]
+fn interrupt_and_ask_in_one_breath() {
+    use std::cell::Cell;
+    let root = std::path::PathBuf::from(std::env::var_os("GESTU_TEST_PACK").unwrap());
+    let voice = super::jenny(&root).unwrap();
+    let opts = ListenOptions {
+        asr_model_id: "parakeet-tdt-0.6b-v3".into(),
+        pause_timeout_secs: 1.0,
+        device_name: None,
+    };
+    let (tx, rx) = mpsc::channel();
+    let now = Cell::new(Instant::now());
+    let mut questions = Vec::new();
+    run_session(
+        &root, Mode::Commands, false, &opts, rx,
+        |accept| {
+            for speed in [1.0, 1.18] {
+                for phrase in [
+                    "Hold on, what is nine plus eight?",
+                    "Stop talking, what is the capital of Italy?",
+                    "One more thing, what is the opposite of north?",
+                ] {
+                    tx.send(ParentCommand::EnterCommands).unwrap();
+                    let wave = super::generate(&voice, phrase, speed)?;
+                    let resampler = sherpa_onnx::LinearResampler::create(voice.sample_rate(), 16000).unwrap();
+                    let mut samples = vec![0.; 8000];
+                    samples.extend(resampler.resample(&wave, true));
+                    samples.extend(vec![0.; 48000]);
+                    for packet in samples.chunks(320) {
+                        now.set(now.get() + Duration::from_millis(20));
+                        assert!(!accept(16000, packet, now.get())?);
+                    }
+                }
+            }
+            Ok(())
+        },
+        |event| {
+            if event == "CONTROL:INTERRUPT" {
+                tx.send(ParentCommand::Resume(now.get())).unwrap();
+            }
+            if let Some(text) = event.strip_prefix("FINAL:")
+                .or_else(|| event.strip_prefix("CONTROL:FOLLOWUP:"))
+            {
+                questions.push(normalize_phrase(text).replace("nine", "9").replace("eight", "8"));
+            }
+        },
+    ).unwrap();
+    let expected = [
+        "what is 9 plus 8",
+        "what is the capital of italy",
+        "what is the opposite of north",
+    ];
+    assert_eq!(questions, expected.repeat(2), "Each cue must produce exactly one complete question");
 }
 
 #[cfg(test)]

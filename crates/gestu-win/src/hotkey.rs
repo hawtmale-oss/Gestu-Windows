@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_SPACE,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_PAUSE, RegisterHotKey, UnregisterHotKey, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_HOTKEY, WM_QUIT,
@@ -40,19 +40,23 @@ impl GlobalHotkey {
                 .is_ok();
                 if !ok {
                     tracing::warn!("Could not register global Ctrl+Alt+Space hotkey");
-                    return;
                 }
+                let stop = RegisterHotKey(None, HOTKEY_ID+1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_PAUSE.0 as u32).is_ok();
+                if !stop { tracing::warn!("Ctrl+Alt+Pause unavailable for control stop"); }
                 let mut msg = MSG::default();
                 while !shutdown_ref.load(Ordering::SeqCst)
                     && GetMessageW(&mut msg, None, 0, 0).as_bool()
                 {
                     if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID {
                         let _ = tx.send(());
+                    } else if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID+1 {
+                        gestu_llm::control::interrupt();
                     }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                let _ = UnregisterHotKey(None, HOTKEY_ID);
+                if ok {let _ = UnregisterHotKey(None, HOTKEY_ID);}
+                if stop {let _ = UnregisterHotKey(None, HOTKEY_ID+1);}
             })
             .ok();
 

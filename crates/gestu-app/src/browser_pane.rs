@@ -19,13 +19,15 @@
 //! always-installed-but-inert picker script armed from the host.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use crate::turn_runtime::{lock_recover};
+use crate::turn_runtime::lock_recover;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use gestu_tools::browser::BrowserTarget;
 use gpui_kit::{Bounds, Pixels, Window};
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::state::UiNotification;
@@ -33,6 +35,274 @@ use crate::state::UiNotification;
 /// Start page for a project with no stored browser URL (DuckDuckGo,
 /// matching the `web_search` tool precedent).
 pub const DEFAULT_START_URL: &str = "https://duckduckgo.com";
+
+/// Built-in default profile ID (preserves existing `<data_dir>/browser-webview2` cookies & logins).
+pub const DEFAULT_PROFILE_ID: &str = "default";
+
+/// Logical height (px at 1.0x scale) of the top tab/profile/address chrome bar rendered inside
+/// the popped-out standalone `Gestu Browser` window (hidden when docked in Projects).
+pub const POPPED_CHROME_HEIGHT_PX: u32 = 76;
+
+/// Persisted metadata for an isolated built-in browser profile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserProfileRecord {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub is_subagent: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
+/// Live UI/tool snapshot of a single browser profile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserProfileInfo {
+    pub id: String,
+    pub label: String,
+    pub is_subagent: bool,
+    pub tab_count: usize,
+    pub active: bool,
+    pub has_disk_data: bool,
+}
+
+/// Live UI/tool snapshot of a single open browser tab.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserTabInfo {
+    pub id: String,
+    pub profile_id: String,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+}
+
+/// Thread-safe snapshot of Gestu's built-in multi-tab, multi-profile browser state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserStateSnapshot {
+    pub active_profile_id: String,
+    pub active_tab_id: String,
+    pub popped: bool,
+    pub visible: bool,
+    pub profiles: Vec<BrowserProfileInfo>,
+    pub tabs: Vec<BrowserTabInfo>,
+}
+
+impl Default for BrowserStateSnapshot {
+    fn default() -> Self {
+        Self {
+            active_profile_id: DEFAULT_PROFILE_ID.to_string(),
+            active_tab_id: String::new(),
+            popped: false,
+            visible: false,
+            profiles: vec![BrowserProfileInfo {
+                id: DEFAULT_PROFILE_ID.to_string(),
+                label: "Default".to_string(),
+                is_subagent: false,
+                tab_count: 0,
+                active: true,
+                has_disk_data: false,
+            }],
+            tabs: Vec::new(),
+        }
+    }
+}
+
+/// Normalizes a browser profile ID (`[a-z0-9_-]`, max 48 chars).
+pub fn sanitize_profile_id(raw: &str) -> Option<String> {
+    gestu_tools::browser::sanitize_browser_profile_id(raw)
+}
+
+/// Returns the isolated WebView2 user-data directory for `profile_id`.
+/// `"default"` uses `<data_dir>/browser-webview2` so existing logins/cookies stay intact;
+/// all other profiles live under `<data_dir>/browser-profiles/<profile_id>`.
+pub fn profile_user_data_dir(data_dir: &Path, profile_id: &str) -> PathBuf {
+    if profile_id.eq_ignore_ascii_case(DEFAULT_PROFILE_ID) {
+        data_dir.join("browser-webview2")
+    } else {
+        data_dir.join("browser-profiles").join(profile_id)
+    }
+}
+
+/// Manifest storing named & subagent browser profile labels under `<data_dir>/browser-profiles/profiles.json`.
+pub fn profiles_manifest_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("browser-profiles").join("profiles.json")
+}
+
+fn default_profile_record() -> BrowserProfileRecord {
+    BrowserProfileRecord {
+        id: DEFAULT_PROFILE_ID.to_string(),
+        label: "Default".to_string(),
+        is_subagent: false,
+        created_at_ms: 0,
+    }
+}
+
+/// Loads persisted browser profiles (always ensuring `default` is present first, plus discovering
+/// any unindexed folders inside `<data_dir>/browser-profiles`).
+pub fn load_persisted_profiles(data_dir: &Path) -> Vec<BrowserProfileRecord> {
+    let mut out: Vec<BrowserProfileRecord> = vec![default_profile_record()];
+    let manifest = profiles_manifest_path(data_dir);
+    if let Ok(raw) = std::fs::read_to_string(&manifest)
+        && let Ok(records) = serde_json::from_str::<Vec<BrowserProfileRecord>>(&raw)
+    {
+        for rec in records {
+            if let Some(clean) = sanitize_profile_id(&rec.id)
+                && clean != DEFAULT_PROFILE_ID
+                && !out.iter().any(|p| p.id == clean)
+            {
+                let label = if rec.label.trim().is_empty() {
+                    clean.clone()
+                } else {
+                    rec.label.trim().to_string()
+                };
+                out.push(BrowserProfileRecord {
+                    is_subagent: rec.is_subagent || clean.starts_with("sub-"),
+                    id: clean,
+                    label,
+                    created_at_ms: rec.created_at_ms,
+                });
+            }
+        }
+    }
+    let profiles_root = data_dir.join("browser-profiles");
+    if let Ok(entries) = std::fs::read_dir(&profiles_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && let Some(clean) = sanitize_profile_id(name)
+                && clean != DEFAULT_PROFILE_ID
+                && !out.iter().any(|p| p.id == clean)
+            {
+                let is_sub = clean.starts_with("sub-");
+                out.push(BrowserProfileRecord {
+                    id: clean.clone(),
+                    label: clean,
+                    is_subagent: is_sub,
+                    created_at_ms: 0,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn save_persisted_profiles(data_dir: &Path, profiles: &[BrowserProfileRecord]) {
+    let manifest = profiles_manifest_path(data_dir);
+    if let Some(parent) = manifest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let non_default: Vec<&BrowserProfileRecord> = profiles
+        .iter()
+        .filter(|p| p.id != DEFAULT_PROFILE_ID)
+        .collect();
+    if let Ok(bytes) = serde_json::to_vec_pretty(&non_default) {
+        let tmp = manifest.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &manifest);
+        } else {
+            let _ = std::fs::write(&manifest, &bytes);
+        }
+    }
+}
+
+fn tab_display_title(title: &str, url: &str) -> String {
+    let t = title.trim();
+    if !t.is_empty() {
+        return t.chars().take(48).collect();
+    }
+    if url.eq_ignore_ascii_case("about:blank") {
+        return "New Tab".to_string();
+    }
+    if let Some(host) = http_host(url) {
+        return host.strip_prefix("www.").unwrap_or(host).to_string();
+    }
+    "Tab".to_string()
+}
+
+/// Formats live built-in browser tabs and profiles into a compact ephemeral turn note for the LLM
+/// (injected outside the pinned system prompt so KV cache prefixes stay warm).
+/// Returns `None` when the browser has no open tabs and only the `default` profile exists.
+pub fn format_browser_state_for_snapshot(snap: &BrowserStateSnapshot) -> Option<String> {
+    let has_extra_profiles = snap.profiles.iter().any(|p| p.id != DEFAULT_PROFILE_ID);
+    if snap.tabs.is_empty() && !has_extra_profiles {
+        return None;
+    }
+    let mut out = String::from("[Built-in Browser State]\n");
+    let profile_summary: Vec<String> = snap
+        .profiles
+        .iter()
+        .map(|p| {
+            let mut tags = Vec::new();
+            if p.active {
+                tags.push("active");
+            }
+            if p.is_subagent {
+                tags.push("subagent");
+            }
+            if tags.is_empty() {
+                format!("{} ({} tabs)", p.id, p.tab_count)
+            } else {
+                format!("{} ({}, {} tabs)", p.id, tags.join(", "), p.tab_count)
+            }
+        })
+        .collect();
+    out.push_str(&format!(
+        "Active profile: {} | Profiles: {}\n",
+        snap.active_profile_id,
+        profile_summary.join(", ")
+    ));
+    let active_prof_tabs: Vec<&BrowserTabInfo> = snap
+        .tabs
+        .iter()
+        .filter(|t| t.profile_id == snap.active_profile_id)
+        .collect();
+    if !active_prof_tabs.is_empty() {
+        out.push_str(&format!(
+            "Open tabs in active profile '{}':\n",
+            snap.active_profile_id
+        ));
+        for (idx, t) in active_prof_tabs.iter().enumerate() {
+            let mark = if t.active { " (active)" } else { "" };
+            out.push_str(&format!(
+                "{}. [{}]{} \"{}\" — {}\n",
+                idx + 1,
+                t.id,
+                mark,
+                tab_display_title(&t.title, &t.url),
+                t.url
+            ));
+        }
+    }
+    let other_tabs: Vec<&BrowserTabInfo> = snap
+        .tabs
+        .iter()
+        .filter(|t| t.profile_id != snap.active_profile_id)
+        .collect();
+    if !other_tabs.is_empty() {
+        out.push_str("Open tabs in other profiles:\n");
+        for t in other_tabs.iter().take(12) {
+            out.push_str(&format!(
+                "- [{}] (profile={}) \"{}\" — {}\n",
+                t.id,
+                t.profile_id,
+                tab_display_title(&t.title, &t.url),
+                t.url
+            ));
+        }
+    }
+    out.push_str(
+        "Use browser_tabs(action=\"list\"|\"new\"|\"switch\"|\"close\"|\"list_profiles\"|\"new_profile\"|\"switch_profile\") or pass profile/tab_id on any browser_* tool. Purging profiles requires explicit user approval.",
+    );
+    Some(out)
+}
+
+/// Returns the compact live browser tab/profile note for the model's current turn, if active.
+pub fn format_browser_state_for_model() -> Option<String> {
+    let snap = snapshot_state();
+    format_browser_state_for_snapshot(&snap)
+}
 
 /// How often the host re-checks the main window's position while shown.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(33);
@@ -334,7 +604,7 @@ pub fn normalize_address(raw: &str) -> Option<String> {
 /// explicit navigations commit on accept, in-page loads commit on
 /// page-load-finished; a commit matching the back/forward top replays
 /// that stack move instead of pushing a duplicate entry.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct History {
     pub current: Option<String>,
     pub back: Vec<String>,
@@ -570,6 +840,21 @@ pub struct Placement {
 }
 
 #[derive(Debug)]
+enum ChromeCmd {
+    NewTab(Option<String>),
+    SwitchTab(String),
+    CloseTab(String),
+    Navigate(String),
+    Back,
+    Forward,
+    Reload,
+    SwitchProfile(String),
+    NewProfile { id: String, label: Option<String> },
+    PurgeProfile(String),
+    Dock,
+}
+
+#[derive(Debug)]
 enum HostCmd {
     Frame(Option<Placement>),
     /// Explicit hide (S4 fix): does not rely on empty-frame inference.
@@ -580,7 +865,43 @@ enum HostCmd {
     Reload,
     SetDesignMode(bool),
     FocusParent,
-    PageLoaded(String),
+    TabPageLoaded {
+        tab_id: String,
+        url: String,
+    },
+    TabTitleChanged {
+        tab_id: String,
+        title: String,
+    },
+    /// Allowed `target="_blank"` link opened from a live tab -> create real tab in same profile.
+    OpenTabFromLink {
+        source_tab_id: String,
+        url: String,
+    },
+    /// User/UI chrome actions (docked GPUI or popped-window HTML chrome).
+    UiNewTab {
+        url: Option<String>,
+        profile: Option<String>,
+    },
+    UiSwitchTab {
+        tab_id: String,
+    },
+    UiCloseTab {
+        tab_id: String,
+    },
+    UiCreateProfile {
+        id: String,
+        label: Option<String>,
+        switch_to: bool,
+    },
+    UiSwitchProfile {
+        profile_id: String,
+    },
+    UiPurgeProfile {
+        profile_id: String,
+    },
+    UiPurgeSubagentProfiles,
+    ChromeAction(ChromeCmd),
     /// S4b: undock into a decorated, user-owned window.
     PopOut,
     /// S4b: re-dock into the GPUI pane (decorations off; the next
@@ -595,6 +916,7 @@ enum HostCmd {
     /// standalone geometry if Projects->Browser isn't open), optionally
     /// navigate to `url`, and notify `load_tx` once page load finishes.
     AgentEnsureOpen {
+        target: BrowserTarget,
         url: Option<String>,
         load_tx: Option<oneshot::Sender<String>>,
         /// When `true` (agent tool calls), open newly shown windows directly
@@ -603,30 +925,58 @@ enum HostCmd {
     },
     /// Execute a history navigation (`back`/`forward`/`reload`) and notify `load_tx`.
     AgentHistory {
+        target: BrowserTarget,
         action: String,
         load_tx: oneshot::Sender<String>,
     },
-    /// Register a one-shot waiter to be notified on the next `PageLoaded` event (used before
-    /// `browser_click` / `browser_type(submit=true)` so full page loads are awaited cleanly).
-    RegisterLoadWaiter(oneshot::Sender<String>),
-    /// Execute an async JS snippet inside the active WebView2 and post the
+    /// Register a one-shot waiter to be notified on the next `TabPageLoaded` event for `target`.
+    RegisterLoadWaiter {
+        target: BrowserTarget,
+        tx: oneshot::Sender<String>,
+    },
+    /// Execute an async JS snippet inside the targeted WebView2 tab and post the
     /// result back to `PENDING_RPC[req_id]` over the token-authenticated IPC bridge.
     EvalRpc {
+        target: BrowserTarget,
         req_id: String,
         script: String,
     },
     /// Capture the live WebView2 HWND into a JPEG inside `out_dir`.
     CaptureScreenshot {
+        target: BrowserTarget,
         out_dir: PathBuf,
         reply_tx: oneshot::Sender<Result<serde_json::Value, String>>,
     },
-    /// Invoke a Chromium DevTools Protocol method directly on the active WebView2 instance
+    /// Invoke a Chromium DevTools Protocol method directly on the targeted WebView2 instance
     /// (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`,
     /// `Page.captureScreenshot`) without touching the user's OS mouse cursor or keyboard focus.
     CdpCall {
+        target: BrowserTarget,
         method: String,
         params_json: String,
         reply_tx: oneshot::Sender<Result<String, String>>,
+    },
+    /// Multi-tab management RPC for `browser_tabs` (`list`, `new`, `switch`, `close`).
+    AgentManageTabs {
+        target: BrowserTarget,
+        action: String,
+        url: Option<String>,
+        tab_id: Option<String>,
+        index: Option<usize>,
+        reply_tx: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    /// Profile management RPC for `browser_tabs` (`list`, `new`, `switch`, `purge`, `purge_subagents`).
+    AgentManageProfiles {
+        action: String,
+        profile: Option<String>,
+        label: Option<String>,
+        reply_tx: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    /// Close live tabs for `profile` (and optionally delete disk data if explicitly approved).
+    CleanupProfile {
+        profile: String,
+        delete_data: bool,
+        reply_tx: oneshot::Sender<Result<serde_json::Value, String>>,
     },
 }
 
@@ -639,6 +989,7 @@ static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static TOKEN: OnceLock<String> = OnceLock::new();
 static HISTORY: OnceLock<Arc<Mutex<History>>> = OnceLock::new();
 static CURRENT_URL: OnceLock<Arc<Mutex<String>>> = OnceLock::new();
+static BROWSER_STATE: OnceLock<Mutex<BrowserStateSnapshot>> = OnceLock::new();
 static DESIGN_MODE: AtomicBool = AtomicBool::new(false);
 static OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Set while the user or agent explicitly opened the popped-out `Gestu Browser`
@@ -689,6 +1040,7 @@ pub fn open_detached(url: Option<&str>) -> bool {
             .unwrap_or_else(|p| p.into_inner()) = u.clone();
     }
     send_host(HostCmd::AgentEnsureOpen {
+        target: BrowserTarget::default(),
         url: normalized,
         load_tx: None,
         behind_owner: false,
@@ -726,6 +1078,36 @@ fn current_url_slot() -> Arc<Mutex<String>> {
     CURRENT_URL
         .get_or_init(|| Arc::new(Mutex::new(DEFAULT_START_URL.to_string())))
         .clone()
+}
+
+fn browser_state_slot() -> &'static Mutex<BrowserStateSnapshot> {
+    BROWSER_STATE.get_or_init(|| Mutex::new(BrowserStateSnapshot::default()))
+}
+
+/// Returns the latest snapshot of open built-in browser tabs and isolated user profiles.
+/// Safe to call from GPUI render and agent turn prep without blocking the host thread.
+pub fn snapshot_state() -> BrowserStateSnapshot {
+    let mut snap = lock_recover(browser_state_slot()).clone();
+    // Before the WebView2 host thread starts, surface any persisted profiles on disk too.
+    if snap.tabs.is_empty()
+        && let Some(dir) = DATA_DIR.get()
+    {
+        let persisted = load_persisted_profiles(dir);
+        let mut profiles = Vec::with_capacity(persisted.len());
+        for p in persisted {
+            let disk = profile_user_data_dir(dir, &p.id).exists();
+            profiles.push(BrowserProfileInfo {
+                active: p.id == snap.active_profile_id,
+                id: p.id,
+                label: p.label,
+                is_subagent: p.is_subagent,
+                tab_count: 0,
+                has_disk_data: disk,
+            });
+        }
+        snap.profiles = profiles;
+    }
+    snap
 }
 
 /// The URL the pane is showing (host-side mirror; updates on commit).
@@ -989,6 +1371,80 @@ pub fn set_design_mode(on: bool) {
     send_host(HostCmd::SetDesignMode(on));
 }
 
+/// Opens a new tab in the active profile (or optional `url`), activating it immediately.
+pub fn new_tab(url: Option<&str>) {
+    let normalized = url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(normalize_address);
+    SUPPRESSED.store(false, Ordering::SeqCst);
+    REPORT_BLOCK_LOGGED.store(false, Ordering::SeqCst);
+    send_host(HostCmd::UiNewTab {
+        url: normalized,
+        profile: None,
+    });
+}
+
+/// Activates an open tab by ID (automatically switching profiles if the tab belongs to another profile).
+pub fn switch_tab(tab_id: &str) {
+    send_host(HostCmd::UiSwitchTab {
+        tab_id: tab_id.to_string(),
+    });
+}
+
+/// Closes an open tab by ID. Closing the last tab in a profile opens a fresh start tab.
+pub fn close_tab(tab_id: &str) {
+    send_host(HostCmd::UiCloseTab {
+        tab_id: tab_id.to_string(),
+    });
+}
+
+/// Creates a new isolated browser profile (separate WebView2 cookies/storage) and switches to it.
+pub fn create_profile(raw_id: &str, label: Option<&str>) -> Result<String, String> {
+    let clean = sanitize_profile_id(raw_id)
+        .ok_or_else(|| "Profile name must contain letters or digits.".to_string())?;
+    if clean == DEFAULT_PROFILE_ID {
+        return Err("Profile 'default' already exists.".into());
+    }
+    let display = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let t = raw_id.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+    send_host(HostCmd::UiCreateProfile {
+        id: clean.clone(),
+        label: display,
+        switch_to: true,
+    });
+    Ok(clean)
+}
+
+/// Switches the visible UI browser to `profile_id` (creating a tab if that profile has none open).
+pub fn switch_profile(profile_id: &str) {
+    if let Some(clean) = sanitize_profile_id(profile_id) {
+        send_host(HostCmd::UiSwitchProfile { profile_id: clean });
+    }
+}
+
+/// Permanently purges a non-default profile's tabs and on-disk WebView2 cookies/storage.
+/// MUST ONLY be invoked after explicit interactive user confirmation in the UI.
+pub fn purge_profile_ui(profile_id: &str) {
+    if let Some(clean) = sanitize_profile_id(profile_id)
+        && clean != DEFAULT_PROFILE_ID
+    {
+        send_host(HostCmd::UiPurgeProfile { profile_id: clean });
+    }
+}
+
+/// Permanently purges all ephemeral subagent (`sub-*`) browser profiles' tabs and disk data.
+/// MUST ONLY be invoked after explicit interactive user confirmation in the UI.
+pub fn purge_subagent_profiles_ui() {
+    send_host(HostCmd::UiPurgeSubagentProfiles);
+}
+
 fn host_proxy() -> Option<tao::event_loop::EventLoopProxy<HostCmd>> {
     let slot = HOST.get_or_init(|| Mutex::new(None));
     let mut guard = lock_recover(&slot);
@@ -1009,9 +1465,23 @@ fn host_proxy() -> Option<tao::event_loop::EventLoopProxy<HostCmd>> {
 
 type AppliedGeometry = ([i32; 4], [i32; 4], (i32, i32));
 
+struct TabEntry {
+    id: String,
+    profile_id: String,
+    webview: wry::WebView,
+    url: String,
+    title: String,
+    history: History,
+}
+
 struct Live {
     window: tao::window::Window,
-    webview: wry::WebView,
+    chrome_webview: Option<wry::WebView>,
+    tabs: Vec<TabEntry>,
+    active_profile_id: String,
+    active_tab_id: String,
+    active_tab_by_profile: HashMap<String, String>,
+    next_tab_seq: u64,
     owner: isize,
     rect: [i32; 4],
     clip: [i32; 4],
@@ -1162,6 +1632,20 @@ fn hide_window(hwnd: isize) {
     }
 }
 
+/// Mutes or unmutes a WebView2 instance at the Chromium engine level via `ICoreWebView2_8::SetIsMuted`.
+/// Silences HTML5 `<audio>`/`<video>`, Web Audio API, and cross-origin iframes immediately.
+fn set_webview_muted(webview: &wry::WebView, muted: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::Interface as _;
+    use wry::WebViewExtWindows as _;
+    let ctrl = webview.controller();
+    if let Ok(core) = unsafe { ctrl.CoreWebView2() }
+        && let Ok(core8) = core.cast::<ICoreWebView2_8>()
+    {
+        let _ = unsafe { core8.SetIsMuted(muted) };
+    }
+}
+
 fn set_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
@@ -1172,6 +1656,197 @@ fn set_region(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
 }
 
 impl Live {
+    fn chrome_height_phys(&self) -> u32 {
+        let inner = self.window.inner_size();
+        let scale = self.window.scale_factor();
+        let desired = ((POPPED_CHROME_HEIGHT_PX as f64) * scale).round().max(48.0) as u32;
+        desired.min(inner.height.saturating_sub(64).max(1))
+    }
+
+    fn chrome_bounds(&self) -> wry::Rect {
+        let inner = self.window.inner_size();
+        let ch = self.chrome_height_phys();
+        wry::Rect {
+            position: tao::dpi::PhysicalPosition::new(0, 0).into(),
+            size: tao::dpi::PhysicalSize::new(inner.width.max(1), ch.max(1)).into(),
+        }
+    }
+
+    fn content_bounds(&self) -> wry::Rect {
+        if self.popped {
+            let inner = self.window.inner_size();
+            let ch = self.chrome_height_phys();
+            wry::Rect {
+                position: tao::dpi::PhysicalPosition::new(0, ch as i32).into(),
+                size: tao::dpi::PhysicalSize::new(
+                    inner.width.max(1),
+                    inner.height.saturating_sub(ch).max(1),
+                )
+                .into(),
+            }
+        } else {
+            let w = self.rect[2].max(900) as u32;
+            let h = self.rect[3].max(600) as u32;
+            let actual_w = if self.rect[2] > 0 { self.rect[2] as u32 } else { w };
+            let actual_h = if self.rect[3] > 0 { self.rect[3] as u32 } else { h };
+            wry::Rect {
+                position: tao::dpi::PhysicalPosition::new(0, 0).into(),
+                size: tao::dpi::PhysicalSize::new(actual_w.max(1), actual_h.max(1)).into(),
+            }
+        }
+    }
+
+    fn layout_webviews(&self) {
+        if let Some(ref chrome) = self.chrome_webview {
+            if self.popped {
+                let _ = chrome.set_bounds(self.chrome_bounds());
+                let _ = chrome.set_visible(true);
+            } else {
+                let _ = chrome.set_visible(false);
+            }
+        }
+        let cbounds = self.content_bounds();
+        for tab in &self.tabs {
+            let is_active = tab.id == self.active_tab_id;
+            let _ = tab.webview.set_bounds(cbounds);
+            let _ = tab.webview.set_visible(is_active);
+        }
+    }
+
+    fn active_tab(&self) -> Option<&TabEntry> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == self.active_tab_id)
+            .or_else(|| self.tabs.first())
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut TabEntry> {
+        let id = self.active_tab_id.clone();
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+            return self.tabs.get_mut(idx);
+        }
+        self.tabs.first_mut()
+    }
+
+    fn tab_by_id(&self, id: &str) -> Option<&TabEntry> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    fn tab_by_id_mut(&mut self, id: &str) -> Option<&mut TabEntry> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    fn next_tab_id(&mut self) -> String {
+        self.next_tab_seq = self.next_tab_seq.saturating_add(1);
+        format!("tab-{}", self.next_tab_seq)
+    }
+
+    fn update_window_title(&self) {
+        let title = if let Some(tab) = self.active_tab() {
+            let t = tab_display_title(&tab.title, &tab.url);
+            if self.active_profile_id == DEFAULT_PROFILE_ID {
+                format!("Gestu Browser — {t}")
+            } else {
+                format!("Gestu Browser [{}] — {t}", self.active_profile_id)
+            }
+        } else {
+            "Gestu Browser".to_string()
+        };
+        self.window.set_title(&title);
+    }
+
+    fn build_snapshot(&self, profiles: &[BrowserProfileRecord]) -> BrowserStateSnapshot {
+        let data_dir = DATA_DIR.get();
+        let profile_infos: Vec<BrowserProfileInfo> = profiles
+            .iter()
+            .map(|p| {
+                let count = self.tabs.iter().filter(|t| t.profile_id == p.id).count();
+                let has_disk = data_dir
+                    .map(|d| profile_user_data_dir(d, &p.id).exists())
+                    .unwrap_or(false);
+                BrowserProfileInfo {
+                    id: p.id.clone(),
+                    label: p.label.clone(),
+                    is_subagent: p.is_subagent,
+                    tab_count: count,
+                    active: p.id == self.active_profile_id,
+                    has_disk_data: has_disk,
+                }
+            })
+            .collect();
+        let tab_infos: Vec<BrowserTabInfo> = self
+            .tabs
+            .iter()
+            .map(|t| BrowserTabInfo {
+                id: t.id.clone(),
+                profile_id: t.profile_id.clone(),
+                title: tab_display_title(&t.title, &t.url),
+                url: t.url.clone(),
+                active: t.id == self.active_tab_id,
+            })
+            .collect();
+        BrowserStateSnapshot {
+            active_profile_id: self.active_profile_id.clone(),
+            active_tab_id: self.active_tab_id.clone(),
+            popped: self.popped,
+            visible: self.visible,
+            profiles: profile_infos,
+            tabs: tab_infos,
+        }
+    }
+
+    fn push_chrome_snapshot(&self, snap: &BrowserStateSnapshot) {
+        if !self.popped {
+            return;
+        }
+        let Some(ref chrome) = self.chrome_webview else {
+            return;
+        };
+        let (can_back, can_fwd, cur_url) = self
+            .active_tab()
+            .map(|t| (t.history.can_go_back(), t.history.can_go_forward(), t.url.clone()))
+            .unwrap_or((false, false, DEFAULT_START_URL.to_string()));
+        let payload = serde_json::json!({
+            "active_profile_id": snap.active_profile_id,
+            "active_tab_id": snap.active_tab_id,
+            "profiles": snap.profiles,
+            "tabs": snap.tabs,
+            "url": cur_url,
+            "can_back": can_back,
+            "can_forward": can_fwd,
+        });
+        if let Ok(js_arg) = serde_json::to_string(&payload) {
+            let _ = chrome.evaluate_script(&format!(
+                "window.__gestuUpdateChrome&&window.__gestuUpdateChrome({js_arg});"
+            ));
+        }
+    }
+
+    fn sync_shared_state(
+        &self,
+        profiles: &[BrowserProfileRecord],
+        hist_global: &Arc<Mutex<History>>,
+        cur_global: &Arc<Mutex<String>>,
+        emit_url_changed: bool,
+    ) {
+        let snap = self.build_snapshot(profiles);
+        *lock_recover(browser_state_slot()) = snap.clone();
+        if let Some(tab) = self.active_tab() {
+            *cur_global.lock().unwrap_or_else(|p| p.into_inner()) = tab.url.clone();
+            *hist_global.lock().unwrap_or_else(|p| p.into_inner()) = tab.history.clone();
+            if emit_url_changed
+                && let Some(tx) = UI_TX.get()
+            {
+                let _ = tx.send(UiNotification::BrowserUrlChanged(tab.url.clone()));
+            }
+        }
+        self.update_window_title();
+        self.push_chrome_snapshot(&snap);
+        if let Some(tx) = UI_TX.get() {
+            let _ = tx.send(UiNotification::BrowserTabsChanged);
+        }
+    }
+
     fn set_drag_hidden(&mut self, hidden: bool) {
         use tao::platform::windows::WindowExtWindows;
         self.drag_hidden = hidden;
@@ -1201,15 +1876,13 @@ impl Live {
             .set_outer_position(tao::dpi::PhysicalPosition::new(origin.0 + x, origin.1 + y));
         self.window
             .set_inner_size(tao::dpi::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
-        let _ = self.webview.set_bounds(wry::Rect {
-            position: tao::dpi::PhysicalPosition::new(0, 0).into(),
-            size: tao::dpi::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32).into(),
-        });
+        self.layout_webviews();
         let [cx, cy, cw, ch] = self.clip;
         set_region(self.window.hwnd(), cx - x, cy - y, cw, ch);
         if !self.visible {
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+            self.unmute_all_tabs();
             unsafe {
                 let _ = ShowWindow(HWND(self.window.hwnd() as _), SW_SHOWNOACTIVATE);
             }
@@ -1218,9 +1891,25 @@ impl Live {
         self.applied = Some(state);
     }
 
+    fn pause_and_mute_all_tabs(&self) {
+        for tab in &self.tabs {
+            set_webview_muted(&tab.webview, true);
+            let _ = tab.webview.evaluate_script(
+                "try{document.querySelectorAll('audio,video').forEach(function(e){try{e.pause()}catch(_){}})}catch(_){}",
+            );
+        }
+    }
+
+    fn unmute_all_tabs(&self) {
+        for tab in &self.tabs {
+            set_webview_muted(&tab.webview, false);
+        }
+    }
+
     fn hide(&mut self) {
         use tao::platform::windows::WindowExtWindows;
         self.drag_hidden = false;
+        self.pause_and_mute_all_tabs();
         if self.visible {
             // Raw SW_HIDE (see `hide_window`): tao's set_visible would
             // no-op here because place() showed us raw.
@@ -1272,17 +1961,12 @@ impl Live {
             .set_outer_position(tao::dpi::PhysicalPosition::new(pos.0, pos.1));
         self.window
             .set_inner_size(tao::dpi::PhysicalSize::new(size.0, size.1));
-        self.window.set_title("Gestu Browser");
-        // Inner size after decorations may differ from the request;
-        // stretch the webview over whatever the client area is now.
-        let inner = self.window.inner_size();
-        let _ = self.webview.set_bounds(wry::Rect {
-            position: tao::dpi::PhysicalPosition::new(0, 0).into(),
-            size: inner.into(),
-        });
         self.popped = true;
         self.applied = None;
+        self.update_window_title();
+        self.layout_webviews();
         if !self.visible {
+            self.unmute_all_tabs();
             if behind_owner {
                 show_behind_owner(hwnd, self.owner);
             } else {
@@ -1310,14 +1994,504 @@ impl Live {
         self.window.set_resizable(false);
         let _ = self.window.set_skip_taskbar(true);
         self.applied = None;
+        self.layout_webviews();
     }
 
     fn set_pick_mode(&self, on: bool) {
-        let _ = self.webview.evaluate_script(&format!(
-            "window.__gestuSetPickMode&&window.__gestuSetPickMode({})",
-            on
-        ));
+        if let Some(tab) = self.active_tab() {
+            let _ = tab.webview.evaluate_script(&format!(
+                "window.__gestuSetPickMode&&window.__gestuSetPickMode({})",
+                on
+            ));
+        }
     }
+}
+
+fn ensure_web_context<'a>(
+    web_contexts: &'a mut HashMap<String, wry::WebContext>,
+    profile_id: &str,
+) -> Option<&'a mut wry::WebContext> {
+    let dir = DATA_DIR.get()?;
+    if !web_contexts.contains_key(profile_id) {
+        let wv_dir = profile_user_data_dir(dir, profile_id);
+        if let Err(err) = std::fs::create_dir_all(&wv_dir) {
+            tracing::warn!(
+                error = %err,
+                profile = %profile_id,
+                dir = %wv_dir.display(),
+                "failed to create browser profile webview2 data directory"
+            );
+        }
+        web_contexts.insert(profile_id.to_string(), wry::WebContext::new(Some(wv_dir)));
+    }
+    web_contexts.get_mut(profile_id)
+}
+
+fn ensure_profile_record(
+    profiles: &mut Vec<BrowserProfileRecord>,
+    profile_id: &str,
+    label: Option<String>,
+) -> bool {
+    if profiles.iter().any(|p| p.id == profile_id) {
+        return false;
+    }
+    let is_sub = profile_id.starts_with("sub-");
+    let display = label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if profile_id == DEFAULT_PROFILE_ID {
+                "Default".to_string()
+            } else {
+                profile_id.to_string()
+            }
+        });
+    profiles.push(BrowserProfileRecord {
+        id: profile_id.to_string(),
+        label: display,
+        is_subagent: is_sub,
+        created_at_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    if let Some(dir) = DATA_DIR.get() {
+        save_persisted_profiles(dir, profiles);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tab_webview(
+    window: &tao::window::Window,
+    web_contexts: &mut HashMap<String, wry::WebContext>,
+    proxy: &tao::event_loop::EventLoopProxy<HostCmd>,
+    tab_id: String,
+    profile_id: String,
+    start_url: &str,
+    bounds: wry::Rect,
+    visible: bool,
+) -> Option<TabEntry> {
+    let tok = token().to_string();
+    let new_win_proxy = proxy.clone();
+    let new_win_tab_id = tab_id.clone();
+    let load_proxy = proxy.clone();
+    let load_tab_id = tab_id.clone();
+    let ipc_proxy = proxy.clone();
+    let init = init_script()
+        .replace("__GESTU_TOKEN__", &tok)
+        .replace("__GESTU_TAB_ID__", &tab_id);
+    let builder = match ensure_web_context(web_contexts, &profile_id) {
+        Some(ctx) => wry::WebViewBuilder::new_with_web_context(ctx),
+        None => wry::WebViewBuilder::new(),
+    };
+    let start = if is_allowed_navigation(start_url) {
+        start_url.to_string()
+    } else {
+        DEFAULT_START_URL.to_string()
+    };
+    let webview = match builder
+        .with_url(start.clone())
+        .with_initialization_script(init)
+        .with_devtools(true)
+        .with_focused(false)
+        .with_bounds(bounds)
+        .with_visible(visible)
+        .with_navigation_handler(|url| {
+            if !is_allowed_navigation(&url) {
+                return false;
+            }
+            if is_blocked_ad_or_popup_url(&url) {
+                BLOCKED_POPUPS.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(url = %url, "browser_pane blocked ad/popup navigation");
+                return false;
+            }
+            true
+        })
+        .with_new_window_req_handler(move |url, features| {
+            let is_popup_window = features.size.is_some() || features.position.is_some();
+            if !is_allowed_navigation(&url)
+                || is_blocked_ad_or_popup_url(&url)
+                || is_popup_window
+            {
+                BLOCKED_POPUPS.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    url = %url,
+                    is_popup_window,
+                    "browser_pane blocked popup/ad new-window request"
+                );
+                return wry::NewWindowResponse::Deny;
+            }
+            let _ = new_win_proxy.send_event(HostCmd::OpenTabFromLink {
+                source_tab_id: new_win_tab_id.clone(),
+                url,
+            });
+            wry::NewWindowResponse::Deny
+        })
+        .with_on_page_load_handler(move |event, url| {
+            if matches!(event, wry::PageLoadEvent::Finished) {
+                let _ = load_proxy.send_event(HostCmd::TabPageLoaded {
+                    tab_id: load_tab_id.clone(),
+                    url,
+                });
+            }
+        })
+        .with_download_started_handler(|_, _| false)
+        .with_ipc_handler(move |req| handle_ipc(&ipc_proxy, req.body()))
+        .build_as_child(window)
+    {
+        Ok(wv) => wv,
+        Err(err) => {
+            tracing::warn!(error = %err, tab_id = %tab_id, profile = %profile_id, "failed to create browser tab WebView2");
+            return None;
+        }
+    };
+    let mut history = History::new();
+    history.commit(&start);
+    Some(TabEntry {
+        id: tab_id,
+        profile_id,
+        webview,
+        url: start,
+        title: String::new(),
+        history,
+    })
+}
+
+fn build_chrome_webview(
+    window: &tao::window::Window,
+    chrome_ctx: Option<&mut wry::WebContext>,
+    proxy: &tao::event_loop::EventLoopProxy<HostCmd>,
+    bounds: wry::Rect,
+    visible: bool,
+) -> Option<wry::WebView> {
+    let ipc_proxy = proxy.clone();
+    let html = popped_chrome_html(token());
+    let builder = match chrome_ctx {
+        Some(ctx) => wry::WebViewBuilder::new_with_web_context(ctx),
+        None => wry::WebViewBuilder::new(),
+    };
+    match builder
+        .with_html(html)
+        .with_focused(false)
+        .with_bounds(bounds)
+        .with_visible(visible)
+        .with_navigation_handler(|url| {
+            url.starts_with("about:") || url.starts_with("data:")
+        })
+        .with_download_started_handler(|_, _| false)
+        .with_ipc_handler(move |req| handle_ipc(&ipc_proxy, req.body()))
+        .build_as_child(window)
+    {
+        Ok(wv) => Some(wv),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to create popped browser chrome WebView2");
+            None
+        }
+    }
+}
+
+fn popped_chrome_html(tok: &str) -> String {
+    r#"<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box;margin:0;padding:0;user-select:none}
+html,body{width:100%;height:100%;overflow:hidden;background:#14171d;color:#e6e8ee;font:12px/1.2 "Segoe UI",system-ui,sans-serif}
+.bar{display:flex;flex-direction:column;width:100%;height:100%;border-bottom:1px solid #2a2f3a}
+.row1{display:flex;align-items:center;gap:6px;height:36px;padding:4px 8px;background:#101319;border-bottom:1px solid #222731;overflow:hidden}
+.row2{display:flex;align-items:center;gap:6px;height:38px;padding:4px 8px;background:#161a22}
+select,button,input{font:12px "Segoe UI",system-ui,sans-serif;color:#e6e8ee;background:#202530;border:1px solid #303746;border-radius:6px;outline:none}
+select{height:26px;padding:0 6px;max-width:165px;cursor:pointer}
+button{height:26px;padding:0 8px;cursor:pointer;white-space:nowrap;flex-shrink:0}
+button:hover{background:#2a3140;border-color:#444e63}
+button:disabled{opacity:.4;cursor:default}
+button.danger{background:#3a1d22;border-color:#7a333d;color:#ffb4be}
+button.danger:hover{background:#52242c}
+button.confirm{background:#b91c1c;border-color:#ef4444;color:#fff;font-weight:600}
+button.accent{background:#2563eb;border-color:#3b82f6;color:#fff}
+.tabs{display:flex;align-items:center;gap:4px;flex:1;min-width:0;overflow-x:auto;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tab{display:flex;align-items:center;gap:6px;height:26px;padding:0 8px;max-width:190px;min-width:72px;background:#1a1e27;border:1px solid #282e3b;border-radius:6px;cursor:pointer;flex-shrink:0}
+.tab.active{background:#283144;border-color:#4f8ff7;color:#fff}
+.tab-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;font-size:11.5px}
+.tab-x{border:none;background:transparent;color:#9aa3b5;height:18px;width:18px;padding:0;border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:13px;line-height:1}
+.tab-x:hover{background:#3a4254;color:#fff}
+.url{flex:1;height:28px;padding:0 10px;background:#0e1117;border:1px solid #2c3342;border-radius:7px;color:#edf0f6;user-select:text}
+.url:focus{border-color:#4f8ff7}
+.inline-box{display:none;align-items:center;gap:5px;flex-shrink:0}
+.inline-box.show{display:flex}
+.inline-box input{height:26px;width:130px;padding:0 7px;background:#0e1117;user-select:text}
+.warn-txt{color:#fca5a5;font-size:11.5px;white-space:nowrap}
+</style></head><body>
+<div class="bar">
+  <div class="row1">
+    <select id="profSelect" title="Switch isolated browser profile"></select>
+    <button id="btnNewProf" title="Create isolated browser profile">+ Profile</button>
+    <div id="newProfBox" class="inline-box">
+      <input id="newProfInput" placeholder="Profile name..." />
+      <button id="btnCreateProf" class="accent">Create</button>
+      <button id="btnCancelProf">Cancel</button>
+    </div>
+    <button id="btnPurgeProf" class="danger" style="display:none" title="Destructive: purge profile cookies and data">Purge</button>
+    <div id="purgeConfirmBox" class="inline-box">
+      <span id="purgeLabel" class="warn-txt"></span>
+      <button id="btnConfirmPurge" class="confirm">Confirm Purge</button>
+      <button id="btnCancelPurge">Cancel</button>
+    </div>
+    <div id="tabs" class="tabs"></div>
+    <button id="btnNewTab" title="New tab">+</button>
+  </div>
+  <div class="row2">
+    <button id="btnBack" title="Back">&#8592;</button>
+    <button id="btnFwd" title="Forward">&#8594;</button>
+    <button id="btnReload" title="Reload">&#8635;</button>
+    <input id="urlInput" class="url" placeholder="Enter URL or search..." />
+    <button id="btnDock" title="Dock back into Projects">Dock</button>
+  </div>
+</div>
+<script>
+(function(){
+  var TOK='__GESTU_TOKEN__';
+  var state={active_profile_id:'default',active_tab_id:'',profiles:[],tabs:[],url:''};
+  function send(cmd){try{window.ipc.postMessage(TOK+'\n'+JSON.stringify({t:'chrome',cmd:cmd}));}catch(_){}}
+  var profSelect=document.getElementById('profSelect');
+  var btnNewProf=document.getElementById('btnNewProf');
+  var newProfBox=document.getElementById('newProfBox');
+  var newProfInput=document.getElementById('newProfInput');
+  var btnCreateProf=document.getElementById('btnCreateProf');
+  var btnCancelProf=document.getElementById('btnCancelProf');
+  var btnPurgeProf=document.getElementById('btnPurgeProf');
+  var purgeConfirmBox=document.getElementById('purgeConfirmBox');
+  var purgeLabel=document.getElementById('purgeLabel');
+  var btnConfirmPurge=document.getElementById('btnConfirmPurge');
+  var btnCancelPurge=document.getElementById('btnCancelPurge');
+  var tabsEl=document.getElementById('tabs');
+  var btnNewTab=document.getElementById('btnNewTab');
+  var btnBack=document.getElementById('btnBack');
+  var btnFwd=document.getElementById('btnFwd');
+  var btnReload=document.getElementById('btnReload');
+  var urlInput=document.getElementById('urlInput');
+  var btnDock=document.getElementById('btnDock');
+
+  profSelect.onchange=function(){purgeConfirmBox.classList.remove('show');send({op:'switch_profile',profile:profSelect.value});};
+  btnNewProf.onclick=function(){purgeConfirmBox.classList.remove('show');newProfBox.classList.toggle('show');if(newProfBox.classList.contains('show')){newProfInput.value='';newProfInput.focus();}};
+  btnCancelProf.onclick=function(){newProfBox.classList.remove('show');};
+  function submitNewProf(){var v=(newProfInput.value||'').trim();if(!v)return;newProfBox.classList.remove('show');send({op:'new_profile',id:v,label:v});}
+  btnCreateProf.onclick=submitNewProf;
+  newProfInput.onkeydown=function(e){if(e.key==='Enter')submitNewProf();if(e.key==='Escape')newProfBox.classList.remove('show');};
+
+  btnPurgeProf.onclick=function(){
+    if(state.active_profile_id==='default')return;
+    newProfBox.classList.remove('show');
+    purgeLabel.textContent='Purge "'+state.active_profile_id+'" data?';
+    purgeConfirmBox.classList.add('show');
+  };
+  btnCancelPurge.onclick=function(){purgeConfirmBox.classList.remove('show');};
+  btnConfirmPurge.onclick=function(){
+    var p=state.active_profile_id;
+    purgeConfirmBox.classList.remove('show');
+    if(p&&p!=='default')send({op:'purge_profile',profile:p});
+  };
+
+  btnNewTab.onclick=function(){send({op:'new_tab'});};
+  btnBack.onclick=function(){send({op:'back'});};
+  btnFwd.onclick=function(){send({op:'forward'});};
+  btnReload.onclick=function(){send({op:'reload'});};
+  btnDock.onclick=function(){send({op:'dock'});};
+  urlInput.onkeydown=function(e){if(e.key==='Enter'){var v=(urlInput.value||'').trim();if(v)send({op:'navigate',url:v});urlInput.blur();}};
+
+  window.__gestuUpdateChrome=function(next){
+    state=next||state;
+    profSelect.innerHTML='';
+    (state.profiles||[]).forEach(function(p){
+      var opt=document.createElement('option');
+      opt.value=p.id;
+      opt.textContent=(p.is_subagent?'[Agent] ':'')+p.label+' ('+p.tab_count+')';
+      if(p.id===state.active_profile_id)opt.selected=true;
+      profSelect.appendChild(opt);
+    });
+    var canPurge=state.active_profile_id&&state.active_profile_id!=='default';
+    btnPurgeProf.style.display=canPurge?'':'none';
+    if(!canPurge)purgeConfirmBox.classList.remove('show');
+
+    tabsEl.innerHTML='';
+    (state.tabs||[]).filter(function(t){return t.profile_id===state.active_profile_id;}).forEach(function(t){
+      var div=document.createElement('div');
+      div.className='tab'+(t.id===state.active_tab_id?' active':'');
+      div.title=t.title+' — '+t.url;
+      div.onclick=function(){send({op:'switch_tab',tab_id:t.id});};
+      var sp=document.createElement('span');
+      sp.className='tab-title';
+      sp.textContent=t.title||'Tab';
+      var x=document.createElement('button');
+      x.className='tab-x';
+      x.textContent='\u00d7';
+      x.title='Close tab';
+      x.onclick=function(ev){ev.stopPropagation();send({op:'close_tab',tab_id:t.id});};
+      div.appendChild(sp);
+      div.appendChild(x);
+      tabsEl.appendChild(div);
+    });
+    if(document.activeElement!==urlInput){urlInput.value=state.url||'';}
+    btnBack.disabled=!state.can_back;
+    btnFwd.disabled=!state.can_forward;
+  };
+})();
+</script></body></html>"#.replace("__GESTU_TOKEN__", tok)
+}
+
+fn spawn_delete_profile_dirs(
+    dirs: Vec<(String, PathBuf)>,
+    reply_tx: Option<oneshot::Sender<Result<serde_json::Value, String>>>,
+) {
+    std::thread::Builder::new()
+        .name("gestu-browser-profile-purge".into())
+        .spawn(move || {
+            let mut purged = Vec::new();
+            let mut warnings = Vec::new();
+            for (pid, path) in dirs {
+                let mut deleted = !path.exists();
+                if !deleted {
+                    for _ in 0..14 {
+                        match std::fs::remove_dir_all(&path) {
+                            Ok(()) => {
+                                deleted = true;
+                                break;
+                            }
+                            Err(_) if !path.exists() => {
+                                deleted = true;
+                                break;
+                            }
+                            Err(_) => {
+                                std::thread::sleep(Duration::from_millis(220));
+                            }
+                        }
+                    }
+                }
+                if deleted {
+                    purged.push(pid);
+                } else {
+                    warnings.push(format!(
+                        "Profile '{pid}' closed and unregistered, but some files in '{}' were still locked by WebView2; retry purge shortly if needed.",
+                        path.display()
+                    ));
+                }
+            }
+            if let Some(tx) = UI_TX.get() {
+                let _ = tx.send(UiNotification::BrowserTabsChanged);
+            }
+            if let Some(tx) = reply_tx {
+                let _ = tx.send(Ok(serde_json::json!({
+                    "success": true,
+                    "purged_profiles": purged,
+                    "disk_data_deleted": warnings.is_empty(),
+                    "warnings": warnings,
+                })));
+            }
+        })
+        .ok();
+}
+
+fn resolve_target_tab_id(
+    live: &mut Live,
+    web_contexts: &mut HashMap<String, wry::WebContext>,
+    profiles: &mut Vec<BrowserProfileRecord>,
+    proxy: &tao::event_loop::EventLoopProxy<HostCmd>,
+    target: &BrowserTarget,
+    create_url: Option<&str>,
+) -> Option<String> {
+    if let Some(ref tid) = target.tab_id
+        && let Some(existing) = live.tab_by_id(tid)
+    {
+        if let Some(ref req_prof) = target.profile
+            && !req_prof.eq_ignore_ascii_case("all")
+            && !existing.profile_id.eq_ignore_ascii_case(req_prof)
+        {
+            return None;
+        }
+        return Some(existing.id.clone());
+    }
+    if target.tab_id.is_some() { return None; }
+
+    let prof = target
+        .profile
+        .as_deref()
+        .filter(|p| !p.eq_ignore_ascii_case("all"))
+        .map(str::to_string)
+        .unwrap_or_else(|| live.active_profile_id.clone());
+    ensure_profile_record(profiles, &prof, None);
+
+    if let Some(saved_tid) = live.active_tab_by_profile.get(&prof).cloned()
+        && live.tab_by_id(&saved_tid).is_some()
+    {
+        return Some(saved_tid);
+    }
+    if let Some(first_in_prof) = live.tabs.iter().find(|t| t.profile_id == prof) {
+        let tid = first_in_prof.id.clone();
+        live.active_tab_by_profile.insert(prof, tid.clone());
+        return Some(tid);
+    }
+
+    // Create a fresh tab in `prof` (keep hidden if it belongs to a background/subagent profile).
+    let tab_id = live.next_tab_id();
+    let is_ui_profile = prof == live.active_profile_id;
+    let url = create_url.unwrap_or("about:blank");
+    let bounds = live.content_bounds();
+    let tab = build_tab_webview(
+        &live.window,
+        web_contexts,
+        proxy,
+        tab_id.clone(),
+        prof.clone(),
+        url,
+        bounds,
+        is_ui_profile && live.active_tab_id.is_empty(),
+    )?;
+    live.tabs.push(tab);
+    live.active_tab_by_profile.insert(prof, tab_id.clone());
+    if is_ui_profile && live.active_tab_id.is_empty() {
+        live.active_tab_id = tab_id.clone();
+    }
+    live.layout_webviews();
+    Some(tab_id)
+}
+
+fn ensure_live_window<'a>(
+    live: &'a mut Option<Live>,
+    web_contexts: &mut HashMap<String, wry::WebContext>,
+    chrome_web_ctx: &mut Option<wry::WebContext>,
+    profiles: &mut Vec<BrowserProfileRecord>,
+    target: &tao::event_loop::EventLoopWindowTarget<HostCmd>,
+    proxy: &tao::event_loop::EventLoopProxy<HostCmd>,
+    start_url: &str,
+    show_popped: bool,
+    behind_owner: bool,
+) -> Option<&'a mut Live> {
+    if live.is_none() {
+        let (work_w, work_h) = primary_work_area();
+        let w = (work_w - 160).clamp(900, 1200);
+        let h = (work_h - 140).clamp(620, 820);
+        let x = (work_w - w - 48).max(24);
+        let y = ((work_h - h) / 2).max(24);
+        let p = Placement {
+            owner: OWNER_HWND.load(Ordering::SeqCst),
+            rect: [x, y, w, h],
+            clip: [x, y, w, h],
+        };
+        if let Some(mut l) = create_pane(
+            web_contexts,
+            chrome_web_ctx.as_mut(),
+            profiles,
+            target,
+            proxy,
+            &p,
+            start_url,
+            should_attach_owner(show_popped),
+        ) {
+            if show_popped {
+                let _ = l.pop_out(behind_owner);
+            }
+            *live = Some(l);
+        }
+    }
+    live.as_mut()
 }
 
 fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostCmd>>) {
@@ -1332,30 +2506,26 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
     let proxy = event_loop.create_proxy();
     let _ = ready.send(proxy.clone());
 
-    let mut web_ctx = DATA_DIR.get().map(|dir| {
-        let wv_dir = dir.join("browser-webview2");
-        if let Err(err) = std::fs::create_dir_all(&wv_dir) {
-            tracing::warn!(
-                error = %err,
-                dir = %wv_dir.display(),
-                "failed to create browser webview2 data directory"
-            );
-        }
-        wry::WebContext::new(Some(wv_dir))
+    let mut web_contexts: HashMap<String, wry::WebContext> = HashMap::new();
+    let mut chrome_web_ctx: Option<wry::WebContext> = DATA_DIR.get().map(|dir| {
+        let chrome_dir = dir.join("browser-chrome");
+        let _ = std::fs::create_dir_all(&chrome_dir);
+        wry::WebContext::new(Some(chrome_dir))
     });
+    let mut profiles: Vec<BrowserProfileRecord> = DATA_DIR
+        .get()
+        .map(|d| load_persisted_profiles(d))
+        .unwrap_or_else(|| vec![default_profile_record()]);
+
     let mut live: Option<Live> = None;
     let mut desired_url = current_url();
     let mut pick_armed = false;
-    // S4b: PopOut arrived before the first window existed; applied
-    // immediately after creation (geometry from that placement).
     let mut pending_pop = false;
-    let mut pending_loads: Vec<oneshot::Sender<String>> = Vec::new();
+    let mut pending_loads: HashMap<String, Vec<oneshot::Sender<String>>> = HashMap::new();
     let hist = history();
     let cur = current_url_slot();
 
     event_loop.run_return(move |event, target, control_flow| {
-        // Only run the 33ms owner-follow tick while docked and visible; popped
-        // windows are independent unowned top-level windows.
         let follow = live
             .as_ref()
             .is_some_and(|l| should_poll_owner(l.visible, l.popped));
@@ -1378,7 +2548,9 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                     }
                     if live.is_none()
                         && let Some(l) = create_pane(
-                            web_ctx.as_mut(),
+                            &mut web_contexts,
+                            chrome_web_ctx.as_mut(),
+                            &mut profiles,
                             target,
                             &proxy,
                             &p,
@@ -1403,14 +2575,14 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                                 );
                             }
                         }
+                        if let Some(l) = live.as_ref() {
+                            l.sync_shared_state(&profiles, &hist, &cur, false);
+                        }
                     }
                     if let Some(l) = live.as_mut() {
                         l.owner = p.owner;
                         l.rect = p.rect;
                         l.clip = p.clip;
-                        // S4b: while popped the user owns the geometry —
-                        // shadow rect/clip/owner above still refresh (so
-                        // Dock lands right) but place()/region never run.
                         if !l.popped {
                             l.place();
                         }
@@ -1418,11 +2590,6 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                 }
                 HostCmd::Frame(None) => {
                     let before = live.as_ref().map(|l| l.visible);
-                    // S4b: an empty frame (covered transient, route
-                    // switch without a report) must not hide a popped
-                    // window — visibility there is owner/OS-managed.
-                    // Closing the Browser view sends Dock + explicit
-                    // Hide, which always land (see below).
                     let popped = live.as_ref().is_some_and(|l| l.popped);
                     if popped {
                         tracing::info!("browser_pane host Frame(None) ignored while popped");
@@ -1442,13 +2609,11 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                     pending_pop = false;
                     AGENT_ACTIVE.store(false, Ordering::SeqCst);
                     if let Some(l) = live.as_mut() {
-                        // S4b belt-and-suspenders: an explicit Hide
-                        // always lands docked + hidden, even if a
-                        // close path forgot the Dock first.
                         if l.popped {
                             l.dock();
                         }
                         l.hide();
+                        l.sync_shared_state(&profiles, &hist, &cur, false);
                     }
                     let after = live.as_ref().map(|l| l.visible);
                     tracing::info!(
@@ -1460,32 +2625,50 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                 }
                 HostCmd::Navigate(url) => {
                     desired_url = url.clone();
-                    hist.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .commit(&url);
-                    if let Some(l) = live.as_ref() {
-                        let _ = l.webview.load_url(&url);
+                    if let Some(l) = live.as_mut() {
+                        if let Some(tab) = l.active_tab_mut() {
+                            tab.url = url.clone();
+                            tab.history.commit(&url);
+                            let _ = tab.webview.load_url(&url);
+                        }
+                        l.sync_shared_state(&profiles, &hist, &cur, true);
+                    } else {
+                        hist.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .commit(&url);
                     }
                 }
                 HostCmd::Back => {
-                    hist.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .apply_back();
-                    if let Some(l) = live.as_ref() {
-                        let _ = l.webview.go_back();
+                    if let Some(l) = live.as_mut() {
+                        if let Some(tab) = l.active_tab_mut() {
+                            tab.history.apply_back();
+                            let _ = tab.webview.go_back();
+                        }
+                        l.sync_shared_state(&profiles, &hist, &cur, false);
+                    } else {
+                        hist.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .apply_back();
                     }
                 }
                 HostCmd::Forward => {
-                    hist.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .apply_forward();
-                    if let Some(l) = live.as_ref() {
-                        let _ = l.webview.go_forward();
+                    if let Some(l) = live.as_mut() {
+                        if let Some(tab) = l.active_tab_mut() {
+                            tab.history.apply_forward();
+                            let _ = tab.webview.go_forward();
+                        }
+                        l.sync_shared_state(&profiles, &hist, &cur, false);
+                    } else {
+                        hist.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .apply_forward();
                     }
                 }
                 HostCmd::Reload => {
-                    if let Some(l) = live.as_ref() {
-                        let _ = l.webview.reload();
+                    if let Some(l) = live.as_ref()
+                        && let Some(tab) = l.active_tab()
+                    {
+                        let _ = tab.webview.reload();
                     }
                 }
                 HostCmd::SetDesignMode(on) => {
@@ -1495,36 +2678,325 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                     }
                 }
                 HostCmd::FocusParent => {
-                    if let Some(l) = live.as_ref() {
-                        let _ = l.webview.focus_parent();
-                    }
-                }
-                HostCmd::PageLoaded(url) => {
-                    if is_allowed_navigation(&url) {
-                        hist.lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .commit(&url);
-                    }
-                    *cur.lock().unwrap_or_else(|p| p.into_inner()) = url.clone();
-                    // A fresh page reinstalled the inert picker; re-arm.
-                    if pick_armed
-                        && let Some(l) = live.as_ref()
+                    if let Some(l) = live.as_ref()
+                        && let Some(tab) = l.active_tab()
                     {
-                        l.set_pick_mode(true);
-                    }
-                    if let Some(tx) = UI_TX.get() {
-                        let _ = tx.send(UiNotification::BrowserUrlChanged(url.clone()));
-                    }
-                    for waiter in pending_loads.drain(..) {
-                        let _ = waiter.send(url.clone());
+                        let _ = tab.webview.focus_parent();
                     }
                 }
+                HostCmd::TabPageLoaded { tab_id, url } => {
+                    let mut is_active = false;
+                    if let Some(l) = live.as_mut() {
+                        if let Some(tab) = l.tab_by_id_mut(&tab_id) {
+                            if is_allowed_navigation(&url) {
+                                tab.history.commit(&url);
+                            }
+                            tab.url = url.clone();
+                        }
+                        is_active = l.active_tab_id == tab_id;
+                        if is_active && pick_armed {
+                            l.set_pick_mode(true);
+                        }
+                        l.sync_shared_state(&profiles, &hist, &cur, is_active);
+                    }
+                    if let Some(waiters) = pending_loads.remove(&tab_id) {
+                        for waiter in waiters {
+                            let _ = waiter.send(url.clone());
+                        }
+                    }
+                    if is_active && let Some(waiters) = pending_loads.remove("__active__") {
+                        for waiter in waiters {
+                            let _ = waiter.send(url.clone());
+                        }
+                    }
+                }
+                HostCmd::TabTitleChanged { tab_id, title } => {
+                    if let Some(l) = live.as_mut() {
+                        let mut changed = false;
+                        if let Some(tab) = l.tab_by_id_mut(&tab_id) {
+                            let clean = title.trim().to_string();
+                            if tab.title != clean {
+                                tab.title = clean;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            l.sync_shared_state(&profiles, &hist, &cur, false);
+                        }
+                    }
+                }
+                HostCmd::OpenTabFromLink { source_tab_id, url } => {
+                    if let Some(l) = live.as_mut() {
+                        let (prof, should_activate) = l
+                            .tab_by_id(&source_tab_id)
+                            .map(|t| (t.profile_id.clone(), t.id == l.active_tab_id))
+                            .unwrap_or_else(|| (l.active_profile_id.clone(), true));
+                        let new_id = l.next_tab_id();
+                        let bounds = l.content_bounds();
+                        if let Some(tab) = build_tab_webview(
+                            &l.window,
+                            &mut web_contexts,
+                            &proxy,
+                            new_id.clone(),
+                            prof.clone(),
+                            &url,
+                            bounds,
+                            should_activate,
+                        ) {
+                            l.tabs.push(tab);
+                            l.active_tab_by_profile.insert(prof, new_id.clone());
+                            if should_activate {
+                                l.active_tab_id = new_id;
+                            }
+                            l.layout_webviews();
+                            l.sync_shared_state(&profiles, &hist, &cur, should_activate);
+                        }
+                    }
+                }
+                HostCmd::UiNewTab { url, profile } => {
+                    let start = url.unwrap_or_else(|| DEFAULT_START_URL.to_string());
+                    if let Some(l) = ensure_live_window(
+                        &mut live,
+                        &mut web_contexts,
+                        &mut chrome_web_ctx,
+                        &mut profiles,
+                        target,
+                        &proxy,
+                        &start,
+                        false,
+                        false,
+                    ) {
+                        let prof = profile
+                            .and_then(|p| sanitize_profile_id(&p))
+                            .unwrap_or_else(|| l.active_profile_id.clone());
+                        ensure_profile_record(&mut profiles, &prof, None);
+                        let new_id = l.next_tab_id();
+                        let bounds = l.content_bounds();
+                        if let Some(tab) = build_tab_webview(
+                            &l.window,
+                            &mut web_contexts,
+                            &proxy,
+                            new_id.clone(),
+                            prof.clone(),
+                            &start,
+                            bounds,
+                            true,
+                        ) {
+                            l.tabs.push(tab);
+                            l.active_profile_id = prof.clone();
+                            l.active_tab_id = new_id.clone();
+                            l.active_tab_by_profile.insert(prof, new_id);
+                            l.layout_webviews();
+                            l.sync_shared_state(&profiles, &hist, &cur, true);
+                        }
+                    }
+                }
+                HostCmd::UiSwitchTab { tab_id } => {
+                    if let Some(l) = live.as_mut()
+                        && let Some(prof) = l.tab_by_id(&tab_id).map(|t| t.profile_id.clone())
+                    {
+                        l.active_profile_id = prof.clone();
+                        l.active_tab_id = tab_id.clone();
+                        l.active_tab_by_profile.insert(prof, tab_id);
+                        l.layout_webviews();
+                        if pick_armed {
+                            l.set_pick_mode(true);
+                        }
+                        l.sync_shared_state(&profiles, &hist, &cur, true);
+                    }
+                }
+                HostCmd::UiCloseTab { tab_id } => {
+                    if let Some(l) = live.as_mut()
+                        && let Some(pos) = l.tabs.iter().position(|t| t.id == tab_id)
+                    {
+                        let closed = l.tabs.remove(pos);
+                        let prof = closed.profile_id.clone();
+                        set_webview_muted(&closed.webview, true);
+                        let _ = closed.webview.load_url("about:blank");
+                        drop(closed);
+                        if l.active_tab_by_profile.get(&prof).map(String::as_str)
+                            == Some(tab_id.as_str())
+                        {
+                            l.active_tab_by_profile.remove(&prof);
+                        }
+                        let next_in_prof = l
+                            .tabs
+                            .iter()
+                            .find(|t| t.profile_id == prof)
+                            .map(|t| t.id.clone());
+                        if let Some(nid) = next_in_prof {
+                            l.active_tab_by_profile.insert(prof.clone(), nid.clone());
+                            if l.active_tab_id == tab_id {
+                                l.active_tab_id = nid;
+                            }
+                        } else if l.active_profile_id == prof {
+                            // Keep at least one tab open in the active profile.
+                            let fresh_id = l.next_tab_id();
+                            let bounds = l.content_bounds();
+                            if let Some(tab) = build_tab_webview(
+                                &l.window,
+                                &mut web_contexts,
+                                &proxy,
+                                fresh_id.clone(),
+                                prof.clone(),
+                                DEFAULT_START_URL,
+                                bounds,
+                                true,
+                            ) {
+                                l.tabs.push(tab);
+                                l.active_tab_id = fresh_id.clone();
+                                l.active_tab_by_profile.insert(prof, fresh_id);
+                            }
+                        }
+                        l.layout_webviews();
+                        l.sync_shared_state(&profiles, &hist, &cur, true);
+                    }
+                }
+                HostCmd::UiCreateProfile {
+                    id,
+                    label,
+                    switch_to,
+                } => {
+                    if let Some(clean) = sanitize_profile_id(&id) {
+                        ensure_profile_record(&mut profiles, &clean, label);
+                        if switch_to
+                            && let Some(l) = live.as_mut()
+                        {
+                            l.active_profile_id = clean.clone();
+                            let tid = resolve_target_tab_id(
+                                l,
+                                &mut web_contexts,
+                                &mut profiles,
+                                &proxy,
+                                &BrowserTarget {
+                                    profile: Some(clean.clone()),
+                                    tab_id: None,
+                                },
+                                Some(DEFAULT_START_URL),
+                            );
+                            if let Some(tid) = tid {
+                                l.active_tab_id = tid;
+                            }
+                            l.layout_webviews();
+                            l.sync_shared_state(&profiles, &hist, &cur, true);
+                        } else if let Some(l) = live.as_ref() {
+                            l.sync_shared_state(&profiles, &hist, &cur, false);
+                        } else if let Some(tx) = UI_TX.get() {
+                            let _ = tx.send(UiNotification::BrowserTabsChanged);
+                        }
+                    }
+                }
+                HostCmd::UiSwitchProfile { profile_id } => {
+                    if let Some(clean) = sanitize_profile_id(&profile_id) {
+                        ensure_profile_record(&mut profiles, &clean, None);
+                        if let Some(l) = live.as_mut() {
+                            l.active_profile_id = clean.clone();
+                            let tid = resolve_target_tab_id(
+                                l,
+                                &mut web_contexts,
+                                &mut profiles,
+                                &proxy,
+                                &BrowserTarget {
+                                    profile: Some(clean.clone()),
+                                    tab_id: None,
+                                },
+                                Some(DEFAULT_START_URL),
+                            );
+                            if let Some(tid) = tid {
+                                l.active_tab_id = tid;
+                            }
+                            l.layout_webviews();
+                            l.sync_shared_state(&profiles, &hist, &cur, true);
+                        } else {
+                            lock_recover(browser_state_slot()).active_profile_id = clean;
+                            if let Some(tx) = UI_TX.get() {
+                                let _ = tx.send(UiNotification::BrowserTabsChanged);
+                            }
+                        }
+                    }
+                }
+                HostCmd::UiPurgeProfile { profile_id } => {
+                    if let Some(clean) = sanitize_profile_id(&profile_id)
+                        && clean != DEFAULT_PROFILE_ID
+                    {
+                        let targets = vec![clean];
+                        purge_profiles_on_host(
+                            &mut live,
+                            &mut web_contexts,
+                            &mut profiles,
+                            &proxy,
+                            &hist,
+                            &cur,
+                            targets,
+                            None,
+                        );
+                    }
+                }
+                HostCmd::UiPurgeSubagentProfiles => {
+                    let targets: Vec<String> = profiles
+                        .iter()
+                        .filter(|p| p.id != DEFAULT_PROFILE_ID && (p.is_subagent || p.id.starts_with("sub-")))
+                        .map(|p| p.id.clone())
+                        .collect();
+                    purge_profiles_on_host(
+                        &mut live,
+                        &mut web_contexts,
+                        &mut profiles,
+                        &proxy,
+                        &hist,
+                        &cur,
+                        targets,
+                        None,
+                    );
+                }
+                HostCmd::ChromeAction(cc) => match cc {
+                    ChromeCmd::NewTab(url) => {
+                        let _ = proxy.send_event(HostCmd::UiNewTab { url, profile: None });
+                    }
+                    ChromeCmd::SwitchTab(tid) => {
+                        let _ = proxy.send_event(HostCmd::UiSwitchTab { tab_id: tid });
+                    }
+                    ChromeCmd::CloseTab(tid) => {
+                        let _ = proxy.send_event(HostCmd::UiCloseTab { tab_id: tid });
+                    }
+                    ChromeCmd::Navigate(raw) => {
+                        if let Some(u) = normalize_address(&raw) {
+                            let _ = proxy.send_event(HostCmd::Navigate(u));
+                        }
+                    }
+                    ChromeCmd::Back => {
+                        let _ = proxy.send_event(HostCmd::Back);
+                    }
+                    ChromeCmd::Forward => {
+                        let _ = proxy.send_event(HostCmd::Forward);
+                    }
+                    ChromeCmd::Reload => {
+                        let _ = proxy.send_event(HostCmd::Reload);
+                    }
+                    ChromeCmd::SwitchProfile(p) => {
+                        let _ = proxy.send_event(HostCmd::UiSwitchProfile { profile_id: p });
+                    }
+                    ChromeCmd::NewProfile { id, label } => {
+                        let _ = proxy.send_event(HostCmd::UiCreateProfile {
+                            id,
+                            label,
+                            switch_to: true,
+                        });
+                    }
+                    ChromeCmd::PurgeProfile(p) => {
+                        let _ = proxy.send_event(HostCmd::UiPurgeProfile { profile_id: p });
+                    }
+                    ChromeCmd::Dock => {
+                        let _ = proxy.send_event(HostCmd::Dock);
+                    }
+                },
                 HostCmd::PopOut => match live.as_mut() {
                     Some(l) => {
                         if next_popped(l.popped, PopCmd::PopOut) == l.popped {
                             tracing::info!("browser pop-out ignored: already popped");
                         } else {
                             let (pos, size) = l.pop_out(false);
+                            l.sync_shared_state(&profiles, &hist, &cur, false);
                             tracing::info!(pos = ?pos, size = ?size, "browser popped out");
                         }
                     }
@@ -1547,6 +3019,7 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                                 tracing::info!("browser dock ignored: already docked");
                             } else {
                                 l.dock();
+                                l.sync_shared_state(&profiles, &hist, &cur, false);
                                 tracing::info!("browser docked");
                             }
                         }
@@ -1556,47 +3029,29 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                     }
                 }
                 HostCmd::AgentEnsureOpen {
+                    target: br_target,
                     url,
                     load_tx,
                     behind_owner,
                 } => {
-                    if let Some(u) = url.as_ref() {
-                        desired_url = u.clone();
-                        hist.lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .commit(u);
-                    }
-                    if let Some(tx) = load_tx {
-                        pending_loads.push(tx);
-                    }
-                    if live.is_none() {
-                        let (work_w, work_h) = primary_work_area();
-                        let w = (work_w - 160).clamp(900, 1200);
-                        let h = (work_h - 140).clamp(620, 820);
-                        let x = (work_w - w - 48).max(24);
-                        let y = ((work_h - h) / 2).max(24);
-                        let p = Placement {
-                            owner: OWNER_HWND.load(Ordering::SeqCst),
-                            rect: [x, y, w, h],
-                            clip: [x, y, w, h],
-                        };
-                        if let Some(mut l) = create_pane(
-                            web_ctx.as_mut(),
-                            target,
-                            &proxy,
-                            &p,
-                            &desired_url,
-                            should_attach_owner(true),
-                        ) {
-                            let _ = l.pop_out(behind_owner);
-                            live = Some(l);
-                        } else {
-                            for waiter in pending_loads.drain(..) {
-                                let _ = waiter.send(desired_url.clone());
-                            }
-                        }
-                    } else if let Some(l) = live.as_mut() {
-                        if !l.visible {
+                    let is_background_profile = br_target
+                        .profile
+                        .as_deref()
+                        .is_some_and(|p| p != DEFAULT_PROFILE_ID);
+                    let initial_url = url.clone().unwrap_or_else(|| desired_url.clone());
+                    let was_none = live.is_none();
+                    if let Some(l) = ensure_live_window(
+                        &mut live,
+                        &mut web_contexts,
+                        &mut chrome_web_ctx,
+                        &mut profiles,
+                        target,
+                        &proxy,
+                        &desired_url,
+                        !is_background_profile,
+                        behind_owner,
+                    ) {
+                        if !is_background_profile && !l.visible {
                             if !l.popped {
                                 let _ = l.pop_out(behind_owner);
                             } else {
@@ -1609,73 +3064,146 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                                 l.visible = true;
                             }
                         }
-                        if let Some(u) = url.as_ref() {
-                            let cur_now = cur.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                            let cur_base = cur_now.split('#').next().unwrap_or(&cur_now);
-                            let target_base = u.split('#').next().unwrap_or(u);
-                            if cur_now == *u && !u.contains('#') {
-                                let _ = l.webview.reload();
-                            } else if u.contains('#') && cur_base == target_base {
-                                let _ = l.webview.load_url(u);
-                                if let Some(tx) = pending_loads.pop() {
-                                    let _ = tx.send(u.clone());
-                                }
-                            } else {
-                                let _ = l.webview.load_url(u);
+                        if let Some(tid) = resolve_target_tab_id(
+                            l,
+                            &mut web_contexts,
+                            &mut profiles,
+                            &proxy,
+                            &br_target,
+                            Some(&initial_url),
+                        ) {
+                            let is_active_tab = l.active_tab_id == tid;
+                            if let Some(tx) = load_tx {
+                                pending_loads.entry(tid.clone()).or_default().push(tx);
                             }
-                        } else if let Some(tx) = pending_loads.pop() {
-                            let _ = tx.send(current_url());
+                            if let Some(u) = url.as_ref() {
+                                if is_active_tab {
+                                    desired_url = u.clone();
+                                }
+                                if let Some(tab) = l.tab_by_id_mut(&tid) {
+                                    let cur_now = tab.url.clone();
+                                    let cur_base = cur_now.split('#').next().unwrap_or(&cur_now);
+                                    let target_base = u.split('#').next().unwrap_or(u);
+                                    let just_created_with_url = was_none && cur_now == *u;
+                                    tab.url = u.clone();
+                                    tab.history.commit(u);
+                                    if just_created_with_url {
+                                        // Initial load already kicked off when tab was created.
+                                    } else if cur_now == *u && !u.contains('#') {
+                                        let _ = tab.webview.reload();
+                                    } else if u.contains('#') && cur_base == target_base {
+                                        let _ = tab.webview.load_url(u);
+                                        if let Some(tx) = pending_loads
+                                            .get_mut(&tid)
+                                            .and_then(|v| v.pop())
+                                        {
+                                            let _ = tx.send(u.clone());
+                                        }
+                                    } else {
+                                        let _ = tab.webview.load_url(u);
+                                    }
+                                }
+                            } else if let Some(tx) = pending_loads
+                                .get_mut(&tid)
+                                .and_then(|v| v.pop())
+                            {
+                                let u_now = l
+                                    .tab_by_id(&tid)
+                                    .map(|t| t.url.clone())
+                                    .unwrap_or_else(current_url);
+                                let _ = tx.send(u_now);
+                            }
+                            l.sync_shared_state(&profiles, &hist, &cur, is_active_tab);
+                        } else if let Some(tx) = load_tx {
+                            let _ = tx.send(initial_url);
                         }
+                    } else if let Some(tx) = load_tx {
+                        let _ = tx.send(initial_url);
                     }
                 }
-                HostCmd::AgentHistory { action, load_tx } => {
-                    if let Some(l) = live.as_ref() {
-                        pending_loads.push(load_tx);
-                        match action.as_str() {
-                            "back" => {
-                                hist.lock().unwrap_or_else(|p| p.into_inner()).apply_back();
-                                let _ = l.webview.go_back();
-                            }
-                            "forward" => {
-                                hist.lock().unwrap_or_else(|p| p.into_inner()).apply_forward();
-                                let _ = l.webview.go_forward();
-                            }
-                            _ => {
-                                let _ = l.webview.reload();
+                HostCmd::AgentHistory {
+                    target: br_target,
+                    action,
+                    load_tx,
+                } => {
+                    if let Some(l) = live.as_mut()
+                        && let Some(tid) = resolve_target_tab_id(
+                            l,
+                            &mut web_contexts,
+                            &mut profiles,
+                            &proxy,
+                            &br_target,
+                            None,
+                        )
+                    {
+                        pending_loads.entry(tid.clone()).or_default().push(load_tx);
+                        if let Some(tab) = l.tab_by_id_mut(&tid) {
+                            match action.as_str() {
+                                "back" => {
+                                    tab.history.apply_back();
+                                    let _ = tab.webview.go_back();
+                                }
+                                "forward" => {
+                                    tab.history.apply_forward();
+                                    let _ = tab.webview.go_forward();
+                                }
+                                _ => {
+                                    let _ = tab.webview.reload();
+                                }
                             }
                         }
+                        l.sync_shared_state(&profiles, &hist, &cur, false);
                     } else {
                         let _ = load_tx.send(current_url());
                     }
                 }
-                HostCmd::RegisterLoadWaiter(tx) => {
-                    pending_loads.push(tx);
-                }
-                HostCmd::EvalRpc { req_id, script } => {
-                    if live.is_none() {
-                        let (work_w, work_h) = primary_work_area();
-                        let w = (work_w - 160).clamp(900, 1200);
-                        let h = (work_h - 140).clamp(620, 820);
-                        let x = (work_w - w - 48).max(24);
-                        let y = ((work_h - h) / 2).max(24);
-                        let p = Placement {
-                            owner: OWNER_HWND.load(Ordering::SeqCst),
-                            rect: [x, y, w, h],
-                            clip: [x, y, w, h],
-                        };
-                        if let Some(mut l) = create_pane(
-                            web_ctx.as_mut(),
-                            target,
+                HostCmd::RegisterLoadWaiter {
+                    target: br_target,
+                    tx,
+                } => {
+                    let key = if let Some(l) = live.as_mut() {
+                        resolve_target_tab_id(
+                            l,
+                            &mut web_contexts,
+                            &mut profiles,
                             &proxy,
-                            &p,
-                            &desired_url,
-                            should_attach_owner(true),
-                        ) {
-                            let _ = l.pop_out(true);
-                            live = Some(l);
-                        }
-                    }
-                    if let Some(l) = live.as_ref() {
+                            &br_target,
+                            None,
+                        )
+                        .unwrap_or_else(|| "__active__".to_string())
+                    } else {
+                        "__active__".to_string()
+                    };
+                    pending_loads.entry(key).or_default().push(tx);
+                }
+                HostCmd::EvalRpc {
+                    target: br_target,
+                    req_id,
+                    script,
+                } => {
+                    let is_bg = br_target
+                        .profile
+                        .as_deref()
+                        .is_some_and(|p| p != DEFAULT_PROFILE_ID);
+                    if let Some(l) = ensure_live_window(
+                        &mut live,
+                        &mut web_contexts,
+                        &mut chrome_web_ctx,
+                        &mut profiles,
+                        target,
+                        &proxy,
+                        &desired_url,
+                        !is_bg,
+                        true,
+                    ) && let Some(tid) = resolve_target_tab_id(
+                        l,
+                        &mut web_contexts,
+                        &mut profiles,
+                        &proxy,
+                        &br_target,
+                        None,
+                    ) && let Some(tab) = l.tab_by_id(&tid)
+                    {
                         let tok = token();
                         let wrapped = format!(
                             "(async function(){{\
@@ -1689,20 +3217,38 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                              }}\
                             }})();"
                         );
-                        if let Err(err) = l.webview.evaluate_script(&wrapped)
+                        if let Err(err) = tab.webview.evaluate_script(&wrapped)
                             && let Some(tx) = lock_recover(pending_rpc()).remove(&req_id)
                         {
                             let _ = tx.send(Err(format!("WebView2 evaluate_script failed: {err}")));
                         }
                     } else if let Some(tx) = lock_recover(pending_rpc()).remove(&req_id) {
-                        let _ = tx.send(Err("Built-in WebView2 browser could not be created.".into()));
+                        let _ = tx.send(Err("Built-in WebView2 browser tab could not be resolved.".into()));
                     }
                 }
-                HostCmd::CaptureScreenshot { out_dir, reply_tx } => {
-                    if let Some(l) = live.as_ref() {
+                HostCmd::CaptureScreenshot {
+                    target: br_target,
+                    out_dir,
+                    reply_tx,
+                } => {
+                    if let Some(l) = live.as_mut() {
                         use tao::platform::windows::WindowExtWindows;
+                        let tid = resolve_target_tab_id(
+                            l,
+                            &mut web_contexts,
+                            &mut profiles,
+                            &proxy,
+                            &br_target,
+                            None,
+                        );
+                        let (url, prof_id, tab_id_str) = tid
+                            .as_deref()
+                            .and_then(|id| l.tab_by_id(id))
+                            .map(|t| (t.url.clone(), t.profile_id.clone(), t.id.clone()))
+                            .unwrap_or_else(|| {
+                                (current_url(), l.active_profile_id.clone(), l.active_tab_id.clone())
+                            });
                         let hwnd = l.window.hwnd();
-                        let url = current_url();
                         let res = capture_hwnd_jpeg(hwnd, &out_dir).map(|(path, w, h)| {
                             serde_json::json!({
                                 "success": true,
@@ -1711,6 +3257,8 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                                 "width": w,
                                 "height": h,
                                 "url": url,
+                                "profile_id": prof_id,
+                                "tab_id": tab_id_str,
                             })
                         });
                         let _ = reply_tx.send(res);
@@ -1719,14 +3267,25 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                     }
                 }
                 HostCmd::CdpCall {
+                    target: br_target,
                     method,
                     params_json,
                     reply_tx,
                 } => {
-                    if let Some(l) = live.as_ref() {
+                    if let Some(l) = live.as_mut()
+                        && let Some(tid) = resolve_target_tab_id(
+                            l,
+                            &mut web_contexts,
+                            &mut profiles,
+                            &proxy,
+                            &br_target,
+                            None,
+                        )
+                        && let Some(tab) = l.tab_by_id(&tid)
+                    {
                         use wry::WebViewExtWindows as _;
                         let reply_slot = Arc::new(Mutex::new(Some(reply_tx)));
-                        let ctrl = l.webview.controller();
+                        let ctrl = tab.webview.controller();
                         match unsafe { ctrl.CoreWebView2() } {
                             Ok(core) => {
                                 let m_h = windows::core::HSTRING::from(method.as_str());
@@ -1771,6 +3330,111 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                         ));
                     }
                 }
+                HostCmd::AgentManageTabs {
+                    target: br_target,
+                    action,
+                    url,
+                    tab_id,
+                    index,
+                    reply_tx,
+                } => {
+                    let res = handle_agent_manage_tabs(
+                        &mut live,
+                        &mut web_contexts,
+                        &mut chrome_web_ctx,
+                        &mut profiles,
+                        target,
+                        &proxy,
+                        &hist,
+                        &cur,
+                        &br_target,
+                        &action,
+                        url,
+                        tab_id,
+                        index,
+                        &desired_url,
+                    );
+                    let _ = reply_tx.send(res);
+                }
+                HostCmd::AgentManageProfiles {
+                    action,
+                    profile,
+                    label,
+                    reply_tx,
+                } => {
+                    handle_agent_manage_profiles(
+                        &mut live,
+                        &mut web_contexts,
+                        &mut profiles,
+                        &proxy,
+                        &hist,
+                        &cur,
+                        &action,
+                        profile,
+                        label,
+                        reply_tx,
+                    );
+                }
+                HostCmd::CleanupProfile {
+                    profile,
+                    delete_data,
+                    reply_tx,
+                } => {
+                    if let Some(clean) = sanitize_profile_id(&profile)
+                        && clean != DEFAULT_PROFILE_ID
+                    {
+                        if delete_data {
+                            purge_profiles_on_host(
+                                &mut live,
+                                &mut web_contexts,
+                                &mut profiles,
+                                &proxy,
+                                &hist,
+                                &cur,
+                                vec![clean],
+                                Some(reply_tx),
+                            );
+                        } else {
+                            // Non-destructive cleanup (e.g. `subagent_kill`): close live tabs and
+                            // drop the profile's WebContext, but preserve disk data until explicitly purged.
+                            let mut closed_tabs = 0usize;
+                            if let Some(l) = live.as_mut() {
+                                let before = l.tabs.len();
+                                l.tabs.retain(|t| t.profile_id != clean);
+                                closed_tabs = before.saturating_sub(l.tabs.len());
+                                l.active_tab_by_profile.remove(&clean);
+                                if l.active_profile_id == clean {
+                                    l.active_profile_id = DEFAULT_PROFILE_ID.to_string();
+                                    let tid = resolve_target_tab_id(
+                                        l,
+                                        &mut web_contexts,
+                                        &mut profiles,
+                                        &proxy,
+                                        &BrowserTarget {
+                                            profile: Some(DEFAULT_PROFILE_ID.to_string()),
+                                            tab_id: None,
+                                        },
+                                        Some(DEFAULT_START_URL),
+                                    );
+                                    if let Some(tid) = tid {
+                                        l.active_tab_id = tid;
+                                    }
+                                }
+                                l.layout_webviews();
+                                l.sync_shared_state(&profiles, &hist, &cur, false);
+                            }
+                            web_contexts.remove(&clean);
+                            let _ = reply_tx.send(Ok(serde_json::json!({
+                                "success": true,
+                                "profile": clean,
+                                "closed_tabs": closed_tabs,
+                                "disk_data_deleted": false,
+                            })));
+                        }
+                    } else {
+                        let _ = reply_tx.send(Err("Cannot clean up the 'default' or invalid profile.".into()));
+                    }
+                }
             },
             Event::WindowEvent {
                 event: tao::event::WindowEvent::CloseRequested,
@@ -1780,22 +3444,19 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                 if let Some(l) = live.as_mut().filter(|l| l.window.id() == window_id) {
                     use tao::platform::windows::WindowExtWindows;
                     AGENT_ACTIVE.store(false, Ordering::SeqCst);
+                    l.pause_and_mute_all_tabs();
                     hide_window(l.window.hwnd());
                     l.visible = false;
-                    // Reset decorations/ownership back to docked state while hidden so a
-                    // later docked Projects open lands cleanly without frame artifacts.
                     l.dock();
+                    l.sync_shared_state(&profiles, &hist, &cur, false);
                     if let Some(tx) = UI_TX.get() {
                         let _ = tx.send(UiNotification::BrowserClosed);
                     }
-                    tracing::info!("browser popped window CloseRequested -> hidden cleanly");
+                    tracing::info!("browser popped window CloseRequested -> paused, muted, and hidden cleanly");
                 }
             }
-            // S4b: user resized the popped window — stretch the
-            // webview over the new client area (docked windows are
-            // non-resizable, so this only fires while popped).
             Event::WindowEvent {
-                event: tao::event::WindowEvent::Resized(size),
+                event: tao::event::WindowEvent::Resized(_size),
                 window_id,
                 ..
             } => {
@@ -1803,10 +3464,7 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
                     .as_mut()
                     .filter(|l| l.popped && l.window.id() == window_id)
                 {
-                    let _ = l.webview.set_bounds(wry::Rect {
-                        position: tao::dpi::PhysicalPosition::new(0, 0).into(),
-                        size: size.into(),
-                    });
+                    l.layout_webviews();
                 }
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
@@ -1822,8 +3480,468 @@ fn run_host(ready: std::sync::mpsc::Sender<tao::event_loop::EventLoopProxy<HostC
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn purge_profiles_on_host(
+    live: &mut Option<Live>,
+    web_contexts: &mut HashMap<String, wry::WebContext>,
+    profiles: &mut Vec<BrowserProfileRecord>,
+    proxy: &tao::event_loop::EventLoopProxy<HostCmd>,
+    hist: &Arc<Mutex<History>>,
+    cur: &Arc<Mutex<String>>,
+    target_ids: Vec<String>,
+    reply_tx: Option<oneshot::Sender<Result<serde_json::Value, String>>>,
+) {
+    let clean_ids: Vec<String> = target_ids
+        .into_iter()
+        .filter_map(|p| sanitize_profile_id(&p))
+        .filter(|p| p != DEFAULT_PROFILE_ID)
+        .collect();
+    if clean_ids.is_empty() {
+        if let Some(tx) = reply_tx {
+            let _ = tx.send(Ok(serde_json::json!({
+                "success": true,
+                "purged_profiles": [],
+                "disk_data_deleted": true,
+                "note": "No matching non-default browser profiles to purge."
+            })));
+        }
+        return;
+    }
+
+    // 1. Drop all WebViews belonging to the purged profiles first so WebView2 can unlock files.
+    if let Some(l) = live.as_mut() {
+        l.tabs.retain(|t| !clean_ids.contains(&t.profile_id));
+        for pid in &clean_ids {
+            l.active_tab_by_profile.remove(pid);
+        }
+        if clean_ids.contains(&l.active_profile_id) {
+            l.active_profile_id = DEFAULT_PROFILE_ID.to_string();
+        }
+    }
+    // 2. Drop WebContexts for purged profiles.
+    for pid in &clean_ids {
+        web_contexts.remove(pid);
+    }
+    // 3. Remove from profile manifest & persist.
+    profiles.retain(|p| !clean_ids.contains(&p.id));
+    if let Some(dir) = DATA_DIR.get() {
+        save_persisted_profiles(dir, profiles);
+    }
+    // 4. Ensure active profile has a visible tab and sync UI immediately.
+    if let Some(l) = live.as_mut() {
+        let active_missing = l.tab_by_id(&l.active_tab_id).is_none();
+        if active_missing {
+            let prof = l.active_profile_id.clone();
+            if let Some(tid) = resolve_target_tab_id(
+                l,
+                web_contexts,
+                profiles,
+                proxy,
+                &BrowserTarget {
+                    profile: Some(prof),
+                    tab_id: None,
+                },
+                Some(DEFAULT_START_URL),
+            ) {
+                l.active_tab_id = tid;
+            }
+        }
+        l.layout_webviews();
+        l.sync_shared_state(profiles, hist, cur, true);
+    } else {
+        let mut snap = lock_recover(browser_state_slot());
+        if clean_ids.contains(&snap.active_profile_id) {
+            snap.active_profile_id = DEFAULT_PROFILE_ID.to_string();
+        }
+        snap.profiles.retain(|p| !clean_ids.contains(&p.id));
+        drop(snap);
+        if let Some(tx) = UI_TX.get() {
+            let _ = tx.send(UiNotification::BrowserTabsChanged);
+        }
+    }
+
+    // 5. Delete profile data directories on disk with retry (WebView2 releases handles async).
+    let dirs_to_delete: Vec<(String, PathBuf)> = if let Some(dir) = DATA_DIR.get() {
+        clean_ids
+            .iter()
+            .map(|pid| (pid.clone(), profile_user_data_dir(dir, pid)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    spawn_delete_profile_dirs(dirs_to_delete, reply_tx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_agent_manage_tabs(
+    live: &mut Option<Live>,
+    web_contexts: &mut HashMap<String, wry::WebContext>,
+    chrome_web_ctx: &mut Option<wry::WebContext>,
+    profiles: &mut Vec<BrowserProfileRecord>,
+    target: &tao::event_loop::EventLoopWindowTarget<HostCmd>,
+    proxy: &tao::event_loop::EventLoopProxy<HostCmd>,
+    hist: &Arc<Mutex<History>>,
+    cur: &Arc<Mutex<String>>,
+    br_target: &BrowserTarget,
+    action: &str,
+    url: Option<String>,
+    tab_id: Option<String>,
+    index: Option<usize>,
+    desired_url: &str,
+) -> Result<serde_json::Value, String> {
+    let list_all = br_target
+        .profile
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("all"));
+    let target_profile = br_target
+        .profile
+        .as_deref()
+        .filter(|p| !p.eq_ignore_ascii_case("all"))
+        .map(str::to_string);
+
+    if action == "list" {
+        let snap = if let Some(l) = live.as_ref() {
+            l.build_snapshot(profiles)
+        } else {
+            snapshot_state()
+        };
+        let scope_profile = target_profile
+            .clone()
+            .unwrap_or_else(|| snap.active_profile_id.clone());
+        let tabs_json: Vec<serde_json::Value> = snap
+            .tabs
+            .iter()
+            .filter(|t| list_all || t.profile_id == scope_profile)
+            .enumerate()
+            .map(|(i, t)| {
+                serde_json::json!({
+                    "index": i + 1,
+                    "id": t.id,
+                    "profile": t.profile_id,
+                    "title": t.title,
+                    "url": t.url,
+                    "active": t.active,
+                })
+            })
+            .collect();
+        return Ok(serde_json::json!({
+            "success": true,
+            "browser_engine": "webview2",
+            "action": "list",
+            "active_profile": snap.active_profile_id,
+            "profile": if list_all { "all" } else { scope_profile.as_str() },
+            "tab_count": tabs_json.len(),
+            "tabs": tabs_json,
+            "profiles": snap.profiles,
+        }));
+    }
+
+    let is_bg = target_profile
+        .as_deref()
+        .is_some_and(|p| p != DEFAULT_PROFILE_ID);
+    let Some(l) = ensure_live_window(
+        live,
+        web_contexts,
+        chrome_web_ctx,
+        profiles,
+        target,
+        proxy,
+        desired_url,
+        !is_bg,
+        true,
+    ) else {
+        return Err("Built-in WebView2 browser could not be started.".into());
+    };
+
+    let prof = target_profile.unwrap_or_else(|| l.active_profile_id.clone());
+    ensure_profile_record(profiles, &prof, None);
+
+    match action {
+        "new" => {
+            let start = url
+                .as_deref()
+                .and_then(normalize_address)
+                .unwrap_or_else(|| DEFAULT_START_URL.to_string());
+            let new_id = l.next_tab_id();
+            let activate_ui = prof == l.active_profile_id;
+            let bounds = l.content_bounds();
+            let Some(tab) = build_tab_webview(
+                &l.window,
+                web_contexts,
+                proxy,
+                new_id.clone(),
+                prof.clone(),
+                &start,
+                bounds,
+                activate_ui,
+            ) else {
+                return Err("Failed to create new WebView2 tab.".into());
+            };
+            l.tabs.push(tab);
+            l.active_tab_by_profile.insert(prof.clone(), new_id.clone());
+            if activate_ui {
+                l.active_tab_id = new_id.clone();
+            }
+            l.layout_webviews();
+            l.sync_shared_state(profiles, hist, cur, activate_ui);
+            let prof_count = l.tabs.iter().filter(|t| t.profile_id == prof).count();
+            Ok(serde_json::json!({
+                "success": true,
+                "browser_engine": "webview2",
+                "action": "new",
+                "tab_id": new_id,
+                "profile": prof,
+                "url": start,
+                "tab_count": prof_count,
+            }))
+        }
+        "switch" => {
+            let prof_tabs: Vec<String> = l
+                .tabs
+                .iter()
+                .filter(|t| list_all || t.profile_id == prof)
+                .map(|t| t.id.clone())
+                .collect();
+            let chosen = tab_id
+                .or_else(|| br_target.tab_id.clone())
+                .or_else(|| index.and_then(|i| i.checked_sub(1)).and_then(|i| prof_tabs.get(i).cloned()))
+                .ok_or_else(|| "Provide 'tab_id' or 1-based 'index' to switch tabs.".to_string())?;
+            let Some(chosen_prof) = l.tab_by_id(&chosen).map(|t| t.profile_id.clone()) else {
+                return Err(format!("Tab '{chosen}' not found."));
+            };
+            if !list_all && chosen_prof != prof {
+                return Err(format!("Tab '{chosen}' belongs to profile '{chosen_prof}', not '{prof}'."));
+            }
+            l.active_tab_by_profile.insert(chosen_prof.clone(), chosen.clone());
+            let activate_ui = chosen_prof == l.active_profile_id || br_target.profile.is_none();
+            if activate_ui {
+                l.active_profile_id = chosen_prof.clone();
+                l.active_tab_id = chosen.clone();
+            }
+            l.layout_webviews();
+            l.sync_shared_state(profiles, hist, cur, activate_ui);
+            let (u, title) = l
+                .tab_by_id(&chosen)
+                .map(|t| (t.url.clone(), tab_display_title(&t.title, &t.url)))
+                .unwrap_or_default();
+            Ok(serde_json::json!({
+                "success": true,
+                "browser_engine": "webview2",
+                "action": "switch",
+                "tab_id": chosen,
+                "profile": chosen_prof,
+                "url": u,
+                "title": title,
+            }))
+        }
+        "close" => {
+            let prof_tabs: Vec<String> = l
+                .tabs
+                .iter()
+                .filter(|t| list_all || t.profile_id == prof)
+                .map(|t| t.id.clone())
+                .collect();
+            let chosen = tab_id
+                .or_else(|| br_target.tab_id.clone())
+                .or_else(|| index.and_then(|i| i.checked_sub(1)).and_then(|i| prof_tabs.get(i).cloned()))
+                .or_else(|| l.active_tab_by_profile.get(&prof).cloned())
+                .ok_or_else(|| "No matching tab to close.".to_string())?;
+            let Some(pos) = l.tabs.iter().position(|t| t.id == chosen) else {
+                return Err(format!("Tab '{chosen}' not found."));
+            };
+            if !list_all && l.tabs[pos].profile_id != prof {
+                return Err(format!("Tab '{chosen}' belongs to another profile."));
+            }
+            let closed = l.tabs.remove(pos);
+            let closed_prof = closed.profile_id.clone();
+            drop(closed);
+            if l.active_tab_by_profile.get(&closed_prof).map(String::as_str) == Some(chosen.as_str()) {
+                l.active_tab_by_profile.remove(&closed_prof);
+            }
+            if let Some(next_id) = l
+                .tabs
+                .iter()
+                .find(|t| t.profile_id == closed_prof)
+                .map(|t| t.id.clone())
+            {
+                l.active_tab_by_profile.insert(closed_prof.clone(), next_id.clone());
+                if l.active_tab_id == chosen {
+                    l.active_tab_id = next_id;
+                }
+            } else if l.active_profile_id == closed_prof {
+                let fresh_id = l.next_tab_id();
+                let bounds = l.content_bounds();
+                if let Some(tab) = build_tab_webview(
+                    &l.window,
+                    web_contexts,
+                    proxy,
+                    fresh_id.clone(),
+                    closed_prof.clone(),
+                    DEFAULT_START_URL,
+                    bounds,
+                    true,
+                ) {
+                    l.tabs.push(tab);
+                    l.active_tab_id = fresh_id.clone();
+                    l.active_tab_by_profile.insert(closed_prof.clone(), fresh_id);
+                }
+            }
+            l.layout_webviews();
+            l.sync_shared_state(profiles, hist, cur, true);
+            let remaining = l.tabs.iter().filter(|t| t.profile_id == closed_prof).count();
+            Ok(serde_json::json!({
+                "success": true,
+                "browser_engine": "webview2",
+                "action": "close",
+                "closed_tab_id": chosen,
+                "profile": closed_prof,
+                "remaining_tabs": remaining,
+            }))
+        }
+        other => Err(format!("Unsupported browser_tabs action '{other}'.")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_agent_manage_profiles(
+    live: &mut Option<Live>,
+    web_contexts: &mut HashMap<String, wry::WebContext>,
+    profiles: &mut Vec<BrowserProfileRecord>,
+    proxy: &tao::event_loop::EventLoopProxy<HostCmd>,
+    hist: &Arc<Mutex<History>>,
+    cur: &Arc<Mutex<String>>,
+    action: &str,
+    profile: Option<String>,
+    label: Option<String>,
+    reply_tx: oneshot::Sender<Result<serde_json::Value, String>>,
+) {
+    match action {
+        "list" => {
+            let snap = if let Some(l) = live.as_ref() {
+                l.build_snapshot(profiles)
+            } else {
+                snapshot_state()
+            };
+            let _ = reply_tx.send(Ok(serde_json::json!({
+                "success": true,
+                "action": "list_profiles",
+                "active_profile": snap.active_profile_id,
+                "profiles": snap.profiles,
+            })));
+        }
+        "new" => {
+            let Some(raw) = profile.as_deref() else {
+                let _ = reply_tx.send(Err("'profile' is required for new_profile.".into()));
+                return;
+            };
+            let Some(clean) = sanitize_profile_id(raw) else {
+                let _ = reply_tx.send(Err(format!("Invalid profile id '{raw}'.")));
+                return;
+            };
+            let created = ensure_profile_record(profiles, &clean, label);
+            if let Some(l) = live.as_ref() {
+                l.sync_shared_state(profiles, hist, cur, false);
+            } else if let Some(tx) = UI_TX.get() {
+                let _ = tx.send(UiNotification::BrowserTabsChanged);
+            }
+            let _ = reply_tx.send(Ok(serde_json::json!({
+                "success": true,
+                "action": "new_profile",
+                "profile": clean,
+                "created": created,
+            })));
+        }
+        "switch" => {
+            let Some(raw) = profile.as_deref() else {
+                let _ = reply_tx.send(Err("'profile' is required for switch_profile.".into()));
+                return;
+            };
+            let Some(clean) = sanitize_profile_id(raw) else {
+                let _ = reply_tx.send(Err(format!("Invalid profile id '{raw}'.")));
+                return;
+            };
+            ensure_profile_record(profiles, &clean, label);
+            if let Some(l) = live.as_mut() {
+                l.active_profile_id = clean.clone();
+                if let Some(tid) = resolve_target_tab_id(
+                    l,
+                    web_contexts,
+                    profiles,
+                    proxy,
+                    &BrowserTarget {
+                        profile: Some(clean.clone()),
+                        tab_id: None,
+                    },
+                    Some(DEFAULT_START_URL),
+                ) {
+                    l.active_tab_id = tid;
+                }
+                l.layout_webviews();
+                l.sync_shared_state(profiles, hist, cur, true);
+            } else {
+                lock_recover(browser_state_slot()).active_profile_id = clean.clone();
+                if let Some(tx) = UI_TX.get() {
+                    let _ = tx.send(UiNotification::BrowserTabsChanged);
+                }
+            }
+            let _ = reply_tx.send(Ok(serde_json::json!({
+                "success": true,
+                "action": "switch_profile",
+                "active_profile": clean,
+            })));
+        }
+        "purge" => {
+            let Some(raw) = profile.as_deref() else {
+                let _ = reply_tx.send(Err("'profile' is required for purge_profile.".into()));
+                return;
+            };
+            let Some(clean) = sanitize_profile_id(raw) else {
+                let _ = reply_tx.send(Err(format!("Invalid profile id '{raw}'.")));
+                return;
+            };
+            if clean == DEFAULT_PROFILE_ID {
+                let _ = reply_tx.send(Err("Cannot purge the 'default' browser profile.".into()));
+                return;
+            }
+            purge_profiles_on_host(
+                live,
+                web_contexts,
+                profiles,
+                proxy,
+                hist,
+                cur,
+                vec![clean],
+                Some(reply_tx),
+            );
+        }
+        "purge_subagents" => {
+            let targets: Vec<String> = profiles
+                .iter()
+                .filter(|p| p.id != DEFAULT_PROFILE_ID && (p.is_subagent || p.id.starts_with("sub-")))
+                .map(|p| p.id.clone())
+                .collect();
+            purge_profiles_on_host(
+                live,
+                web_contexts,
+                profiles,
+                proxy,
+                hist,
+                cur,
+                targets,
+                Some(reply_tx),
+            );
+        }
+        other => {
+            let _ = reply_tx.send(Err(format!("Unsupported profile action '{other}'.")));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn create_pane(
-    web_ctx: Option<&mut wry::WebContext>,
+    web_contexts: &mut HashMap<String, wry::WebContext>,
+    chrome_web_ctx: Option<&mut wry::WebContext>,
+    profiles: &mut Vec<BrowserProfileRecord>,
     target: &tao::event_loop::EventLoopWindowTarget<HostCmd>,
     proxy: &tao::event_loop::EventLoopProxy<HostCmd>,
     p: &Placement,
@@ -1854,73 +3972,40 @@ fn create_pane(
         }
     };
 
-    let tok = token().to_string();
-    let new_win_proxy = proxy.clone();
-    let load_proxy = proxy.clone();
-    let ipc_proxy = proxy.clone();
-    let init = init_script().replace("__GESTU_TOKEN__", &tok);
-    let builder = match web_ctx {
-        Some(ctx) => wry::WebViewBuilder::new_with_web_context(ctx),
-        None => wry::WebViewBuilder::new(),
+    ensure_profile_record(profiles, DEFAULT_PROFILE_ID, Some("Default".into()));
+
+    let chrome_bounds = wry::Rect {
+        position: tao::dpi::PhysicalPosition::new(0, 0).into(),
+        size: tao::dpi::PhysicalSize::new(p.rect[2].max(1) as u32, POPPED_CHROME_HEIGHT_PX).into(),
     };
-    // Initial URL must pass the same allowlist as any navigation.
-    let start = if is_allowed_navigation(start_url) {
-        start_url.to_string()
-    } else {
-        DEFAULT_START_URL.to_string()
+    let chrome_webview = build_chrome_webview(&window, chrome_web_ctx, proxy, chrome_bounds, false);
+
+    let initial_bounds = wry::Rect {
+        position: tao::dpi::PhysicalPosition::new(0, 0).into(),
+        size: tao::dpi::PhysicalSize::new(p.rect[2].max(1) as u32, p.rect[3].max(1) as u32).into(),
     };
-    let webview = match builder
-        .with_url(start)
-        .with_initialization_script(init)
-        .with_devtools(true)
-        .with_focused(false)
-        .with_navigation_handler(|url| {
-            if !is_allowed_navigation(&url) {
-                return false;
-            }
-            if is_blocked_ad_or_popup_url(&url) {
-                BLOCKED_POPUPS.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(url = %url, "browser_pane blocked ad/popup navigation");
-                return false;
-            }
-            true
-        })
-        .with_new_window_req_handler(move |url, features| {
-            let is_popup_window = features.size.is_some() || features.position.is_some();
-            if !is_allowed_navigation(&url)
-                || is_blocked_ad_or_popup_url(&url)
-                || is_popup_window
-            {
-                BLOCKED_POPUPS.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(
-                    url = %url,
-                    is_popup_window,
-                    "browser_pane blocked popup/ad new-window request"
-                );
-                return wry::NewWindowResponse::Deny;
-            }
-            let _ = new_win_proxy.send_event(HostCmd::Navigate(url));
-            wry::NewWindowResponse::Deny
-        })
-        .with_on_page_load_handler(move |event, url| {
-            if matches!(event, wry::PageLoadEvent::Finished) {
-                let _ = load_proxy.send_event(HostCmd::PageLoaded(url));
-            }
-        })
-        // v1: no downloads from the mini browser (follow-up: save dialog).
-        .with_download_started_handler(|_, _| false)
-        .with_ipc_handler(move |req| handle_ipc(&ipc_proxy, req.body()))
-        .build(&window)
-    {
-        Ok(wv) => wv,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to create browser WebView2");
-            return None;
-        }
-    };
+    let first_tab_id = "tab-1".to_string();
+    let first_tab = build_tab_webview(
+        &window,
+        web_contexts,
+        proxy,
+        first_tab_id.clone(),
+        DEFAULT_PROFILE_ID.to_string(),
+        start_url,
+        initial_bounds,
+        true,
+    )?;
+    let mut active_tab_by_profile = HashMap::new();
+    active_tab_by_profile.insert(DEFAULT_PROFILE_ID.to_string(), first_tab_id.clone());
+
     Some(Live {
         window,
-        webview,
+        chrome_webview,
+        tabs: vec![first_tab],
+        active_profile_id: DEFAULT_PROFILE_ID.to_string(),
+        active_tab_id: first_tab_id,
+        active_tab_by_profile,
+        next_tab_seq: 1,
         owner: p.owner,
         rect: p.rect,
         clip: p.clip,
@@ -1940,6 +4025,61 @@ fn handle_ipc(proxy: &tao::event_loop::EventLoopProxy<HostCmd>, body: &str) {
     match msg.get("t").and_then(|t| t.as_str()) {
         Some("esc") => {
             let _ = proxy.send_event(HostCmd::FocusParent);
+        }
+        Some("title") => {
+            if let Some(tab_id) = msg.get("tab").and_then(|v| v.as_str())
+                && let Some(title) = msg.get("v").and_then(|v| v.as_str())
+            {
+                let _ = proxy.send_event(HostCmd::TabTitleChanged {
+                    tab_id: tab_id.to_string(),
+                    title: title.to_string(),
+                });
+            }
+        }
+        Some("chrome") => {
+            if let Some(cmd) = msg.get("cmd")
+                && let Some(op) = cmd.get("op").and_then(|v| v.as_str())
+            {
+                let parsed = match op {
+                    "new_tab" => Some(ChromeCmd::NewTab(
+                        cmd.get("url").and_then(|v| v.as_str()).map(str::to_string),
+                    )),
+                    "switch_tab" => cmd
+                        .get("tab_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| ChromeCmd::SwitchTab(s.to_string())),
+                    "close_tab" => cmd
+                        .get("tab_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| ChromeCmd::CloseTab(s.to_string())),
+                    "navigate" => cmd
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| ChromeCmd::Navigate(s.to_string())),
+                    "back" => Some(ChromeCmd::Back),
+                    "forward" => Some(ChromeCmd::Forward),
+                    "reload" => Some(ChromeCmd::Reload),
+                    "switch_profile" => cmd
+                        .get("profile")
+                        .and_then(|v| v.as_str())
+                        .map(|s| ChromeCmd::SwitchProfile(s.to_string())),
+                    "new_profile" => cmd.get("id").and_then(|v| v.as_str()).map(|s| {
+                        ChromeCmd::NewProfile {
+                            id: s.to_string(),
+                            label: cmd.get("label").and_then(|v| v.as_str()).map(str::to_string),
+                        }
+                    }),
+                    "purge_profile" => cmd
+                        .get("profile")
+                        .and_then(|v| v.as_str())
+                        .map(|s| ChromeCmd::PurgeProfile(s.to_string())),
+                    "dock" => Some(ChromeCmd::Dock),
+                    _ => None,
+                };
+                if let Some(c) = parsed {
+                    let _ = proxy.send_event(HostCmd::ChromeAction(c));
+                }
+            }
         }
         Some("pick") => {
             let payload = msg
@@ -1986,6 +4126,7 @@ fn init_script() -> String {
     r#"(function(){
 if(window.__gestuBrowserInstalled)return;window.__gestuBrowserInstalled=true;
 var TOKEN='__GESTU_TOKEN__';
+var TAB_ID='__GESTU_TAB_ID__';
 window.__gestuConsoleErrors=window.__gestuConsoleErrors||[];
 function __pushErr(level,parts){
   try{
@@ -2102,6 +4243,13 @@ try{
   __obs.observe(document.documentElement,{childList:true,subtree:true});
 }catch(_){}
 function post(m){try{window.ipc.postMessage(TOKEN+'\n'+JSON.stringify(m));}catch(e){}}
+function __postTitle(){try{post({t:'title',tab:TAB_ID,v:String(document.title||'').slice(0,120)});}catch(_){}}
+if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',__postTitle,{once:true});}else{__postTitle();}
+window.addEventListener('load',__postTitle);
+try{
+  var __lastTitle=document.title||'';
+  setInterval(function(){var t=document.title||'';if(t!==__lastTitle){__lastTitle=t;__postTitle();}},900);
+}catch(_){}
 window.__gestuHost={post:function(t,j){try{window.ipc.postMessage(TOKEN+'\n'+String(t)+'\n'+String(j));}catch(e){}}};
 document.addEventListener('keydown',function(e){
 if(e.key==='Escape'||((e.ctrlKey||e.metaKey)&&(e.key==='k'||e.key==='K'))){post({t:'esc'});}
@@ -2146,43 +4294,19 @@ post({t:'pick',v:{selector:selectorFor(el),outerHTML:html,text:txt,rect:r}});
 
 // --- Native Browser Automation Bridge (`gestu_tools::browser::BrowserDriver`) ---
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct CaptureMetrics {
-    pub(crate) image_w: f64,
-    pub(crate) image_h: f64,
-    pub(crate) viewport_w: f64,
-    pub(crate) viewport_h: f64,
+fn pin_tab(mut target:BrowserTarget) -> Result<BrowserTarget,String>{
+    if target.tab_id.is_some(){return Ok(target)}
+    let mut info=serde_json::json!({});
+    annotate_snapshot_with_tab_context(&mut info,&target);
+    target.tab_id=info["tab_id"].as_str().map(str::to_owned);
+    target.profile=info["profile_id"].as_str().map(str::to_owned);
+    if target.tab_id.is_none(){return Err("No active tab. Navigate or open a tab first.".into())}
+    Ok(target)
 }
 
-static LAST_CAPTURE_METRICS: Mutex<Option<CaptureMetrics>> = Mutex::new(None);
-
-pub(crate) fn resolve_browser_css_coords(
-    x: f64,
-    y: f64,
-    coord_space: &str,
-    metrics: Option<CaptureMetrics>,
-) -> (f64, f64) {
-    if coord_space.eq_ignore_ascii_case("screenshot")
-        && let Some(m) = metrics
-        && m.image_w > 0.0
-        && m.image_h > 0.0
-        && m.viewport_w > 0.0
-        && m.viewport_h > 0.0
-    {
-        let vx = (x * (m.viewport_w / m.image_w)).clamp(0.0, (m.viewport_w - 1.0).max(0.0));
-        let vy = (y * (m.viewport_h / m.image_h)).clamp(0.0, (m.viewport_h - 1.0).max(0.0));
-        return ((vx * 10.0).round() / 10.0, (vy * 10.0).round() / 10.0);
-    }
-    if let Some(m) = metrics
-        && m.viewport_w > 0.0
-        && m.viewport_h > 0.0
-    {
-        return (
-            x.clamp(0.0, (m.viewport_w - 1.0).max(0.0)),
-            y.clamp(0.0, (m.viewport_h - 1.0).max(0.0)),
-        );
-    }
-    (x.max(0.0), y.max(0.0))
+async fn browser_view(target:&BrowserTarget)->Result<crate::vision::View,String>{
+    let state=eval_rpc_async(target,crate::vision::VIEW.into(),3).await?;
+    crate::vision::View::new(format!("webview2:{:?}:{:?}",target.profile,target.tab_id),state)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2271,6 +4395,7 @@ pub(crate) fn parse_cdp_key_spec(raw: &str) -> Option<CdpKeySpec> {
 }
 
 async fn cdp_call_async(
+    target: &BrowserTarget,
     method: &str,
     params: serde_json::Value,
     timeout_secs: u64,
@@ -2279,9 +4404,13 @@ async fn cdp_call_async(
     let Some(proxy) = host_proxy() else {
         return Err("Built-in browser host thread is unavailable.".into());
     };
+    if !matches!(params["type"].as_str(),Some("mouseReleased"|"keyUp")){
+        gestu_tools::control::check()?;
+    }
     let params_json = params.to_string();
     if proxy
         .send_event(HostCmd::CdpCall {
+            target: target.clone(),
             method: method.to_string(),
             params_json,
             reply_tx: tx,
@@ -2303,7 +4432,7 @@ async fn cdp_call_async(
     }
 }
 
-async fn dispatch_cdp_key_spec(spec: &CdpKeySpec) -> Result<(), String> {
+async fn dispatch_cdp_key_spec(target: &BrowserTarget, spec: &CdpKeySpec) -> Result<(), String> {
     let mut down = serde_json::json!({
         "type": if spec.text.is_some() && (spec.modifiers & (1 | 2 | 4)) == 0 {
             "keyDown"
@@ -2326,7 +4455,7 @@ async fn dispatch_cdp_key_spec(spec: &CdpKeySpec) -> Result<(), String> {
         down["text"] = serde_json::Value::String(t.clone());
         down["unmodifiedText"] = serde_json::Value::String(t.clone());
     }
-    cdp_call_async("Input.dispatchKeyEvent", down, 5).await?;
+    cdp_call_async(target, "Input.dispatchKeyEvent", down, 5).await?;
 
     let mut up = serde_json::json!({
         "type": "keyUp",
@@ -2340,25 +4469,16 @@ async fn dispatch_cdp_key_spec(spec: &CdpKeySpec) -> Result<(), String> {
         up["windowsVirtualKeyCode"] = serde_json::json!(spec.windows_vk);
         up["nativeVirtualKeyCode"] = serde_json::json!(spec.windows_vk);
     }
-    cdp_call_async("Input.dispatchKeyEvent", up, 5).await?;
+    cdp_call_async(target, "Input.dispatchKeyEvent", up, 5).await?;
     Ok(())
 }
 
-async fn query_viewport_dims() -> Option<(f64, f64, String, String)> {
-    let v = eval_rpc_async(
-        "return { vw: Math.max(1, window.innerWidth || 0), vh: Math.max(1, window.innerHeight || 0), url: location.href, title: document.title || '' };".into(),
-        4,
-    )
-    .await
-    .ok()?;
-    let vw = v.get("vw").and_then(|n| n.as_f64()).filter(|&n| n > 0.0)?;
-    let vh = v.get("vh").and_then(|n| n.as_f64()).filter(|&n| n > 0.0)?;
-    let url = v.get("url").and_then(|s| s.as_str()).unwrap_or("").to_string();
-    let title = v.get("title").and_then(|s| s.as_str()).unwrap_or("").to_string();
-    Some((vw, vh, url, title))
-}
-
-async fn eval_rpc_async(script: String, timeout_secs: u64) -> Result<serde_json::Value, String> {
+async fn eval_rpc_async(
+    target: &BrowserTarget,
+    script: String,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+    gestu_tools::control::check()?;
     let req_id = uuid::Uuid::new_v4().simple().to_string();
     let (tx, rx) = oneshot::channel();
     lock_recover(pending_rpc()).insert(req_id.clone(), tx);
@@ -2368,6 +4488,7 @@ async fn eval_rpc_async(script: String, timeout_secs: u64) -> Result<serde_json:
     };
     if proxy
         .send_event(HostCmd::EvalRpc {
+            target: target.clone(),
             req_id: req_id.clone(),
             script,
         })
@@ -2749,6 +4870,17 @@ return res;
 }
 
 pub(crate) fn click_script(index: Option<usize>, selector: Option<&str>, text: Option<&str>) -> String {
+    element_script(index, selector, text, false)
+}
+
+pub(crate) fn hover_params(point: &serde_json::Value) -> Result<serde_json::Value,String> {
+    if point["success"] != true || !point["x"].is_number() || !point["y"].is_number() {
+        return Err(point["error"].as_str().unwrap_or("Missing hover target").to_owned());
+    }
+    Ok(serde_json::json!({"type":"mouseMoved","x":point["x"],"y":point["y"],"buttons":0,"pointerType":"mouse"}))
+}
+
+pub(crate) fn element_script(index: Option<usize>, selector: Option<&str>, text: Option<&str>, hover: bool) -> String {
     let idx_json = serde_json::to_string(&index).unwrap_or_else(|_| "null".into());
     let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".into());
     let txt_json = serde_json::to_string(&text).unwrap_or_else(|_| "null".into());
@@ -2770,6 +4902,29 @@ if (!el && txt) {
   var cands = [];
   __walk(document, 'a[href],button,input[type=submit],input[type=button],[role=button],[role=link],[role=tab],[role=menuitem],summary,label', cands, 0);
   var vis = cands.filter(__isVisible);
+  if (__DIRECT_LABEL__) {
+    // Match an exact label first, then a unique whole word/phrase, never a partial ID.
+    var eligible = vis.filter(c => !c.disabled && c.getAttribute('aria-disabled') !== 'true');
+    function matchLabel(eligible, needle) {
+      if (!needle) return [];
+      var exact = eligible.filter(c => __labelOf(c).trim().toLowerCase() === needle);
+      return exact.length ? exact : eligible.filter(function(c) {
+        var label = __labelOf(c).trim().toLowerCase();
+        var word = ch => !!ch && /[\p{L}\p{N}]/u.test(ch);
+        for (var i = label.indexOf(needle); i >= 0; i = label.indexOf(needle, i + 1)) {
+          if (!word(label[i-1]) && !word(label[i+needle.length])) return true;
+        }
+        return false;
+      });
+    }
+    var hits = matchLabel(eligible, needle);
+    if (!hits.length && needle.endsWith(' button')) {
+      var buttons = eligible.filter(c => c.matches('button,input[type=submit],input[type=button],[role=button]'));
+      hits = matchLabel(buttons, needle.slice(0,-7).trim());
+    }
+    if (hits.length !== 1) return {success:false,error:'No unique visible label. Inspect browser_snapshot before acting.'};
+    el = hits[0];
+  } else {
   var vh = window.innerHeight || 600;
   var scoreCand = function(c) {
     var l = __labelOf(c).toLowerCase();
@@ -2793,6 +4948,7 @@ if (!el && txt) {
       var sc2 = scoreCand(allIdx[j]);
       if (sc2 > bestScore) { bestScore = sc2; el = allIdx[j]; }
     }
+  }
   }
 }
 if (el && el.closest) {
@@ -2822,7 +4978,15 @@ if (!el) {
   };
 }
 el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-if (typeof el.focus === 'function') el.focus();
+if (!__HOVER__ && typeof el.focus === 'function') el.focus();
+var bounds=el.getBoundingClientRect();
+var hit=document.elementFromPoint(bounds.left+bounds.width/2,bounds.top+bounds.height/2);
+if(!el.isConnected || el.disabled || el.getAttribute('aria-disabled')==='true' || !hit || !(hit===el||el.contains(hit))) {
+  return {success:false,error:'Target obscured, disabled or gone. Refresh the snapshot.'};
+}
+if (__HOVER__) {
+  return {success:true, x:bounds.left+bounds.width/2, y:bounds.top+bounds.height/2};
+}
 var beforeUrl = location.href;
 var tag = el.tagName.toLowerCase();
 var href = el.href ? String(el.href) : null;
@@ -2851,6 +5015,8 @@ return {
   navigating: navigating
 };
 "#
+    .replace("__DIRECT_LABEL__", if gestu_tools::browser::direct_label_click() { "true" } else { "false" })
+    .replace("__HOVER__", if hover { "true" } else { "false" })
     .replace("__IDX_JSON__", &idx_json)
     .replace("__SEL_JSON__", &sel_json)
     .replace("__TXT_JSON__", &txt_json);
@@ -2920,6 +5086,9 @@ if (!el) {
     error: 'Input element not found. Pass index from browser_snapshot or label matching one of visible_inputs.',
     visible_inputs: hints
   };
+}
+if (el.type==='password' || el.autocomplete==='one-time-code') {
+  return {success:false, protected_field:true, error:'Authentication needs manual entry.'};
 }
 if (el !== document.body) {
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -3039,52 +5208,65 @@ return {
     format!("{DOM_HELPERS_JS}\n{body}")
 }
 
+fn annotate_snapshot_with_tab_context(val: &mut serde_json::Value, target: &BrowserTarget) {
+    let snap = snapshot_state();
+    let prof_id = target
+        .profile
+        .clone()
+        .filter(|p| !p.eq_ignore_ascii_case("all"))
+        .unwrap_or_else(|| snap.active_profile_id.clone());
+    let tab_id = target
+        .tab_id
+        .clone()
+        .or_else(|| {
+            snap.tabs
+                .iter()
+                .find(|t| t.profile_id == prof_id && t.active)
+                .or_else(|| snap.tabs.iter().find(|t| t.profile_id == prof_id))
+                .map(|t| t.id.clone())
+        })
+        .unwrap_or_else(|| snap.active_tab_id.clone());
+    let tab_count = snap.tabs.iter().filter(|t| t.profile_id == prof_id).count();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("profile_id".into(), serde_json::json!(prof_id));
+        if !tab_id.is_empty() {
+            obj.insert("tab_id".into(), serde_json::json!(tab_id));
+        }
+        obj.insert("tab_count".into(), serde_json::json!(tab_count));
+    }
+}
+
 async fn snapshot_with_retry(
+    target: &BrowserTarget,
     max_text: usize,
     max_elems: usize,
     filter: Option<&str>,
     include_selectors: bool,
 ) -> Result<serde_json::Value, String> {
     let script = snapshot_script(max_text, max_elems, filter, include_selectors);
-    match eval_rpc_async(script.clone(), 10).await {
-        Ok(v) => Ok(v),
+    let mut res = match eval_rpc_async(target, script.clone(), 10).await {
+        Ok(v) => v,
         Err(_) => {
             // A page navigation may have destroyed the JS execution context mid-call; wait briefly
             // and retry once on the settled document.
             tokio::time::sleep(Duration::from_millis(650)).await;
-            eval_rpc_async(script, 10).await
+            eval_rpc_async(target, script, 10).await?
         }
-    }
+    };
+    annotate_snapshot_with_tab_context(&mut res, target);
+    Ok(res)
 }
 
 async fn wait_for_settle_after_action(
+    target: &BrowserTarget,
     load_rx: Option<oneshot::Receiver<String>>,
     likely_navigating: bool,
-    settle_ms: u64,
+    _settle_ms: u64,
 ) {
-    if let Some(rx) = load_rx {
-        let wait_window = if likely_navigating {
-            Duration::from_millis(6_000)
-        } else {
-            Duration::from_millis(550)
-        };
-        let _ = tokio::time::timeout(wait_window, rx).await;
-    } else if likely_navigating {
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
+    if likely_navigating && let Some(rx)=load_rx {
+        let _ = tokio::time::timeout(Duration::from_secs(4),rx).await;
     }
-    if settle_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-    }
-    // Wait briefly if document is still mid-load (e.g. a JS handler started navigation after click).
-    let ready_poll = r#"
-var deadline = Date.now() + 2500;
-while (document.readyState === 'loading' && Date.now() < deadline) {
-  await new Promise(function(r){ setTimeout(r, 120); });
-}
-return document.readyState;
-"#
-    .to_string();
-    let _ = eval_rpc_async(ready_poll, 4).await;
+    let _ = eval_rpc_async(target,crate::vision::SETTLE.into(),2).await;
 }
 
 pub(crate) fn eval_user_script(expression: &str) -> String {
@@ -3227,23 +5409,56 @@ fn capture_hwnd_jpeg(hwnd_raw: isize, out_dir: &std::path::Path) -> Result<(Path
 }
 
 /// Live desktop implementation of [`gestu_tools::browser::BrowserDriver`] that routes seamlessly
-/// between Gestu's built-in WebView2 browser and Google Chrome Debug Mode (CDP) based on Settings.
+/// between Gestu's built-in multi-tab / multi-profile WebView2 browser and Google Chrome Debug
+/// Mode (CDP) based on Settings.
 pub struct DesktopBrowserDriver {
     settings: gestu_storage::settings::AppSettings,
     data_dir: PathBuf,
+    target: BrowserTarget,
 }
 
 impl DesktopBrowserDriver {
     pub fn new(settings: gestu_storage::settings::AppSettings, data_dir: PathBuf) -> Self {
-        Self { settings, data_dir }
+        Self {
+            settings,
+            data_dir,
+            target: BrowserTarget::default(),
+        }
     }
 
     fn use_chrome_cdp(&self) -> bool {
-        self.settings.browser_engine() == "chrome_cdp"
+        // Isolated named / subagent browser profiles always run in Gestu's multi-profile WebView2
+        // so subagents never collide with the user's live external Chrome session.
+        self.settings.browser_engine() == "chrome_cdp" && self.target.profile.is_none()
     }
 }
 
 impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
+    fn prepare_input(&self) -> gestu_tools::browser::BrowserFuture {
+        if self.use_chrome_cdp(){
+            let settings=self.settings.clone();
+            let dir=self.data_dir.clone();
+            return Box::pin(async move{crate::chrome_cdp::prepare_input(&settings,&dir).await});
+        }
+        let target=self.target.clone();
+        Box::pin(async move{
+            browser_view(&pin_tab(target)?).await?.bind()?;
+            Ok(serde_json::json!({}))
+        })
+    }
+
+    fn scoped(&self, target: BrowserTarget) -> Option<Arc<dyn gestu_tools::browser::BrowserDriver>> {
+        let merged = BrowserTarget {
+            profile: target.profile.or_else(|| self.target.profile.clone()),
+            tab_id: target.tab_id.or_else(|| self.target.tab_id.clone()),
+        };
+        Some(Arc::new(Self {
+            settings: self.settings.clone(),
+            data_dir: self.data_dir.clone(),
+            target: merged,
+        }))
+    }
+
     fn navigate(&self, url: &str, wait_ms: u64) -> gestu_tools::browser::BrowserFuture {
         let raw = url.to_string();
         if self.use_chrome_cdp() {
@@ -3253,13 +5468,20 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 crate::chrome_cdp::navigate(&settings, &data_dir, &raw, wait_ms).await
             });
         }
+        let target = self.target.clone();
         Box::pin(async move {
             let Some(normalized) = normalize_address(&raw) else {
                 return Err(format!("Blocked or invalid URL '{raw}' (only http/https/localhost/about:blank allowed)."));
             };
-            AGENT_ACTIVE.store(true, Ordering::SeqCst);
-            SUPPRESSED.store(false, Ordering::SeqCst);
-            REPORT_BLOCK_LOGGED.store(false, Ordering::SeqCst);
+            let is_bg_profile = target
+                .profile
+                .as_deref()
+                .is_some_and(|p| p != DEFAULT_PROFILE_ID);
+            if !is_bg_profile {
+                AGENT_ACTIVE.store(true, Ordering::SeqCst);
+                SUPPRESSED.store(false, Ordering::SeqCst);
+                REPORT_BLOCK_LOGGED.store(false, Ordering::SeqCst);
+            }
 
             let (tx, rx) = oneshot::channel();
             let Some(proxy) = host_proxy() else {
@@ -3267,6 +5489,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             };
             proxy
                 .send_event(HostCmd::AgentEnsureOpen {
+                    target: target.clone(),
                     url: Some(normalized.clone()),
                     load_tx: Some(tx),
                     behind_owner: true,
@@ -3277,7 +5500,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             if wait_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
-            snapshot_with_retry(2_200, 35, None, false).await
+            snapshot_with_retry(&target, 2_200, 35, None, false).await
         })
     }
 
@@ -3290,6 +5513,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 crate::chrome_cdp::history_action(&settings, &data_dir, &act, wait_ms).await
             });
         }
+        let target = self.target.clone();
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
             let Some(proxy) = host_proxy() else {
@@ -3297,6 +5521,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             };
             proxy
                 .send_event(HostCmd::AgentHistory {
+                    target: target.clone(),
                     action: act,
                     load_tx: tx,
                 })
@@ -3305,7 +5530,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             if wait_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
-            snapshot_with_retry(2_200, 35, None, false).await
+            snapshot_with_retry(&target, 2_200, 35, None, false).await
         })
     }
 
@@ -3331,9 +5556,16 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 .await
             });
         }
+        let target = self.target.clone();
         Box::pin(async move {
-            snapshot_with_retry(max_text_chars, max_elements, filter.as_deref(), include_selectors)
-                .await
+            snapshot_with_retry(
+                &target,
+                max_text_chars,
+                max_elements,
+                filter.as_deref(),
+                include_selectors,
+            )
+            .await
         })
     }
 
@@ -3350,18 +5582,25 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 crate::chrome_cdp::click(&settings, &data_dir, index, selector, text).await
             });
         }
+        let target = self.target.clone();
         Box::pin(async move {
-            // Register PageLoaded waiter BEFORE firing the click so full link/form navigations
+            let target=pin_tab(target)?;
+            browser_view(&target).await?.claim_action("click")?;
+            // Register TabPageLoaded waiter BEFORE firing the click so full link/form navigations
             // are awaited cleanly instead of snapshotting the stale outgoing document.
             let load_rx = if let Some(proxy) = host_proxy() {
                 let (tx, rx) = oneshot::channel();
-                let _ = proxy.send_event(HostCmd::RegisterLoadWaiter(tx));
+                let _ = proxy.send_event(HostCmd::RegisterLoadWaiter {
+                    target: target.clone(),
+                    tx,
+                });
                 Some(rx)
             } else {
                 None
             };
 
             let click_out = eval_rpc_async(
+                &target,
                 click_script(index, selector.as_deref(), text.as_deref()),
                 10,
             )
@@ -3376,7 +5615,10 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                         .get("navigating")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    wait_for_settle_after_action(load_rx, navigating, 350).await;
+                    if !navigating && gestu_tools::browser::direct_label_click() {
+                        return Ok(click_res);
+                    }
+                    wait_for_settle_after_action(&target, load_rx, navigating, 350).await;
                     let summary = format!(
                         "{} \"{}\"",
                         click_res
@@ -3388,7 +5630,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                     );
-                    match snapshot_with_retry(2_200, 35, None, false).await {
+                    match snapshot_with_retry(&target, 2_200, 35, None, false).await {
                         Ok(mut s) => {
                             if let Some(obj) = s.as_object_mut() {
                                 obj.insert("clicked".into(), serde_json::Value::String(summary));
@@ -3399,12 +5641,33 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                     }
                 }
                 Err(_) => {
-                    // Clicking an anchor/submit can destroy the old JS execution context before the
-                    // IPC reply arrives; wait for the new page to finish loading and snapshot it.
-                    wait_for_settle_after_action(load_rx, true, 350).await;
-                    snapshot_with_retry(2_200, 35, None, false).await
+                    wait_for_settle_after_action(&target, load_rx, true, 0).await;
+                    let mut out=snapshot_with_retry(&target,2_200,35,None,false).await.unwrap_or_else(|_|serde_json::json!({}));
+                    out["success"]=serde_json::json!(false);
+                    out["error"]=serde_json::json!("Click outcome unknown. Inspect before repeating.");
+                    Ok(out)
                 }
             }
+        })
+    }
+
+    fn hover(&self, index: Option<usize>, selector: Option<String>, text: Option<String>)
+        -> gestu_tools::browser::BrowserFuture {
+        let script = element_script(index, selector.as_deref(), text.as_deref(), true);
+        if self.use_chrome_cdp() {
+            let settings = self.settings.clone();
+            let data_dir = self.data_dir.clone();
+            return Box::pin(async move { crate::chrome_cdp::hover(&settings, &data_dir, &script).await });
+        }
+        let target = self.target.clone();
+        Box::pin(async move {
+            let target = pin_tab(target)?;
+            browser_view(&target).await?.claim_action("hover")?;
+            let point = eval_rpc_async(&target, script, 10).await?;
+            let params = hover_params(&point)?;
+            gestu_tools::control::check()?;
+            cdp_call_async(&target, "Input.dispatchMouseEvent", params, 5).await?;
+            Ok(serde_json::json!({"success":true,"hovered":true}))
         })
     }
 
@@ -3419,37 +5682,24 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 crate::chrome_cdp::click_at(&settings, &data_dir, action).await
             });
         }
+        let target = self.target.clone();
         Box::pin(async move {
-            let mut metrics = *lock_recover(&LAST_CAPTURE_METRICS);
-            if metrics.is_none()
-                && let Some((vw, vh, _, _)) = query_viewport_dims().await
-            {
-                let m = CaptureMetrics {
-                    image_w: vw,
-                    image_h: vh,
-                    viewport_w: vw,
-                    viewport_h: vh,
-                };
-                *lock_recover(&LAST_CAPTURE_METRICS) = Some(m);
-                metrics = Some(m);
+            let target=pin_tab(target)?;
+            let view=browser_view(&target).await?;
+            let (mut css_x,mut css_y,drag_end)=view.coords(&action)?;
+            if let Some((lock,params))=view.motion(&action,css_x,css_y)?{
+                let image=cdp_call_async(&target,"Page.captureScreenshot",params,3).await?;
+                let state=eval_rpc_async(&target,crate::vision::VIEW.into(),2).await?;
+                (css_x,css_y)=view.locate(&lock,&image,&state)?;
             }
-
-            let (css_x, css_y) =
-                resolve_browser_css_coords(action.x, action.y, &action.coord_space, metrics);
-            let drag_end = match (action.end_x, action.end_y) {
-                (Some(ex), Some(ey)) => Some(resolve_browser_css_coords(
-                    ex,
-                    ey,
-                    &action.coord_space,
-                    metrics,
-                )),
-                _ => None,
-            };
 
             let load_rx = if !action.hover_only {
                 host_proxy().map(|proxy| {
                     let (tx, rx) = oneshot::channel();
-                    let _ = proxy.send_event(HostCmd::RegisterLoadWaiter(tx));
+                    let _ = proxy.send_event(HostCmd::RegisterLoadWaiter {
+                        target: target.clone(),
+                        tx,
+                    });
                     rx
                 })
             } else {
@@ -3469,6 +5719,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
 
             // Dispatch genuine Chromium input events via WebView2 CDP — NEVER touches OS cursor or focus.
             cdp_call_async(
+                &target,
                 "Input.dispatchMouseEvent",
                 serde_json::json!({
                     "type": "mouseMoved",
@@ -3483,6 +5734,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
 
             if let Some((end_css_x, end_css_y)) = drag_end {
                 cdp_call_async(
+                    &target,
                     "Input.dispatchMouseEvent",
                     serde_json::json!({
                         "type": "mousePressed",
@@ -3498,10 +5750,15 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 .await?;
                 const DRAG_STEPS: usize = 10;
                 for step in 1..=DRAG_STEPS {
+                    if let Err(e)=gestu_tools::control::check(){
+                        let _=cdp_call_async(&target,"Input.dispatchMouseEvent",serde_json::json!({"type":"mouseReleased","x":css_x,"y":css_y,"button":button,"buttons":0,"clickCount":1}),2).await;
+                        return Err(e)
+                    }
                     let t = (step as f64) / (DRAG_STEPS as f64);
                     let mx = css_x + (end_css_x - css_x) * t;
                     let my = css_y + (end_css_y - css_y) * t;
                     cdp_call_async(
+                        &target,
                         "Input.dispatchMouseEvent",
                         serde_json::json!({
                             "type": "mouseMoved",
@@ -3517,6 +5774,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                     tokio::time::sleep(Duration::from_millis(12)).await;
                 }
                 cdp_call_async(
+                    &target,
                     "Input.dispatchMouseEvent",
                     serde_json::json!({
                         "type": "mouseReleased",
@@ -3534,6 +5792,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 let clicks = if action.double { 2 } else { 1 };
                 for click_count in 1..=clicks {
                     cdp_call_async(
+                        &target,
                         "Input.dispatchMouseEvent",
                         serde_json::json!({
                             "type": "mousePressed",
@@ -3548,6 +5807,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                     )
                     .await?;
                     cdp_call_async(
+                        &target,
                         "Input.dispatchMouseEvent",
                         serde_json::json!({
                             "type": "mouseReleased",
@@ -3565,12 +5825,13 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             }
 
             if !action.hover_only {
-                wait_for_settle_after_action(load_rx, false, 240).await;
+                wait_for_settle_after_action(&target, load_rx, false, 240).await;
             } else {
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                wait_for_settle_after_action(&target,None,false,0).await;
             }
 
             let probe = eval_rpc_async(
+                &target,
                 format!(
                     "var el = document.elementFromPoint({css_x}, {css_y}); \
                      var sel = window.getSelection ? String(window.getSelection() || '').trim().slice(0, 1200) : ''; \
@@ -3581,10 +5842,12 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             .await
             .ok();
 
-            let mut snap = snapshot_with_retry(2_200, 35, None, false)
+            let mut snap = snapshot_with_retry(&target, 2_200, 35, None, false)
                 .await
                 .unwrap_or_else(|_| serde_json::json!({ "success": true, "url": current_url() }));
             if let Some(obj) = snap.as_object_mut() {
+                obj.insert("delivery".into(),serde_json::json!("dispatched"));
+                obj.insert("verification".into(),serde_json::json!("unknown"));
                 obj.insert("input_method".into(), serde_json::Value::String("cdp".into()));
                 obj.insert(
                     "pointer".into(),
@@ -3634,12 +5897,21 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 .await
             });
         }
+        let target = self.target.clone();
         Box::pin(async move {
+            let target=pin_tab(target)?;
+            browser_view(&target).await?.claim_action("type_text")?;
+            if press_key.as_deref().is_some_and(|s|parse_cdp_key_spec(s).is_none()){
+                return Err("Unsupported shortcut".into());
+            }
             let will_submit = submit || press_key.as_deref() == Some("Enter");
             let load_rx = if will_submit {
                 host_proxy().map(|proxy| {
                     let (tx, rx) = oneshot::channel();
-                    let _ = proxy.send_event(HostCmd::RegisterLoadWaiter(tx));
+                    let _ = proxy.send_event(HostCmd::RegisterLoadWaiter {
+                        target: target.clone(),
+                        tx,
+                    });
                     rx
                 })
             } else {
@@ -3660,20 +5932,20 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 if let Some(ref t) = text
                     && !t.is_empty()
                 {
-                    cdp_call_async("Input.insertText", serde_json::json!({ "text": t }), 5).await?;
+                    cdp_call_async(&target, "Input.insertText", serde_json::json!({ "text": t }), 5).await?;
                 }
                 if let Some(ref k) = press_key
                     && let Some(spec) = parse_cdp_key_spec(k)
                 {
-                    dispatch_cdp_key_spec(&spec).await?;
+                    dispatch_cdp_key_spec(&target, &spec).await?;
                 }
                 if submit && press_key.as_deref() != Some("Enter")
                     && let Some(spec) = parse_cdp_key_spec("Enter")
                 {
-                    dispatch_cdp_key_spec(&spec).await?;
+                    dispatch_cdp_key_spec(&target, &spec).await?;
                 }
-                wait_for_settle_after_action(load_rx, will_submit, 240).await;
-                let mut snap = snapshot_with_retry(1_800, 30, None, false)
+                wait_for_settle_after_action(&target, load_rx, will_submit, 240).await;
+                let mut snap = snapshot_with_retry(&target, 1_800, 30, None, false)
                     .await
                     .unwrap_or_else(|_| serde_json::json!({ "success": true, "url": current_url() }));
                 if let Some(obj) = snap.as_object_mut() {
@@ -3684,6 +5956,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             }
 
             let type_out = eval_rpc_async(
+                &target,
                 type_script(
                     index,
                     selector.as_deref(),
@@ -3700,14 +5973,12 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             match type_out {
                 Ok(res) => {
                     if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
-                        // When no explicit DOM target was given (e.g. canvas game or custom rich
-                        // editor already focused by `browser_click(x, y)`), fall back seamlessly
-                        // to native WebView2 CDP keyboard input without touching OS keyboard focus.
-                        if !has_explicit_dom_target {
+                        if !has_explicit_dom_target && res["protected_field"]!=true {
                             if let Some(ref t) = text
                                 && !t.is_empty()
                             {
                                 cdp_call_async(
+                                    &target,
                                     "Input.insertText",
                                     serde_json::json!({ "text": t }),
                                     5,
@@ -3717,15 +5988,15 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                             if let Some(ref k) = press_key
                                 && let Some(spec) = parse_cdp_key_spec(k)
                             {
-                                dispatch_cdp_key_spec(&spec).await?;
+                                dispatch_cdp_key_spec(&target, &spec).await?;
                             }
                             if submit && press_key.as_deref() != Some("Enter")
                                 && let Some(spec) = parse_cdp_key_spec("Enter")
                             {
-                                dispatch_cdp_key_spec(&spec).await?;
+                                dispatch_cdp_key_spec(&target, &spec).await?;
                             }
-                            wait_for_settle_after_action(load_rx, will_submit, 240).await;
-                            let mut snap = snapshot_with_retry(1_800, 30, None, false)
+                            wait_for_settle_after_action(&target, load_rx, will_submit, 240).await;
+                            let mut snap = snapshot_with_retry(&target, 1_800, 30, None, false)
                                 .await
                                 .unwrap_or_else(|_| {
                                     serde_json::json!({ "success": true, "url": current_url() })
@@ -3745,21 +6016,19 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                         && let Some(ref k) = press_key
                         && let Some(spec) = parse_cdp_key_spec(k)
                     {
-                        let _ = dispatch_cdp_key_spec(&spec).await;
+                        dispatch_cdp_key_spec(&target, &spec).await?;
                     }
                     if will_submit {
-                        wait_for_settle_after_action(load_rx, true, 400).await;
-                        if let Ok(mut snap) = snapshot_with_retry(2_200, 35, None, false).await {
+                        wait_for_settle_after_action(&target, load_rx, true, 400).await;
+                        if let Ok(mut snap) = snapshot_with_retry(&target, 2_200, 35, None, false).await {
                             if let Some(obj) = snap.as_object_mut() {
                                 obj.insert("typed_ok".into(), serde_json::Value::Bool(true));
                             }
                             return Ok(snap);
                         }
                     } else {
-                        // Brief pause so live search/autocomplete dropdowns render, then return a
-                        // tight refreshed view so the model can immediately click a suggestion.
-                        tokio::time::sleep(Duration::from_millis(280)).await;
-                        if let Ok(mut snap) = snapshot_with_retry(1_200, 30, None, false).await {
+                        wait_for_settle_after_action(&target,None,false,0).await;
+                        if let Ok(mut snap) = snapshot_with_retry(&target, 1_200, 30, None, false).await {
                             if let Some(obj) = snap.as_object_mut() {
                                 obj.insert("typed_ok".into(), serde_json::Value::Bool(true));
                                 if let Some(opts) = res.get("available_options") {
@@ -3772,8 +6041,11 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                     Ok(res)
                 }
                 Err(_) if will_submit => {
-                    wait_for_settle_after_action(load_rx, true, 400).await;
-                    snapshot_with_retry(2_200, 35, None, false).await
+                    wait_for_settle_after_action(&target, load_rx, true, 400).await;
+                    let mut out=snapshot_with_retry(&target,2_200,35,None,false).await.unwrap_or_else(|_|serde_json::json!({}));
+                    out["success"]=serde_json::json!(false);
+                    out["error"]=serde_json::json!("Submission outcome unknown. Inspect before repeating.");
+                    Ok(out)
                 }
                 Err(e) => Err(e),
             }
@@ -3795,14 +6067,18 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                     .await
             });
         }
+        let target = self.target.clone();
         Box::pin(async move {
+            let target=pin_tab(target)?;
+            browser_view(&target).await?.claim_action("scroll")?;
             let _ = eval_rpc_async(
+                &target,
                 scroll_script(&direction, amount, index, selector.as_deref()),
                 10,
             )
             .await?;
-            tokio::time::sleep(Duration::from_millis(220)).await;
-            let mut snap = snapshot_with_retry(2_000, 35, None, false).await?;
+            wait_for_settle_after_action(&target,None,false,0).await;
+            let mut snap = snapshot_with_retry(&target, 2_000, 35, None, false).await?;
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert("scrolled".into(), serde_json::Value::String(direction));
             }
@@ -3818,7 +6094,8 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 crate::chrome_cdp::eval_js(&settings, &data_dir, expression).await
             });
         }
-        Box::pin(async move { eval_rpc_async(eval_user_script(&expression), 15).await })
+        let target = self.target.clone();
+        Box::pin(async move { eval_rpc_async(&target, eval_user_script(&expression), 15).await })
     }
 
     fn screenshot(&self, out_dir: PathBuf) -> gestu_tools::browser::BrowserFuture {
@@ -3846,168 +6123,48 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             });
         }
         let (overview_max_dim, overview_quality) = self.settings.vision_overview_spec();
+        let target = self.target.clone();
         Box::pin(async move {
-            let vp = query_viewport_dims().await;
-            let metrics = *lock_recover(&LAST_CAPTURE_METRICS);
-
-            let (cdp_params, clip_info) = if let Some(ref reg) = region {
-                let (vw, vh) = vp
-                    .as_ref()
-                    .map(|(w, h, _, _)| (*w, *h))
-                    .or_else(|| metrics.map(|m| (m.viewport_w, m.viewport_h)))
-                    .unwrap_or((1280.0, 800.0));
-                let (scale_x, scale_y) = if reg.coord_space.eq_ignore_ascii_case("screenshot")
-                    && let Some(m) = metrics
-                    && m.image_w > 0.0
-                    && m.image_h > 0.0
-                {
-                    (m.viewport_w / m.image_w, m.viewport_h / m.image_h)
-                } else {
-                    (1.0, 1.0)
-                };
-                let cw = (reg.width * scale_x).clamp(24.0, vw.max(24.0));
-                let ch = (reg.height * scale_y).clamp(24.0, vh.max(24.0));
-                let raw_x = if reg.centered {
-                    reg.x * scale_x - cw * 0.5
-                } else {
-                    reg.x * scale_x
-                };
-                let raw_y = if reg.centered {
-                    reg.y * scale_y - ch * 0.5
-                } else {
-                    reg.y * scale_y
-                };
-                let cx = raw_x.clamp(0.0, (vw - cw).max(0.0));
-                let cy = raw_y.clamp(0.0, (vh - ch).max(0.0));
-                let z = reg.zoom.clamp(1.0, 4.0);
-                (
-                    serde_json::json!({
-                        "format": "jpeg",
-                        "quality": 90,
-                        "clip": { "x": cx, "y": cy, "width": cw, "height": ch, "scale": z }
-                    }),
-                    Some((cx, cy, cw, ch, z)),
-                )
-            } else {
-                (
-                    serde_json::json!({ "format": "jpeg", "quality": overview_quality }),
-                    None,
-                )
-            };
-
-            // Preferred path: WebView2 CDP `Page.captureScreenshot` captures the EXACT CSS
-            // viewport (or Hi-DPI clipped zoom box) with zero occlusion and zero OS mouse steal.
-            if let Ok(cdp_res) = cdp_call_async("Page.captureScreenshot", cdp_params, 8).await
-                && let Some(b64) = cdp_res.get("data").and_then(|v| v.as_str())
-                && !b64.is_empty()
-            {
-                use base64::Engine as _;
-                if let Ok(raw_bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
-                    && let Ok(mut dyn_img) = image::load_from_memory(&raw_bytes)
-                {
-                    let orig_w = dyn_img.width();
-                    let orig_h = dyn_img.height();
-                    let max_dim = if clip_info.is_some() {
-                        1280
-                    } else {
-                        overview_max_dim
-                    };
-                    if orig_w > max_dim || orig_h > max_dim {
-                        dyn_img = dyn_img.resize(
-                            max_dim,
-                            max_dim,
-                            image::imageops::FilterType::Triangle,
-                        );
-                    }
-                    let final_w = dyn_img.width();
-                    let final_h = dyn_img.height();
-                    let (vw, vh, url, title) = vp.clone().unwrap_or((
-                        final_w as f64,
-                        final_h as f64,
-                        current_url(),
-                        String::new(),
-                    ));
-                    let mut rgb = dyn_img.to_rgb8();
-                    if grid_overlay {
-                        let (ox, oy, sw, sh) = clip_info
-                            .map(|(cx, cy, cw, ch, _)| (cx, cy, cw, ch))
-                            .unwrap_or((0.0, 0.0, vw, vh));
-                        gestu_tools::browser::draw_coordinate_grid(&mut rgb, ox, oy, sw, sh);
-                    }
-                    if std::fs::create_dir_all(&out_dir).is_ok() {
-                        let prefix = if clip_info.is_some() { "browser_zoom" } else { "browser" };
-                        let out_path = out_dir.join(format!(
-                            "{prefix}_{}.jpg",
-                            chrono::Utc::now().timestamp_millis()
-                        ));
-                        let saved = std::fs::File::create(&out_path).ok().and_then(|mut f| {
-                            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                                &mut f,
-                                if clip_info.is_some() {
-                                    90
-                                } else {
-                                    overview_quality
-                                },
-                            );
-                            enc.encode_image(&rgb).ok()
-                        });
-                        if saved.is_some() {
-                            if clip_info.is_none() {
-                                *lock_recover(&LAST_CAPTURE_METRICS) = Some(CaptureMetrics {
-                                    image_w: final_w as f64,
-                                    image_h: final_h as f64,
-                                    viewport_w: vw,
-                                    viewport_h: vh,
-                                });
-                            }
-                            let mut out = serde_json::json!({
-                                "success": true,
-                                "path": out_path.display().to_string(),
-                                "_inline_image_path": out_path.display().to_string(),
-                                "width": final_w,
-                                "height": final_h,
-                                "viewport_width": vw.round() as u32,
-                                "viewport_height": vh.round() as u32,
-                                "scale_x": vw / (final_w.max(1) as f64),
-                                "scale_y": vh / (final_h.max(1) as f64),
-                                "url": url,
-                                "title": title,
-                                "grid_overlay": grid_overlay,
-                                "capture_method": "cdp",
-                            });
-                            if let Some((cx, cy, cw, ch, z)) = clip_info
-                                && let Some(obj) = out.as_object_mut()
-                            {
-                                obj.insert("zoomed".into(), serde_json::json!(true));
-                                obj.insert("clip_x".into(), serde_json::json!(cx.round() as u32));
-                                obj.insert("clip_y".into(), serde_json::json!(cy.round() as u32));
-                                obj.insert("clip_width".into(), serde_json::json!(cw.round() as u32));
-                                obj.insert("clip_height".into(), serde_json::json!(ch.round() as u32));
-                                obj.insert("zoom_scale".into(), serde_json::json!(z));
-                                obj.insert(
-                                    "note".into(),
-                                    serde_json::json!(format!(
-                                        "Hi-DPI {z:.1}x zoomed viewport crop x={}..{}, y={}..{}. Grid labels are exact CSS viewport coordinates for browser_click(coord_space='viewport').",
-                                        cx.round() as u32,
-                                        (cx + cw).round() as u32,
-                                        cy.round() as u32,
-                                        (cy + ch).round() as u32
-                                    )),
-                                );
-                            }
-                            return Ok(out);
-                        }
-                    }
-                }
+            let target=pin_tab(target)?;
+            let view=browser_view(&target).await?;
+            let plan=view.plan(region.as_ref(),(overview_max_dim,overview_quality))?;
+            if let Some(mut out)=view.crop(&plan,grid_overlay,&out_dir,"webview2")?{
+                annotate_snapshot_with_tab_context(&mut out,&target);
+                return Ok(out)
             }
-
-            // Fallback: HWND PrintWindow capture (updates LAST_CAPTURE_METRICS too).
+            let watch_target=target.clone();
+            let params=plan.params.clone();
+            let hot=view.watch(&plan.params,move ||{
+                let (target,params)=(watch_target.clone(),params.clone());
+                async move{
+                    let state=eval_rpc_async(&target,crate::vision::VIEW.into(),2).await?;
+                    if state["private"]==true || state["visible"]!=true {return Err("Tab paused".into())}
+                    let shot=cdp_call_async(&target,"Page.captureScreenshot",params,2).await?;
+                    Ok((state,shot))
+                }
+            });
+            let data=match hot{
+                Some(data)=>Ok(data),
+                None=>cdp_call_async(&target,"Page.captureScreenshot",plan.params.clone(),8).await,
+            };
+            let current=eval_rpc_async(&target,crate::vision::VIEW.into(),3).await?;
+            if !view.same(&current){return Err("Document changed during capture".into())}
+            if let Ok(data)=data{
+                let mut out=view.finish(plan,grid_overlay,&out_dir,"webview2",data)?;
+                annotate_snapshot_with_tab_context(&mut out,&target);
+                return Ok(out)
+            }
+            if region.is_some() || grid_overlay || gestu_llm::control::TURN.try_with(|_|()).is_ok(){
+                return Err("WebView2 capture unavailable. Refresh the view.".into())
+            }
+            // File fallback is limited to diagnostic calls and is never a live input reference.
             let (tx, rx) = oneshot::channel();
             let Some(proxy) = host_proxy() else {
                 return Err("Built-in browser host thread is unavailable.".into());
             };
             proxy
                 .send_event(HostCmd::CaptureScreenshot {
+                    target: target.clone(),
                     out_dir,
                     reply_tx: tx,
                 })
@@ -4017,28 +6174,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 Ok(Err(_)) => return Err("Browser screenshot reply channel closed.".into()),
                 Err(_) => return Err("Timed out waiting for browser screenshot.".into()),
             };
-            if let Some(obj) = val.as_object_mut() {
-                let iw = obj.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let ih = obj.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                if let Some((vw, vh, _, title)) = vp {
-                    if iw > 0.0 && ih > 0.0 {
-                        *lock_recover(&LAST_CAPTURE_METRICS) = Some(CaptureMetrics {
-                            image_w: iw,
-                            image_h: ih,
-                            viewport_w: vw,
-                            viewport_h: vh,
-                        });
-                        obj.insert("viewport_width".into(), serde_json::json!(vw.round() as u32));
-                        obj.insert("viewport_height".into(), serde_json::json!(vh.round() as u32));
-                        obj.insert("scale_x".into(), serde_json::json!(vw / iw));
-                        obj.insert("scale_y".into(), serde_json::json!(vh / ih));
-                    }
-                    if !title.is_empty() {
-                        obj.insert("title".into(), serde_json::Value::String(title));
-                    }
-                }
-                obj.insert("capture_method".into(), serde_json::Value::String("hwnd".into()));
-            }
+            annotate_snapshot_with_tab_context(&mut val,&target);
             Ok(val)
         })
     }
@@ -4058,16 +6194,77 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 crate::chrome_cdp::manage_tabs(&settings, &data_dir, &act, url, tab_id, index).await
             });
         }
+        let target = self.target.clone();
         Box::pin(async move {
-            let cur = current_url();
-            Ok(serde_json::json!({
-                "success": true,
-                "browser_engine": "webview2",
-                "action": act,
-                "tab_count": 1,
-                "tabs": [{ "index": 1, "id": "webview2-main", "url": cur, "active": true }],
-                "note": "Built-in WebView2 uses a single persistent tab. Switch to Google Chrome Debug Mode in Settings -> Integrations -> Browser Automation (or type /chrome) for multi-tab Chrome CDP control."
-            }))
+            let (tx, rx) = oneshot::channel();
+            let Some(proxy) = host_proxy() else {
+                return Err("Built-in browser host thread is unavailable.".into());
+            };
+            proxy
+                .send_event(HostCmd::AgentManageTabs {
+                    target,
+                    action: act,
+                    url,
+                    tab_id,
+                    index,
+                    reply_tx: tx,
+                })
+                .map_err(|_| "Failed to send tab command to built-in browser.".to_string())?;
+            match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Browser tab reply channel closed.".into()),
+                Err(_) => Err("Timed out waiting for built-in browser tab operation.".into()),
+            }
+        })
+    }
+
+    fn manage_profiles(
+        &self,
+        action: &str,
+        profile: Option<String>,
+        label: Option<String>,
+    ) -> gestu_tools::browser::BrowserFuture {
+        let act = action.to_string();
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            let Some(proxy) = host_proxy() else {
+                return Err("Built-in browser host thread is unavailable.".into());
+            };
+            proxy
+                .send_event(HostCmd::AgentManageProfiles {
+                    action: act,
+                    profile,
+                    label,
+                    reply_tx: tx,
+                })
+                .map_err(|_| "Failed to send profile command to built-in browser.".to_string())?;
+            match tokio::time::timeout(Duration::from_secs(12), rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Browser profile reply channel closed.".into()),
+                Err(_) => Err("Timed out waiting for built-in browser profile operation.".into()),
+            }
+        })
+    }
+
+    fn cleanup_profile(&self, profile: &str, delete_data: bool) -> gestu_tools::browser::BrowserFuture {
+        let prof = profile.to_string();
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            let Some(proxy) = host_proxy() else {
+                return Ok(serde_json::json!({ "success": true, "note": "Browser host not running." }));
+            };
+            proxy
+                .send_event(HostCmd::CleanupProfile {
+                    profile: prof,
+                    delete_data,
+                    reply_tx: tx,
+                })
+                .map_err(|_| "Failed to send cleanup_profile command to built-in browser.".to_string())?;
+            match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Browser cleanup reply channel closed.".into()),
+                Err(_) => Err("Timed out waiting for browser profile cleanup.".into()),
+            }
         })
     }
 }
@@ -4334,16 +6531,9 @@ mod tests {
 
     #[test]
     fn cdp_screenshot_coord_scaling_and_key_parsing() {
-        let m = CaptureMetrics {
-            image_w: 1280.0,
-            image_h: 720.0,
-            viewport_w: 1000.0,
-            viewport_h: 562.5,
-        };
-        assert_eq!(resolve_browser_css_coords(640.0, 360.0, "screenshot", Some(m)), (500.0, 281.3));
-        assert_eq!(resolve_browser_css_coords(250.0, 120.0, "viewport", Some(m)), (250.0, 120.0));
-        // Out-of-bounds coords clamp cleanly inside viewport.
-        assert_eq!(resolve_browser_css_coords(5000.0, 5000.0, "screenshot", Some(m)), (999.0, 561.5));
+        let frame = gestu_tools::control::Frame::new("tab".into(),"doc".into(),[0.,0.,1000.,562.5],[1280,720]);
+        assert_eq!(frame.map(640.,360.).unwrap(),(500.,281.25));
+        assert!(frame.map(5000.,5000.).is_err());
 
         let ctrl_a = parse_cdp_key_spec("Ctrl+A").unwrap();
         assert_eq!(ctrl_a.key, "a");
@@ -4364,5 +6554,92 @@ mod tests {
         assert_eq!(h_key.code, "KeyH");
         assert_eq!(h_key.windows_vk, 72);
         assert_eq!(h_key.text.as_deref(), Some("h"));
+    }
+
+    #[test]
+    fn browser_profile_paths_persistence_and_model_state_formatting() {
+        let tmp = std::env::temp_dir().join(format!("gestu-prof-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        assert_eq!(profile_user_data_dir(&tmp, "default"), tmp.join("browser-webview2"));
+        assert_eq!(profile_user_data_dir(&tmp, "work"), tmp.join("browser-profiles").join("work"));
+        assert_eq!(sanitize_profile_id("  My Work!  ").as_deref(), Some("my-work"));
+        assert_eq!(sanitize_profile_id(".."), None);
+
+        // Save and reload profiles + auto-discover unindexed subagent directory.
+        let recs = vec![
+            default_profile_record(),
+            BrowserProfileRecord {
+                id: "work".into(),
+                label: "Work".into(),
+                is_subagent: false,
+                created_at_ms: 100,
+            },
+        ];
+        save_persisted_profiles(&tmp, &recs);
+        std::fs::create_dir_all(tmp.join("browser-profiles").join("sub-deadbeef")).unwrap();
+        let loaded = load_persisted_profiles(&tmp);
+        assert_eq!(loaded[0].id, "default");
+        assert!(loaded.iter().any(|p| p.id == "work" && !p.is_subagent));
+        assert!(loaded.iter().any(|p| p.id == "sub-deadbeef" && p.is_subagent));
+
+        // Empty unused browser produces None (zero prompt overhead).
+        assert!(format_browser_state_for_snapshot(&BrowserStateSnapshot::default()).is_none());
+
+        // Active multi-tab / multi-profile snapshot formats concisely for the model.
+        let snap = BrowserStateSnapshot {
+            active_profile_id: "default".into(),
+            active_tab_id: "tab-2".into(),
+            popped: false,
+            visible: true,
+            profiles: vec![
+                BrowserProfileInfo {
+                    id: "default".into(),
+                    label: "Default".into(),
+                    is_subagent: false,
+                    tab_count: 2,
+                    active: true,
+                    has_disk_data: true,
+                },
+                BrowserProfileInfo {
+                    id: "sub-11223344".into(),
+                    label: "sub-11223344".into(),
+                    is_subagent: true,
+                    tab_count: 1,
+                    active: false,
+                    has_disk_data: true,
+                },
+            ],
+            tabs: vec![
+                BrowserTabInfo {
+                    id: "tab-1".into(),
+                    profile_id: "default".into(),
+                    title: "DuckDuckGo".into(),
+                    url: "https://duckduckgo.com".into(),
+                    active: false,
+                },
+                BrowserTabInfo {
+                    id: "tab-2".into(),
+                    profile_id: "default".into(),
+                    title: "GitHub".into(),
+                    url: "https://github.com".into(),
+                    active: true,
+                },
+                BrowserTabInfo {
+                    id: "tab-3".into(),
+                    profile_id: "sub-11223344".into(),
+                    title: "Rust Docs".into(),
+                    url: "https://doc.rust-lang.org".into(),
+                    active: false,
+                },
+            ],
+        };
+        let formatted = format_browser_state_for_snapshot(&snap).expect("formatted state");
+        assert!(formatted.contains("[Built-in Browser State]"));
+        assert!(formatted.contains("[tab-2] (active)"));
+        assert!(formatted.contains("profile=sub-11223344"));
+        assert!(formatted.contains("Purging profiles requires explicit user approval"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

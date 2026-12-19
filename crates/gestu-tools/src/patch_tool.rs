@@ -97,18 +97,22 @@ impl Tool for PatchTool {
                     }
                 }
             }
-            let approved = match ctx.gates.as_ref().map(|g| g.action.as_ref()) {
-                None => true,
-                Some(gate) => {
-                    gate.confirm_action(
-                        DestructiveActionType::HostFileWrite,
-                        "Apply patch",
-                        &target_str,
-                        details,
-                        &target_str,
-                        None,
-                    )
-                    .await
+            let approved = if ctx.unattended {
+                true
+            } else {
+                match ctx.gates.as_ref().map(|g| g.action.as_ref()) {
+                    None => true,
+                    Some(gate) => {
+                        gate.confirm_action(
+                            DestructiveActionType::HostFileWrite,
+                            "Apply patch",
+                            &target_str,
+                            details,
+                            &target_str,
+                            ctx.conversation_id.clone(),
+                        )
+                        .await
+                    }
                 }
             };
             if !approved {
@@ -227,6 +231,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         })
     }
 

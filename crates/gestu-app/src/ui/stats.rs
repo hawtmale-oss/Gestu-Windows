@@ -775,6 +775,7 @@ fn render_stats_dashboard(
                         .w_full()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .gap(px(GestuSpacing::SM))
                         .child(kpi_card(
                             "Total tokens",
@@ -810,6 +811,7 @@ fn render_stats_dashboard(
                         .w_full()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .gap(px(GestuSpacing::SM))
                         .child(kpi_card(
                             "Est. cost",
@@ -1196,7 +1198,7 @@ fn kpi_card(
 ) -> impl IntoElement {
     card_plate(palette)
         .flex_1()
-        .min_w_0()
+        .min_w(px(140.0))
         .p(px(GestuSpacing::MD))
         .flex()
         .flex_col()

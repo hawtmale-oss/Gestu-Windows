@@ -1,5 +1,8 @@
 pub mod browser;
 pub mod common;
+pub mod activity;
+pub mod control;
+pub mod tracking;
 pub mod desktop_control;
 pub mod dispatch;
 pub mod documents;
@@ -90,7 +93,7 @@ mod tests {
         }
     }
 
-    fn test_context(settings: AppSettings, ws: PathBuf) -> Arc<ToolContext> {
+    pub(crate) fn test_context(settings: AppSettings, ws: PathBuf) -> Arc<ToolContext> {
         Arc::new(ToolContext {
             settings: settings.clone(),
             data_dir: ws.clone(),
@@ -105,6 +108,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         })
     }
 
@@ -128,6 +133,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates: Some(gates.clone()),
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         });
         let tool = crate::common::SubmitPlanTool;
         let ctx2 = ctx.clone();
@@ -331,6 +338,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates: None,
             attach_child_pid: Some(attach),
+            subagent_mode: None,
+            browser_profile: None,
         });
         let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
 
@@ -450,6 +459,7 @@ mod tests {
     async fn mcp_manager_attaches_job_and_exposes_stderr_ring() {
         let tmp = tempfile_dir("mcp_mgr");
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         let script = "[Console]::Error.WriteLine('MCP_BOOT_DIAGNOSTIC'); exit 1";
         let encoded = encode_powershell_utf16le(script);
         settings.set_mcp_servers(&[McpServerConfig {
@@ -803,6 +813,7 @@ mod tests {
             },
         ]);
 
+        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         let mgr = McpServerManager::new(settings);
         mgr.sync_all(&reg).await;
         let statuses = mgr.status_snapshot().await;
@@ -866,7 +877,8 @@ mod tests {
         assert!(searched.succeeded);
         assert!(searched.content.contains("Finished Wave 2a backend tools"));
 
-        // promote_learning -> appends memory content into Soul
+        // promote_learning -> appends memory content into Soul (requires Lite/Pro)
+        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         let _ = reg
             .invoke_by_name(
                 "memory_store",
@@ -1080,6 +1092,7 @@ mod tests {
         .unwrap();
 
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         let mgr = SkillManager::new(settings.clone(), data_dir.clone(), Some(ws_dir.clone()));
 
         let installed = mgr
@@ -1115,6 +1128,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         });
         let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
 
@@ -1596,6 +1611,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates: Some(Arc::new(gates)),
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         });
         let gated_reg = ToolRegistry::new(gated_ctx, crate::all_builtin_tools());
         let declined_send = gated_reg
@@ -1657,6 +1674,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings.clone())),
             gates: Some(gates.clone()),
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         });
         let reg = ToolRegistry::new(unattended_ctx, crate::all_builtin_tools());
 

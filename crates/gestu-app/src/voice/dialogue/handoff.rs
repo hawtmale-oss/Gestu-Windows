@@ -1,0 +1,217 @@
+//! Resolve the spoken decision before crossing into a separate worker history.
+use serde::Deserialize;
+
+pub(super) const ROUTING: &str = r#"The messages in this conversation are the live voice discussion. The separate worker snapshot below is background data only. For follow-ups, the spoken discussion takes priority over an unrelated or older worker question.
+If the person is exploring options, discuss them without taking action. If they authorize work, including a short confirmation, resolve it from the latest agreed spoken plan. If multiple choices still fit, or the target is unclear, ask one specific spoken question and wait.
+For a task, correction, stop request, screen action, file inspection or lookup, return only [WORK] followed by one JSON object with fields "task" (string) and "constraints" (array of strings). The worker cannot hear the conversation. Write a self-contained instruction naming the action, target, selected option and desired outcome. Preserve exact names, numbers, exclusions and corrections. Use only agreed details. Do not send a bare confirmation, unresolved pronouns, a list of alternatives or a transcript. Do not expand scope or claim completion. For an independent, fully specified instruction, [WORK] alone forwards it verbatim. Never include the marker in spoken prose."#;
+
+pub(super) enum Route {
+    Speak,
+    Clarify,
+    Forward(String),
+}
+
+#[derive(Deserialize)]
+struct Brief {
+    task: String,
+    #[serde(default)]
+    constraints: Vec<String>,
+}
+
+pub(super) fn confirmation(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let s = lower.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
+    let s = [
+        "yeah", "yes", "okay", "ok", "sure", "please", "yep", "alright",
+    ]
+    .iter()
+    .find_map(|prefix| {
+        s.strip_prefix(prefix)
+            .filter(|v| v.is_empty() || v.starts_with([' ', ',']))
+    })
+    .unwrap_or(s)
+    .trim_start_matches([' ', ',']);
+    s.is_empty()
+        || matches!(
+            s,
+            "do it"
+                | "do that"
+                | "let's do it"
+                | "let's do that"
+                | "lets do it"
+                | "lets do that"
+                | "that one"
+                | "that's right"
+                | "sounds good"
+                | "proceed"
+                | "go for it"
+                | "make it happen"
+                | "go with that"
+                | "go ahead"
+                | "go ahead with that"
+                | "go ahead with it"
+                | "just go ahead"
+                | "go ahead please"
+                | "go ahead and do that"
+                | "please do"
+                | "carry on"
+        )
+}
+
+pub(super) fn refers_back(text: &str) -> bool {
+    let words = text.to_ascii_lowercase();
+    confirmation(text)
+        || words.split(|c: char| !c.is_alphanumeric()).any(|s| {
+            matches!(
+                s,
+                "that"
+                    | "those"
+                    | "this"
+                    | "these"
+                    | "it"
+                    | "them"
+                    | "former"
+                    | "latter"
+                    | "previous"
+                    | "other"
+                    | "option"
+                    | "instead"
+                    | "same"
+                    | "discussed"
+                    | "first"
+                    | "second"
+                    | "third"
+            )
+        })
+}
+
+/// Only treat a marker at a standalone boundary as routing metadata.
+/// Older models may still append it after a spoken acknowledgement.
+fn payload(answer: &str) -> Option<&str> {
+    let upper = answer.to_ascii_uppercase();
+    let (idx, _) = upper.match_indices("[WORK]").last()?;
+    let before = &answer[..idx];
+    if !(before.trim().is_empty()
+        || before.trim_end_matches([' ', '\t']).ends_with('\n')
+        || (before.ends_with(char::is_whitespace) && before.trim_end().ends_with(['.', '!', '?'])))
+    {
+        return None;
+    }
+    let rest = answer[idx + 6..].trim();
+    if matches!(rest, "" | "." | "!") {
+        return Some("");
+    }
+    if rest.starts_with('{') || rest.starts_with("~~~") || rest.starts_with("```") {
+        return Some(rest);
+    }
+    None
+}
+
+pub(super) fn resolve(answer: &str, utterance: &str, has_voice_context: bool) -> Route {
+    let Some(body) = payload(answer) else {
+        if answer
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("[WORK]")
+        {
+            return Route::Clarify;
+        }
+        return Route::Speak;
+    };
+    let confirm = confirmation(utterance);
+    if confirm && !has_voice_context {
+        return Route::Clarify;
+    }
+    if body.is_empty() {
+        return if confirm || (has_voice_context && refers_back(utterance)) {
+            Route::Clarify
+        } else {
+            Route::Forward(utterance.to_owned())
+        };
+    }
+    let body = body.trim_matches(['`', '~']).trim();
+    let body = body.strip_prefix("json").unwrap_or(body).trim();
+    let Ok(brief) = serde_json::from_str::<Brief>(body) else {
+        return Route::Clarify;
+    };
+    let task = brief.task.trim();
+    if task.is_empty()
+        || confirmation(task)
+        || task.starts_with('/')
+        || task.to_ascii_uppercase().contains("[WORK]")
+        || (refers_back(utterance)
+            && (task.eq_ignore_ascii_case(utterance)
+                || (task.split_whitespace().count() <= 4 && refers_back(task))))
+    {
+        return Route::Clarify;
+    }
+    let mut work = task.to_owned();
+    let constraints = brief
+        .constraints
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>();
+    if !constraints.is_empty() {
+        work.push_str("\n\nAgreed constraints\n- ");
+        work.push_str(&constraints.join("\n- "));
+    }
+    // Keep precise details from independent requests, but never append a
+    // dangling "go ahead" that could reactivate a different worker question.
+    if !refers_back(utterance) && !task.eq_ignore_ascii_case(utterance) {
+        work.push_str("\n\nOriginal spoken request\n");
+        work.push_str(utterance);
+    }
+    Route::Forward(work)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_becomes_selected_task_with_constraints() {
+        let answer = r#"[WORK] {"task":"Export the March report as CSV","constraints":["Exclude refunds","Keep the source file"]}"#;
+        for words in [
+            "Yeah, go ahead.",
+            "go ahead with that",
+            "OK",
+            "Do it",
+            "Use the second option",
+        ] {
+            let Route::Forward(work) = resolve(answer, words, true) else {
+                panic!("no handoff");
+            };
+            assert_eq!(
+                work,
+                "Export the March report as CSV\n\nAgreed constraints\n- Exclude refunds\n- Keep the source file"
+            );
+        }
+        assert!(matches!(resolve(answer, "Go ahead", false), Route::Clarify));
+    }
+
+    #[test]
+    fn no_bare_or_malformed_decisions_are_dispatched() {
+        for answer in [
+            "[WORK]",
+            "I'll take care of that. [WORK]",
+            "[WORK] {",
+            "[WORK] {}",
+            r#"[WORK] {"task":"go ahead"}"#,
+            r#"[WORK] {"task":"Use that option"}"#,
+        ] {
+            assert!(matches!(
+                resolve(answer, "Yeah, go ahead.", true),
+                Route::Clarify
+            ));
+        }
+        assert!(matches!(
+            resolve("CSV or PDF?", "Go ahead", true),
+            Route::Speak
+        ));
+        assert!(matches!(
+            resolve("[WORK]", "Open the accounts folder", true),
+            Route::Forward(_)
+        ));
+    }
+}

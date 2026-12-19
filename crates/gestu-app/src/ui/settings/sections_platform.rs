@@ -362,6 +362,8 @@ fn render_browser_automation_card(
     let is_chrome = engine == "chrome_cdp";
     let auto_launch = ctrl.settings.chrome_auto_launch();
     let vision_mode = ctrl.settings.vision_screenshot_mode();
+    let live = ctrl.settings.live_observation();
+    let observation_ctrl = ctrl.clone();
     let probe = read_recover(&inputs.chrome_probe_status).clone();
     let line = hairline(palette);
 
@@ -505,6 +507,19 @@ fn render_browser_automation_card(
                             )),
                     ),
             )
+            .child(toggle_row(
+                "live-observation",
+                Some(IconName::AppWindow),
+                "Live desktop and browser observation",
+                "After a screenshot, monitor that display or tab locally during this turn for up to 15 seconds per request. Only requested views go to the model. Ctrl+Alt+Pause stops control.",
+                live,
+                palette,
+                move |_, cx| {
+                    observation_ctrl.settings.set_live_observation(!live);
+                    gestu_llm::control::interrupt();
+                    cx.refresh_windows();
+                },
+            ))
             .child(toggle_row(
                 "chrome-auto-launch",
                 Some(IconName::Play),
@@ -1475,12 +1490,25 @@ pub fn render_skills(
                         ))
                         .child(action_pill_icon(
                             "skills-install-btn",
-                            Some(IconName::Plus),
-                            "Install SKILL.md...",
+                            Some(if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::CustomSkills) {
+                                IconName::Lock
+                            } else {
+                                IconName::Plus
+                            }),
+                            if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::CustomSkills) {
+                                "Install SKILL.md · Pro"
+                            } else {
+                                "Install SKILL.md..."
+                            },
                             true,
                             false,
                             palette,
                             move |_, cx| {
+                                if c_install.is_feature_locked(gestu_llm::pro::ProFeature::CustomSkills) {
+                                    c_install.notify_feature_locked(gestu_llm::pro::ProFeature::CustomSkills);
+                                    cx.refresh_windows();
+                                    return;
+                                }
                                 let c_install = c_install.clone();
                                 crate::dialogs::run(
                                     cx,

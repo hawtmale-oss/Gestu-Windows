@@ -296,7 +296,12 @@ pub fn spawn_scheduler_with_callbacks(
                 };
                 // Clamp before multiplying: a corrupt/huge interval_minutes must
         // not overflow i64 (wrap → negative → heartbeat fires every loop).
-        let interval_ms = (hb_cfg.interval_minutes.min(100_000).max(15) as i64) * 60_000;
+        let effective_interval_min = gestu_llm::pro::effective_heartbeat_interval_minutes(
+            hb_cfg.interval_minutes.min(100_000).max(15) as i64,
+            &deps.settings,
+            now_ms,
+        );
+        let interval_ms = effective_interval_min * 60_000;
                 if in_active_hours && now_ms - hb_cfg.last_heartbeat_attempt_epoch_ms >= interval_ms
                 {
                     execute_heartbeat(&deps, conversations_db.as_deref()).await;
@@ -593,7 +598,15 @@ async fn execute_heartbeat(deps: &SchedulerDeps, conversations_db: Option<&Conve
         return;
     }
 
-    let hb_prompt = deps.heartbeat_store.prompt();
+    let hb_prompt = if gestu_llm::pro::is_feature_locked(
+        gestu_llm::pro::ProFeature::HeartbeatCustomization,
+        &deps.settings,
+        start_ms,
+    ) {
+        String::new()
+    } else {
+        deps.heartbeat_store.prompt()
+    };
     let user_msg = ChatMessage {
         id: Uuid::new_v4().to_string(),
         role: ChatRole::User,
@@ -1132,7 +1145,13 @@ pub fn build_unattended_candidates_from_settings(
 }
 
 fn build_unattended_system_prompt(deps: &SchedulerDeps, active: &ProviderCandidate) -> String {
-    let all_mem = deps.memory_store.get_all_memories();
+    let memory_enabled = deps.settings.is_memory_enabled();
+    let memory_writes_paused = !deps.settings.is_memory_writes_enabled();
+    let all_mem = if memory_enabled {
+        deps.memory_store.get_all_memories()
+    } else {
+        Vec::new()
+    };
     let (mut general, mut pref, mut learn, mut err) = (vec![], vec![], vec![], vec![]);
     for m in all_mem {
         match m.category {
@@ -1161,7 +1180,8 @@ fn build_unattended_system_prompt(deps: &SchedulerDeps, active: &ProviderCandida
         variant: Some(SystemPromptVariant::ChatRemote),
         soul: &deps.settings.soul_text(),
         has_tools: true,
-        memory_enabled: deps.settings.is_memory_enabled(),
+        memory_enabled,
+        memory_writes_paused,
         scheduling_enabled: deps.settings.is_scheduling_enabled(),
         memory_instructions: &deps.settings.memory_instructions(),
         general_memories: &general,
@@ -1219,6 +1239,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings.clone())),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         });
         let deps = Arc::new(SchedulerDeps {
             settings: settings.clone(),

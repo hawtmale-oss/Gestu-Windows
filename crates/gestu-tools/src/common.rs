@@ -544,11 +544,11 @@ impl Tool for WebSearchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Search the web for current information. Returns titles, URLs, and snippets. Before answering questions about recent events, news, current prices, weather, or anything time-sensitive, search first. Also use this when you're unsure about facts or the user asks you to look something up.".into(),
+            description: "Search the web for current or time-sensitive facts (news, prices, weather, lookups); returns titles, URLs, snippets.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "The search query" }
+                    "query": { "type": "string" }
                 },
                 "required": ["query"]
             }),
@@ -1086,13 +1086,13 @@ impl Tool for MemoryStoreTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Store or update a concise single-line persistent memory (<= 200 chars, max 220) under a short descriptive key. Use `skill_create` for multi-step workflows/playbooks and `memory_log` for dated session outcomes.".into(),
+            description: "Store/update a single-line persistent memory (<= 200 chars, max 220). Use `skill_create` for playbooks and `memory_log` for dated outcomes.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "key": { "type": "string", "description": "Short snake_case key (reuse existing key to update in place)" },
-                    "content": { "type": "string", "description": "Single-line durable fact (<= 200 chars, hard max 220)" },
-                    "category": { "type": "string", "enum": ["GENERAL", "PREFERENCE", "LEARNING", "ERROR"], "description": "Optional memory tier (default GENERAL)" }
+                    "key": { "type": "string", "description": "Short snake_case key (reuse to update)" },
+                    "content": { "type": "string", "description": "1-line fact <= 200 chars (max 220)" },
+                    "category": { "type": "string", "enum": ["GENERAL", "PREFERENCE", "LEARNING", "ERROR"], "description": "Default GENERAL" }
                 },
                 "required": ["key", "content"]
             }),
@@ -1100,6 +1100,9 @@ impl Tool for MemoryStoreTool {
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
+            if !ctx.settings.is_memory_writes_enabled() {
+                return json!({ "success": false, "error": "Making new memories is currently toggled off." });
+            }
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
             let raw_content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
             let cat = parse_memory_category(args.get("category").and_then(|v| v.as_str()));
@@ -1186,12 +1189,12 @@ impl Tool for MemoryLearnTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Record a concise single-line categorized learning (PREFERENCE, LEARNING, ERROR, or GENERAL; <= 200 chars, hard max 220). Put workflows/playbooks in `skill_create` instead.".into(),
+            description: "Record a single-line categorized learning (<= 200 chars, max 220); use `skill_create` for playbooks.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "key": { "type": "string" },
-                    "content": { "type": "string", "description": "Single-line fact <= 200 chars (hard max 220)" },
+                    "content": { "type": "string", "description": "1-line fact <= 200 chars (max 220)" },
                     "category": { "type": "string", "enum": ["GENERAL", "PREFERENCE", "LEARNING", "ERROR"] }
                 },
                 "required": ["key", "content", "category"]
@@ -1200,6 +1203,9 @@ impl Tool for MemoryLearnTool {
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
+            if !ctx.settings.is_memory_writes_enabled() {
+                return json!({ "success": false, "error": "Making new memories is currently toggled off." });
+            }
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
             let raw_content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
             let cat = parse_memory_category(args.get("category").and_then(|v| v.as_str()));
@@ -1235,6 +1241,9 @@ impl Tool for MemoryReinforceTool {
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
+            if !ctx.settings.is_memory_writes_enabled() {
+                return json!({ "success": false, "error": "Making new memories is currently toggled off." });
+            }
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
             match ctx.memory_store.reinforce(key) {
                 Some(entry) => json!({ "success": true, "entry": entry }),
@@ -1261,6 +1270,9 @@ impl Tool for MemoryForgetTool {
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
+            if !ctx.settings.is_memory_writes_enabled() {
+                return json!({ "success": false, "error": "Making new memories is currently toggled off." });
+            }
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
             let removed = ctx.memory_store.forget(key);
             json!({ "success": removed })
@@ -1336,6 +1348,18 @@ impl Tool for ScheduleTaskTool {
                 return json!({ "success": false, "error": format!("Invalid cron expression: {e}") });
             }
             let on_hb = args.get("on_heartbeat").and_then(|v| v.as_bool()).unwrap_or(false);
+            if on_hb
+                && gestu_llm::pro::is_feature_locked_now(
+                    gestu_llm::pro::ProFeature::HeartbeatCustomization,
+                    &ctx.settings,
+                )
+            {
+                return json!({
+                    "success": false,
+                    "locked": true,
+                    "error": gestu_llm::pro::ProFeature::HeartbeatCustomization.locked_message(),
+                });
+            }
             let trigger = if on_hb {
                 TaskTrigger::Heartbeat
             } else if cron_opt.is_some() {
@@ -1361,6 +1385,39 @@ impl Tool for ScheduleTaskTool {
                     Some(t) => json!({ "success": true, "updated": true, "task": t }),
                     None => json!({ "success": false, "error": "Task id not found" }),
                 };
+            }
+
+            if !on_hb
+                && gestu_llm::pro::is_feature_locked_now(
+                    gestu_llm::pro::ProFeature::SchedulingUnlimited,
+                    &ctx.settings,
+                )
+            {
+                let existing_tasks = ctx.task_store.list_tasks();
+                let is_duplicate = existing_tasks.iter().any(|existing| {
+                    existing.status == gestu_storage::models::TaskStatus::Pending
+                        && existing.description.eq_ignore_ascii_case(desc)
+                        && existing.trigger == trigger
+                        && existing.cron.as_deref() == cron_opt
+                });
+                let pending_custom_count = existing_tasks
+                    .iter()
+                    .filter(|t| {
+                        t.status == gestu_storage::models::TaskStatus::Pending
+                            && matches!(t.trigger, TaskTrigger::Time | TaskTrigger::Cron)
+                    })
+                    .count();
+                if !is_duplicate && pending_custom_count >= gestu_llm::pro::FREE_CUSTOM_TASK_LIMIT {
+                    return json!({
+                        "success": false,
+                        "locked": true,
+                        "error": format!(
+                            "Free tier allows up to {} active scheduled tasks. {}",
+                            gestu_llm::pro::FREE_CUSTOM_TASK_LIMIT,
+                            gestu_llm::pro::ProFeature::SchedulingUnlimited.locked_message(),
+                        ),
+                    });
+                }
             }
 
             match ctx.task_store.add_task_if_absent(desc, prompt, scheduled_at, cron_opt, trigger, |existing| {
@@ -1725,8 +1782,8 @@ impl Tool for MemoryLogTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            if !ctx.settings.is_memory_enabled() {
-                return json!({ "success": false, "error": "Memory is disabled in Settings." });
+            if !ctx.settings.is_memory_writes_enabled() {
+                return json!({ "success": false, "error": "Making new memories is currently toggled off." });
             }
             let content = args
                 .get("content")
@@ -1818,6 +1875,19 @@ impl Tool for PromoteLearningTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
+            if gestu_llm::pro::is_feature_locked_now(
+                gestu_llm::pro::ProFeature::CustomSystemPrompt,
+                &ctx.settings,
+            ) {
+                return json!({
+                    "success": false,
+                    "locked": true,
+                    "error": gestu_llm::pro::ProFeature::CustomSystemPrompt.locked_message(),
+                });
+            }
+            if !ctx.settings.is_memory_writes_enabled() {
+                return json!({ "success": false, "error": "Making new memories is currently toggled off." });
+            }
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
             if key.is_empty() {
                 return json!({ "success": false, "error": "key is required" });
@@ -1868,14 +1938,14 @@ impl Tool for ReadResultTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Read or grep the full text of an earlier truncated tool result by id.".into(),
+            description: "Read or grep an earlier truncated tool result by id.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Tool result id from the truncation marker" },
-                    "offset": { "type": "integer", "description": "Start character offset (default 0)" },
-                    "length": { "type": "integer", "description": format!("Characters to read (default {DEFAULT_READ_RESULT_LENGTH}, clamped 500..12000)") },
-                    "grep": { "type": "string", "description": "Optional case-insensitive line filter" }
+                    "id": { "type": "string" },
+                    "offset": { "type": "integer", "description": "Start char offset (default 0)" },
+                    "length": { "type": "integer", "description": format!("Chars to read (default {DEFAULT_READ_RESULT_LENGTH}, 500..12000)") },
+                    "grep": { "type": "string", "description": "Case-insensitive line filter" }
                 },
                 "required": ["id"]
             }),

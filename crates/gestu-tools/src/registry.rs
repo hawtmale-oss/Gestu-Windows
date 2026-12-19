@@ -42,12 +42,49 @@ impl ToolPolicyDecision {
 /// confirmation banner nobody is present to answer.
 pub struct ToolPolicy;
 
+/// Canonical tool IDs that create, mutate, log, reinforce, forget, or promote memories.
+pub fn is_memory_write_tool(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "memory_store"
+            | "memory_learn"
+            | "memory_log"
+            | "memory_reinforce"
+            | "memory_forget"
+            | "promote_learning"
+    )
+}
+
 impl ToolPolicy {
     /// Returns `true` when unattended runs have elevated host/destructive permission via
     /// `full_access_mode` or (`root_access_enabled` && `unattended_root_allowed`).
     pub fn is_elevated_unattended_allowed(settings: &AppSettings) -> bool {
         settings.is_full_access_mode()
             || (settings.is_root_access_enabled() && settings.is_unattended_root_allowed())
+    }
+
+    /// Evaluates whether a built-in tool call may execute under the full [`ToolContext`].
+    ///
+    /// Approved subagent runs (`ctx.subagent_mode.is_some()`) are governed by their outer
+    /// [`crate::dispatch::ScopedExecutor`] (`DispatchScope`: `depth >= 1`, `preset`, `allow_shell`,
+    /// `allow_browser`), so this method allows subagent-scoped tools through instead of blindly
+    /// stripping write/shell/browser tools in Standard mode — except when the user has toggled off
+    /// memory creation, which applies everywhere (including Turbo / Full Access and subagents).
+    pub fn evaluate_builtin_for_context(
+        tool_id: &str,
+        effect: ToolEffect,
+        ctx: &ToolContext,
+    ) -> ToolPolicyDecision {
+        let canonical = resolve_tool_alias(tool_id);
+        if is_memory_write_tool(canonical) && !ctx.settings.is_memory_writes_enabled() {
+            return ToolPolicyDecision::Deny(format!(
+                "Blocked: making new memories is currently turned off by the user ('{canonical}' is disabled)."
+            ));
+        }
+        if ctx.subagent_mode.is_some() {
+            return ToolPolicyDecision::Allow;
+        }
+        Self::evaluate_builtin(tool_id, effect, &ctx.settings, ctx.unattended)
     }
 
     /// Evaluates whether a built-in tool call may execute under the current attended/unattended
@@ -58,11 +95,16 @@ impl ToolPolicy {
         settings: &AppSettings,
         unattended: bool,
     ) -> ToolPolicyDecision {
+        let canonical = resolve_tool_alias(tool_id);
+        if is_memory_write_tool(canonical) && !settings.is_memory_writes_enabled() {
+            return ToolPolicyDecision::Deny(format!(
+                "Blocked: making new memories is currently turned off by the user ('{canonical}' is disabled)."
+            ));
+        }
+
         if !unattended {
             return ToolPolicyDecision::Allow;
         }
-
-        let canonical = resolve_tool_alias(tool_id);
 
         // Desktop GUI control, screen automation, and built-in WebView2 browser automation always
         // require interactive presence unless full_access_mode is explicitly enabled.
@@ -144,6 +186,14 @@ pub struct ToolContext {
     pub trust_ledger: Arc<TrustLedgerStore>,
     pub gates: Option<Arc<ConsentGates>>,
     pub attach_child_pid: Option<AttachToJobFn>,
+    /// Set to `Some("readonly" | "shell" | "worktree")` inside a subagent run so
+    /// `ToolPolicy` defers to the subagent's `DispatchScope` and `powershell` enforces
+    /// `SandboxMode::ReadOnly` for read-only subagents.
+    pub subagent_mode: Option<String>,
+    /// Optional isolated built-in browser profile id (`"default"`, `"work"`, `"sub-a1b2c3d4"`).
+    /// Subagents automatically receive a dedicated profile so they never collide with the
+    /// user's active browser tab or cookies.
+    pub browser_profile: Option<String>,
 }
 
 pub trait Tool: Send + Sync {
@@ -211,6 +261,19 @@ impl ToolRegistry {
         ToolRegistry {
             context: Arc::new(ctx),
             builtin,
+            mcp_tools: Arc::clone(&self.mcp_tools),
+            loaded_mcp_names: Arc::new(RwLock::new(HashSet::new())),
+            result_store: Arc::clone(&self.result_store),
+        }
+    }
+
+    /// Like [`Self::with_context`], but keeps the parent's `settings.shared_folders()` resolver
+    /// for scoped-fs tools (used by normal-Chat `readonly`/`shell` subagents when no isolated
+    /// worktree/project root was requested, so they can inspect the user's configured shared folders).
+    pub fn with_context_keeping_shared_folders(&self, ctx: ToolContext) -> ToolRegistry {
+        ToolRegistry {
+            context: Arc::new(ctx),
+            builtin: self.builtin.clone(),
             mcp_tools: Arc::clone(&self.mcp_tools),
             loaded_mcp_names: Arc::new(RwLock::new(HashSet::new())),
             result_store: Arc::clone(&self.result_store),
@@ -448,11 +511,10 @@ impl ToolRegistry {
                     duration_ms: 0,
                 };
             }
-            if let ToolPolicyDecision::Deny(reason) = ToolPolicy::evaluate_builtin(
+            if let ToolPolicyDecision::Deny(reason) = ToolPolicy::evaluate_builtin_for_context(
                 resolved_name,
                 tool.effect(),
-                &self.context.settings,
-                self.context.unattended,
+                &self.context,
             ) {
                 self.record_trust(resolved_name, false);
                 return ToolExecutionOutput {
@@ -490,7 +552,14 @@ impl ToolRegistry {
                     duration_ms: start.elapsed().as_millis() as i64,
                 };
             }
-            let out_val = tool.execute(args.clone(), &self.context).await;
+            let job=tool.execute(args.clone(), &self.context);
+            let reading = matches!(resolved_name, "desktop_screenshot" | "desktop_ui_tree"
+                | "desktop_active_window" | "browser_snapshot" | "browser_screenshot"
+                | "browser_read" | "desktop_find" | "desktop_observe").then(crate::activity::reading);
+            let out_val = if gestu_llm::control::is_control(resolved_name) {
+                crate::control::scope(&self.context,&args,job).await
+            } else { job.await };
+            drop(reading);
             let mut raw_content = match &out_val {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
@@ -559,6 +628,7 @@ impl ToolRegistry {
                 };
             }
             if mcp.require_confirmation
+                && !self.context.unattended
                 && let Some(gates) = &self.context.gates
                 && !gates
                     .action
@@ -676,11 +746,10 @@ impl ToolExecutor for ToolRegistry {
             .iter()
             .filter(|t| {
                 self.is_tool_enabled(t.id())
-                    && ToolPolicy::evaluate_builtin(
+                    && ToolPolicy::evaluate_builtin_for_context(
                         t.id(),
                         t.effect(),
-                        &self.context.settings,
-                        self.context.unattended,
+                        &self.context,
                     )
                     .is_allowed()
             })
@@ -694,7 +763,31 @@ impl ToolExecutor for ToolRegistry {
                 }
                 keep
             })
-            .map(|t| t.schema())
+            .map(|t| {
+                let mut schema = t.schema();
+                let surface = match t.id() {
+                    "desktop_click" => Some("desktop"),
+                    "browser_click" => Some("browser"),
+                    _ => None,
+                };
+                if let Some(surface) = surface
+                    && !self.is_tool_enabled(&format!("{surface}_screenshot"))
+                    && let Some(props) = schema.parameters["properties"].as_object_mut()
+                {
+                    for key in ["frame_id","observe","coord_space","track"] { props.remove(key); }
+                    if surface == "browser" {
+                        // Coordinate browser input otherwise defaults to screenshot pixels.
+                        props.insert("coord_space".into(),serde_json::json!({"type":"string","enum":["viewport"]}));
+                    }
+                }
+                if t.id()=="desktop_click" && !self.is_tool_enabled("desktop_ui_tree") {
+                    if let Some(props)=schema.parameters["properties"].as_object_mut(){
+                        for key in ["window_id","window_title","target","role","expect_text"]{props.remove(key);}
+                    }
+                    schema.description="Click a Windows point using screen or captured image coordinates.".into();
+                }
+                schema
+            })
             .collect();
 
         let mcp = read_recover(&self.mcp_tools);
@@ -849,6 +942,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         }
     }
 
@@ -1036,6 +1131,58 @@ mod tests {
             .await;
         assert!(!out.succeeded);
         assert!(out.content.contains("Invalid JSON arguments"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn memory_writes_toggle_off_blocks_writes_even_in_full_access_while_keeping_reads() {
+        let tmp = tempfile_dir("mem_writes_toggle");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.set_memory_enabled(true);
+        settings.set_full_access_mode(true);
+        settings.set_memory_writes_enabled(false);
+        let ctx = test_tool_context(settings.clone(), tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+
+        let schema_names: HashSet<String> = reg
+            .tool_schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for blocked in [
+            "memory_store",
+            "memory_learn",
+            "memory_log",
+            "memory_reinforce",
+            "memory_forget",
+            "promote_learning",
+        ] {
+            assert!(
+                !schema_names.contains(blocked),
+                "expected {blocked} hidden when memory_writes_enabled is false"
+            );
+        }
+        assert!(schema_names.contains("memory_recall"));
+        assert!(schema_names.contains("memory_search"));
+
+        let out = reg
+            .execute_tool(&ToolCallRecord {
+                id: "call_mem_write".into(),
+                name: "memory_store".into(),
+                arguments: r#"{"key":"pref","content":"should not save"}"#.into(),
+                thought_signature: None,
+                responses_reasoning_items: None,
+            })
+            .await;
+        assert!(!out.succeeded);
+        assert!(out.content.contains("policy_denied"));
+
+        // Toggling back on restores write tools immediately.
+        settings.set_memory_writes_enabled(true);
+        let restored: HashSet<String> = reg.tool_schemas().into_iter().map(|s| s.name).collect();
+        assert!(restored.contains("memory_store"));
+        assert!(restored.contains("memory_log"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -24,6 +24,7 @@ struct ActiveSpeech {
 /// Speech payloads are sanitized via [`sanitize_for_speech`] and streamed over `stdin` (`Stdio::piped()`)
 /// so arbitrarily long replies never hit Windows' 32,767-character command-line length limit.
 pub struct WindowsTts {
+    warm: Arc<Mutex<Option<(u64, SherpaSpeakRequest, Child)>>>,
     active: Arc<Mutex<Option<ActiveSpeech>>>,
     speaking: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -40,7 +41,7 @@ impl Default for WindowsTts {
 
 /// Synthesis request for any Sherpa-ONNX neural voice (VITS, Kokoro, Matcha) with full
 /// speaker and sampling adjustments.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SherpaSpeakRequest {
     pub data_dir: std::path::PathBuf,
     pub selection_key: String,
@@ -53,6 +54,7 @@ pub struct SherpaSpeakRequest {
 impl WindowsTts {
     pub fn new() -> Self {
         Self {
+            warm: Default::default(),
             active: Arc::new(Mutex::new(None)),
             speaking: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
@@ -84,6 +86,11 @@ impl WindowsTts {
     /// call from installing a stale process and ensuring a user-initiated stop is never misread as
     /// a playback failure.
     pub fn stop(&self) {
+        self.warm.lock().unwrap_or_else(|e|e.into_inner()).take();
+        self.stop_playback();
+    }
+
+    pub fn stop_playback(&self) {
         self.stop_generation.fetch_add(1, Ordering::SeqCst);
         self.speaking.store(false, Ordering::SeqCst);
         self.failed.store(false, Ordering::SeqCst);
@@ -94,6 +101,45 @@ impl WindowsTts {
         if let Some(mut speech) = speech {
             let _ = speech.child.start_kill();
         }
+    }
+
+    fn sherpa_command(req: &SherpaSpeakRequest) -> Result<Command, String> {
+        let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        cmd.arg(gestu_voice::WORKER_ARG)
+            .arg("speak")
+            .arg(&req.data_dir)
+            .arg(req.speed.to_string())
+            .arg(&req.selection_key)
+            .arg(req.noise_scale.to_string())
+            .arg(req.noise_scale_w.to_string())
+            .arg(req.silence_scale.to_string());
+        Ok(cmd)
+    }
+
+    fn spawn_speaker(&self, mut cmd: Command) -> Result<Child, String> {
+        cmd.kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let child=cmd.spawn().map_err(|e|format!("Failed to spawn Windows TTS helper: {e}"))?;
+        if let Some(pid) = child.id() && let Some(attach) = &self.attach_child_pid { attach(pid); }
+        Ok(child)
+    }
+
+    /// One silent, single-use worker. No utterance is sent before playback takes ownership.
+    pub fn prewarm(&self, req: &SherpaSpeakRequest) {
+        let mut slot=self.warm.lock().unwrap_or_else(|e|e.into_inner());
+        if slot.as_mut().is_some_and(|(_,r,c)| r==req && matches!(c.try_wait(),Ok(None))) {return}
+        let Ok(child)=Self::sherpa_command(req).and_then(|cmd|self.spawn_speaker(cmd)) else{return};
+        let id=self.next_id.fetch_add(1,Ordering::SeqCst);
+        *slot=Some((id,req.clone(),child));
+        let weak=Arc::downgrade(&self.warm);
+        tokio::spawn(async move{
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            if let Some(warm)=weak.upgrade(){
+                let mut slot=warm.lock().unwrap_or_else(|e|e.into_inner());
+                if slot.as_ref().is_some_and(|(n,_,_)|*n==id){slot.take();}
+            }
+        });
     }
 
     /// Speaks `text` asynchronously using Windows `SpeechSynthesizer`.
@@ -148,44 +194,23 @@ impl WindowsTts {
 
         // Stop any previous speech before starting the new utterance, then snapshot the stop
         // generation so a concurrent `stop()` while spawning kills this child cleanly.
-        self.stop();
+        self.stop_playback();
         let epoch = self.stop_generation.load(Ordering::SeqCst);
-
-        let (mut cmd, payload) = if let Some(req) = sherpa {
-            let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-            cmd.arg(gestu_voice::WORKER_ARG)
-                .arg("speak")
-                .arg(&req.data_dir)
-                .arg(req.speed.to_string())
-                .arg(&req.selection_key)
-                .arg(req.noise_scale.to_string())
-                .arg(req.noise_scale_w.to_string())
-                .arg(req.silence_scale.to_string());
-            (cmd, sanitized)
-        } else {
-            let encoded = encode_powershell_utf16le(&build_tts_speak_script(voice, rate, pitch));
-            let mut cmd = Command::new("powershell.exe");
-            cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
-            (cmd, build_tts_stdin_payload(&sanitized, pitch))
+        let (mut child,payload)=if let Some(req)=sherpa {
+            let ready=self.warm.lock().unwrap_or_else(|e|e.into_inner()).take()
+                .filter(|(_,r,_)|r==req)
+                .and_then(|(_,_,mut c)|matches!(c.try_wait(),Ok(None)).then_some(c));
+            let child=match ready {
+                Some(c)=>c,
+                None=>self.spawn_speaker(Self::sherpa_command(req)?)?,
+            };
+            (child,sanitized)
+        }else{
+            let encoded=encode_powershell_utf16le(&build_tts_speak_script(voice,rate,pitch));
+            let mut cmd=Command::new("powershell.exe");
+            cmd.args(["-NoProfile","-NonInteractive","-EncodedCommand",&encoded]);
+            (self.spawn_speaker(cmd)?,build_tts_stdin_payload(&sanitized,pitch))
         };
-        cmd.kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn Windows TTS helper: {e}"))?;
-        if let Some(pid) = child.id()
-            && let Some(attach) = &self.attach_child_pid
-        {
-            attach(pid);
-        }
-
         if let Some(mut stdin) = child.stdin.take() {
             tokio::spawn(async move {
                 let _ = stdin.write_all(payload.as_bytes()).await;
@@ -216,7 +241,7 @@ impl WindowsTts {
         let stop_gen_ref = self.stop_generation.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
                 let mut guard = active_ref.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(slot) = guard.as_mut() else {
                     break;

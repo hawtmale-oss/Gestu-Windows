@@ -416,6 +416,7 @@ pub fn bundled_skills() -> Vec<SkillFrontmatter> {
         "---\nname: plan-execute\ndescription: Break down complex multi-step engineering tasks into a concise plan before editing.\ntriggers: [plan, architecture, refactor]\n---\nBefore making multi-file edits:\n1. Inspect affected files and public API contracts.\n2. List ordered implementation steps and verification tests.\n3. Execute step by step, verifying with tests after changes.\n",
         "---\nname: research-brief\ndescription: Synthesize multi-source findings into a concise, cited executive brief.\ntriggers: [research, compare, brief]\n---\nProduce a crisp summary with:\n- Bottom-line recommendation\n- Key findings with sources\n- Tradeoffs and open risks\n",
         "---\nname: skill-creator\ndescription: Create or update reusable Gestu SKILL.md workflows cleanly in Harness or Chat using the built-in skill_create tool.\ntriggers: [create a skill, create skill, make a skill, new skill, build a skill, write a skill, add a skill, custom skill, own skill, into a skill, as a skill, author a skill, update skill, update a skill]\n---\nWhen the user asks you to create or update a Gestu skill:\n1. ALWAYS call `skill_create(name, description, instructions, triggers?, scope?)` — do NOT guess arbitrary folders or write malformed SKILL.md files manually.\n2. Choose a short lowercase kebab-case `name` (e.g. `release-check`), a clear 1-sentence `description`, 2-5 concise `triggers` phrases, and actionable step-by-step markdown `instructions`.\n3. Choose `scope=\"workspace\"` for project-specific skills inside the current Harness repo (`.gestu-harness/skills/<name>/SKILL.md`), or `scope=\"global\"` (default) so the skill works across all chats, projects, and Harness (`<data_dir>/skills/<name>/SKILL.md`).\n4. After `skill_create` succeeds, report the skill's `/<name>` slash trigger, scope, and saved file path.\n",
+        "---\nname: subagents\ndescription: Delegate parallel research, shell verification, isolated git-worktree coding, and isolated-profile web browsing cleanly using Gestu's built-in subagent tools.\ntriggers: [subagent, subagents, spawn worker, parallel agents, delegate task, fan out, multi-agent, worktree worker, background worker]\n---\nWhen orchestrating work with Gestu subagents in Harness or Chat:\n1. **Pick the right mode** (explicit `mode` is validated — do not invent unknown modes):\n   - `readonly` (default): Safe research, codebase exploration, log/git inspection, read-only PowerShell (strictly sandboxed, no writes/network), and isolated web research.\n   - `shell`: Run builds, test suites, linters, or CLI commands in the workspace without creating a git worktree.\n   - `worktree`: Parallel code edits on an isolated git worktree branch (`gestu/sub-*`) with full file/patch/shell tools so multiple workers never collide on the same working tree.\n   - Pass `workspace` explicitly if you want a subagent to target a specific project/repo folder instead of the default workspace.\n2. **Sync vs Async parallel fan-out**:\n   - Use `subagent` for a single focused delegation whose answer you need right away.\n   - Use `subagent_spawn` to launch multiple independent workers in parallel (returns `agent_id` immediately), then collect results with `subagent_status(agent_id, wait_seconds=15..60)` — never tight-poll with `wait_seconds=0` in a loop.\n   - Use `subagent_message(agent_id, message, wait?)` to continue an existing worker with its full multi-turn history and worktree intact.\n   - Use `subagent_list` to inspect active/persisted workers and `subagent_kill(agent_id, remove_worktree?)` to cancel stalled workers or clean up finished worktrees + `gestu/sub-*` branches.\n3. **Isolated browser profiles & multi-tab browsing**:\n   - Every subagent automatically gets its own isolated WebView2 browser profile (`sub-<id>`) unless you pass a custom `browser_profile` name (or `browser_profile: \"none\"` to disable browser access). Separate profiles isolate cookies, logins, localStorage, and tabs so subagents never clobber the user's `default` profile or each other.\n   - Inside a browser-enabled worker (or the parent), use `browser_tabs(action=\"list\"|\"new\"|\"switch\"|\"close\")` to work across multiple tabs in parallel, and pass `tab_id` / `profile` on `browser_*` tools to target a specific tab without stealing focus.\n   - **Destructive cleanup rule**: Purging browser profiles (`browser_tabs(action=\"purge_profile\" | \"purge_subagent_profiles\")`) permanently deletes saved cookies and profile data on disk. Subagents cannot purge profiles; only the parent may invoke purge actions, and Gestu always requires explicit interactive user approval.\n4. **Write crisp, self-contained prompts**:\n   - Give each worker a distinct `role` (2–5 words), exact file paths or URLs, concrete scope boundaries (which files it owns), and the exact output format to return.\n   - Subagents cannot spawn nested subagents (depth is bounded at 1); synthesize all worker outputs yourself and verify builds/tests before finishing.\n",
     ];
     raw_docs
         .iter()
@@ -523,10 +524,20 @@ impl SkillManager {
                 .is_some_and(|p| !p.starts_with(self.local_skills_dir()))
     }
 
+    /// Whether `skill` is accessible on the user's current plan.
+    /// Bundled skills stay Free; custom local/workspace skills require [`ProFeature::CustomSkills`].
+    pub fn is_skill_accessible(&self, skill: &SkillEntry) -> bool {
+        skill.source == SkillSource::Bundled
+            || !gestu_llm::pro::is_feature_locked_now(
+                gestu_llm::pro::ProFeature::CustomSkills,
+                &self.settings,
+            )
+    }
+
     pub fn enabled_skill_ids(&self) -> Vec<String> {
         self.list_skills()
             .into_iter()
-            .filter(|s| s.enabled)
+            .filter(|s| s.enabled && self.is_skill_accessible(s))
             .map(|s| s.id)
             .collect()
     }
@@ -560,7 +571,7 @@ impl SkillManager {
         let mut enabled: Vec<SkillEntry> = self
             .list_skills()
             .into_iter()
-            .filter(|s| s.enabled)
+            .filter(|s| s.enabled && self.is_skill_accessible(s))
             .collect();
         if enabled.is_empty() {
             return None;
@@ -626,6 +637,12 @@ impl SkillManager {
     }
 
     pub fn install_skill(&self, raw_skill_md: &str) -> Result<SkillEntry, String> {
+        if gestu_llm::pro::is_feature_locked_now(
+            gestu_llm::pro::ProFeature::CustomSkills,
+            &self.settings,
+        ) {
+            return Err(gestu_llm::pro::ProFeature::CustomSkills.locked_message());
+        }
         let fm = parse_skill_frontmatter(raw_skill_md)?;
         let skill_dir = self.local_skills_dir().join(&fm.id);
         fs::create_dir_all(&skill_dir)
@@ -654,6 +671,12 @@ impl SkillManager {
     }
 
     pub fn install_skill_in_workspace(&self, raw_skill_md: &str) -> Result<SkillEntry, String> {
+        if gestu_llm::pro::is_feature_locked_now(
+            gestu_llm::pro::ProFeature::CustomSkills,
+            &self.settings,
+        ) {
+            return Err(gestu_llm::pro::ProFeature::CustomSkills.locked_message());
+        }
         let ws_skills = self
             .workspace_skills_dir()
             .ok_or_else(|| "No active workspace directory configured for workspace skill.".to_string())?;
@@ -721,7 +744,7 @@ impl SkillManager {
             .list_skills()
             .into_iter()
             .filter_map(|skill| {
-                if !skill.enabled {
+                if !skill.enabled || !self.is_skill_accessible(&skill) {
                     return None;
                 }
                 let slash = format!("/{}", skill.id);
@@ -814,7 +837,7 @@ impl Tool for SkillListTool {
             let skills: Vec<Value> = mgr
                 .list_skills()
                 .into_iter()
-                .filter(|s| include_disabled || s.enabled)
+                .filter(|s| mgr.is_skill_accessible(s) && (include_disabled || s.enabled))
                 .map(|s| {
                     json!({
                         "id": s.id,
@@ -870,6 +893,13 @@ impl Tool for SkillLoadTool {
             let Some(skill) = mgr.get_skill(id) else {
                 return json!({ "success": false, "error": format!("Skill '{id}' not found") });
             };
+            if !mgr.is_skill_accessible(&skill) {
+                return json!({
+                    "success": false,
+                    "locked": true,
+                    "error": gestu_llm::pro::ProFeature::CustomSkills.locked_message(),
+                });
+            }
             if !skill.enabled {
                 return json!({ "success": false, "error": format!("Skill '{id}' is disabled in Settings") });
             }
@@ -895,26 +925,26 @@ impl Tool for SkillCreateTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Create or update a Gestu SKILL.md skill and immediately enable it. Use scope='global' (default) to install across all chats/projects/Harness, or scope='workspace' to save under `<workspace>/.gestu-harness/skills/<name>/SKILL.md`.".into(),
+            description: "Create or update a SKILL.md skill and enable it immediately.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Skill id/name (lowercase kebab-case, e.g. 'release-checklist'; spaces/underscores are auto-slugified)" },
-                    "description": { "type": "string", "description": "Concise 1-sentence summary of what the skill does and when to use it" },
-                    "instructions": { "type": "string", "description": "Markdown body containing clear, reusable step-by-step instructions" },
+                    "name": { "type": "string", "description": "Kebab-case skill id (e.g. 'release-checklist')" },
+                    "description": { "type": "string", "description": "1-sentence summary of what it does and when to use it" },
+                    "instructions": { "type": "string", "description": "Markdown step-by-step instructions" },
                     "triggers": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional trigger phrases that auto-activate this skill in chat/harness (e.g. ['release', 'deploy check'])"
+                        "description": "Auto-activation trigger phrases"
                     },
                     "scope": {
                         "type": "string",
                         "enum": ["global", "workspace"],
-                        "description": "'global' (default, available in all chats/Harness/Settings) or 'workspace' (saved inside current repo's .gestu-harness/skills/)"
+                        "description": "'global' (default) or 'workspace' (.gestu-harness/skills/)"
                     },
                     "raw_markdown": {
                         "type": "string",
-                        "description": "Optional complete SKILL.md document with YAML frontmatter (alternative to passing name/description/instructions separately)"
+                        "description": "Full SKILL.md with YAML frontmatter (alternative to separate fields)"
                     }
                 }
             }),
@@ -926,6 +956,16 @@ impl Tool for SkillCreateTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
+            if gestu_llm::pro::is_feature_locked_now(
+                gestu_llm::pro::ProFeature::CustomSkills,
+                &ctx.settings,
+            ) {
+                return json!({
+                    "success": false,
+                    "locked": true,
+                    "error": gestu_llm::pro::ProFeature::CustomSkills.locked_message(),
+                });
+            }
             let scope = args
                 .get("scope")
                 .and_then(|v| v.as_str())
@@ -1058,12 +1098,12 @@ impl Tool for SkillDeleteTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Delete a custom Gestu skill by id from global skills or the active workspace's `.gestu-harness/skills/`.".into(),
+            description: "Delete a custom skill by id.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Skill id (e.g. 'release-checklist')" },
-                    "scope": { "type": "string", "enum": ["global", "workspace"], "description": "Where to remove the skill from (default 'global')" }
+                    "id": { "type": "string", "description": "Skill id" },
+                    "scope": { "type": "string", "enum": ["global", "workspace"], "description": "Target scope (default 'global')" }
                 },
                 "required": ["id"]
             }),
@@ -1075,6 +1115,16 @@ impl Tool for SkillDeleteTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
+            if gestu_llm::pro::is_feature_locked_now(
+                gestu_llm::pro::ProFeature::CustomSkills,
+                &ctx.settings,
+            ) {
+                return json!({
+                    "success": false,
+                    "locked": true,
+                    "error": gestu_llm::pro::ProFeature::CustomSkills.locked_message(),
+                });
+            }
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
             if id.is_empty() {
                 return json!({ "success": false, "error": "id is required" });
@@ -1159,7 +1209,33 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         }
+    }
+
+    #[test]
+    fn bundled_subagents_skill_is_present_and_auto_triggers() {
+        let root = std::env::temp_dir().join(format!("gestu-skill-sub-{}", uuid::Uuid::new_v4()));
+        let data = root.join("data");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = make_ctx(data.clone(), ws.clone());
+
+        let mgr = SkillManager::new(ctx.settings.clone(), data.clone(), Some(ws.clone()));
+        let all = mgr.list_skills();
+        assert!(
+            all.iter().any(|s| s.id == "subagents" && s.source == SkillSource::Bundled),
+            "bundled `subagents` skill must be present"
+        );
+        let prompt_sec = mgr
+            .render_prompt_section(Some("Can we spawn parallel subagents to inspect the repo?"))
+            .expect("skills section");
+        assert!(prompt_sec.contains("Auto-Activated Skill: `subagents`"));
+        assert!(prompt_sec.contains("browser_profile"));
+        assert!(prompt_sec.contains("purge_profile"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -1170,6 +1246,8 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&ws).unwrap();
         let ctx = make_ctx(data.clone(), ws.clone());
+        // Unlock Pro for custom skill creation assertions; Free-tier lock is tested separately.
+        ctx.settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
 
         // Bundled `skill-creator` auto-triggers even when shorter generic triggers ("plan", "review")
         // also appear in the prompt.
@@ -1257,6 +1335,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&ws).unwrap();
         let ctx = make_ctx(data.clone(), ws.clone());
+        ctx.settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
 
         // Create a skill first so overlap detection triggers.
         let created = SkillCreateTool
@@ -1315,6 +1394,94 @@ mod tests {
             )
             .await;
         assert_eq!(big_learn["success"], false);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn free_tier_locks_custom_skills_scheduling_over_two_heartbeat_tasks_and_soul_promotion() {
+        use crate::common::{MemoryStoreTool, PromoteLearningTool, ScheduleTaskTool};
+
+        let root = std::env::temp_dir().join(format!("gestu-free-gates-{}", uuid::Uuid::new_v4()));
+        let data = root.join("data");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = make_ctx(data.clone(), ws.clone());
+
+        // 1. Custom skill creation is locked on Free, while bundled skills stay readable.
+        let create_res = SkillCreateTool
+            .execute(
+                json!({
+                    "name": "locked-skill",
+                    "description": "Should be blocked on Free.",
+                    "instructions": "Do things."
+                }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(create_res["success"], false);
+        assert_eq!(create_res["locked"], true);
+
+        let load_bundled = SkillLoadTool
+            .execute(json!({ "id": "subagents" }), &ctx)
+            .await;
+        assert_eq!(load_bundled["success"], true);
+
+        // 2. Free tier allows 2 TIME/CRON scheduled tasks, blocks the 3rd, and blocks on_heartbeat.
+        for i in 1..=2 {
+            let ok = ScheduleTaskTool
+                .execute(
+                    json!({
+                        "description": format!("Task {i}"),
+                        "prompt": format!("Run task {i}"),
+                        "cron": "0 9 * * *"
+                    }),
+                    &ctx,
+                )
+                .await;
+            assert_eq!(ok["success"], true, "task {i} should succeed on Free: {ok}");
+        }
+        let third = ScheduleTaskTool
+            .execute(
+                json!({
+                    "description": "Task 3",
+                    "prompt": "Run task 3",
+                    "cron": "0 10 * * *"
+                }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(third["success"], false);
+        assert_eq!(third["locked"], true);
+
+        let hb_task = ScheduleTaskTool
+            .execute(
+                json!({
+                    "description": "Standing heartbeat rule",
+                    "prompt": "Check inbox",
+                    "on_heartbeat": true
+                }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(hb_task["success"], false);
+        assert_eq!(hb_task["locked"], true);
+
+        // 3. Creating memories stays Free, while promoting into SOUL is locked on Free.
+        let mem = MemoryStoreTool
+            .execute(
+                json!({ "key": "pref_lang", "content": "User prefers Rust." }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(mem["success"], true);
+
+        let promo = PromoteLearningTool
+            .execute(json!({ "key": "pref_lang", "reason": "Confirmed" }), &ctx)
+            .await;
+        assert_eq!(promo["success"], false);
+        assert_eq!(promo["locked"], true);
 
         let _ = std::fs::remove_dir_all(&root);
     }

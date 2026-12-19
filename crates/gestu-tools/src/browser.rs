@@ -18,6 +18,49 @@ use crate::registry::{Tool, ToolContext, ToolEffect};
 
 pub type BrowserFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 
+/// Optional profile & tab targeting attached to any browser tool call.
+///
+/// Subagents automatically populate `profile` from `ToolContext::browser_profile`
+/// so each subagent gets its own isolated WebView2 cookies, storage, and tabs
+/// without interfering with the user's active browser tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserTarget {
+    pub profile: Option<String>,
+    pub tab_id: Option<String>,
+}
+
+impl BrowserTarget {
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none() && self.tab_id.is_none()
+    }
+}
+
+/// Normalizes a browser profile identifier into a safe filesystem-friendly slug
+/// (`[a-z0-9_-]`, max 48 chars). Returns `None` if empty or invalid.
+pub fn sanitize_browser_profile_id(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(48));
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || lower == '_' || lower == '-' {
+            out.push(lower);
+            prev_dash = lower == '-';
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '_').to_string();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 /// Coordinate-based pointer action dispatched directly inside WebView2 via Chromium DevTools
 /// Protocol (`Input.dispatchMouseEvent`) without moving the user's Windows mouse cursor or
 /// stealing OS focus.
@@ -188,10 +231,13 @@ pub fn zoom_image_file(
     zoom: f64,
     grid_overlay: bool,
 ) -> Result<Value, String> {
-    if !src_path.is_file() {
-        return Err(format!("Image file not found: {}", src_path.display()));
+    let dyn_img = if let Some(id)=src_path.to_str().filter(|p|p.starts_with("gestu-frame:")) {
+        let data=gestu_llm::control::TURN.try_with(|s|s.saved_image(id)).ok().flatten().ok_or("Frame expired or outside this turn")?;
+        image::load_from_memory(&data)
+    } else {
+        if !src_path.is_file(){return Err(format!("Image file not found: {}",src_path.display()))}
+        image::open(src_path)
     }
-    let dyn_img = image::open(src_path)
         .map_err(|e| format!("Failed opening image '{}': {e}", src_path.display()))?;
     let src_w = dyn_img.width().max(1);
     let src_h = dyn_img.height().max(1);
@@ -202,8 +248,8 @@ pub fn zoom_image_file(
     let raw_y = if centered { y - req_h * 0.5 } else { y };
     let cx = raw_x.clamp(0.0, (src_w.saturating_sub(1)) as f64).round() as u32;
     let cy = raw_y.clamp(0.0, (src_h.saturating_sub(1)) as f64).round() as u32;
-    let cw = (req_w.round() as u32).clamp(16, src_w.saturating_sub(cx).max(1));
-    let ch = (req_h.round() as u32).clamp(16, src_h.saturating_sub(cy).max(1));
+    let cw = (req_w.round() as u32).max(16).min(src_w.saturating_sub(cx).max(1));
+    let ch = (req_h.round() as u32).max(16).min(src_h.saturating_sub(cy).max(1));
 
     let cropped = dyn_img.crop_imm(cx, cy, cw, ch);
     let scale = zoom.clamp(1.0, 4.0);
@@ -223,21 +269,16 @@ pub fn zoom_image_file(
     if grid_overlay {
         draw_coordinate_grid(&mut rgb, cx as f64, cy as f64, cw as f64, ch as f64);
     }
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| format!("Failed creating screenshot dir: {e}"))?;
-    let out_path = out_dir.join(format!("zoom_{}.jpg", chrono::Utc::now().timestamp_millis()));
-    let mut file = std::fs::File::create(&out_path)
-        .map_err(|e| format!("Failed creating zoomed image: {e}"))?;
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 90);
-    enc.encode_image(&rgb)
-        .map_err(|e| format!("Failed encoding zoomed JPEG: {e}"))?;
-
+    let mut bytes=Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes,90)
+        .encode_image(&rgb).map_err(|e|e.to_string())?;
+    let out_path=crate::control::put_image(out_dir,"zoom",bytes)?;
     Ok(json!({
         "success": true,
         "zoomed": true,
         "source_path": src_path.display().to_string(),
-        "path": out_path.display().to_string(),
-        "_inline_image_path": out_path.display().to_string(),
+        "path": out_path,
+        "_inline_image_path": out_path,
         "width": rgb.width(),
         "height": rgb.height(),
         "source_width": src_w,
@@ -253,6 +294,9 @@ pub fn zoom_image_file(
 
 /// Host-supplied controller for Gestu Desktop's built-in persistent WebView2 browser.
 pub trait BrowserDriver: Send + Sync {
+    /// Pin the document across any interactive approval delay.
+    fn prepare_input(&self)->BrowserFuture{Box::pin(async{Ok(json!({}))})}
+
     /// Ensure the built-in browser window exists (visible in Projects or popped beside Chat),
     /// navigate to `url` (or perform `"back"` / `"forward"` / `"reload"`), wait for page load,
     /// and return a compact snapshot payload (`url`, `title`, `text`, `elements`, `console_errors`).
@@ -281,6 +325,11 @@ pub trait BrowserDriver: Send + Sync {
         selector: Option<String>,
         text: Option<String>,
     ) -> BrowserFuture;
+
+    /// Hover is never implemented by falling back to a click.
+    fn hover(&self, _index: Option<usize>, _selector: Option<String>, _text: Option<String>) -> BrowserFuture {
+        Box::pin(async { Err("Element hover is unavailable in this driver. No input sent.".into()) })
+    }
 
     /// Dispatch a real in-browser pointer click, double-click, right-click, hover, or drag/select
     /// at `(x, y)` (and optional `(end_x, end_y)`) inside WebView2 via CDP without touching the
@@ -337,8 +386,8 @@ pub trait BrowserDriver: Send + Sync {
         self.screenshot(out_dir)
     }
 
-    /// List, open, switch, or close browser tabs (full multi-tab support in Chrome Debug Mode / CDP;
-    /// single active tab summary in built-in WebView2).
+    /// List, open, switch, or close browser tabs (full multi-tab support in both built-in WebView2
+    /// and Chrome Debug Mode / CDP).
     fn manage_tabs(
         &self,
         action: &str,
@@ -352,9 +401,37 @@ pub trait BrowserDriver: Send + Sync {
                 "success": true,
                 "action": act,
                 "tabs": [],
-                "note": "Multi-tab management requires Google Chrome Debug Mode (Settings -> Integrations -> Browser Automation or /chrome)."
+                "note": "Multi-tab management is unavailable on this browser driver."
             }))
         })
+    }
+
+    /// Return a driver handle scoped to a specific isolated browser profile and/or tab ID.
+    fn scoped(&self, _target: BrowserTarget) -> Option<Arc<dyn BrowserDriver>> {
+        None
+    }
+
+    /// List, create, switch, or delete isolated built-in browser user profiles.
+    fn manage_profiles(
+        &self,
+        action: &str,
+        _profile: Option<String>,
+        _label: Option<String>,
+    ) -> BrowserFuture {
+        let act = action.to_string();
+        Box::pin(async move {
+            Ok(json!({
+                "success": false,
+                "action": act,
+                "error": "Browser profiles are only supported by Gestu's built-in WebView2 browser."
+            }))
+        })
+    }
+
+    /// Close all tabs belonging to `profile` and optionally delete its on-disk user-data directory
+    /// (used when cleaning up ephemeral subagent browser profiles).
+    fn cleanup_profile(&self, _profile: &str, _delete_data: bool) -> BrowserFuture {
+        Box::pin(async move { Ok(json!({ "success": true })) })
     }
 }
 
@@ -391,6 +468,62 @@ fn resolve_driver(override_driver: &Option<Arc<dyn BrowserDriver>>) -> Result<Ar
         })
 }
 
+fn resolve_driver_for(
+    override_driver: &Option<Arc<dyn BrowserDriver>>,
+    args: &Value,
+    ctx: &ToolContext,
+) -> Result<Arc<dyn BrowserDriver>, Value> {
+    let base = resolve_driver(override_driver)?;
+    let arg_profile_raw = args
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let arg_profile = match arg_profile_raw {
+        Some(raw) => Some(sanitize_browser_profile_id(raw).ok_or_else(|| {
+            json!({
+                "success": false,
+                "error": format!("Invalid browser profile id '{raw}'. Use letters, digits, '-' or '_'.")
+            })
+        })?),
+        None => None,
+    };
+
+    // Subagents pinned to an isolated browser profile must stay inside that profile and
+    // cannot escape into the user's `default` profile or another subagent's cookies.
+    let profile = if ctx.subagent_mode.is_some()
+        && let Some(pinned) = ctx.browser_profile.as_deref()
+    {
+        if let Some(ref requested) = arg_profile
+            && !requested.eq_ignore_ascii_case(pinned)
+        {
+            return Err(json!({
+                "success": false,
+                "policy_denied": true,
+                "error": format!(
+                    "Subagent is pinned to isolated browser profile '{pinned}' and cannot access profile '{requested}'."
+                )
+            }));
+        }
+        Some(pinned.to_string())
+    } else {
+        arg_profile.or_else(|| ctx.browser_profile.clone())
+    };
+
+    let tab_id = args
+        .get("tab_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let target = BrowserTarget { profile, tab_id };
+    if target.is_empty() {
+        Ok(base)
+    } else {
+        Ok(base.scoped(target).unwrap_or(base))
+    }
+}
+
 async fn confirm_browser_action(
     ctx: &ToolContext,
     title: &str,
@@ -417,7 +550,43 @@ async fn confirm_browser_action(
             "error": format!("User declined {title}.")
         }));
     }
-    Ok(())
+    crate::control::check().map_err(|e|json!({"success":false,"error":e}))
+}
+
+async fn observe_action(driver:&dyn BrowserDriver,ctx:&ToolContext,args:&Value,mut out:Value,wait_ms:u64)->Value{
+    if out["success"]!=true{return out}
+    crate::control::reset_pixels();
+    out["delivery"]=json!("dispatched");
+    if out["verification"].is_null(){out["verification"]=json!("unknown");}
+    if wait_ms>0 {
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        if crate::control::check().is_ok() && let Ok(fresh)=driver.snapshot(2200,35,None,false).await{
+            merge_settled_snapshot(&mut out,&fresh);
+        }
+    }
+    if let Some(expected)=args["expect_text"].as_str().filter(|s|!s.trim().is_empty()){
+        let until=tokio::time::Instant::now()+std::time::Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(1500).min(10000));
+        loop {
+            if ["text","title","url","body_text","view"].iter().any(|k|out[*k].as_str().is_some_and(|s|s.contains(expected))){
+                out["verification"]=json!("expected_text_found");break
+            }
+            if tokio::time::Instant::now()>=until || crate::control::check().is_err(){
+                out["verification"]=json!("condition_unconfirmed");
+                out["success"]=json!(false);
+                out["error"]=json!("Input dispatched. Expected text unconfirmed. Inspect before repeating.");
+                break
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+            if let Ok(Ok(fresh))=tokio::time::timeout_at(until,driver.snapshot(5000,35,None,false)).await{merge_settled_snapshot(&mut out,&fresh);}
+        }
+    }
+    if args["observe"]==true && crate::control::check().is_ok() && ctx.settings.is_tool_enabled("browser_screenshot",true){
+        match driver.screenshot(ctx.data_dir.join("screenshots")).await{
+            Ok(view)=>if let Some(obj)=view.as_object(){for (k,v) in obj{if k!="success"{out[k]=v.clone();}}},
+            Err(e)=>out["observation_error"]=json!(e)
+        }
+    }
+    out
 }
 
 // --- 1. browser_navigate -----------------------------------------------------
@@ -442,27 +611,29 @@ impl Tool for BrowserNavigateTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Open or navigate Gestu's built-in persistent WebView2 browser to an http/https/localhost URL or search query (or run history action 'back', 'forward', 'reload'). Waits for full load and returns a compact page view with numbered [N] interactive elements ready for browser_click/browser_type.".into(),
+            description: "Navigate the built-in browser to a URL/search query or run history action (back/forward/reload); returns numbered [N] elements.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "URL, localhost address, or search query (e.g. 'https://example.com' or 'http://localhost:3000')" },
-                    "action": { "type": "string", "enum": ["back", "forward", "reload"], "description": "Optional history navigation instead of url" },
-                    "wait_ms": { "type": "integer", "description": "Optional settle delay after page load in ms (0..10000, default 500)" }
+                    "url": { "type": "string", "description": "URL, localhost address, or search query" },
+                    "action": { "type": "string", "enum": ["back", "forward", "reload"], "description": "History action instead of url" },
+                    "wait_ms": { "type": "integer", "description": "Post-load delay in ms (0..10000, default 0)" },
+                    "tab_id": { "type": "string", "description": "Target tab id (default: active)" },
+                    "profile": { "type": "string", "description": "Browser profile id" }
                 }
             }),
         }
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let driver = match resolve_driver(&self.driver) {
+            let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
             let wait_ms = args
                 .get("wait_ms")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(500)
+                .unwrap_or(0)
                 .min(10_000);
             if let Some(action) = args
                 .get("action")
@@ -541,22 +712,24 @@ impl Tool for BrowserSnapshotTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Inspect the current browser page as a compact view: URL, title, scroll %, viewport-first numbered [N] interactive elements (ads/dupes filtered), and readable text. Pass `filter` (keyword) on long pages to find matching links, buttons, inputs, and text lines anywhere on the page.".into(),
+            description: "Inspect the browser page: URL, title, scroll %, numbered [N] elements, and readable text. Pass `filter` on long pages to find matching items.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "filter": { "type": "string", "description": "Optional case-insensitive keyword filter to find matching elements & text anywhere on the page (e.g. 'Results', 'Sign in', 'FURIA')" },
-                    "max_text_chars": { "type": "integer", "description": "Max readable text chars to return (400..12000, default 2200)" },
-                    "max_elements": { "type": "integer", "description": "Max interactive elements to enumerate (10..120, default 35)" },
-                    "include_selectors": { "type": "boolean", "description": "Include CSS selectors map for debugging (default false)" },
-                    "wait_ms": { "type": "integer", "description": "Optional delay in milliseconds (0..10000, default 0) before snapshotting so animations or async updates settle" }
+                    "filter": { "type": "string", "description": "Case-insensitive keyword filter" },
+                    "max_text_chars": { "type": "integer", "description": "Max text chars (400..12000, default 2200)" },
+                    "max_elements": { "type": "integer", "description": "Max elements (10..120, default 35)" },
+                    "include_selectors": { "type": "boolean", "description": "Include CSS selectors (default false)" },
+                    "wait_ms": { "type": "integer", "description": "Pre-snapshot delay in ms (0..10000, default 0)" },
+                    "tab_id": { "type": "string", "description": "Target tab id" },
+                    "profile": { "type": "string", "description": "Browser profile id" }
                 }
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let driver = match resolve_driver(&self.driver) {
+            let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
@@ -601,6 +774,12 @@ impl Tool for BrowserSnapshotTool {
 
 // --- 3. browser_click --------------------------------------------------------
 
+tokio::task_local! { static DIRECT_LABEL: bool; }
+/// Available only for the duration of the current label click, including driver polling.
+pub fn direct_label_click() -> bool {
+    DIRECT_LABEL.try_with(|active| *active).unwrap_or(false)
+}
+
 pub struct BrowserClickTool {
     driver: Option<Arc<dyn BrowserDriver>>,
 }
@@ -621,32 +800,45 @@ impl Tool for BrowserClickTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Click, double-click, right-click, hover, drag, or drag-select text inside Gestu's built-in browser WITHOUT taking over the user's mouse or keyboard. Target by DOM `index` ([N]), `text`, or `selector`, OR pass `x` and `y` coordinates from `browser_screenshot` (`coord_space='screenshot'` default, or `'viewport'` CSS px — works on canvas games, custom controls, sliders, and overlays). Pass `end_x`+`end_y` to drag or select text inside the page.".into(),
+            description: "Click, hover, or drag inside the built-in browser (never moves OS mouse). Target by `index` [N], `text`, `selector`, or `(x, y)` (plus `end_x`/`end_y` to drag).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "index": { "type": "integer", "description": "1-based [N] element index from the latest page view (preferred for standard DOM controls)" },
-                    "text": { "type": "string", "description": "Visible button/link label text to match (also used as fallback if index shifted)" },
-                    "selector": { "type": "string", "description": "Optional CSS selector (e.g. 'button[type=submit]')" },
-                    "x": { "type": "number", "description": "X coordinate inside the built-in browser (use with y for canvas, custom UI, or visual clicking without moving the OS cursor)" },
-                    "y": { "type": "number", "description": "Y coordinate inside the built-in browser (use with x)" },
-                    "end_x": { "type": "number", "description": "Optional destination X coordinate for in-browser drag or text drag-selection (use with end_y)" },
-                    "end_y": { "type": "number", "description": "Optional destination Y coordinate for in-browser drag or text drag-selection (use with end_x)" },
-                    "coord_space": { "type": "string", "enum": ["screenshot", "viewport"], "description": "Coordinate space for x/y/end_x/end_y: 'screenshot' (default, pixel coords on browser_screenshot) or 'viewport' (CSS pixels)" },
-                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button for coordinate clicks/drags (default 'left')" },
-                    "double": { "type": "boolean", "description": "Double-click at (x, y) (default false)" },
-                    "hover_only": { "type": "boolean", "description": "Move/hover pointer to (x, y) without clicking (default false)" },
-                    "wait_ms": { "type": "integer", "description": "Optional extra delay in milliseconds (0..10000, default 0) after clicking/dragging before re-capturing the page view, useful for animations or transitions" }
+                    "frame_id":{"type":"string","description":"Latest image ID for this tab"},
+                    "observe":{"type":"boolean","description":"Return the next browser image with this result"},
+                    "intent_id":{"type":"string","description":"Reuse for retries of the same action"},
+                    "track":{"type":"boolean","description":"For a moving pixel target click its center from one screenshot. Reacquire locally just before input."},
+                    "report_expected":{"type":"boolean","description":"With finish and expect_text, return the exact verified text as final answer."},
+                    "finish":{"type":"boolean","description":"End immediately on final click. Return Done or the verified expected text."},
+                    "expect_text":{"type":"string","description":"Wait locally for this page text after input"},
+                    "timeout_ms":{"type":"integer","maximum":10000},
+                    "index": { "type": "integer", "description": "1-based [N] element index" },
+                    "text": { "type": "string", "description": "Visible label text to match" },
+                    "selector": { "type": "string", "description": "CSS selector" },
+                    "x": { "type": "number", "description": "X coordinate (with y, for canvas/custom UI)" },
+                    "y": { "type": "number", "description": "Y coordinate (with x)" },
+                    "end_x": { "type": "number", "description": "Drag destination X (with end_y)" },
+                    "end_y": { "type": "number", "description": "Drag destination Y (with end_x)" },
+                    "coord_space": { "type": "string", "enum": ["screenshot", "viewport"], "description": "Coord space: 'screenshot' (default) or 'viewport' CSS px" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left')" },
+                    "double": { "type": "boolean", "description": "Double-click (default false)" },
+                    "hover_only": { "type": "boolean", "description": "Hover without clicking (default false)" },
+                    "wait_ms": { "type": "integer", "description": "Post-action delay in ms (0..10000, default 0)" },
+                    "tab_id": { "type": "string", "description": "Target tab id" },
+                    "profile": { "type": "string", "description": "Browser profile id" }
                 }
             }),
         }
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let driver = match resolve_driver(&self.driver) {
+            let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
+            if ctx.gates.is_some() && !ctx.unattended && let Err(e)=driver.prepare_input().await{
+                return json!({"success":false,"error":e});
+            }
             let wait_ms = args
                 .get("wait_ms")
                 .and_then(|v| v.as_u64())
@@ -654,6 +846,22 @@ impl Tool for BrowserClickTool {
                 .min(10_000);
             let x = args.get("x").and_then(|v| v.as_f64()).filter(|n| n.is_finite());
             let y = args.get("y").and_then(|v| v.as_f64()).filter(|n| n.is_finite());
+            if args["track"]==true && !ctx.settings.is_tool_enabled("browser_screenshot",true){
+                return json!({"success":false,"error":"Tracking needs browser screenshots"});
+            }
+            let ends=args.get("end_x").is_some() || args.get("end_y").is_some();
+            let hover = args["hover_only"] == true;
+            if ["hover_only", "double"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_boolean()))
+                || (hover && (ends || args["double"] == true || args["finish"] == true))
+                || (x.is_none() && (args["double"] == true || args.get("button").is_some_and(|b|b!="left"))) {
+                return json!({"success":false,"error":"Invalid pointer options. Use a boolean hover_only alone for hovering. Use coordinates for double or non-left clicks."});
+            }
+            if ((args.get("x").is_some()||args.get("y").is_some()||ends) && (x.is_none()||y.is_none())) ||
+                (ends && (args["end_x"].as_f64().is_none()||args["end_y"].as_f64().is_none())) ||
+                args["coord_space"].as_str().is_some_and(|s|!matches!(s,"viewport"|"screenshot")) ||
+                args["button"].as_str().is_some_and(|s|!matches!(s,"left"|"middle"|"right")){
+                return json!({"success":false,"error":"Invalid pointer input. Use complete x/y and end_x/end_y pairs."});
+            }
             if let (Some(x), Some(y)) = (x, y) {
                 let end_x = args.get("end_x").and_then(|v| v.as_f64()).filter(|n| n.is_finite());
                 let end_y = args.get("end_y").and_then(|v| v.as_f64()).filter(|n| n.is_finite());
@@ -678,7 +886,7 @@ impl Tool for BrowserClickTool {
                 } else if double {
                     format!("Double-click ({x:.0}, {y:.0}) [{coord_space}]")
                 } else {
-                    format!("Click ({x:.0}, {y:.0}) [{coord_space}]")
+                    format!("{} ({x:.0}, {y:.0}) [{coord_space}]",if args["track"]==true{"Track and click near"}else{"Click"})
                 };
                 if let Err(e) = confirm_browser_action(
                     ctx,
@@ -701,16 +909,8 @@ impl Tool for BrowserClickTool {
                     double,
                     hover_only,
                 };
-                return match driver.click_at(req).await {
-                    Ok(mut v) => {
-                        if wait_ms > 0 && v.get("success").and_then(|s| s.as_bool()).unwrap_or(false) {
-                            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-                            if let Ok(fresh) = driver.snapshot(2_200, 35, None, false).await {
-                                merge_settled_snapshot(&mut v, &fresh);
-                            }
-                        }
-                        v
-                    }
+                return match crate::activity::during_input(driver.click_at(req)).await {
+                    Ok(v) => observe_action(driver.as_ref(),ctx,&args,v,wait_ms).await,
                     Err(e) => json!({ "success": false, "error": e }),
                 };
             }
@@ -738,8 +938,8 @@ impl Tool for BrowserClickTool {
                 .unwrap_or_default();
             if let Err(e) = confirm_browser_action(
                 ctx,
-                "Click in built-in browser",
-                &format!("Click {target_desc}"),
+                if hover { "Hover in built-in browser" } else { "Click in built-in browser" },
+                &format!("{} {target_desc}", if hover { "Hover over" } else { "Click" }),
                 vec![("Target".into(), target_desc.clone())],
                 &target_desc,
             )
@@ -747,16 +947,16 @@ impl Tool for BrowserClickTool {
             {
                 return e;
             }
-            match driver.click(index, selector, text).await {
-                Ok(mut v) => {
-                    if wait_ms > 0 && v.get("success").and_then(|s| s.as_bool()).unwrap_or(false) {
-                        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-                        if let Ok(fresh) = driver.snapshot(2_200, 35, None, false).await {
-                            merge_settled_snapshot(&mut v, &fresh);
-                        }
-                    }
-                    v
-                }
+            let direct = args["unique_text"] == true && text.is_some() && !hover
+                && index.is_none() && selector.is_none() && args["finish"] == true
+                && args.get("expect_text").is_none() && args["observe"] != true;
+            let action = if hover {
+                driver.hover(index, selector, text)
+            } else {
+                driver.click(index, selector, text)
+            };
+            match crate::activity::during_input(DIRECT_LABEL.scope(direct, action)).await {
+                Ok(v) => observe_action(driver.as_ref(),ctx,&args,v,wait_ms).await,
                 Err(e) => json!({ "success": false, "error": e }),
             }
         })
@@ -785,28 +985,38 @@ impl Tool for BrowserTypeTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Type text or send keyboard keys/shortcuts inside Gestu's built-in browser WITHOUT taking over the user's OS keyboard. Target a form field by `index` ([N]), `label`, or `selector`, OR omit them to send direct in-browser keyboard input into the focused page/canvas (e.g. `press_key='Space'`, `'Enter'`, `'ArrowRight'`, `'Ctrl+A'`, or game hotkeys).".into(),
+            description: "Type text or send keys inside the built-in browser (never steals OS keyboard). Target by `index` [N], `label`, or `selector`, or omit to send to the focused element/canvas.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "index": { "type": "integer", "description": "1-based [N] element index from the latest page view" },
-                    "label": { "type": "string", "description": "Visible label, placeholder, aria-label, or field name (e.g. 'Search')" },
-                    "selector": { "type": "string", "description": "Optional CSS selector for the input field" },
-                    "text": { "type": "string", "description": "Text or select-option label/value to enter (optional if press_key is set)" },
+                    "frame_id":{"type":"string","description":"Latest image ID for this tab"},
+                    "observe":{"type":"boolean","description":"Return the next browser image with this result"},
+                    "intent_id":{"type":"string","description":"Reuse for retries of the same action"},
+                    "expect_text":{"type":"string","description":"Wait locally for this page text after input"},
+                    "timeout_ms":{"type":"integer","maximum":10000},
+                    "index": { "type": "integer", "description": "1-based [N] element index" },
+                    "label": { "type": "string", "description": "Field label, placeholder, or aria-label" },
+                    "selector": { "type": "string", "description": "CSS selector" },
+                    "text": { "type": "string", "description": "Text or select option to enter" },
                     "clear": { "type": "boolean", "description": "Clear existing value first (default true)" },
-                    "submit": { "type": "boolean", "description": "Press Enter / submit enclosing form after typing and wait for new page view (default false)" },
-                    "press_key": { "type": "string", "description": "Key or shortcut to dispatch inside the browser (e.g. 'Enter', 'Escape', 'Tab', 'Space', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Ctrl+A', 'Ctrl+C', or a single key like 'h')" },
-                    "wait_ms": { "type": "integer", "description": "Optional extra delay in milliseconds (0..10000, default 0) after typing/submitting before refreshing the page view" }
+                    "submit": { "type": "boolean", "description": "Submit/Enter after typing (default false)" },
+                    "press_key": { "type": "string", "description": "Key or chord (e.g. 'Enter', 'Escape', 'Space', 'ArrowRight', 'Ctrl+A')" },
+                    "wait_ms": { "type": "integer", "description": "Post-action delay in ms (0..10000, default 0)" },
+                    "tab_id": { "type": "string", "description": "Target tab id" },
+                    "profile": { "type": "string", "description": "Browser profile id" }
                 }
             }),
         }
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let driver = match resolve_driver(&self.driver) {
+            let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
+            if ctx.gates.is_some() && !ctx.unattended && let Err(e)=driver.prepare_input().await{
+                return json!({"success":false,"error":e});
+            }
             let text = args
                 .get("text")
                 .and_then(|v| v.as_str())
@@ -864,19 +1074,11 @@ impl Tool for BrowserTypeTool {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 .min(10_000);
-            match driver
-                .type_text(index, selector, label, text, clear, submit, press_key)
+            match crate::activity::during_input(driver
+                .type_text(index, selector, label, text, clear, submit, press_key))
                 .await
             {
-                Ok(mut v) => {
-                    if wait_ms > 0 && v.get("success").and_then(|s| s.as_bool()).unwrap_or(false) {
-                        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-                        if let Ok(fresh) = driver.snapshot(2_200, 35, None, false).await {
-                            merge_settled_snapshot(&mut v, &fresh);
-                        }
-                    }
-                    v
-                }
+                Ok(v) => observe_action(driver.as_ref(),ctx,&args,v,wait_ms).await,
                 Err(e) => json!({ "success": false, "error": e }),
             }
         })
@@ -905,22 +1107,29 @@ impl Tool for BrowserScrollTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Scroll the built-in browser page ('down', 'up', 'top', 'bottom') or scroll an `index`/`selector` into view, then automatically return the refreshed viewport-first compact page view with updated [N] interactive elements.".into(),
+            description: "Scroll the browser page (down/up/top/bottom) or scroll an `index`/`selector` into view, returning refreshed [N] elements.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "direction": { "type": "string", "enum": ["down", "up", "top", "bottom"], "description": "Scroll direction (default 'down')" },
-                    "amount": { "type": "integer", "description": "Pixels to scroll for up/down (default 700)" },
-                    "index": { "type": "integer", "description": "Optional 1-based [N] element index to scroll into view" },
-                    "selector": { "type": "string", "description": "Optional CSS selector to scroll into view" },
-                    "wait_ms": { "type": "integer", "description": "Optional delay in milliseconds (0..10000, default 0) after scrolling before refreshing the page view (for lazy-loaded content)" }
+                    "frame_id":{"type":"string","description":"Latest image ID for this tab"},
+                    "observe":{"type":"boolean","description":"Return the next browser image with this result"},
+                    "intent_id":{"type":"string","description":"Reuse for retries of the same action"},
+                    "expect_text":{"type":"string","description":"Wait locally for this page text after input"},
+                    "timeout_ms":{"type":"integer","maximum":10000},
+                    "direction": { "type": "string", "enum": ["down", "up", "top", "bottom"], "description": "Direction (default 'down')" },
+                    "amount": { "type": "integer", "description": "Pixels for up/down (default 700)" },
+                    "index": { "type": "integer", "description": "Element [N] to scroll into view" },
+                    "selector": { "type": "string", "description": "CSS selector to scroll into view" },
+                    "wait_ms": { "type": "integer", "description": "Post-scroll delay in ms (0..10000, default 0)" },
+                    "tab_id": { "type": "string", "description": "Target tab id" },
+                    "profile": { "type": "string", "description": "Browser profile id" }
                 }
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let driver = match resolve_driver(&self.driver) {
+            let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
@@ -947,16 +1156,8 @@ impl Tool for BrowserScrollTool {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 .min(10_000);
-            match driver.scroll(direction, amount, index, selector).await {
-                Ok(mut v) => {
-                    if wait_ms > 0 && v.get("success").and_then(|s| s.as_bool()).unwrap_or(false) {
-                        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-                        if let Ok(fresh) = driver.snapshot(2_200, 35, None, false).await {
-                            merge_settled_snapshot(&mut v, &fresh);
-                        }
-                    }
-                    v
-                }
+            match crate::activity::during_input(driver.scroll(direction, amount, index, selector)).await {
+                Ok(v) => observe_action(driver.as_ref(),ctx,&args,v,wait_ms).await,
                 Err(e) => json!({ "success": false, "error": e }),
             }
         })
@@ -985,11 +1186,13 @@ impl Tool for BrowserEvalTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Run JavaScript inside the active page of Gestu's built-in WebView2 browser and return its JSON result (supports `return ...` or an expression, including `await`). Ideal for inspecting DOM state, computed CSS, or verifying web apps you built.".into(),
+            description: "Run JavaScript in the browser page (supports `return` and `await`) and return its JSON result.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "expression": { "type": "string", "description": "JavaScript expression or function body returning a JSON-serializable value" }
+                    "expression": { "type": "string", "description": "JS expression or body returning JSON" },
+                    "tab_id": { "type": "string", "description": "Target tab id" },
+                    "profile": { "type": "string", "description": "Browser profile id" }
                 },
                 "required": ["expression"]
             }),
@@ -997,7 +1200,7 @@ impl Tool for BrowserEvalTool {
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let driver = match resolve_driver(&self.driver) {
+            let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
@@ -1052,19 +1255,23 @@ impl Tool for BrowserScreenshotTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Capture a visual JPEG screenshot of the browser viewport (WebView2 or Google Chrome Debug Mode) and attach it inline with `width`/`height` and `viewport_width`/`viewport_height`. Supports native Hi-DPI region crop/zoom (`x`, `y`, optional `width`/`height`, `zoom: 1..4`, `grid_overlay: true`) — to minimize vision token cost on multi-step visual loops, take one overview shot first and then crop only the active region (`x`, `y`, `width`, `height`, `zoom: 1..2`) on follow-up captures, or pass `image_path` to zoom an existing image file.".into(),
+            description: "Render the built-in WebView browser page viewport (DOM & web content) to JPEG for visual inspection, with optional sub-region magnification or saved tab-frame inspection.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "wait_ms": { "type": "integer", "description": "Optional delay in milliseconds (0..10000, default 0) before capturing to let animations or async UI settle" },
-                    "x": { "type": "number", "description": "Optional X coordinate to zoom/crop around (top-left if width/height given, or center if omitted)" },
-                    "y": { "type": "number", "description": "Optional Y coordinate to zoom/crop around (top-left if width/height given, or center if omitted)" },
-                    "width": { "type": "number", "description": "Optional crop width in coord_space units (default 320 when x/y given without width)" },
-                    "height": { "type": "number", "description": "Optional crop height in coord_space units (default 220 when x/y given without height)" },
-                    "coord_space": { "type": "string", "enum": ["screenshot", "viewport"], "description": "Coordinate system for x/y/width/height: 'screenshot' (default, matches last browser_screenshot) or 'viewport' (CSS px)" },
-                    "zoom": { "type": "number", "description": "Hi-DPI zoom scale factor 1.0..4.0 (default 2.5 when cropping a region)" },
-                    "grid_overlay": { "type": "boolean", "description": "Overlay crisp coordinate grid lines + axis numbers (default true when zooming a region, false on full viewport)" },
-                    "image_path": { "type": "string", "description": "Optional path to an existing screenshot or image file on disk to crop & zoom directly without re-capturing the live page" }
+                    "frame_id":{"type":"string","description":"Latest image ID for this tab"},
+                    "wait_for_change_ms":{"type":"integer","minimum":0,"maximum":2500,"description":"Wait locally for visible change since the last full image."},
+                    "wait_ms":{"type":"integer","minimum":0,"maximum":10000},
+                    "x": { "type": "number", "description": "Horizontal viewport origin (top-left if bounds supplied, else focal point)" },
+                    "y": { "type": "number", "description": "Vertical viewport origin (top-left if bounds supplied, else focal point)" },
+                    "width": { "type": "number", "description": "Sub-region horizontal span in px (default 320)" },
+                    "height": { "type": "number", "description": "Sub-region vertical span in px (default 220)" },
+                    "coord_space": { "type": "string", "enum": ["screenshot", "viewport"], "description": "Coordinate basis: 'screenshot' (default) or 'viewport' CSS px" },
+                    "zoom": { "type": "number", "description": "Magnification factor 1.0..4.0 (default 2.5 for sub-region)" },
+                    "grid_overlay": { "type": "boolean", "description": "Overlay pixel ruler lines for click accuracy (default false)" },
+                    "image_path": { "type": "string", "description": "Saved web frame file to magnify directly instead of live rendering" },
+                    "tab_id": { "type": "string", "description": "Target browser tab id" },
+                    "profile": { "type": "string", "description": "Isolated browser profile id" }
                 }
             }),
         }
@@ -1094,14 +1301,14 @@ impl Tool for BrowserScreenshotTool {
                 let grid = args
                     .get("grid_overlay")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                    .unwrap_or(false);
                 return match zoom_image_file(&src, &out_dir, cx, cy, width, height, zoom, grid) {
                     Ok(v) => v,
                     Err(e) => json!({ "success": false, "error": e }),
                 };
             }
 
-            let driver = match resolve_driver(&self.driver) {
+            let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
@@ -1112,6 +1319,9 @@ impl Tool for BrowserScreenshotTool {
                 .min(10_000);
             if wait_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            }
+            if (args.get("x").is_some()||args.get("y").is_some()) && (x.is_none()||y.is_none()) {
+                return json!({"success":false,"error":"Supply both crop coordinates."});
             }
             let region = match (x, y) {
                 (Some(rx), Some(ry)) => {
@@ -1137,15 +1347,24 @@ impl Tool for BrowserScreenshotTool {
             let grid_overlay = args
                 .get("grid_overlay")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(region.is_some());
+                .unwrap_or(false);
 
-            let res = if region.is_some() || grid_overlay {
+            let mut res = if region.is_some() || grid_overlay {
                 driver
-                    .screenshot_with_options(out_dir, region, grid_overlay)
+                    .screenshot_with_options(out_dir.clone(), region, grid_overlay)
                     .await
             } else {
-                driver.screenshot(out_dir).await
+                driver.screenshot(out_dir.clone()).await
             };
+            let wait=args["wait_for_change_ms"].as_u64().unwrap_or(0).min(2500);
+            let start=std::time::Instant::now();
+            while x.is_none() && !grid_overlay && wait>0 && start.elapsed().as_millis()<u128::from(wait)
+                && res.as_ref().is_ok_and(|v|v["visual_change"]==false)
+                && gestu_llm::control::TURN.try_with(|_|()).is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                if let Err(e)=crate::control::check(){return json!({"success":false,"error":e})}
+                res=driver.screenshot(out_dir.clone()).await;
+            }
             match res {
                 Ok(v) => v,
                 Err(e) => json!({ "success": false, "error": e }),
@@ -1190,18 +1409,20 @@ impl Tool for BrowserTabsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "List, open, switch, or close browser tabs (full multi-tab support when connected to Google Chrome Debug Mode / CDP).".into(),
+            description: "Manage browser tabs and isolated user profiles (separate cookies/storage).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "new", "switch", "close"],
-                        "description": "Tab operation: 'list' (default), 'new' (open a new tab), 'switch' (activate tab by index or tab_id), or 'close'."
+                        "enum": ["list", "new", "switch", "close", "list_profiles", "new_profile", "switch_profile", "purge_profile", "delete_profile", "purge_subagent_profiles"],
+                        "description": "Operation (default 'list'). `purge_profile`/`delete_profile`/`purge_subagent_profiles` are destructive and require user approval."
                     },
-                    "url": { "type": "string", "description": "Optional URL when action='new' (default 'about:blank')." },
-                    "index": { "type": "integer", "description": "1-based tab index from action='list' for 'switch' or 'close'." },
-                    "tab_id": { "type": "string", "description": "Optional Chrome target id for 'switch' or 'close'." }
+                    "url": { "type": "string", "description": "URL for action='new'" },
+                    "index": { "type": "integer", "description": "1-based tab index for 'switch'/'close'" },
+                    "tab_id": { "type": "string", "description": "Tab id for 'switch'/'close'" },
+                    "profile": { "type": "string", "description": "Profile id (or 'all' with action='list')" },
+                    "label": { "type": "string", "description": "Display name for action='new_profile'" }
                 }
             }),
         }
@@ -1213,7 +1434,7 @@ impl Tool for BrowserTabsTool {
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         let driver_override = self.driver.clone();
         Box::pin(async move {
-            let driver = match resolve_driver(&driver_override) {
+            let driver = match resolve_driver_for(&driver_override, &args, ctx) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
@@ -1221,7 +1442,21 @@ impl Tool for BrowserTabsTool {
                 .get("action")
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| matches!(s.as_str(), "list" | "new" | "switch" | "close"))
+                .filter(|s| {
+                    matches!(
+                        s.as_str(),
+                        "list"
+                            | "new"
+                            | "switch"
+                            | "close"
+                            | "list_profiles"
+                            | "new_profile"
+                            | "switch_profile"
+                            | "purge_profile"
+                            | "delete_profile"
+                            | "purge_subagent_profiles"
+                    )
+                })
                 .unwrap_or_else(|| "list".to_string());
             let url = args
                 .get("url")
@@ -1237,17 +1472,123 @@ impl Tool for BrowserTabsTool {
                 .get("index")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
+            let profile = match args
+                .get("profile")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => match sanitize_browser_profile_id(raw) {
+                    Some(clean) => Some(clean),
+                    None => {
+                        return json!({
+                            "success": false,
+                            "error": format!("Invalid browser profile id '{raw}'. Use letters, digits, '-' or '_'.")
+                        });
+                    }
+                },
+                None => None,
+            };
+            let label = args
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
 
-            if action != "list"
+            let is_destructive_purge = matches!(
+                action.as_str(),
+                "purge_profile" | "delete_profile" | "purge_subagent_profiles"
+            );
+            if is_destructive_purge {
+                if ctx.unattended || ctx.subagent_mode.is_some() {
+                    return json!({
+                        "success": false,
+                        "policy_denied": true,
+                        "error": "Purging browser profiles is a destructive action that requires interactive user approval and cannot be run unattended or by a subagent."
+                    });
+                }
+                let target_desc = if action == "purge_subagent_profiles" {
+                    "All ephemeral subagent browser profiles (sub-*)".to_string()
+                } else {
+                    let Some(ref p) = profile else {
+                        return json!({
+                            "success": false,
+                            "error": "'profile' is required for purge_profile / delete_profile."
+                        });
+                    };
+                    if p.eq_ignore_ascii_case("default") {
+                        return json!({
+                            "success": false,
+                            "error": "Cannot purge the 'default' browser profile."
+                        });
+                    }
+                    format!("Browser profile '{p}' (permanently deletes cookies, logins, and WebView2 data)")
+                };
+                if let Some(gates) = &ctx.gates {
+                    let approved = gates
+                        .action
+                        .confirm_action_mandatory(
+                            DestructiveActionType::HostFileDelete,
+                            "Purge browser profile data",
+                            target_desc.clone(),
+                            vec![
+                                ("Action".into(), action.clone()),
+                                ("Target".into(), target_desc.clone()),
+                                (
+                                    "Warning".into(),
+                                    "Closes all tabs in the profile and permanently deletes its cookies, logins, cache, and storage on disk.".into(),
+                                ),
+                            ],
+                            format!("browser_profile_purge:{}", profile.as_deref().unwrap_or("subagents")),
+                            ctx.conversation_id.clone(),
+                        )
+                        .await;
+                    if !approved {
+                        return json!({
+                            "success": false,
+                            "error": "User declined destructive browser profile purge."
+                        });
+                    }
+                } else {
+                    return json!({
+                        "success": false,
+                        "policy_denied": true,
+                        "error": "Cannot purge browser profile without an interactive user approval gate."
+                    });
+                }
+                let profile_action = if action == "purge_subagent_profiles" {
+                    "purge_subagents"
+                } else {
+                    "purge"
+                };
+                return match driver.manage_profiles(profile_action, profile, label).await {
+                    Ok(v) => v,
+                    Err(e) => json!({ "success": false, "error": e }),
+                };
+            }
+
+            if ctx.subagent_mode.is_some()
+                && matches!(action.as_str(), "new_profile" | "switch_profile")
+            {
+                return json!({
+                    "success": false,
+                    "policy_denied": true,
+                    "error": "Subagents are pinned to their assigned browser profile and cannot create or switch browser profiles."
+                });
+            }
+
+            let is_readonly = matches!(action.as_str(), "list" | "list_profiles");
+            if !is_readonly
                 && let Err(denied) = confirm_browser_action(
                     ctx,
-                    "Manage browser tab",
-                    &format!("Browser tab action: {action}"),
+                    "Manage browser tab or profile",
+                    &format!("Browser action: {action}"),
                     vec![
                         ("Action".into(), action.clone()),
                         (
                             "Target".into(),
                             url.clone()
+                                .or_else(|| profile.clone())
                                 .or_else(|| tab_id.clone())
                                 .or_else(|| index.map(|i| format!("tab #{i}")))
                                 .unwrap_or_else(|| "active tab".into()),
@@ -1258,6 +1599,22 @@ impl Tool for BrowserTabsTool {
                 .await
             {
                 return denied;
+            }
+
+            if matches!(
+                action.as_str(),
+                "list_profiles" | "new_profile" | "switch_profile"
+            ) {
+                let profile_action = match action.as_str() {
+                    "list_profiles" => "list",
+                    "new_profile" => "new",
+                    "switch_profile" => "switch",
+                    _ => "list",
+                };
+                return match driver.manage_profiles(profile_action, profile, label).await {
+                    Ok(v) => v,
+                    Err(e) => json!({ "success": false, "error": e }),
+                };
             }
 
             match driver.manage_tabs(&action, url, tab_id, index).await {
@@ -1344,6 +1701,10 @@ mod tests {
                 .push(format!("click:{index:?}:{selector:?}:{text:?}"));
             Box::pin(async move { Ok(json!({ "success": true, "clicked": true })) })
         }
+        fn hover(&self,index:Option<usize>,selector:Option<String>,text:Option<String>) -> BrowserFuture {
+            self.log.lock().unwrap().push(format!("hover:{index:?}:{selector:?}:{text:?}"));
+            Box::pin(async { Ok(json!({"success":true,"hovered":true})) })
+        }
         fn click_at(&self, action: BrowserPointerAction) -> BrowserFuture {
             self.log.lock().unwrap().push(format!(
                 "click_at:{:.1},{:.1}->{:?},{:?}:{}:{}:d={}:h={}",
@@ -1407,6 +1768,52 @@ mod tests {
                 }))
             })
         }
+        fn scoped(&self, target: BrowserTarget) -> Option<Arc<dyn BrowserDriver>> {
+            self.log.lock().unwrap().push(format!(
+                "scoped:{:?}:{:?}",
+                target.profile, target.tab_id
+            ));
+            None
+        }
+        fn manage_tabs(
+            &self,
+            action: &str,
+            url: Option<String>,
+            tab_id: Option<String>,
+            index: Option<usize>,
+        ) -> BrowserFuture {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("tabs:{action}:{url:?}:{tab_id:?}:{index:?}"));
+            let act = action.to_string();
+            Box::pin(async move {
+                Ok(json!({
+                    "success": true,
+                    "action": act,
+                    "tabs": [{ "index": 1, "id": "tab-1", "url": "https://example.com", "active": true }]
+                }))
+            })
+        }
+        fn manage_profiles(
+            &self,
+            action: &str,
+            profile: Option<String>,
+            label: Option<String>,
+        ) -> BrowserFuture {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("profiles:{action}:{profile:?}:{label:?}"));
+            let act = action.to_string();
+            Box::pin(async move {
+                Ok(json!({
+                    "success": true,
+                    "action": act,
+                    "profile": profile,
+                }))
+            })
+        }
     }
 
     fn make_ctx() -> ToolContext {
@@ -1426,7 +1833,27 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         }
+    }
+
+    #[tokio::test]
+    async fn action_observes_once_and_stops_on_timeout() {
+        let fake=FakeBrowser::new();
+        let ctx=make_ctx();
+        let tool=BrowserClickTool::new(Some(fake.clone()));
+        for invalid in [json!({"x":3}),json!({"y":4,"index":1}),json!({"x":1,"y":1,"end_y":2})] {
+            assert_eq!(tool.execute(invalid,&ctx).await["success"],false);
+        }
+        assert!(fake.log.lock().unwrap().is_empty());
+        let observed=tool.execute(json!({"index":1,"expect_text":"Submit","observe":true}),&ctx).await;
+        assert_eq!(observed["verification"],"expected_text_found");
+        assert!(observed["_inline_image_path"].is_string());
+        let timeout=tool.execute(json!({"index":1,"expect_text":"absent","timeout_ms":0}),&ctx).await;
+        assert_eq!(timeout["verification"],"condition_unconfirmed");
+        assert_eq!(timeout["success"],false);
+        assert_eq!(fake.log.lock().unwrap().iter().filter(|s|s.starts_with("click:")).count(),2);
     }
 
     #[tokio::test]
@@ -1524,6 +1951,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn element_hover_never_falls_through_to_click() {
+        let fake = FakeBrowser::new();
+        let ctx = make_ctx();
+        let tool = BrowserClickTool::new(Some(fake.clone()));
+        for target in [json!({"index":6}),json!({"text":"Green"}),json!({"selector":"#green"})] {
+            let mut args = target.clone();
+            args["hover_only"] = json!(true);
+            args["observe"] = json!(true);
+            let result = tool.execute(args,&ctx).await;
+            assert_eq!(result["hovered"],true);
+            assert_eq!(tool.execute(target,&ctx).await["success"],true);
+        }
+        for args in [json!({"index":6,"hover_only":"true"}),
+            json!({"index":6,"hover_only":true,"double":true}),
+            json!({"x":4,"y":5,"end_x":8,"end_y":9,"hover_only":true})] {
+            assert_eq!(tool.execute(args,&ctx).await["success"],false);
+        }
+        let log=fake.log.lock().unwrap();
+        let dispatched:Vec<_>=log.iter().filter_map(|s|s.split_once(':').map(|x|x.0))
+            .filter(|kind| matches!(*kind,"hover"|"click"|"click_at")).collect();
+        assert_eq!(dispatched,["hover","click","hover","click","hover","click"]);
+    }
+
+    #[tokio::test]
     async fn browser_click_supports_in_browser_coords_drag_and_cdp_keys() {
         let fake = FakeBrowser::new();
         let ctx = make_ctx();
@@ -1573,9 +2024,121 @@ mod tests {
         assert_eq!(out["width"], 500);
         assert_eq!(out["height"], 375);
         assert_eq!(out["grid_overlay"], true);
+        let edge=zoom_image_file(&src_path,&dir,639.,479.,Some(100.),Some(100.),2.,false).unwrap();
+        assert_eq!(edge["clip_width"],1);
+        assert_eq!(edge["clip_height"],1);
         let out_file = PathBuf::from(out["_inline_image_path"].as_str().unwrap());
         assert!(out_file.is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn browser_profile_purge_requires_mandatory_approval_even_in_full_access_and_isolates_subagents() {
+        use crate::gates::ConsentGates;
+        use std::time::Duration;
+
+        let fake = FakeBrowser::new();
+        let tabs_tool = BrowserTabsTool::new(Some(fake.clone()));
+        let nav_tool = BrowserNavigateTool::new(Some(fake.clone()));
+
+        // 1. Fails closed without an interactive gate.
+        let ctx_no_gate = make_ctx();
+        let no_gate = tabs_tool
+            .execute(json!({ "action": "purge_profile", "profile": "work" }), &ctx_no_gate)
+            .await;
+        assert_eq!(no_gate["success"], false);
+        assert_eq!(no_gate["policy_denied"], true);
+
+        // 2. Rejects purging the built-in `default` profile.
+        let mut ctx_full = make_ctx();
+        ctx_full.settings.set_full_access_mode(true);
+        let gates = Arc::new(ConsentGates::new(ctx_full.settings.clone(), None));
+        ctx_full.gates = Some(gates.clone());
+        let ctx_full = Arc::new(ctx_full);
+
+        let def_err = tabs_tool
+            .execute(json!({ "action": "purge_profile", "profile": "default" }), &ctx_full)
+            .await;
+        assert_eq!(def_err["success"], false);
+        assert!(def_err["error"].as_str().unwrap().contains("default"));
+
+        // 3. Even under Full Access mode, purge_profile MUST prompt the user interactively!
+        let tabs_ref = BrowserTabsTool::new(Some(fake.clone()));
+        let ctx_decline = Arc::clone(&ctx_full);
+        let h_decline = tokio::spawn(async move {
+            tabs_ref
+                .execute(json!({ "action": "purge_profile", "profile": "work" }), &ctx_decline)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let pending = gates
+            .action
+            .current_pending()
+            .expect("purge_profile MUST prompt even in Full Access mode");
+        assert!(pending.title.contains("Purge browser profile"));
+        gates.action.resolve(pending.id, false);
+        let declined_out = h_decline.await.unwrap();
+        assert_eq!(declined_out["success"], false);
+        assert!(declined_out["error"].as_str().unwrap().contains("declined"));
+        assert!(
+            !fake.log.lock().unwrap().iter().any(|l| l.starts_with("profiles:purge")),
+            "declined purge must never invoke driver"
+        );
+
+        // 4. Approving the prompt executes the purge.
+        let tabs_ref2 = BrowserTabsTool::new(Some(fake.clone()));
+        let ctx_approve = Arc::clone(&ctx_full);
+        let h_approve = tokio::spawn(async move {
+            tabs_ref2
+                .execute(json!({ "action": "purge_subagent_profiles" }), &ctx_approve)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let pending2 = gates
+            .action
+            .current_pending()
+            .expect("purge_subagent_profiles MUST prompt interactively");
+        gates.action.resolve(pending2.id, true);
+        let approved_out = h_approve.await.unwrap();
+        assert_eq!(approved_out["success"], true);
+        assert!(
+            fake.log.lock().unwrap().iter().any(|l| l.starts_with("profiles:purge_subagents")),
+            "approved purge must invoke driver"
+        );
+
+        // 5. Subagents are pinned to their isolated browser_profile and cannot purge or escape.
+        let mut sub_ctx = make_ctx();
+        sub_ctx.unattended = true;
+        sub_ctx.subagent_mode = Some("readonly".into());
+        sub_ctx.browser_profile = Some("sub-aabbccdd".into());
+
+        let sub_purge = tabs_tool
+            .execute(json!({ "action": "purge_profile", "profile": "sub-aabbccdd" }), &sub_ctx)
+            .await;
+        assert_eq!(sub_purge["policy_denied"], true);
+
+        let sub_switch_prof = tabs_tool
+            .execute(json!({ "action": "switch_profile", "profile": "default" }), &sub_ctx)
+            .await;
+        assert_eq!(sub_switch_prof["policy_denied"], true);
+
+        let sub_escape = nav_tool
+            .execute(json!({ "url": "https://example.com", "profile": "default" }), &sub_ctx)
+            .await;
+        assert_eq!(sub_escape["policy_denied"], true);
+
+        let sub_own_nav = nav_tool
+            .execute(json!({ "url": "https://example.com" }), &sub_ctx)
+            .await;
+        assert_eq!(sub_own_nav["success"], true);
+        assert!(
+            fake.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "scoped:Some(\"sub-aabbccdd\"):None"),
+            "subagent navigate must auto-scope to its isolated browser_profile"
+        );
     }
 }

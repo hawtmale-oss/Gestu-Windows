@@ -209,6 +209,32 @@ impl ConversationStore {
         }))
     }
 
+    /// Import a batch atomically. A chat saved locally always owns its ID.
+    pub(crate) fn insert_missing_chats(&self, chats: &[Conversation]) -> Result<usize, DbError> {
+        let mut conn = lock_recover(&self.conn);
+        let tx = conn.transaction()?;
+        let mut added = 0;
+        for chat in chats {
+            let inserted = tx.execute(
+                "INSERT INTO conversationEntity (id,title,type,createdAt,updatedAt,shellTranscriptJson,pinned,folderId,archived,pinnedNotes,projectId,worktreeId,workTaskId)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(id) DO NOTHING",
+                params![chat.id,chat.title,chat.r#type,chat.created_at,chat.updated_at,
+                    serde_json::to_string(&chat.shell_transcript)?,chat.pinned,chat.folder_id,
+                    chat.archived,chat.pinned_notes,chat.project_id,chat.worktree_id,chat.work_task_id],
+            )?;
+            if inserted == 0 { continue; }
+            added += 1;
+            let mut stmt = tx.prepare(
+                "INSERT INTO messageEntity (conversationId,orderIndex,messageJson) VALUES (?1,?2,?3)",
+            )?;
+            for (i, message) in chat.messages.iter().enumerate() {
+                stmt.execute(params![chat.id,i as i64,serde_json::to_string(message)?])?;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
     pub fn upsert_conversation(&self, conv: &Conversation) -> Result<(), DbError> {
         let mut conn = lock_recover(&self.conn);
         let tx = conn.transaction()?;

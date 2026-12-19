@@ -1,0 +1,682 @@
+//! A short-lived, tool-free conversation alongside the active work turn.
+mod handoff;
+use super::*;
+use gestu_llm::engine::TurnEvent;
+use handoff::Route;
+use std::sync::RwLock;
+use tokio::sync::{mpsc, watch};
+
+pub struct Dialogue {
+    epoch: watch::Sender<u64>,
+    thinking: AtomicBool,
+    memory: RwLock<Vec<ChatMessage>>,
+    pending_input: RwLock<Option<String>>,
+    tail: RwLock<Option<String>>,
+    result: RwLock<Option<(String, String)>>,
+    last_heard: RwLock<Option<(Instant, String)>>,
+    ticker: RwLock<Vec<(String, String)>>,
+}
+
+impl Default for Dialogue {
+    fn default() -> Self {
+        Self {
+            epoch: watch::channel(0).0,
+            thinking: Default::default(),
+            memory: Default::default(),
+            pending_input: Default::default(),
+            tail: Default::default(),
+            result: Default::default(),
+            last_heard: Default::default(),
+            ticker: Default::default(),
+        }
+    }
+}
+impl Dialogue {
+    pub fn busy(&self) -> bool {
+        self.thinking.load(Ordering::SeqCst)
+    }
+    pub fn interrupt(&self) {
+        self.interrupt_speech();
+        write_recover(&self.result).take();
+    }
+    /// Interrupt a conversational reply without erasing a completed worker
+    /// report that has not yet been spoken. Session reset still clears both.
+    pub(super) fn interrupt_speech(&self) {
+        self.epoch.send_modify(|e| *e = e.wrapping_add(1));
+        self.thinking.store(false, Ordering::SeqCst);
+        write_recover(&self.tail).take();
+        if let Some(input) = write_recover(&self.pending_input).take() {
+            self.remember(&input, "Voice reply interrupted before handoff.");
+        }
+    }
+    pub fn reset(&self) {
+        self.interrupt();
+        write_recover(&self.memory).clear();
+        write_recover(&self.last_heard).take();
+        write_recover(&self.ticker).clear();
+    }
+    /// Only completed playback counts. Interrupted speech may never have reached the user.
+    pub(crate) fn heard(&self, text: &str) {
+        if !text.trim().is_empty() {
+            *write_recover(&self.last_heard) = Some((Instant::now(), excerpt(text, 360)));
+        }
+    }
+    pub(super) fn recent_speech(&self) -> Option<String> {
+        read_recover(&self.last_heard)
+            .as_ref()
+            .filter(|(when, _)| when.elapsed() < Duration::from_secs(90))
+            .map(|(_, line)| line.clone())
+    }
+    pub(crate) fn progress_blocked(&self) -> bool {
+        self.busy()
+            || read_recover(&self.tail).is_some()
+            || read_recover(&self.result).is_some()
+            || read_recover(&self.last_heard)
+                .as_ref()
+                .is_some_and(|(when, _)| when.elapsed() < Duration::from_secs(3))
+    }
+    fn remember(&self, user: &str, reply: &str) {
+        let mut items = write_recover(&self.ticker);
+        if items.len() >= 2 {
+            items.remove(0);
+        }
+        let preview = reply
+            .strip_prefix("Sent for work, completion unconfirmed: ")
+            .unwrap_or(reply);
+        items.push((excerpt(user, 180), excerpt(preview, 180)));
+        drop(items);
+        let mut m = write_recover(&self.memory);
+        m.push(line(ChatRole::User, user));
+        m.push(line(ChatRole::Assistant, reply));
+        // Up to 16 exchanges. Keep complete pairs under a character budget.
+        let mut chars = 0;
+        let keep = m
+            .rchunks_exact(2)
+            .take(16)
+            .take_while(|pair| {
+                chars += pair.iter().map(|v| v.text().chars().count()).sum::<usize>();
+                chars <= 12_000
+            })
+            .count()
+            * 2;
+        let discard = m.len() - keep;
+        m.drain(..discard);
+    }
+    pub fn caption(&self) -> Option<String> {
+        self.recent_speech()
+            .or_else(|| read_recover(&self.memory).last().map(|m| m.text()))
+    }
+
+    pub(super) fn ticker_items(&self) -> Vec<(String, String)> {
+        let mut items = read_recover(&self.ticker).clone();
+        if let Some(input) = read_recover(&self.pending_input).as_ref() {
+            if items.len() >= 2 {
+                items.remove(0);
+            }
+            items.push((excerpt(input, 180), String::from("…")));
+        }
+        items
+    }
+}
+
+/// Retain the latest detail even when the beginning of the message is long.
+fn excerpt(text: &str, limit: usize) -> String {
+    let s = text.trim();
+    if s.chars().take(limit + 1).count() <= limit {
+        return s.to_owned();
+    }
+    let start = s.char_indices().nth(limit / 3).unwrap().0;
+    let end = s.char_indices().rev().nth(limit - limit / 3 - 2).unwrap().0;
+    format!("{}…{}", &s[..start], &s[end..])
+}
+
+/// Include the request even after dozens of tool iterations. Never use tool
+/// payloads, attachments, internal reasoning, or status notes as spoken context.
+fn worker_context(chat: &[ChatMessage], stream: &str) -> String {
+    let mut recent = Vec::new();
+    let mut goal = None;
+    for msg in chat.iter().rev().filter(|m| !m.status_note) {
+        if msg.role == ChatRole::User && goal.is_none() {
+            let text = msg.text();
+            if !text.trim().is_empty() {
+                goal = Some(excerpt(&text, 600));
+            }
+        } else if msg.role == ChatRole::Assistant && recent.len() < 5 {
+            let text = msg.text();
+            if !text.trim().is_empty() {
+                recent.push(excerpt(&text, if recent.is_empty() { 540 } else { 200 }));
+            }
+        }
+        if goal.is_some() && recent.len() == 5 {
+            break;
+        }
+    }
+    recent.reverse();
+    let mut context = format!(
+        "Latest user request: {}\nRecent public replies, oldest first:\n{}",
+        goal.unwrap_or_default(),
+        recent.join("\n")
+    );
+    if !stream.trim().is_empty() {
+        context.push_str("\nLive public draft (unfinished, may change): ");
+        context.push_str(&excerpt(stream, 480));
+    }
+    context
+}
+
+fn line(role: ChatRole, text: &str) -> ChatMessage {
+    ChatMessage {
+        role,
+        id: uuid::Uuid::new_v4().to_string(),
+        parts: vec![MessagePart::Text(excerpt(text, 2400))],
+        attachments: vec![],
+        pending: false,
+        status_note: false,
+        responses_id: None,
+        timestamp_epoch_ms: chrono::Utc::now().timestamp_millis(),
+        stat: None,
+        ui_submission: None,
+        fallback_service_name: None,
+        created_files: vec![],
+    }
+}
+
+fn correction(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    let s = lower.strip_prefix("please ").unwrap_or(&lower);
+    [
+        "correction ",
+        "correction:",
+        "correction,",
+        "change the ",
+        "change that ",
+        "instead of ",
+        "update the ",
+        "revise the ",
+        "actually, use ",
+        "actually use ",
+        "for the final ",
+        "when you finish ",
+        "when the task finishes ",
+    ]
+    .iter()
+    .any(|prefix| s.starts_with(prefix))
+}
+
+fn direct_work(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    let s = lower.strip_prefix("please ").unwrap_or(&lower);
+    [
+        "click ",
+        "double click ",
+        "type ",
+        "press ",
+        "scroll ",
+        "open ",
+        "launch ",
+        "switch to ",
+        "move the mouse ",
+        "run the command ",
+        "take a screenshot",
+        "close the window",
+        "go to ",
+    ]
+    .iter()
+    .any(|prefix| s.starts_with(prefix))
+}
+
+pub(super) fn first_sentence(s: &str) -> Option<&str> {
+    // Wait for a word boundary so a decimal or partial control token is never spoken.
+    if s.trim_start()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("[WORK"))
+    {
+        return None;
+    }
+    s.char_indices().find_map(|(idx, ch)| {
+        let part = &s[..idx];
+        (ch.is_whitespace()
+            && part.len() >= 16
+            && part.ends_with(['.', '!', '?'])
+            && !["Dr.", "Mr.", "Ms.", "e.g.", "i.e."]
+                .iter()
+                .any(|x| part.ends_with(x)))
+        .then_some(part)
+        .filter(|part| !part.to_ascii_lowercase().contains("[work]"))
+    })
+}
+
+impl AppController {
+    pub(crate) fn dialogue_enabled(&self) -> bool {
+        self.voice_mode() && self.settings.voice_conversational_agent()
+    }
+    pub(crate) fn speak_worker_result(self: &Arc<Self>, id: String, text: String) {
+        if self.dialogue_enabled() {
+            let request = self.active_voice_task_context().unwrap_or_default();
+            let mut items = write_recover(&self.dialogue.ticker);
+            let request = excerpt(&request, 180);
+            if let Some(last) = items
+                .iter_mut()
+                .rev()
+                .find(|(q, a)| *q == request || *a == request)
+            {
+                last.1 = excerpt(&text, 180);
+            } else {
+                if items.len() >= 2 {
+                    items.remove(0);
+                }
+                items.push((request, excerpt(&text, 180)));
+            }
+        }
+        if self.dialogue_enabled()
+            && (self.dialogue.busy()
+                || self.capture.user_has_floor()
+                || read_recover(&self.is_speaking_msg_id).is_some())
+        {
+            *write_recover(&self.dialogue.result) = Some((id, text));
+        } else {
+            self.speak_message(id, text);
+        }
+    }
+    pub(crate) fn play_waiting_result(self: &Arc<Self>) -> bool {
+        if !self.dialogue_enabled()
+            || self.dialogue.busy()
+            || self.capture.user_has_floor()
+            || read_recover(&self.is_speaking_msg_id).is_some()
+        {
+            return false;
+        }
+        let tail = write_recover(&self.dialogue.tail).take();
+        if let Some(t) = tail {
+            self.say_dialogue(t);
+        } else {
+            let result = write_recover(&self.dialogue.result).take();
+            let Some((id, text)) = result else {
+                return false;
+            };
+            self.speak_message(id, text);
+        }
+        read_recover(&self.is_speaking_msg_id).is_some()
+    }
+    fn say_dialogue(self: &Arc<Self>, text: String) {
+        self.speak_message(format!("dialogue-{}", uuid::Uuid::new_v4()), text);
+    }
+    fn pass_to_worker(self: &Arc<Self>, original: &str, text: String, spoken: &str) {
+        let rt = self.active_runtime();
+        let record = format!(
+            "Sent for work, completion unconfirmed: {}",
+            excerpt(&text, 1000)
+        );
+        self.dialogue.remember(original, &record);
+        if self.dialogue_enabled() && rt.is_active() && !text.trim().is_empty() {
+            // Acknowledge receipt only. The tool may still be running or awaiting approval.
+            let ack = if correction(original) {
+                "Got it. I've queued that change."
+            } else {
+                "Got it. I've queued your request."
+            };
+            rt.pending_steering_count.fetch_add(1, Ordering::SeqCst);
+            rt.steering_queue.enqueue_acknowledged(text, ack.into());
+            if spoken.is_empty() {
+                self.say_dialogue(ack.into());
+            }
+            if !self.play_waiting_result() {
+                self.hand_back_voice();
+            }
+            return;
+        }
+        self.send_composer_message(text);
+        if !self.play_waiting_result() {
+            self.hand_back_voice();
+        }
+    }
+
+    pub(super) fn start_dialogue(self: &Arc<Self>, text: &str) -> bool {
+        if !self.dialogue_enabled() {
+            return false;
+        }
+        let utterance = text.trim().to_owned();
+        let has_voice_context = !read_recover(&self.dialogue.memory).is_empty();
+        let needs_context =
+            handoff::confirmation(text) || (has_voice_context && handoff::refers_back(text));
+        if !needs_context
+            && (direct_work(text)
+                || (self.active_runtime().is_active() && correction(text))
+                || !read_recover(&self.pending_attachments).is_empty())
+        {
+            self.pass_to_worker(text, utterance, "");
+            return true;
+        }
+        let Some(candidate) = self.voice_narrator_candidate(true) else {
+            if needs_context {
+                self.say_dialogue("Which action and option should I use?".into());
+            } else {
+                self.pass_to_worker(text, utterance, "");
+            }
+            return true;
+        };
+        let mut epoch = self.dialogue.epoch.subscribe();
+        *write_recover(&self.dialogue.pending_input) = Some(utterance.clone());
+        self.dialogue.thinking.store(true, Ordering::SeqCst);
+        let cid = read_recover(&self.current_conversation_id).clone();
+        let rt = self.active_runtime();
+        let tools = rt
+            .active_tools_snapshot()
+            .iter()
+            .take(4)
+            .map(|t| {
+                format!(
+                    "{} ({}s)",
+                    humanize_tool_name(&t.name),
+                    t.started_at.elapsed().as_secs()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let chat = read_recover(&self.chat_messages).clone();
+        let mut context = if rt.is_active() {
+            let stream = excerpt(&read_recover(&rt.stream_text), 480);
+            worker_context(&chat, &stream)
+        } else {
+            worker_context(&chat, "")
+        };
+        if let Some(heard) = self.dialogue.recent_speech() {
+            context.push_str("\nLast spoken words (resolve follow-ups like 'why that?'): ");
+            context.push_str(&heard);
+        }
+        let pending = rt
+            .steering_queue
+            .preview()
+            .into_iter()
+            .map(|(q, _)| q)
+            .chain(rt.steering_queue.snapshot())
+            .rev()
+            .take(3)
+            .map(|s| s.chars().take(240).collect::<String>())
+            .collect::<Vec<_>>();
+        let routing = handoff::ROUTING;
+        // A short acceptance belongs to the spoken proposal. Do not offer
+        // another candidate from an unrelated chat, progress line or queue.
+        let voice_decision = has_voice_context && handoff::confirmation(&utterance);
+        let prompt = format!(
+            "You're Gestu's conversational voice. {}\nHave a natural back-and-forth. Answer directly, usually in one to three short spoken sentences. Connect follow-ups to what the person just heard and the latest developments. Explain what changed and why it matters when relevant. Ask a brief follow-up when useful. Avoid repeated updates and canned acknowledgements. Distinguish drafts, intentions, pending requests and confirmed results. You have no tools. Never invent results. {routing}\nSeparate worker snapshot (context only)\nWorker active={}\nOperations={}\n{}",
+            self.settings.voice_agent_persona(),
+            rt.is_active(),
+            if voice_decision { "" } else { &tools },
+            if voice_decision {
+                "Resolve the acceptance from the voice messages alone. If there is no single agreed plan, ask which one. Return the complete task and constraints when the plan is clear.".into()
+            } else if pending.is_empty() {
+                context
+            } else {
+                format!(
+                    "{context}\nPending instructions, newest first (not completed): {pending:?}"
+                )
+            }
+        );
+        let mut history = read_recover(&self.dialogue.memory).clone();
+        history.push(line(ChatRole::User, &utterance));
+        let this = self.clone();
+        self.runtime.spawn(async move {
+            // STT and debug callers may be outside Tokio. The warm speaker owns a timer.
+            if let Some(req) = this.active_sherpa_request() {
+                this.tts.prewarm(&req);
+            }
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let turn = async {
+                let res = this
+                    .engine
+                    .run_turn_with_options(
+                        TurnParams {
+                            candidates: vec![candidate],
+                            history,
+                            system_prompt: Some(prompt),
+                            request_timeout: Some(Duration::from_secs(10)),
+                            allow_tools: false,
+                        },
+                        None,
+                        Some(&tx),
+                        None,
+                        TurnOptions {
+                            total_privacy: Some(this.settings.total_privacy_mode()),
+                            dry_run: Some(true),
+                            wire_tap_agent: Some("main/voice-dialogue".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                drop(tx);
+                res
+            };
+            let mut streamed = String::new();
+            let mut spoken = String::new();
+            let current = || {
+                this.dialogue_enabled()
+                    && *read_recover(&this.current_conversation_id) == cid
+                    && !this.capture.waiting.load(Ordering::SeqCst)
+            };
+            let listen = async {
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        TurnEvent::TextDelta(t) if spoken.is_empty() => {
+                            streamed.push_str(&t);
+                            if let Some(first) = first_sentence(&streamed)
+                                && current()
+                            {
+                                spoken = first.to_owned();
+                                this.say_dialogue(spoken.clone());
+                            }
+                        }
+                        TurnEvent::Completed {
+                            used_service_id,
+                            used_model_id,
+                            stats,
+                            ..
+                        } => {
+                            this.settings.append_response_stat(
+                                crate::state::response_stat_from_turn(
+                                    &used_service_id,
+                                    &used_model_id,
+                                    &stats,
+                                    chrono::Utc::now().timestamp_millis(),
+                                ),
+                            );
+                            break;
+                        }
+                        TurnEvent::Failed(_) => break,
+                        _ => {}
+                    }
+                }
+            };
+            let run = async { tokio::join!(turn, listen).0 };
+            let reply = tokio::select! {
+                biased;
+                _=epoch.changed()=>return,
+                res=tokio::time::timeout(Duration::from_secs(10),run)=>res.ok().and_then(Result::ok)
+                    .and_then(|h|h.last().filter(|m|m.role==ChatRole::Assistant).map(|m|m.text()))
+            };
+            if epoch.has_changed().unwrap_or(true) {
+                return;
+            }
+            write_recover(&this.dialogue.pending_input).take();
+            this.dialogue.thinking.store(false, Ordering::SeqCst);
+            if !current() {
+                this.hand_back_voice();
+                return;
+            }
+            let answer = reply.unwrap_or_else(|| {
+                if spoken.is_empty() {
+                    "I couldn't answer that just now. Could you try again?".into()
+                } else {
+                    spoken.clone()
+                }
+            });
+            // Route once, only after completion. The first sentence may
+            // already be playing when a trailing marker arrives.
+            let answer = match handoff::resolve(&answer, &utterance, has_voice_context) {
+                Route::Forward(task) => {
+                    this.pass_to_worker(&utterance, task, &spoken);
+                    return;
+                }
+                Route::Clarify => {
+                    format!("{spoken} Which option should I use, and what should I do with it?")
+                }
+                Route::Speak => answer,
+            };
+            this.dialogue.remember(&utterance, &answer);
+            let rest = answer.strip_prefix(&spoken).unwrap_or_default().trim();
+            if !rest.is_empty() {
+                *write_recover(&this.dialogue.tail) = Some(rest.to_owned());
+            }
+            if !this.play_waiting_result() {
+                this.hand_back_voice();
+            }
+            let _ = this.ui_tx.send(UiNotification::Refresh);
+        });
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ticker_keeps_two_exchanges_and_clears_when_chat_changes() {
+        let d = Dialogue::default();
+        for i in 1..=3 {
+            d.remember(&format!("Question {i}"), "Answer");
+        }
+        assert_eq!(d.ticker_items()[0].0, "Question 2");
+        assert_eq!(d.ticker_items()[1].0, "Question 3");
+        d.reset();
+        assert!(d.ticker_items().is_empty());
+    }
+
+    #[test]
+    fn interrupted_user_choice_is_retained_without_dispatch() {
+        let d = Dialogue::default();
+        *write_recover(&d.pending_input) = Some("The compact layout, no animation.".into());
+        d.interrupt_speech();
+        d.interrupt_speech();
+        assert_eq!(read_recover(&d.memory).len(), 2);
+        assert!(read_recover(&d.memory)[0].text().contains("no animation"));
+        d.reset();
+        assert!(read_recover(&d.memory).is_empty());
+    }
+
+    #[test]
+    fn handoff_after_spoken_preface_routes_only_a_terminal_marker() {
+        let work_handoff = |answer: &str| {
+            matches!(
+                handoff::resolve(answer, "Check the monthly report", true),
+                Route::Forward(_)
+            )
+        };
+        for answer in [
+            "[WORK]",
+            "Sure, I'll check the report. [WORK]",
+            "Let me check that for you. I'll use the new file.\n\n[WORK]",
+            "Okay! [work].",
+        ] {
+            assert!(work_handoff(answer));
+            for (offset, _) in answer.char_indices() {
+                if let Some(chunk) = first_sentence(&answer[..offset]) {
+                    assert!(!chunk.to_lowercase().contains("[work]"));
+                }
+            }
+        }
+        for answer in [
+            "The token is [WORK]",
+            "Explain [WORK] to me.",
+            "I'll check. [WOR",
+            "The marker is `[WORK]`.",
+            "I'll check. [WORK] means a handoff.",
+            "",
+        ] {
+            assert!(!work_handoff(answer));
+        }
+    }
+
+    #[test]
+    fn busy_history_preserves_goal_and_live_tail_without_internal_data() {
+        let mut chat = vec![line(ChatRole::User, "compare the last two statements")];
+        for n in 0..30 {
+            chat.push(line(ChatRole::Assistant, &format!("Public step {n}.")));
+            chat.push(line(ChatRole::Tool, "private payload"));
+        }
+        let mut last = line(ChatRole::Assistant, "Last public sentence.");
+        last.parts
+            .push(MessagePart::Reasoning("private reasoning".into()));
+        chat.push(last);
+        let mut note = line(ChatRole::Assistant, "private note");
+        note.status_note = true;
+        chat.push(note);
+        let context = worker_context(&chat, &format!("{}current balance", "🌞".repeat(2000)));
+        assert!(context.contains("compare the last two statements"));
+        assert!(context.contains("Last public sentence."));
+        assert!(context.ends_with("current balance"));
+        assert!(!context.contains("private"));
+        assert!(context.chars().count() < 2700);
+    }
+
+    #[test]
+    fn progress_waits_for_the_person_and_does_not_cross_sessions() {
+        let d = Dialogue::default();
+        d.heard("The second report is ready.");
+        assert!(d.progress_blocked());
+        assert_eq!(d.caption().as_deref(), Some("The second report is ready."));
+        d.reset();
+        assert_eq!(d.caption(), None);
+        assert!(!d.progress_blocked());
+        *write_recover(&d.result) = Some(("id".into(), "final".into()));
+        assert!(d.progress_blocked());
+    }
+    #[test]
+    fn explicit_worker_changes_bypass_the_dialogue_model() {
+        assert!(correction("Please change the output to CSV"));
+        assert!(correction("Correction for the worker. Halve the total."));
+        assert!(!correction("What did you change the format to?"));
+        assert!(!correction("What is the total?"));
+    }
+
+    #[test]
+    fn spoken_chunks_keep_decimal_numbers_and_hide_handoff() {
+        assert_eq!(
+            first_sentence("That will cost 3.25 dollars. Next"),
+            Some("That will cost 3.25 dollars.")
+        );
+        assert_eq!(first_sentence("That will cost 3."), None);
+        assert_eq!(first_sentence("[WORK] Please run this task. Next"), None);
+        assert!(direct_work("Please click Save"));
+        assert!(!direct_work("How long does it take to click?"));
+    }
+    #[test]
+    fn spoken_interruption_keeps_an_unread_report_until_session_reset() {
+        let d = Dialogue::default();
+        *write_recover(&d.tail) = Some("stale second sentence".into());
+        *write_recover(&d.result) = Some(("work".into(), "Total is 32".into()));
+        d.interrupt_speech();
+        assert!(read_recover(&d.tail).is_none());
+        assert!(read_recover(&d.result).is_some());
+        d.reset();
+        assert!(read_recover(&d.result).is_none());
+    }
+
+    #[test]
+    fn barge_in_cancels_speech_and_session_reset_forgets_conversation() {
+        let d = Dialogue::default();
+        for n in 0..20 {
+            d.remember("question", &format!("reply {n}"));
+        }
+        assert_eq!(read_recover(&d.memory).len(), 32);
+        let epoch = d.epoch.subscribe();
+        d.thinking.store(true, Ordering::SeqCst);
+        *write_recover(&d.tail) = Some("old speech".into());
+        *write_recover(&d.result) = Some(("old".into(), "old result".into()));
+        d.interrupt();
+        assert!(epoch.has_changed().unwrap() && !d.busy());
+        assert!(read_recover(&d.tail).is_none() && read_recover(&d.result).is_none());
+        assert_eq!(d.caption().as_deref(), Some("reply 19"));
+        d.reset();
+        assert!(d.caption().is_none());
+    }
+}

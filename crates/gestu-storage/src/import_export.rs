@@ -1,4 +1,6 @@
 use serde_json::{Map, Value, json};
+mod portable;
+pub use portable::merge_from_json;
 use std::collections::BTreeSet;
 
 use crate::db::{ConversationStore, DbError};
@@ -6,7 +8,8 @@ use crate::models::Conversation;
 use crate::settings::{
     AppSettings, KEY_AGENT_MEMORIES, KEY_CONFIGURED_SERVICES, KEY_CURRENT_SERVICE_ID,
     KEY_HEARTBEAT_CONFIG, KEY_HEARTBEAT_LOG, KEY_HEARTBEAT_PROMPT, KEY_MCP_SERVERS,
-    KEY_MEMORY_ENABLED, KEY_SCHEDULED_TASKS, KEY_SCHEDULING_ENABLED, KEY_SOUL, KEY_TOOL_PREFIX,
+    KEY_MEMORY_ENABLED, KEY_MEMORY_WRITES_ENABLED, KEY_SCHEDULED_TASKS, KEY_SCHEDULING_ENABLED,
+    KEY_SOUL, KEY_TOOL_PREFIX,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -16,6 +19,7 @@ pub enum ImportSection {
     Memory,
     Scheduling,
     Heartbeat,
+    Email,
     Tools,
     Mcp,
     Conversations,
@@ -28,6 +32,7 @@ impl ImportSection {
         Self::Memory,
         Self::Scheduling,
         Self::Heartbeat,
+        Self::Email,
         Self::Tools,
         Self::Mcp,
         Self::Conversations,
@@ -40,6 +45,7 @@ impl ImportSection {
             Self::Memory => "Memories",
             Self::Scheduling => "Scheduled Tasks",
             Self::Heartbeat => "Heartbeat",
+            Self::Email => "Email accounts & passwords",
             Self::Tools => "Tool Toggles",
             Self::Mcp => "MCP Servers",
             Self::Conversations => "Conversations",
@@ -53,6 +59,7 @@ pub fn export_to_json(
     sections: &BTreeSet<ImportSection>,
 ) -> Result<Value, DbError> {
     let mut root = Map::new();
+    root.insert("version".into(), json!(1));
 
     if sections.contains(&ImportSection::Services) {
         let instances = settings.configured_service_instances();
@@ -64,9 +71,10 @@ pub fn export_to_json(
             KEY_CONFIGURED_SERVICES.into(),
             serde_json::to_value(&instances)?,
         );
-        let mut per_instance = Map::new();
+        let mut per_instance = Vec::new();
         for inst in &instances {
             let mut obj = Map::new();
+            obj.insert("instanceId".into(), json!(inst.instance_id));
             obj.insert(
                 "api_key".into(),
                 Value::String(settings.instance_api_key(&inst.instance_id)),
@@ -95,9 +103,9 @@ pub fn export_to_json(
                 "enabled".into(),
                 Value::Bool(settings.service_instance_enabled(&inst.instance_id)),
             );
-            per_instance.insert(inst.instance_id.clone(), Value::Object(obj));
+            per_instance.push(Value::Object(obj));
         }
-        root.insert("instance_settings".into(), Value::Object(per_instance));
+        root.insert("instance_settings".into(), Value::Array(per_instance));
     }
 
     if sections.contains(&ImportSection::Soul) {
@@ -108,6 +116,10 @@ pub fn export_to_json(
         root.insert(
             KEY_MEMORY_ENABLED.into(),
             Value::Bool(settings.is_memory_enabled()),
+        );
+        root.insert(
+            KEY_MEMORY_WRITES_ENABLED.into(),
+            Value::Bool(settings.raw_memory_writes_enabled()),
         );
         let mems: Value = settings
             .get_string(KEY_AGENT_MEMORIES)
@@ -163,11 +175,16 @@ pub fn export_to_json(
         root.insert(KEY_MCP_SERVERS.into(), serde_json::to_value(servers)?);
     }
 
+    if sections.contains(&ImportSection::Email) {
+        portable::export_mail(settings, &mut root)?;
+    }
     if sections.contains(&ImportSection::Conversations)
         && let Some(store) = db
     {
         let convs = store.list_conversations()?;
-        root.insert("conversations".into(), serde_json::to_value(convs)?);
+        let mut rows = serde_json::to_value(convs)?;
+        portable::convert_chats(&mut rows, true);
+        root.insert("conversations".into(), rows);
     }
 
     Ok(Value::Object(root))
@@ -191,8 +208,9 @@ pub fn import_from_json(
         if let Some(arr) = obj.get(KEY_CONFIGURED_SERVICES) {
             settings.put_string(KEY_CONFIGURED_SERVICES, &arr.to_string());
         }
-        if let Some(inst_map) = obj.get("instance_settings").and_then(Value::as_object) {
-            for (inst_id, val) in inst_map {
+        if let Some(instances) = obj.get("instance_settings") {
+            for (inst_id, val) in portable::instances(instances)? {
+                let inst_id = inst_id.as_str();
                 let Some(fields) = val.as_object() else {
                     continue;
                 };
@@ -233,6 +251,9 @@ pub fn import_from_json(
         if let Some(enabled) = obj.get(KEY_MEMORY_ENABLED).and_then(Value::as_bool) {
             settings.set_memory_enabled(enabled);
         }
+        if let Some(writes_enabled) = obj.get(KEY_MEMORY_WRITES_ENABLED).and_then(Value::as_bool) {
+            settings.set_memory_writes_enabled(writes_enabled);
+        }
         if let Some(mems) = obj.get(KEY_AGENT_MEMORIES) {
             settings.put_string(KEY_AGENT_MEMORIES, &mems.to_string());
         }
@@ -240,12 +261,9 @@ pub fn import_from_json(
     }
 
     if sections.contains(&ImportSection::Scheduling) {
-        // Preserve `true` default when `scheduling_enabled` is omitted (fixes Kotlin import bug).
-        let enabled = obj
-            .get(KEY_SCHEDULING_ENABLED)
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        settings.set_scheduling_enabled(enabled);
+        if let Some(enabled) = obj.get(KEY_SCHEDULING_ENABLED).and_then(Value::as_bool) {
+            settings.set_scheduling_enabled(enabled);
+        }
         if let Some(tasks) = obj.get(KEY_SCHEDULED_TASKS) {
             settings.put_string(KEY_SCHEDULED_TASKS, &tasks.to_string());
         }
@@ -283,11 +301,17 @@ pub fn import_from_json(
         applied += 1;
     }
 
+    if sections.contains(&ImportSection::Email) && obj.contains_key("email_accounts") {
+        portable::import_mail(settings, payload)?;
+        applied += 1;
+    }
     if sections.contains(&ImportSection::Conversations)
         && let Some(store) = db
         && let Some(convs_val) = obj.get("conversations")
     {
-        let convs: Vec<Conversation> = serde_json::from_value(convs_val.clone())?;
+        let mut rows = convs_val.clone();
+        portable::convert_chats(&mut rows, false);
+        let convs: Vec<Conversation> = serde_json::from_value(rows)?;
         for conv in &convs {
             store.upsert_conversation(conv)?;
         }

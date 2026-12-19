@@ -1,4 +1,7 @@
 pub mod activity;
+pub mod agents;
+pub mod work;
+mod workspace;
 pub mod approvals;
 pub mod chat;
 pub mod composer;

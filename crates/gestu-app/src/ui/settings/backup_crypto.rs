@@ -11,6 +11,7 @@
 //! On import, [`decrypt_backup_bytes`] transparently handles both binary `.gss1` backups and
 //! Android's `SettingsEncryption.kt` JSON envelope (`{"encrypted":true,"kdf":"PBKDF2-HMAC-SHA256",...}`).
 
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use base64::Engine as _;
 use gestu_crypto::gss1::{GCM_IV_BYTES, GCM_TAG_BYTES, KEY_BYTES, MAGIC};
 use serde::Deserialize;
@@ -41,6 +42,44 @@ pub fn is_android_encrypted_json(bytes: &[u8]) -> bool {
         && val.get("ciphertext").and_then(|v| v.as_str()).is_some()
         && val.get("salt").and_then(|v| v.as_str()).is_some()
         && val.get("iv").and_then(|v| v.as_str()).is_some()
+}
+
+/// Keep ciphertext last for Android's streaming SettingsEncryption reader.
+pub fn encrypt_portable_backup(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>, String> {
+    if passphrase.is_empty() {
+        return Err("Enter a passphrase to encrypt the backup.".into());
+    }
+    #[derive(serde::Serialize)]
+    struct Envelope {
+        version: u8,
+        encrypted: bool,
+        algorithm: &'static str,
+        kdf: &'static str,
+        iterations: u32,
+        salt: String,
+        iv: String,
+        ciphertext: String,
+    }
+    let salt = rand::random::<[u8; SALT_BYTES]>();
+    let iv = rand::random::<[u8; GCM_IV_BYTES]>();
+    let iterations = DEFAULT_PBKDF2_ITERATIONS;
+    let key = pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, iterations);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Invalid backup key.")?;
+    let bytes = cipher
+        .encrypt(&Nonce::from(iv), plaintext)
+        .map_err(|_| "Backup encryption failed.")?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    serde_json::to_vec(&Envelope {
+        version: BACKUP_FORMAT_VERSION,
+        encrypted: true,
+        algorithm: "AES-256-GCM",
+        kdf: "PBKDF2-HMAC-SHA256",
+        iterations,
+        salt: b64.encode(salt),
+        iv: b64.encode(iv),
+        ciphertext: b64.encode(bytes),
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Encrypts `plaintext` with `passphrase` into a binary `.gss1` backup blob.
@@ -130,6 +169,9 @@ fn decrypt_gss1_binary(bytes: &[u8], passphrase: &str) -> Result<Vec<u8>, String
 
 #[derive(Debug, Deserialize)]
 struct AndroidEncryptedEnvelope {
+    version: Option<u8>,
+    algorithm: Option<String>,
+    kdf: Option<String>,
     encrypted: bool,
     #[serde(default = "default_iterations")]
     iterations: u32,
@@ -143,13 +185,22 @@ fn default_iterations() -> u32 {
 }
 
 fn decrypt_android_json_envelope(bytes: &[u8], passphrase: &str) -> Result<Vec<u8>, String> {
-    let env: AndroidEncryptedEnvelope =
-        serde_json::from_slice(bytes).map_err(|e| format!("Invalid encrypted JSON envelope: {e}"))?;
+    let env: AndroidEncryptedEnvelope = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Invalid encrypted JSON envelope: {e}"))?;
+    if env.version.is_some_and(|v| v != BACKUP_FORMAT_VERSION)
+        || env.algorithm.is_some_and(|v| v != "AES-256-GCM")
+        || env.kdf.is_some_and(|v| v != "PBKDF2-HMAC-SHA256")
+    {
+        return Err("Unsupported backup format.".into());
+    }
     if !env.encrypted {
         return Err("Envelope is not marked encrypted.".into());
     }
     if env.iterations == 0 || env.iterations > 5_000_000 {
-        return Err(format!("Invalid PBKDF2 iteration count: {}", env.iterations));
+        return Err(format!(
+            "Invalid PBKDF2 iteration count: {}",
+            env.iterations
+        ));
     }
     let b64 = base64::engine::general_purpose::STANDARD;
     let salt = b64
@@ -170,14 +221,11 @@ fn decrypt_android_json_envelope(bytes: &[u8], passphrase: &str) -> Result<Vec<u
     if ct_and_tag.len() < GCM_TAG_BYTES {
         return Err("Encrypted ciphertext truncated.".into());
     }
-    let ct_len = ct_and_tag.len() - GCM_TAG_BYTES;
-    let ciphertext = &ct_and_tag[..ct_len];
-    let mut tag = [0u8; GCM_TAG_BYTES];
-    tag.copy_from_slice(&ct_and_tag[ct_len..]);
-
     let key = pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, env.iterations);
-    aes_256_gcm_decrypt(&key, &iv, &[], ciphertext, &tag)
-        .ok_or_else(|| "Decryption failed: wrong passphrase or corrupted backup.".into())
+    Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| "Invalid backup key.")?
+        .decrypt(&Nonce::from(iv), ct_and_tag.as_slice())
+        .map_err(|_| "Decryption failed: wrong passphrase or corrupted backup.".into())
 }
 
 /// Generates 32 OS-CSPRNG bytes using `uuid::Uuid::new_v4` (backed by `getrandom`) mixed through SHA-256.
@@ -206,8 +254,8 @@ const SHA256_K: [u32; 64] = [
 
 fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut padded = Vec::with_capacity(data.len() + 72);
@@ -487,7 +535,8 @@ fn ghash(h_subkey: [u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
 }
 
 fn inc32(counter: &mut [u8; 16]) {
-    let n = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]).wrapping_add(1);
+    let n =
+        u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]).wrapping_add(1);
     counter[12..16].copy_from_slice(&n.to_be_bytes());
 }
 
@@ -562,6 +611,14 @@ fn aes_256_gcm_decrypt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_json_roundtrip() {
+        let data = br#"{"version":1,"conversations":[]}"#;
+        let bytes = encrypt_portable_backup(data, "test password").unwrap();
+        assert!(is_android_encrypted_json(&bytes));
+        assert_eq!(decrypt_backup_bytes(&bytes, "test password").unwrap(), data);
+    }
 
     fn hex_encode(bytes: &[u8]) -> String {
         let mut s = String::with_capacity(bytes.len() * 2);

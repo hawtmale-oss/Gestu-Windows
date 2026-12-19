@@ -53,13 +53,13 @@ impl Tool for DocInspectTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Inspect and extract text, tables, sheets, slides, PDF AcroForm fields, PSD layers, or Adobe XMP metadata from Office (.docx, .xlsx, .xls, .pptx, .rtf, .odt, .ods, .eml, .msg) and Adobe (.pdf, .ai, .psd, .idml, .indd, .eps, .svg) files.".into(),
+            description: "Extract text, tables, sheets, slides, PDF forms, PSD layers, or XMP metadata from Office/Adobe files.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path inside workspace or shared folders" },
-                    "sheet": { "type": "string", "description": "Optional Excel/ODS sheet name filter" },
-                    "max_chars": { "type": "integer", "description": "Optional output character cap (default 24000)" }
+                    "path": { "type": "string" },
+                    "sheet": { "type": "string", "description": "Sheet name filter" },
+                    "max_chars": { "type": "integer", "description": "Max chars (default 24000)" }
                 },
                 "required": ["path"]
             }),
@@ -137,14 +137,13 @@ impl Tool for DocCreateXlsxTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Create a multi-sheet Microsoft Excel (.xlsx) workbook with headers, typed rows, Excel formulas (strings starting with '='), and auto-fit columns.".into(),
+            description: "Create a multi-sheet .xlsx workbook (supports '=' formulas and auto-fit columns).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Output .xlsx path inside workspace/shared folder" },
+                    "path": { "type": "string", "description": "Output .xlsx path" },
                     "sheets": {
                         "type": "array",
-                        "description": "Worksheets to create",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -182,7 +181,7 @@ impl Tool for DocCreateXlsxTool {
             };
             let target_str = resolved.path.display().to_string();
             if !confirm_fs_write(
-                ctx.gates.as_ref().map(|g| g.action.as_ref()),
+                ctx,
                 "Create Excel workbook (.xlsx)",
                 &target_str,
                 vec![("Sheets".into(), sheets.len().to_string())],
@@ -225,13 +224,13 @@ impl Tool for DocCreateDocxTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Create a formatted Microsoft Word (.docx) document from title/sections/tables, OR fill {{placeholder}} keys inside an existing company .docx template_path while preserving styles and branding.".into(),
+            description: "Create a .docx from title/sections/tables, or fill {{placeholder}} keys in an existing `template_path`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Output .docx path" },
-                    "template_path": { "type": "string", "description": "Optional existing .docx template path to fill" },
-                    "replacements": { "type": "object", "description": "Key-value map of {{key}} placeholders to replace when template_path is set" },
+                    "template_path": { "type": "string", "description": "Existing .docx template to fill" },
+                    "replacements": { "type": "object", "description": "{{key}} -> value map for template_path" },
                     "title": { "type": "string" },
                     "subtitle": { "type": "string" },
                     "sections": {
@@ -293,7 +292,7 @@ impl Tool for DocCreateDocxTool {
                     })
                     .unwrap_or_default();
                 if !confirm_fs_write(
-                    ctx.gates.as_ref().map(|g| g.action.as_ref()),
+                    ctx,
                     "Fill Word template (.docx)",
                     &target_str,
                     vec![
@@ -334,7 +333,7 @@ impl Tool for DocCreateDocxTool {
                 sections,
             };
             if !confirm_fs_write(
-                ctx.gates.as_ref().map(|g| g.action.as_ref()),
+                ctx,
                 "Create Word document (.docx)",
                 &target_str,
                 vec![("Sections".into(), spec.sections.len().to_string())],
@@ -377,17 +376,17 @@ impl Tool for DocPdfTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Adobe PDF operations: 'create' a multi-page PDF from title/sections/tables, 'inspect_forms' to list AcroForm fields, 'fill_form' to populate PDF form fields, or 'merge' multiple PDFs into one.".into(),
+            description: "PDF operations: create, inspect_forms, fill_form, or merge.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["create", "inspect_forms", "fill_form", "merge"] },
-                    "path": { "type": "string", "description": "Output PDF path (or input PDF path for inspect_forms)" },
-                    "source_path": { "type": "string", "description": "Source fillable PDF path for fill_form" },
-                    "fields": { "type": "object", "description": "Key-value map of AcroForm field names -> values for fill_form" },
-                    "inputs": { "type": "array", "items": { "type": "string" }, "description": "Ordered input PDF paths for merge" },
+                    "path": { "type": "string", "description": "Output PDF path (or input for inspect_forms)" },
+                    "source_path": { "type": "string", "description": "Fillable source PDF for fill_form" },
+                    "fields": { "type": "object", "description": "AcroForm field -> value map for fill_form" },
+                    "inputs": { "type": "array", "items": { "type": "string" }, "description": "Input PDF paths for merge" },
                     "title": { "type": "string" },
-                    "sections": { "type": "array", "description": "Document sections for create" }
+                    "sections": { "type": "array", "description": "Sections for create" }
                 },
                 "required": ["action", "path"]
             }),
@@ -443,7 +442,7 @@ impl Tool for DocPdfTool {
                     };
                     let target_str = resolved.path.display().to_string();
                     if !confirm_fs_write(
-                        ctx.gates.as_ref().map(|g| g.action.as_ref()),
+                        ctx,
                         "Create PDF document (.pdf)",
                         &target_str,
                         vec![("Sections".into(), spec.sections.len().to_string())],
@@ -500,7 +499,7 @@ impl Tool for DocPdfTool {
                         .unwrap_or_default();
                     let target_str = out_resolved.path.display().to_string();
                     if !confirm_fs_write(
-                        ctx.gates.as_ref().map(|g| g.action.as_ref()),
+                        ctx,
                         "Fill PDF AcroForm (.pdf)",
                         &target_str,
                         vec![("Fields".into(), pairs.len().to_string())],
@@ -550,7 +549,7 @@ impl Tool for DocPdfTool {
                     }
                     let target_str = out_resolved.path.display().to_string();
                     if !confirm_fs_write(
-                        ctx.gates.as_ref().map(|g| g.action.as_ref()),
+                        ctx,
                         "Merge PDF documents",
                         &target_str,
                         vec![("Inputs".into(), raw_docs.len().to_string())],

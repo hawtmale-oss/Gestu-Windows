@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.0.5"
+version = "3.1.8"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -45,6 +45,14 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_UI_HiDpi",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
 ] }

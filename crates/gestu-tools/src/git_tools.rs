@@ -155,11 +155,11 @@ impl Tool for GitStatusTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Inspect git repository status (branch, HEAD SHA, modified/staged/untracked files) safely without spawning a shell.".into(),
+            description: "Inspect git status (branch, HEAD, modified/staged/untracked) without spawning a shell.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Optional repo subdirectory inside workspace" }
+                    "path": { "type": "string", "description": "Repo subdir" }
                 }
             }),
         }
@@ -211,15 +211,15 @@ impl Tool for GitDiffTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Show unified git diff for working tree, staged changes (`staged: true`), or against a base ref (`base_ref`), optionally filtered to specific `paths` or `--stat`.".into(),
+            description: "Show unified git diff (working tree, staged, or vs `base_ref`).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "staged": { "type": "boolean", "description": "Show staged (--cached) changes" },
-                    "base_ref": { "type": "string", "description": "Optional base commit/branch/range (e.g. 'HEAD', 'main...HEAD')" },
-                    "stat_only": { "type": "boolean", "description": "Return compact --stat summary only" },
-                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional file/folder path filters" },
-                    "path": { "type": "string", "description": "Optional repo subdirectory inside workspace" }
+                    "staged": { "type": "boolean", "description": "Staged (--cached) changes" },
+                    "base_ref": { "type": "string", "description": "Base ref/range (e.g. 'main...HEAD')" },
+                    "stat_only": { "type": "boolean", "description": "--stat summary only" },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Path filters" },
+                    "path": { "type": "string", "description": "Repo subdir" }
                 }
             }),
         }
@@ -300,14 +300,14 @@ impl Tool for GitLogTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Inspect recent git commit history (hash, date, author, subject, optional --stat or path filter).".into(),
+            description: "Show recent git commit history.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "integer", "description": "Number of commits (1..100, default 15)" },
-                    "stat": { "type": "boolean", "description": "Include changed-file stats per commit" },
-                    "file_path": { "type": "string", "description": "Optional file/folder path to filter commit history" },
-                    "path": { "type": "string", "description": "Optional repo subdirectory inside workspace" }
+                    "limit": { "type": "integer", "description": "Commits (1..100, default 15)" },
+                    "stat": { "type": "boolean", "description": "Include --stat" },
+                    "file_path": { "type": "string", "description": "Filter by path" },
+                    "path": { "type": "string", "description": "Repo subdir" }
                 }
             }),
         }
@@ -372,13 +372,13 @@ impl Tool for GitShowTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Inspect a specific git commit (metadata + diff or --stat) by rev/SHA (default HEAD).".into(),
+            description: "Inspect a git commit by rev/SHA (default HEAD).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "rev": { "type": "string", "description": "Commit SHA, branch, or ref (default HEAD)" },
-                    "stat_only": { "type": "boolean", "description": "Only show commit message and --stat summary" },
-                    "path": { "type": "string", "description": "Optional repo subdirectory inside workspace" }
+                    "rev": { "type": "string", "description": "Commit ref (default HEAD)" },
+                    "stat_only": { "type": "boolean", "description": "--stat summary only" },
+                    "path": { "type": "string", "description": "Repo subdir" }
                 }
             }),
         }
@@ -433,14 +433,14 @@ impl Tool for GitCommitTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Stage specified `paths` (or all changes when `stage_all: true`) and create a git commit with `message`. Action-gated.".into(),
+            description: "Stage `paths` (or all if `stage_all: true`) and commit with `message`. Action-gated.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "message": { "type": "string", "description": "Commit message" },
-                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Specific files to stage before committing" },
-                    "stage_all": { "type": "boolean", "description": "Stage all tracked/untracked changes (git add -A) if paths omitted" },
-                    "path": { "type": "string", "description": "Optional repo subdirectory inside workspace" }
+                    "message": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Files to stage" },
+                    "stage_all": { "type": "boolean", "description": "git add -A if paths omitted" },
+                    "path": { "type": "string", "description": "Repo subdir" }
                 },
                 "required": ["message"]
             }),
@@ -565,6 +565,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         }
     }
 

@@ -8,10 +8,12 @@ use crate::local_llama::DEFAULT_CONTEXT_TOKENS;
 use crate::stream::{ServiceCredentials, ToolSchema};
 
 /// Token density for structured JSON, tool definitions, code, and technical output.
-pub const STRUCTURED_CHARS_PER_TOKEN: f64 = 2.0;
+/// Calibrated against BPE measurements (~3.14-3.41 ch/tok across OpenAI/Claude/Gemini) with a ~5-12% safety margin.
+pub const STRUCTURED_CHARS_PER_TOKEN: f64 = 3.0;
 
 /// Token density for natural language prose and conversational turn text.
-pub const PROSE_CHARS_PER_TOKEN: f64 = 3.5;
+/// Calibrated against BPE measurements (~3.84-4.10 ch/tok) with a ~5% safety margin.
+pub const PROSE_CHARS_PER_TOKEN: f64 = 3.8;
 
 /// Headroom reserved for local model output + thinking tokens (for 32K `n_ctx`, leaves ~24K prompt budget).
 pub const LOCAL_OUTPUT_RESERVE_TOKENS: usize = 8_192;
@@ -32,8 +34,10 @@ pub const LOCAL_TOOL_PRUNE_THRESHOLD: f64 = 0.65;
 /// Compaction threshold for general remote providers (87%).
 pub const REMOTE_COMPACTION_THRESHOLD: f64 = 0.87;
 
-/// Fraction of available input budget kept after compaction so prefix caches stay warm.
-pub const CONTEXT_RETENTION_RATIO: f64 = 0.80;
+/// Fraction of available input budget kept after compaction (40%, matching Android/KMP).
+/// Because rewriting message `[0]` invalidates the KV prefix once, retaining 40% minimizes the
+/// uncached prefill rebuild cost and maximizes uninterrupted cache-hit runway until the next compaction.
+pub const CONTEXT_RETENTION_RATIO: f64 = 0.40;
 
 /// Number of recent user exchanges kept verbatim when compacting history.
 pub const COMPACTION_KEEP_RECENT: usize = 4;
@@ -236,7 +240,11 @@ impl ToolResultPruner {
                             tool_name,
                             content,
                             duration_ms,
-                        } if content.chars().count() > max_chars => {
+                        } if {
+                            let len = content.chars().count();
+                            len > max_chars
+                                && !(content.contains("…[pruned ") && len <= max_chars + 40)
+                        } => {
                             changed = true;
                             pruned_count += 1;
                             MessagePart::ToolResult {
@@ -372,6 +380,36 @@ impl PromptBudgetArbitrator {
         (chars / ratio).ceil() as usize
     }
 
+    /// Estimates tokens for mixed prose/markdown text without penalizing an entire message
+    /// at `STRUCTURED_CHARS_PER_TOKEN` just because it contains a fenced code block.
+    pub fn estimate_mixed_text_tokens(text: &str) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Self::estimate_tokens(text, true);
+        }
+        if !text.contains("```") {
+            return Self::estimate_tokens(text, false);
+        }
+        let mut prose_chars = 0usize;
+        let mut structured_chars = 0usize;
+        for (idx, segment) in text.split("```").enumerate() {
+            if idx > 0 {
+                structured_chars += 3;
+            }
+            if idx % 2 == 1 {
+                structured_chars += segment.chars().count();
+            } else {
+                prose_chars += segment.chars().count();
+            }
+        }
+        let est = (prose_chars as f64) / PROSE_CHARS_PER_TOKEN
+            + (structured_chars as f64) / STRUCTURED_CHARS_PER_TOKEN;
+        est.ceil() as usize
+    }
+
     /// Estimates tokens occupied by a single `ChatMessage` (text, reasoning, tool calls/results,
     /// image attachments, and wire JSON framing).
     pub fn estimate_message_tokens(msg: &ChatMessage) -> usize {
@@ -386,8 +424,7 @@ impl PromptBudgetArbitrator {
         for part in &msg.parts {
             match part {
                 MessagePart::Text(t) => {
-                    let structured = t.trim_start().starts_with('{') || t.contains("```");
-                    tokens += Self::estimate_tokens(t, structured);
+                    tokens += Self::estimate_mixed_text_tokens(t);
                 }
                 MessagePart::Reasoning(r) => {
                     if include_reasoning {
@@ -471,11 +508,22 @@ impl PromptBudgetArbitrator {
         if crate::catalog::is_local_endpoint(service, credentials) {
             return DEFAULT_CONTEXT_TOKENS as usize;
         }
+        let m = credentials.model_id.trim().to_ascii_lowercase();
+        let base = m.rsplit('/').next().unwrap_or(&m);
+        // Managed proxy borrows the `meta` row for wire dialect only; its 192K BYOK cap must not
+        // clamp Managed Pro (1M) or Free/Lite (596K).
+        if credentials.is_free_managed_route
+            || base == "gestu-free-flash"
+            || base == "gestu-lite-flash"
+        {
+            return 596_000;
+        }
+        if credentials.is_managed_route || base == "gestu-pro-flash" {
+            return 1_000_000;
+        }
         if let Some(limit) = service.request_input_token_limit {
             return limit;
         }
-        let m = credentials.model_id.trim().to_ascii_lowercase();
-        let base = m.rsplit('/').next().unwrap_or(&m);
         if base.starts_with("grok-4-fast") {
             2_000_000
         } else if base.contains("gemini")
@@ -1456,7 +1504,7 @@ mod tests {
                 vec![MessagePart::ToolResult {
                     tool_call_id: Some(format!("c{i}")),
                     tool_name: Some((*name).into()),
-                    content: format!("RESULT_{i}_START ").repeat(550),
+                    content: format!("RESULT_{i}_START ").repeat(850),
                     duration_ms: Some(12),
                 }],
             ));
@@ -1736,19 +1784,19 @@ mod tests {
         assert!(!res.compacted, "150K history must NOT compact on a 1M window");
         assert_eq!(res.dropped_messages, 0);
 
-        // When Stage 2 DOES trigger on a 12-turn conversation that overflows by ~20%, it must
-        // keep as many recent turns as fit the 80% retention budget (more than the old cap of 4!).
+        // When Stage 2 DOES trigger on a 24-turn conversation that overflows, it must
+        // keep as many recent turns as fit the 40% retention budget (more than the old cap of 4!).
         let mut medium_history = Vec::new();
-        for i in 0..12 {
+        for i in 0..24 {
             medium_history.push(make_msg(
                 &format!("mu{i}"),
                 ChatRole::User,
-                vec![MessagePart::Text(format!("Question {i}: {}", "hello ".repeat(300)))],
+                vec![MessagePart::Text(format!("Question {i}: {}", "hello ".repeat(140)))],
             ));
             medium_history.push(make_msg(
                 &format!("ma{i}"),
                 ChatRole::Assistant,
-                vec![MessagePart::Text(format!("Answer {i}: {}", "reply ".repeat(300)))],
+                vec![MessagePart::Text(format!("Answer {i}: {}", "reply ".repeat(140)))],
             ));
         }
         let stage2 = PromptBudgetArbitrator::compact_history_if_needed(
@@ -1912,5 +1960,49 @@ mod tests {
 
         // If full history is truncated before the anchor (e.g. edit-and-resend), apply returns None.
         assert!(cp2.apply(&full_history[..2]).is_none());
+    }
+
+    #[test]
+    fn mixed_text_estimation_and_managed_context_windows() {
+        let prose_with_fence = format!("{}```rs\nlet x = 1;\n```", "hello world ".repeat(100));
+        let mixed = PromptBudgetArbitrator::estimate_mixed_text_tokens(&prose_with_fence);
+        let all_structured = PromptBudgetArbitrator::estimate_tokens(&prose_with_fence, true);
+        let all_prose = PromptBudgetArbitrator::estimate_tokens(&prose_with_fence, false);
+        assert!(mixed >= all_prose && mixed < all_structured);
+
+        let json_obj = r#"{"ok":true,"items":[1,2,3]}"#;
+        assert_eq!(
+            PromptBudgetArbitrator::estimate_mixed_text_tokens(json_obj),
+            PromptBudgetArbitrator::estimate_tokens(json_obj, true),
+        );
+
+        let meta = service_by_id("meta");
+        let pro_managed = ServiceCredentials {
+            model_id: "gestu-pro-flash".into(),
+            is_managed_route: true,
+            ..Default::default()
+        };
+        let free_managed = ServiceCredentials {
+            model_id: "gestu-free-flash".into(),
+            is_managed_route: true,
+            is_free_managed_route: true,
+            ..Default::default()
+        };
+        let byok_meta = ServiceCredentials {
+            model_id: "muse-ember".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            PromptBudgetArbitrator::resolve_context_window(&meta, &pro_managed, None),
+            1_000_000
+        );
+        assert_eq!(
+            PromptBudgetArbitrator::resolve_context_window(&meta, &free_managed, None),
+            596_000
+        );
+        assert_eq!(
+            PromptBudgetArbitrator::resolve_context_window(&meta, &byok_meta, None),
+            crate::catalog::META_REQUEST_INPUT_TOKEN_LIMIT
+        );
     }
 }

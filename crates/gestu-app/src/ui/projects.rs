@@ -522,6 +522,8 @@ pub struct ProjectsUiState {
     pub browser_drag_start: Option<(f32, f32)>,
     /// S4: address bar (Enter navigates; shell subscribes PressEnter).
     pub browser_address: Entity<InputState>,
+    /// Inline new-profile name input shown when the user clicks `+ Profile` in the browser bar.
+    pub browser_profile_name: Entity<InputState>,
     /// S5: review view replaces the task-list area for this task.
     pub review_task_id: Option<String>,
     /// S5: review backend error (layman text verbatim).
@@ -561,6 +563,7 @@ impl ProjectsUiState {
     pub fn new(
         prompt: Entity<TextareaState>,
         browser_address: Entity<InputState>,
+        browser_profile_name: Entity<InputState>,
         scheduled_prompt: Entity<TextareaState>,
         scheduled_time: Entity<InputState>,
     ) -> Self {
@@ -575,6 +578,7 @@ impl ProjectsUiState {
             browser_pane_width: BROWSER_PANE_DEFAULT_WIDTH,
             browser_drag_start: None,
             browser_address,
+            browser_profile_name,
             review_task_id: None,
             review_error: None,
             annotation_target: None,
@@ -1128,9 +1132,72 @@ pub fn render_projects(
     palette: &GestuPalette,
     state: &ProjectsUiState,
     callbacks: &ProjectsCallbacks,
+    win_width_px: f32,
     cx_app: &App,
 ) -> AnyElement {
     let _ = cx_app;
+    if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::GestuBuild) {
+        let c_up = ctrl.clone();
+        return div()
+            .w_full()
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .p(px(GestuSpacing::XL))
+            .bg(argb_to_hsla(palette.background))
+            .child(
+                div()
+                    .max_w(px(440.0))
+                    .p(px(24.0))
+                    .rounded(px(GestuRadius::CARD))
+                    .border_1()
+                    .border_color(hairline(palette))
+                    .bg(argb_to_hsla(palette.surface_container))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(icon(IconName::Lock, px(28.0), argb_to_hsla(palette.primary)))
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(argb_to_hsla(palette.on_background))
+                            .child("Projects & Coding Agents · Gestu Pro"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .child(gestu_llm::pro::ProFeature::GestuBuild.locked_message()),
+                    )
+                    .child(
+                        div()
+                            .id("projects-pro-upgrade-btn")
+                            .cursor_pointer()
+                            .mt(px(4.0))
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .rounded(px(GestuRadius::PILL))
+                            .bg(argb_to_hsla(palette.primary))
+                            .text_color(argb_to_hsla(palette.on_primary))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .hover(|s| s.opacity(0.90))
+                            .on_click(move |_, _, cx| {
+                                *crate::turn_runtime::write_recover(&c_up.active_settings_section) =
+                                    crate::state::SettingsSection::Services;
+                                *crate::turn_runtime::write_recover(&c_up.active_route) =
+                                    crate::state::AppRoute::Settings;
+                                cx.refresh_windows();
+                            })
+                            .child("Activate Licence or Upgrade"),
+                    ),
+            )
+            .into_any_element();
+    }
     let projects = ctrl.projects_snapshot();
     let needs_you = ctrl.needs_you_count();
     let line = hairline(palette);
@@ -1208,9 +1275,16 @@ pub fn render_projects(
             .unwrap_or(0)
     };
 
-    // Left column: fixed 260px rail.
+    // Left column: responsive rail (260px wide -> 210px medium -> 175px narrow).
+    let rail_w = if win_width_px < 720.0 {
+        175.0
+    } else if win_width_px < 940.0 {
+        215.0
+    } else {
+        260.0
+    };
     let mut left = div()
-        .w(px(260.0))
+        .w(px(rail_w))
         .flex_shrink_0()
         .h_full()
         .flex()
@@ -1264,14 +1338,17 @@ pub fn render_projects(
             ),
     );
     if let Some(err) = &state.error {
-        left = left.child(
-            div()
-                .px(px(GestuSpacing::MD))
-                .py(px(GestuSpacing::SM))
-                .text_size(px(GestuTypeScale::SMALL))
-                .text_color(argb_to_hsla(palette.on_surface_variant))
-                .child(err.clone()),
-        );
+        let notice = div()
+            .px(px(GestuSpacing::MD))
+            .py(px(GestuSpacing::SM))
+            .text_size(px(GestuTypeScale::SMALL))
+            .text_color(argb_to_hsla(palette.error))
+            .child(err.clone());
+        if win_width_px >= 740. {
+            left = left.child(notice);
+        } else {
+            root = root.child(notice);
+        }
     }
 
     let mut rows = div()
@@ -1477,9 +1554,11 @@ pub fn render_projects(
             let active_filter = state.filter;
             let mut segmented = div()
                 .id("project-filter-segments")
-                .flex_shrink_0()
+                .flex_shrink_1()
+                .min_w_0()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(2.0))
                 .p(px(2.0))
@@ -1523,6 +1602,8 @@ pub fn render_projects(
                 .w_full()
                 .flex()
                 .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
                 .items_center()
                 .child(segmented);
             if finished_count > 0 {
@@ -1701,7 +1782,9 @@ pub fn render_projects(
         }
     }
 
-    root.child(div().flex_1().min_h_0().w_full().flex().flex_row().child(left).child(right))
+    // The Chat project picker carries the same selection and creation actions in narrow panels.
+    root.child(div().flex_1().min_h_0().w_full().flex().flex_row()
+        .when(win_width_px >= 740., |row| row.child(left)).child(right))
         .into_any_element()
 }
 
@@ -1948,12 +2031,526 @@ fn browser_view(
             .text_color(argb_to_hsla(palette.on_surface_variant))
     };
 
+    let bstate = crate::browser_pane::snapshot_state();
+    let prof_ui = crate::turn_runtime::lock_recover(&ctrl.browser_profile_ui).clone();
+    let active_prof_id = bstate.active_profile_id.clone();
+    let active_prof_tabs: Vec<crate::browser_pane::BrowserTabInfo> = bstate
+        .tabs
+        .iter()
+        .filter(|t| t.profile_id == active_prof_id)
+        .cloned()
+        .collect();
+    let has_subagent_profiles = bstate
+        .profiles
+        .iter()
+        .any(|p| p.id != crate::browser_pane::DEFAULT_PROFILE_ID && p.is_subagent);
+    let can_purge_active = active_prof_id != crate::browser_pane::DEFAULT_PROFILE_ID;
+
+    let ctrl_new_prof = ctrl.clone();
+    let ctrl_create_prof = ctrl.clone();
+    let ctrl_cancel_prof = ctrl.clone();
+    let prof_input_create = state.browser_profile_name.clone();
+    let ctrl_purge_req = ctrl.clone();
+    let active_prof_for_purge = active_prof_id.clone();
+    let ctrl_purge_subs_req = ctrl.clone();
+
+    let profile_bar = div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(GestuSpacing::XL))
+        .pt(px(GestuSpacing::SM))
+        .pb(px(4.0))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .children(bstate.profiles.iter().map(|p| {
+            let pid = p.id.clone();
+            let is_active = p.id == active_prof_id;
+            let ctrl_sw = ctrl.clone();
+            let label_text = if p.tab_count > 0 {
+                format!("{} ({})", p.label, p.tab_count)
+            } else {
+                p.label.clone()
+            };
+            let mut pill = div()
+                .id(SharedString::from(format!("browser-prof-{}", p.id)))
+                .cursor_pointer()
+                .px(px(8.0))
+                .h(px(24.0))
+                .rounded(px(GestuRadius::SMALL))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .font_weight(if is_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .hover(|s| s.opacity(0.90))
+                .on_click(move |_, _, app| {
+                    {
+                        let mut ui = crate::turn_runtime::lock_recover(&ctrl_sw.browser_profile_ui);
+                        ui.pending_purge = None;
+                        ui.error = None;
+                    }
+                    crate::browser_pane::switch_profile(&pid);
+                    app.refresh_windows();
+                })
+                .child(icon(
+                    if p.is_subagent {
+                        IconName::Bot
+                    } else {
+                        IconName::User
+                    },
+                    px(12.0),
+                    argb_to_hsla(if is_active {
+                        palette.on_primary
+                    } else {
+                        palette.on_surface_variant
+                    }),
+                ))
+                .child(label_text);
+            pill = if is_active {
+                pill.bg(argb_to_hsla(palette.primary))
+                    .text_color(argb_to_hsla(palette.on_primary))
+            } else {
+                pill.bg(argb_to_hsla(palette.surface_container))
+                    .border_1()
+                    .border_color(line)
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+            };
+            pill
+        }))
+        .child(
+            div()
+                .id("browser-prof-new-toggle")
+                .cursor_pointer()
+                .px(px(7.0))
+                .h(px(24.0))
+                .rounded(px(GestuRadius::SMALL))
+                .border_1()
+                .border_color(line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.5))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                .on_click(move |_, _, app| {
+                    let mut ui = crate::turn_runtime::lock_recover(&ctrl_new_prof.browser_profile_ui);
+                    ui.show_new_profile = !ui.show_new_profile;
+                    ui.pending_purge = None;
+                    ui.error = None;
+                    app.refresh_windows();
+                })
+                .child(icon(IconName::Plus, px(12.0), argb_to_hsla(palette.on_surface_variant)))
+                .child("Profile"),
+        )
+        .when(prof_ui.show_new_profile, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w(px(140.0))
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .bg(argb_to_hsla(palette.surface_container))
+                            .border_1()
+                            .border_color(argb_to_hsla(palette.primary))
+                            .flex()
+                            .items_center()
+                            .child(
+                                Input::new(&state.browser_profile_name)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("browser-prof-create-submit")
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .h(px(24.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .bg(argb_to_hsla(palette.primary))
+                            .text_color(argb_to_hsla(palette.on_primary))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .on_click(move |_, window, app| {
+                                let raw = prof_input_create.read(app).value().to_string();
+                                match crate::browser_pane::create_profile(&raw, Some(raw.trim())) {
+                                    Ok(_) => {
+                                        let mut ui = crate::turn_runtime::lock_recover(
+                                            &ctrl_create_prof.browser_profile_ui,
+                                        );
+                                        ui.show_new_profile = false;
+                                        ui.error = None;
+                                        prof_input_create
+                                            .update(app, |st, c| st.set_value(String::new(), window, c));
+                                    }
+                                    Err(err) => {
+                                        let mut ui = crate::turn_runtime::lock_recover(
+                                            &ctrl_create_prof.browser_profile_ui,
+                                        );
+                                        ui.error = Some(err);
+                                    }
+                                }
+                                app.refresh_windows();
+                            })
+                            .child("Create"),
+                    )
+                    .child(
+                        div()
+                            .id("browser-prof-create-cancel")
+                            .cursor_pointer()
+                            .px(px(6.0))
+                            .h(px(24.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .border_1()
+                            .border_color(line)
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .on_click(move |_, _, app| {
+                                let mut ui = crate::turn_runtime::lock_recover(
+                                    &ctrl_cancel_prof.browser_profile_ui,
+                                );
+                                ui.show_new_profile = false;
+                                ui.error = None;
+                                app.refresh_windows();
+                            })
+                            .child("Cancel"),
+                    ),
+            )
+        })
+        .when(can_purge_active, |el| {
+            el.child(
+                div()
+                    .id("browser-prof-purge-request")
+                    .cursor_pointer()
+                    .px(px(7.0))
+                    .h(px(24.0))
+                    .rounded(px(GestuRadius::SMALL))
+                    .bg(argb_to_hsla(palette.error_container))
+                    .text_color(argb_to_hsla(palette.on_error_container))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(|s| s.opacity(0.90))
+                    .on_click(move |_, _, app| {
+                        let mut ui =
+                            crate::turn_runtime::lock_recover(&ctrl_purge_req.browser_profile_ui);
+                        ui.show_new_profile = false;
+                        ui.error = None;
+                        ui.pending_purge = Some(
+                            crate::state::BrowserPurgeConfirmTarget::Profile(
+                                active_prof_for_purge.clone(),
+                            ),
+                        );
+                        app.refresh_windows();
+                    })
+                    .child(icon(
+                        IconName::Trash,
+                        px(12.0),
+                        argb_to_hsla(palette.on_error_container),
+                    ))
+                    .child("Purge profile"),
+            )
+        })
+        .when(has_subagent_profiles, |el| {
+            el.child(
+                div()
+                    .id("browser-prof-purge-subagents-request")
+                    .cursor_pointer()
+                    .px(px(7.0))
+                    .h(px(24.0))
+                    .rounded(px(GestuRadius::SMALL))
+                    .border_1()
+                    .border_color(argb_alpha(palette.error, 0.45))
+                    .text_color(argb_to_hsla(palette.error))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .hover(|s| s.bg(argb_to_hsla(palette.error_container)))
+                    .on_click(move |_, _, app| {
+                        let mut ui = crate::turn_runtime::lock_recover(
+                            &ctrl_purge_subs_req.browser_profile_ui,
+                        );
+                        ui.show_new_profile = false;
+                        ui.error = None;
+                        ui.pending_purge =
+                            Some(crate::state::BrowserPurgeConfirmTarget::AllSubagents);
+                        app.refresh_windows();
+                    })
+                    .child(icon(IconName::Trash, px(12.0), argb_to_hsla(palette.error)))
+                    .child("Purge agent profiles"),
+            )
+        })
+        .when_some(prof_ui.error.clone(), |el, err_msg| {
+            el.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(argb_to_hsla(palette.error))
+                    .child(err_msg),
+            )
+        });
+
+    let purge_confirm_banner = prof_ui.pending_purge.clone().map(|target| {
+        let desc = match &target {
+            crate::state::BrowserPurgeConfirmTarget::Profile(pid) => format!(
+                "Destructive action: permanently delete cookies, logins, and WebView2 data for profile '{pid}'?"
+            ),
+            crate::state::BrowserPurgeConfirmTarget::AllSubagents => {
+                "Destructive action: permanently delete all ephemeral subagent browser profiles (sub-*) and their saved data?"
+                    .to_string()
+            }
+        };
+        let ctrl_ok = ctrl.clone();
+        let ctrl_no = ctrl.clone();
+        let target_ok = target.clone();
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(GestuSpacing::XL))
+            .pb(px(4.0))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(GestuRadius::SMALL))
+                    .bg(argb_to_hsla(palette.error_container))
+                    .border_1()
+                    .border_color(argb_to_hsla(palette.error))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(argb_to_hsla(palette.on_error_container))
+                            .child(icon(
+                                IconName::TriangleAlert,
+                                px(14.0),
+                                argb_to_hsla(palette.on_error_container),
+                            ))
+                            .child(desc),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("browser-prof-purge-confirm")
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .h(px(24.0))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .bg(argb_to_hsla(palette.error))
+                                    .text_color(argb_to_hsla(palette.on_error))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .hover(|s| s.opacity(0.90))
+                                    .on_click(move |_, _, app| {
+                                        {
+                                            let mut ui = crate::turn_runtime::lock_recover(
+                                                &ctrl_ok.browser_profile_ui,
+                                            );
+                                            ui.pending_purge = None;
+                                        }
+                                        match &target_ok {
+                                            crate::state::BrowserPurgeConfirmTarget::Profile(p) => {
+                                                crate::browser_pane::purge_profile_ui(p);
+                                            }
+                                            crate::state::BrowserPurgeConfirmTarget::AllSubagents => {
+                                                crate::browser_pane::purge_subagent_profiles_ui();
+                                            }
+                                        }
+                                        app.refresh_windows();
+                                    })
+                                    .child("Confirm Purge"),
+                            )
+                            .child(
+                                div()
+                                    .id("browser-prof-purge-cancel")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .h(px(24.0))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .border_1()
+                                    .border_color(argb_to_hsla(palette.on_error_container))
+                                    .text_color(argb_to_hsla(palette.on_error_container))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .on_click(move |_, _, app| {
+                                        let mut ui = crate::turn_runtime::lock_recover(
+                                            &ctrl_no.browser_profile_ui,
+                                        );
+                                        ui.pending_purge = None;
+                                        app.refresh_windows();
+                                    })
+                                    .child("Cancel"),
+                            ),
+                    ),
+            )
+    });
+
+    let tab_strip = div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(GestuSpacing::XL))
+        .pb(px(4.0))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .children(active_prof_tabs.iter().map(|tab| {
+            let tid_sw = tab.id.clone();
+            let tid_close = tab.id.clone();
+            let is_active = tab.active;
+            let short_title: String = if tab.title.chars().count() > 26 {
+                let mut s: String = tab.title.chars().take(25).collect();
+                s.push('\u{2026}');
+                s
+            } else {
+                tab.title.clone()
+            };
+            let mut pill = div()
+                .id(SharedString::from(format!("browser-tab-{}", tab.id)))
+                .cursor_pointer()
+                .px(px(8.0))
+                .h(px(26.0))
+                .max_w(px(210.0))
+                .rounded(px(GestuRadius::SMALL))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .font_weight(if is_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .on_click(move |_, _, app| {
+                    crate::browser_pane::switch_tab(&tid_sw);
+                    app.refresh_windows();
+                })
+                .child(icon(
+                    IconName::Globe,
+                    px(12.0),
+                    argb_to_hsla(if is_active {
+                        palette.primary
+                    } else {
+                        palette.on_surface_variant
+                    }),
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(short_title),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("browser-tab-close-{}", tab.id)))
+                        .cursor_pointer()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_highest)))
+                        .on_click(move |_, _, app| {
+                            crate::browser_pane::close_tab(&tid_close);
+                            app.refresh_windows();
+                        })
+                        .child(icon(
+                            IconName::X,
+                            px(11.0),
+                            argb_to_hsla(palette.on_surface_variant),
+                        )),
+                );
+            pill = if is_active {
+                pill.bg(argb_to_hsla(palette.surface_container_high))
+                    .border_1()
+                    .border_color(argb_to_hsla(palette.primary))
+                    .text_color(argb_to_hsla(palette.on_background))
+            } else {
+                pill.bg(argb_to_hsla(palette.surface_container))
+                    .border_1()
+                    .border_color(line)
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+            };
+            pill
+        }))
+        .child(
+            div()
+                .id("browser-tab-new")
+                .cursor_pointer()
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(GestuRadius::SMALL))
+                .border_1()
+                .border_color(line)
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
+                .on_click(|_, _, app| {
+                    crate::browser_pane::new_tab(None);
+                    app.refresh_windows();
+                })
+                .child(icon(
+                    IconName::Plus,
+                    px(13.0),
+                    argb_to_hsla(palette.on_surface_variant),
+                )),
+        );
+
     div()
         .flex_1()
         .min_h_0()
         .w_full()
         .flex()
         .flex_col()
+        .child(profile_bar)
+        .when_some(purge_confirm_banner, |el, banner| el.child(banner))
+        .child(tab_strip)
         .child(
             div()
                 .w_full()

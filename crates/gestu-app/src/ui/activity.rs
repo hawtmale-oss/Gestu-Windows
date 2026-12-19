@@ -185,7 +185,7 @@ pub fn render_activity(
                 .flex()
                 .flex_col()
                 .items_center()
-                .px(px(GestuSpacing::XXL))
+                .px(px(if ctrl.current_geometry().width < 520. { 8. } else { GestuSpacing::XXL }))
                 .py(px(GestuSpacing::XXL))
                 .child(
                     div()

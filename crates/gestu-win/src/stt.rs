@@ -38,6 +38,7 @@ pub enum SttEvent {
     Awake,
     Sleep,
     Interrupt,
+    FollowUp(String),
     End,
     Partial(String),
     Final(String),
@@ -70,12 +71,14 @@ fn worker_events_keep_readiness_and_commands_separate_from_text() {
         ("CONTROL:AWAKE", SttEvent::Awake),
         ("CONTROL:SLEEP", SttEvent::Sleep),
         ("CONTROL:INTERRUPT", SttEvent::Interrupt),
+        ("CONTROL:FOLLOWUP:Where are we?", SttEvent::FollowUp("Where are we?".into())),
         ("CONTROL:END", SttEvent::End),
         ("FINAL:CONTROL:END", SttEvent::Final("CONTROL:END".into())),
     ] {
         assert_eq!(parse_stt_stdout_line(line), Some(expected));
     }
     assert_eq!(parse_stt_stdout_line("CONTROL:UNKNOWN"), None);
+    assert_eq!(parse_stt_stdout_line("CONTROL:FOLLOWUP:  "), None);
 }
 
 /// Native Windows Speech-to-Text dictation helper backed by `System.Speech.Recognition.SpeechRecognitionEngine`.
@@ -357,6 +360,9 @@ impl Drop for WindowsStt {
 }
 
 pub(crate) fn parse_stt_stdout_line(line: &str) -> Option<SttEvent> {
+    if let Some(text) = line.trim().strip_prefix("CONTROL:FOLLOWUP:") {
+        return (!text.trim().is_empty()).then(|| SttEvent::FollowUp(text.trim().to_owned()));
+    }
     let trimmed = line.trim();
     match trimmed {
         "READY" => return Some(SttEvent::Ready),

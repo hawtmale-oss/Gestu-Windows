@@ -119,6 +119,12 @@ mod tests {
         let loaded = WindowsHost::load_window_geometry(&dir);
         assert_eq!(loaded, geom);
 
+        for (width, height) in [(356., 341.), (100., 200.)] {
+            WindowsHost::save_window_geometry(&dir, WindowGeometry { width, height, ..geom });
+            let restored = WindowsHost::load_window_geometry(&dir);
+            assert_eq!(restored.width, width.max(WindowGeometry::MIN_WIDTH));
+            assert_eq!(restored.height, height.max(WindowGeometry::MIN_HEIGHT));
+        }
         let _job = WindowsJobObject::create().expect("Job Object creates cleanly");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -526,6 +532,8 @@ See https://example.com/raw-url for details.";
             trust_ledger: Arc::new(TrustLedgerStore::new(settings.clone())),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         });
         let reg = Arc::new(ToolRegistry::new(ctx, gestu_tools::all_builtin_tools()));
         let policy = UnattendedToolPolicy::new(reg, settings.clone());

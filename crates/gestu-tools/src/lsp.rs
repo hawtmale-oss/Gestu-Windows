@@ -1232,7 +1232,7 @@ impl Tool for LspStatusTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Inspect installed Language Server Protocol (LSP) servers (rust-analyzer, typescript-language-server, pyright, gopls, clangd) and active warm LSP sessions.".into(),
+            description: "Inspect installed LSP servers and active sessions.".into(),
             parameters: json!({ "type": "object", "properties": {} }),
         }
     }
@@ -1264,12 +1264,12 @@ impl Tool for LspDiagnosticsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Get live compiler/LSP errors and warnings for a source file (e.g. via rust-analyzer, pyright, typescript-language-server, gopls, clangd) with automatic compiler fallback (`cargo check` / `py_compile` / `tsc` / `go vet`) when no LSP server is installed.".into(),
+            description: "Get LSP/compiler diagnostics (errors/warnings) for a file, with compiler fallback if no LSP is installed.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Source file path inside workspace" },
-                    "wait_ms": { "type": "integer", "description": "Max milliseconds to wait for pushed LSP diagnostics (default 3500)" }
+                    "path": { "type": "string" },
+                    "wait_ms": { "type": "integer", "description": "Wait ms for pushed diagnostics (default 3500)" }
                 },
                 "required": ["path"]
             }),
@@ -1332,14 +1332,14 @@ impl Tool for LspDefinitionTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Go to symbol definition using a real Language Server (`textDocument/definition`). Provide 1-based `line` plus either `symbol` (recommended — auto-finds exact column on that line) or 1-based `character`.".into(),
+            description: "Resolve the source file and declaration location for an identifier usage (go-to-definition). Pass row number plus identifier (recommended) or column offset.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Source file path inside workspace" },
-                    "line": { "type": "integer", "description": "1-based line number" },
-                    "character": { "type": "integer", "description": "Optional 1-based column (default 1)" },
-                    "symbol": { "type": "string", "description": "Optional identifier/symbol text on `line` to auto-locate exact column" }
+                    "path": { "type": "string", "description": "Source file containing the usage" },
+                    "line": { "type": "integer", "description": "Row number of the usage (starts at 1)" },
+                    "character": { "type": "integer", "description": "Horizontal column on that row (starts at 1)" },
+                    "symbol": { "type": "string", "description": "Identifier to jump to on that row" }
                 },
                 "required": ["path", "line"]
             }),
@@ -1415,15 +1415,15 @@ impl Tool for LspReferencesTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Find all workspace references to a symbol (`textDocument/references`). Provide 1-based `line` plus either `symbol` (auto-locates column) or 1-based `character`.".into(),
+            description: "Find all workspace references to a symbol via LSP.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Source file path inside workspace" },
-                    "line": { "type": "integer", "description": "1-based line number" },
-                    "character": { "type": "integer", "description": "Optional 1-based column (default 1)" },
-                    "symbol": { "type": "string", "description": "Optional identifier/symbol text on `line`" },
-                    "include_declaration": { "type": "boolean", "description": "Include symbol declaration in results (default true)" }
+                    "path": { "type": "string" },
+                    "line": { "type": "integer", "description": "1-based line" },
+                    "character": { "type": "integer", "description": "1-based column (default 1)" },
+                    "symbol": { "type": "string", "description": "Symbol name on line" },
+                    "include_declaration": { "type": "boolean", "description": "Include declaration (default true)" }
                 },
                 "required": ["path", "line"]
             }),
@@ -1504,14 +1504,14 @@ impl Tool for LspHoverTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Inspect inferred type signature and documentation for a symbol (`textDocument/hover`). Provide 1-based `line` plus either `symbol` or 1-based `character`.".into(),
+            description: "Retrieve inferred type signatures, trait bounds, and inline doc comments at a cursor offset without navigating away.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Source file path inside workspace" },
-                    "line": { "type": "integer", "description": "1-based line number" },
-                    "character": { "type": "integer", "description": "Optional 1-based column (default 1)" },
-                    "symbol": { "type": "string", "description": "Optional identifier/symbol text on `line`" }
+                    "path": { "type": "string", "description": "Code file to inspect" },
+                    "line": { "type": "integer", "description": "1-indexed vertical line coordinate" },
+                    "character": { "type": "integer", "description": "1-indexed character offset (default 1)" },
+                    "symbol": { "type": "string", "description": "Token on that line to auto-locate the cursor" }
                 },
                 "required": ["path", "line"]
             }),
@@ -1587,13 +1587,13 @@ impl Tool for LspSymbolsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "List structured symbols (functions, structs, traits, classes, methods with line ranges) in a file (`path`) via `textDocument/documentSymbol`, or search symbols across the whole workspace (`query` + `language`) via `workspace/symbol`.".into(),
+            description: "List file symbols (`path`) or search workspace symbols (`query` + `language`) via LSP.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Optional source file path for document symbol outline" },
-                    "query": { "type": "string", "description": "Optional symbol search query for workspace/symbol" },
-                    "language": { "type": "string", "enum": ["rust", "typescript", "javascript", "python", "go", "cpp"], "description": "Language when using workspace `query` without `path`" }
+                    "path": { "type": "string", "description": "File path for document outline" },
+                    "query": { "type": "string", "description": "Workspace symbol query" },
+                    "language": { "type": "string", "enum": ["rust", "typescript", "javascript", "python", "go", "cpp"], "description": "Language for workspace query" }
                 }
             }),
         }

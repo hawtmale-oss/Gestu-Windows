@@ -1090,10 +1090,7 @@ impl LlamaLaunchConfig {
             args.push("512".into());
         }
 
-        let is_qwen4 = model_file
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.to_ascii_lowercase().contains("qwen4"));
+        let is_qwen4 = is_qwen4_model_path(model_file);
 
         if include_optional_optimizations {
             if !has_extra_flag(&["--no-webui", "--webui"]) {
@@ -1287,6 +1284,19 @@ fn probe_configured_exe_path(raw: &str) -> Option<PathBuf> {
     }
 }
 
+pub const MIN_BONSAI_LLAMA_BUILD: u32 = 11_556;
+pub const MIN_QWEN4_LLAMA_BUILD: u32 = 13_269;
+
+fn is_qwen4_model_path(model: &Path) -> bool {
+    model
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.contains("qwen4") || lower.contains("qwen3.8")
+        })
+}
+
 fn llama_build(banner: &str) -> Option<u32> {
     banner.lines().find_map(|line| {
         let version = line.trim().strip_prefix("version:")?.trim();
@@ -1297,28 +1307,64 @@ fn llama_build(banner: &str) -> Option<u32> {
     })
 }
 
-/// The upstream Q2_0 release needs Hadamard activation support. Older stock
-/// runners accept the file but silently generate invalid output.
-async fn check_bonsai_runner(exe: &Path, model: &Path) -> Result<(), LocalLlamaError> {
-    let name = model.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-    if !name.contains("ternary-bonsai-2.5-27b") || !name.contains("q2_0") {
-        return Ok(());
+/// Probes `llama-server --version` synchronously (call from a background thread, never the UI thread).
+pub fn probe_llama_server_build(exe: &Path) -> Option<u32> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    llama_build(&String::from_utf8_lossy(&out.stderr))
+        .or_else(|| llama_build(&String::from_utf8_lossy(&out.stdout)))
+}
+
+async fn probe_llama_server_build_async(exe: &Path) -> Option<u32> {
     let mut cmd = Command::new(exe);
     cmd.arg("--version").stdin(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let build = tokio::time::timeout(Duration::from_secs(5), cmd.output())
-        .await.ok().and_then(Result::ok)
+    tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .ok()
+        .and_then(Result::ok)
         .filter(|out| out.status.success())
-        .and_then(|out| llama_build(&String::from_utf8_lossy(&out.stderr))
-            .or_else(|| llama_build(&String::from_utf8_lossy(&out.stdout))));
-    if build.is_some_and(|b| b >= 11556) {
+        .and_then(|out| {
+            llama_build(&String::from_utf8_lossy(&out.stderr))
+                .or_else(|| llama_build(&String::from_utf8_lossy(&out.stdout)))
+        })
+}
+
+/// Checks whether the selected `llama-server` build meets known minimum requirements for
+/// newer model families (e.g. Ternary Bonsai 2.5 Q2_0 Hadamard support, Qwen4 `qwen4exp`).
+fn check_runner_build_advisory(build: Option<u32>, model: &Path) -> Result<(), LocalLlamaError> {
+    let name = model.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let required = if name.contains("ternary-bonsai-2.5-27b") && name.contains("q2_0") {
+        Some(("Ternary Bonsai 2.5 27B Q2_0", MIN_BONSAI_LLAMA_BUILD))
+    } else if is_qwen4_model_path(model) {
+        Some(("Qwen4 (qwen4exp)", MIN_QWEN4_LLAMA_BUILD))
+    } else {
+        None
+    };
+    let Some((label, min_build)) = required else {
+        return Ok(());
+    };
+    if build.is_some_and(|b| b >= min_build) {
         return Ok(());
     }
-    let found = build.map(|b| format!("found b{b}")).unwrap_or_else(|| "could not verify the build".into());
+    let found = build
+        .map(|b| format!("found b{b}"))
+        .unwrap_or_else(|| "could not verify the build".into());
     Err(LocalLlamaError::ServerStartFailed(format!(
-        "Ternary Bonsai 2.5 27B Q2_0 requires llama.cpp b11556 or newer ({found}). Choose a compatible llama-server in Settings → Local AI."
+        "{label} requires llama.cpp b{min_build} or newer ({found}). Open Settings → Local AI and click Install CUDA 12.4 (or Vulkan / CPU) to update llama-server."
     )))
 }
 
@@ -1492,6 +1538,25 @@ fn looks_like_unsupported_flag_error(tail: &str) -> bool {
         || lower.contains("unknown option")
 }
 
+/// Extracts `<arch>` when `llama-server` reports `unknown model architecture: '<arch>'`.
+fn extract_unknown_model_architecture(tail: &str) -> Option<String> {
+    let lower = tail.to_ascii_lowercase();
+    let needle = "unknown model architecture:";
+    let idx = lower.find(needle)?;
+    let rest = tail[idx + needle.len()..].trim_start();
+    let arch = if let Some(quoted) = rest.strip_prefix('\'').or_else(|| rest.strip_prefix('"')) {
+        quoted.split(['\'', '"', '|', '\n', '\r']).next()?
+    } else {
+        rest.split([' ', '|', '\n', '\r', ',']).next()?
+    };
+    let trimmed = arch.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn generate_api_key() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
@@ -1591,6 +1656,52 @@ pub fn select_llama_release_asset_urls(
     Ok(chosen)
 }
 
+/// Picks the newest non-draft `ggml-org/llama.cpp` release that actually contains Windows binary
+/// zips for `backend`. Upstream publishes rolling `bXXXXX` binary releases as GitHub prereleases
+/// while `/releases/latest` points to a stable tag (e.g. `v1.1.1`) containing only `nightly-tag.txt`.
+pub fn select_latest_llama_release_for_backend(
+    releases: &[Value],
+    backend: LlamaRuntimeBackend,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let mut last_err: Option<String> = None;
+    for release in releases {
+        if release.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let tag = release
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("latest")
+            .to_string();
+        let assets: Vec<(String, String)> = release
+            .get("assets")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| {
+                        let name = a.get("name")?.as_str()?.to_string();
+                        let url = a.get("browser_download_url")?.as_str()?.to_string();
+                        Some((name, url))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if assets.is_empty() {
+            continue;
+        }
+        match select_llama_release_asset_urls(&assets, backend) {
+            Ok(downloads) => return Ok((tag, downloads)),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        format!(
+            "No recent llama.cpp release contained Windows x64 binaries for {}.",
+            backend.label()
+        )
+    }))
+}
+
 #[derive(Debug, Clone)]
 pub struct LlamaRuntimeInstallResult {
     pub tag: String,
@@ -1606,8 +1717,8 @@ pub async fn install_latest_llama_server(
     backend: LlamaRuntimeBackend,
     target_dir: &Path,
 ) -> Result<LlamaRuntimeInstallResult, String> {
-    let release: Value = client
-        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
+    let releases: Vec<Value> = client
+        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15")
         .header("User-Agent", "Gestu-Desktop/3.0")
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(20))
@@ -1618,28 +1729,9 @@ pub async fn install_latest_llama_server(
         .map_err(|e| format!("GitHub releases API error: {e}"))?
         .json()
         .await
-        .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+        .map_err(|e| format!("Invalid GitHub releases JSON: {e}"))?;
 
-    let tag = release
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("latest")
-        .to_string();
-    let assets: Vec<(String, String)> = release
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|a| {
-                    let name = a.get("name")?.as_str()?.to_string();
-                    let url = a.get("browser_download_url")?.as_str()?.to_string();
-                    Some((name, url))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let downloads = select_llama_release_asset_urls(&assets, backend)?;
+    let (tag, downloads) = select_latest_llama_release_for_backend(&releases, backend)?;
     let mut raw_zips: Vec<Vec<u8>> = Vec::with_capacity(downloads.len());
     for (name, url) in &downloads {
         let bytes = client
@@ -1783,6 +1875,9 @@ struct LocalLlamaInner {
     health_poll_interval_ms: AtomicI64,
     idle_unload_override_ms: AtomicI64,
     lifecycle: AsyncMutex<ManagedServerState>,
+    /// Serializes concurrent local inference requests (e.g. parent chat + parallel subagents)
+    /// so single-slot (`-np 1`) local servers never thrash KV cache or race restarts.
+    inference_lock: AsyncMutex<()>,
     active_requests: AtomicUsize,
     last_activity_epoch_ms: AtomicI64,
     status: StdRwLock<LocalEngineStatusSnapshot>,
@@ -1852,6 +1947,7 @@ impl LocalLlamaEngine {
                 ),
                 idle_unload_override_ms: AtomicI64::new(0),
                 lifecycle: AsyncMutex::new(ManagedServerState::default()),
+                inference_lock: AsyncMutex::new(()),
                 active_requests: AtomicUsize::new(0),
                 last_activity_epoch_ms: AtomicI64::new(Utc::now().timestamp_millis()),
                 status: StdRwLock::new(LocalEngineStatusSnapshot::default()),
@@ -2287,7 +2383,8 @@ impl LocalLlamaEngine {
             &extra_dirs,
         )
         .ok_or(LocalLlamaError::ExecutableNotFound)?;
-        if let Err(advisory) = check_bonsai_runner(&exe, &model_path).await {
+        let runner_build = probe_llama_server_build_async(&exe).await;
+        if let Err(advisory) = check_runner_build_advisory(runner_build, &model_path) {
             let msg = format!("Runner version advisory: {advisory}");
             warn!("{msg}");
             self.record_log(LocalEngineLogSource::Lifecycle, &msg);
@@ -2534,6 +2631,25 @@ impl LocalLlamaEngine {
                             None => format!("llama-server timed out becoming healthy on port {port}"),
                         };
                         self.record_log(LocalEngineLogSource::Lifecycle, &msg);
+                        if exit_status.is_some()
+                            && let Some(arch) = extract_unknown_model_architecture(&tail)
+                        {
+                            let build_desc = runner_build
+                                .map(|b| format!("build b{b}"))
+                                .unwrap_or_else(|| "unknown build".into());
+                            let friendly = format!(
+                                "Active llama-server ({}, {build_desc}) does not support model architecture '{arch}'. Open Settings → Local AI and click Install CUDA 12.4 (or Vulkan / CPU) to update to the latest llama.cpp runtime.\n\n{msg}",
+                                exe.display()
+                            );
+                            let err = LocalLlamaError::ServerStartFailed(friendly);
+                            self.update_status_from_state(
+                                &state,
+                                LocalEngineState::Error,
+                                Some(err.to_string()),
+                                None,
+                            );
+                            return Err(err);
+                        }
                         last_error = Some(LocalLlamaError::ServerStartFailed(msg));
 
                         if exit_status.is_some()
@@ -2803,6 +2919,26 @@ impl LocalLlamaEngine {
         }
 
         let _active_guard = ActiveRequestGuard::new(&self.inner);
+        let _inference_guard = if let Some(rx) = cancel_rx {
+            let mut rx_clone = rx.clone();
+            if *rx_clone.borrow() {
+                return Err(LlmError::Cancelled);
+            }
+            tokio::select! {
+                guard = self.inner.inference_lock.lock() => guard,
+                _ = async {
+                    while !*rx_clone.borrow() {
+                        if rx_clone.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => {
+                    return Err(LlmError::Cancelled);
+                }
+            }
+        } else {
+            self.inner.inference_lock.lock().await
+        };
         let model_selector = req.credentials.model_id.trim();
 
         let cfg = self.config();
@@ -2916,7 +3052,10 @@ impl LocalLlamaEngine {
                             "managed llama-server exited abnormally (likely CUDA / WDDM GPU reset); engaging CUDA Safe Mode (GGML_CUDA_DISABLE_GRAPHS=1, headroom >= 2048 MiB, -ub 128)",
                         );
                     }
-                    if attempt == 0 && !emitted_visible {
+                    if attempt == 0
+                        && !emitted_visible
+                        && (child_died || self.inner.active_requests.load(Ordering::SeqCst) <= 1)
+                    {
                         warn!(
                             error = %msg,
                             safe_mode = self.is_cuda_safe_mode(),
@@ -4173,7 +4312,20 @@ mod tests {
         assert_eq!(llama_build("CUDA 13.0\nversion: 10743 (abc)\n"), Some(10743));
         assert_eq!(llama_build("version: b11556 (abc)"), Some(11556));
         assert_eq!(llama_build("version: 0.6.0-dev (build 11556, commit a9d27ac69)"), Some(11556));
+        assert_eq!(llama_build("version: 1.1.1-dev (build 13334, commit f294bd888)"), Some(13334));
         assert_eq!(llama_build("CUDA 13010"), None);
+
+        let qwen4_model = PathBuf::from(r"D:\Models\Qwen4-35B-A3B-Heretic-Q4_K_M.gguf");
+        assert!(check_runner_build_advisory(Some(10743), &qwen4_model).is_err());
+        assert!(check_runner_build_advisory(Some(11556), &qwen4_model).is_err());
+        assert!(check_runner_build_advisory(Some(13334), &qwen4_model).is_ok());
+
+        let sample_err = "0.00.319.435 E llama_model_load: error loading model: unknown model architecture: 'qwen4exp' | failed";
+        assert_eq!(
+            extract_unknown_model_architecture(sample_err).as_deref(),
+            Some("qwen4exp")
+        );
+        assert_eq!(extract_unknown_model_architecture("unrelated failure"), None);
     }
 
     #[test]
@@ -4305,6 +4457,44 @@ mod tests {
         let cpu_zips = select_llama_release_asset_urls(&fake_assets, LlamaRuntimeBackend::Cpu).unwrap();
         assert_eq!(cpu_zips.len(), 1);
         assert!(cpu_zips[0].0.contains("cpu"));
+
+        // GitHub `/releases` scan skips drafts and tag-only releases like `v1.1.1` (nightly-tag.txt only)
+        // and selects the newest prerelease build (`b13334`) carrying Windows binaries.
+        let fake_releases = vec![
+            json!({
+                "tag_name": "b99999",
+                "draft": true,
+                "prerelease": true,
+                "assets": [
+                    { "name": "llama-b99999-bin-win-cuda-12.4-x64.zip", "browser_download_url": "https://ex/draft.zip" }
+                ]
+            }),
+            json!({
+                "tag_name": "v1.1.1",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": "nightly-tag.txt", "browser_download_url": "https://ex/nightly-tag.txt" }
+                ]
+            }),
+            json!({
+                "tag_name": "b13334",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    { "name": "llama-b13334-bin-win-cuda-12.4-x64.zip", "browser_download_url": "https://ex/b13334-cuda.zip" },
+                    { "name": "cudart-llama-bin-win-cuda-12.4-x64.zip", "browser_download_url": "https://ex/b13334-cudart.zip" },
+                    { "name": "llama-b13334-bin-win-vulkan-x64.zip", "browser_download_url": "https://ex/b13334-vk.zip" },
+                    { "name": "llama-b13334-bin-win-cpu-x64.zip", "browser_download_url": "https://ex/b13334-cpu.zip" }
+                ]
+            }),
+        ];
+        let (tag, picked) =
+            select_latest_llama_release_for_backend(&fake_releases, LlamaRuntimeBackend::Cuda124)
+                .unwrap();
+        assert_eq!(tag, "b13334");
+        assert_eq!(picked.len(), 2);
+        assert!(picked[0].0.contains("b13334-bin-win-cuda-12.4-x64.zip"));
     }
 
     #[test]

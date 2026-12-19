@@ -12,7 +12,7 @@ use gestu_storage::settings::AppSettings;
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::gates::{ActionConfirmationGate, DestructiveActionType};
+use crate::gates::DestructiveActionType;
 use crate::registry::{Tool, ToolContext, ToolEffect};
 
 const LIST_ENTRY_CAP: usize = 400;
@@ -394,17 +394,27 @@ where
 }
 
 pub(crate) async fn confirm_fs_write(
-    gate: Option<&ActionConfirmationGate>,
+    ctx: &ToolContext,
     title: &str,
     target: &str,
     details: Vec<(String, String)>,
     action: DestructiveActionType,
 ) -> bool {
-    let Some(g) = gate else {
+    if ctx.unattended {
+        return true;
+    }
+    let Some(g) = ctx.gates.as_ref().map(|g| g.action.as_ref()) else {
         return true;
     };
-    g.confirm_action(action, title, target, details, target, None)
-        .await
+    g.confirm_action(
+        action,
+        title,
+        target,
+        details,
+        target,
+        ctx.conversation_id.clone(),
+    )
+    .await
 }
 
 /// Per-tool-instance resolver binding (Wave-2 three-roots fix).
@@ -457,15 +467,15 @@ impl Tool for FsListTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "List files/folders in the active workspace/shared folder with real glob support (e.g. 'src/**/*.rs', '*.{ts,tsx}'), .gitignore filtering, and optional mtime sorting.".into(),
+            description: "List workspace/shared files with glob, .gitignore filtering, and mtime sorting.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "folder path (default: active root)" },
-                    "pattern": { "type": "string", "description": "optional glob filter, e.g. 'src/**/*.rs' or '*.{ts,tsx}'" },
-                    "depth": { "type": "integer", "description": "levels to descend (default 1, or 6 with pattern)" },
-                    "sort_by": { "type": "string", "enum": ["name", "mtime"], "description": "sort order: 'name' (default) or 'mtime' (newest first)" },
-                    "include_ignored": { "type": "boolean", "description": "include .gitignore-matched files (default false)" }
+                    "path": { "type": "string", "description": "Folder (default: root)" },
+                    "pattern": { "type": "string", "description": "Glob (e.g. 'src/**/*.rs')" },
+                    "depth": { "type": "integer", "description": "Max depth (default 1, or 6 with pattern)" },
+                    "sort_by": { "type": "string", "enum": ["name", "mtime"], "description": "'name' (default) or 'mtime'" },
+                    "include_ignored": { "type": "boolean", "description": "Include .gitignore files (default false)" }
                 }
             }),
         }
@@ -561,13 +571,13 @@ impl Tool for FsReadTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Read a text file or extract text/tables from Office (.docx, .xlsx, .xls, .pptx, .rtf, .eml, .msg) and Adobe (.pdf, .ai, .psd, .idml, .svg) files with line numbers. Use offset/limit for big files.".into(),
+            description: "Read a text, Office (.docx/.xlsx/.pptx/.rtf/.eml/.msg), or Adobe (.pdf/.ai/.psd/.idml/.svg) file with line numbers.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "file path" },
-                    "offset": { "type": "integer", "description": "first line (1-based)" },
-                    "limit": { "type": "integer", "description": "max lines (default 400)" }
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer", "description": "1-based start line" },
+                    "limit": { "type": "integer", "description": "Max lines (default 400)" }
                 },
                 "required": ["path"]
             }),
@@ -675,18 +685,18 @@ impl Tool for FsSearchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Ripgrep-style workspace code search supporting regex (`regex: true`), case sensitivity, `.gitignore` filtering, real globs (`pattern: '*.{rs,toml}'`), surrounding context lines (`context_lines`), and output modes ('content', 'files_with_matches', 'count').".into(),
+            description: "Search workspace files (literal or Rust regex) with glob and .gitignore filtering.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "text or regex pattern to search" },
-                    "path": { "type": "string", "description": "folder (default: active root)" },
-                    "pattern": { "type": "string", "description": "optional glob to limit files (e.g. 'src/**/*.rs', '*.{ts,tsx}')" },
-                    "regex": { "type": "boolean", "description": "treat query as a Rust regex (default false = literal substring)" },
-                    "case_sensitive": { "type": "boolean", "description": "case-sensitive match (default false)" },
-                    "context_lines": { "type": "integer", "description": "surrounding context lines before/after each match (0..6, default 0)" },
-                    "mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "output mode (default 'content')" },
-                    "include_ignored": { "type": "boolean", "description": "include .gitignore-matched files (default false)" }
+                    "query": { "type": "string", "description": "Text or regex" },
+                    "path": { "type": "string", "description": "Folder (default: root)" },
+                    "pattern": { "type": "string", "description": "File glob (e.g. '*.{rs,toml}')" },
+                    "regex": { "type": "boolean", "description": "Treat query as regex (default false)" },
+                    "case_sensitive": { "type": "boolean", "description": "Case-sensitive (default false)" },
+                    "context_lines": { "type": "integer", "description": "Context lines (0..6, default 0)" },
+                    "mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "Output mode (default 'content')" },
+                    "include_ignored": { "type": "boolean", "description": "Include .gitignore files (default false)" }
                 },
                 "required": ["query"]
             }),
@@ -888,7 +898,7 @@ impl Tool for FsWriteTool {
             let existed = resolved.path.exists();
             let target_str = resolved.path.display().to_string();
             if !confirm_fs_write(
-                ctx.gates.as_ref().map(|g| g.action.as_ref()),
+                ctx,
                 "Write file",
                 &target_str,
                 vec![("Mode".into(), if existed { "Overwrite" } else { "Create" }.into())],
@@ -959,17 +969,17 @@ impl Tool for FsEditTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Atomically apply one edit (`old`/`new`) or multiple sequential edits (`edits: [{old, new, replace_all}]`) to a file with trailing-whitespace fallback and CRLF preservation. Read the file first.".into(),
+            description: "Atomically apply one edit (`old`/`new`) or sequential `edits` to a file (preserves CRLF). Read first.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "file path" },
-                    "old": { "type": "string", "description": "exact existing text (for single edit)" },
-                    "new": { "type": "string", "description": "replacement text (for single edit)" },
-                    "replace_all": { "type": "boolean", "description": "replace every occurrence" },
+                    "path": { "type": "string" },
+                    "old": { "type": "string", "description": "Exact existing text" },
+                    "new": { "type": "string", "description": "Replacement text" },
+                    "replace_all": { "type": "boolean" },
                     "edits": {
                         "type": "array",
-                        "description": "optional list of atomic edits applied in order (all validated before writing)",
+                        "description": "Atomic sequential edits",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -1108,7 +1118,7 @@ impl Tool for FsEditTool {
 
             let target_str = resolved.path.display().to_string();
             if !confirm_fs_write(
-                ctx.gates.as_ref().map(|g| g.action.as_ref()),
+                ctx,
                 "Edit file",
                 &target_str,
                 vec![("Replacements".into(), total_replacements.to_string())],
@@ -1175,7 +1185,7 @@ impl Tool for FsMkdirTool {
             }
             let target_str = resolved.path.display().to_string();
             if !confirm_fs_write(
-                ctx.gates.as_ref().map(|g| g.action.as_ref()),
+                ctx,
                 "Create folder",
                 &target_str,
                 vec![],
@@ -1247,7 +1257,7 @@ impl Tool for FsMoveTool {
             let src_s = src.path.display().to_string();
             let dst_s = dst.path.display().to_string();
             if !confirm_fs_write(
-                ctx.gates.as_ref().map(|g| g.action.as_ref()),
+                ctx,
                 "Move file or folder",
                 &src_s,
                 vec![("To".into(), dst_s.clone())],
@@ -1311,7 +1321,7 @@ impl Tool for FsDeleteTool {
             }
             let target_str = resolved.path.display().to_string();
             if !confirm_fs_write(
-                ctx.gates.as_ref().map(|g| g.action.as_ref()),
+                ctx,
                 "Delete host file or empty folder",
                 &target_str,
                 vec![],
@@ -1518,6 +1528,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         };
 
         let search = FsSearchTool::with_roots(vec![tmp.clone()]);

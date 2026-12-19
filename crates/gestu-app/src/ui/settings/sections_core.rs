@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use crate::turn_runtime::{read_recover, write_recover};
 use std::sync::atomic::Ordering;
 
-use gestu_storage::import_export::{ImportSection, export_to_json, import_from_json};
+use gestu_storage::import_export::{ImportSection, export_to_json, merge_from_json};
 use gestu_storage::memory::{DailyMemoryLogStore, MemoryConsentQueueStore};
 use gestu_storage::models::{CanvasBackground, ThemeMode};
 use gestu_storage::settings::DEFAULT_SOUL;
@@ -18,7 +18,7 @@ use crate::state::{AppController, SettingsSection, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline, parse_hex_argb};
 use crate::ui::tokens::{GestuRadius, GestuSemantics, page_header, pill_switch};
 
-use super::backup_crypto::{decrypt_backup_bytes, encrypt_backup_gss1};
+use super::backup_crypto::{decrypt_backup_bytes, encrypt_backup_gss1, encrypt_portable_backup};
 use super::components::{
     BadgeTone, DropdownOption, action_pill, action_pill_icon, card_header, chip_pill,
     field_label, settings_card_with, settings_dropdown, settings_slider, slider_drag_state,
@@ -81,7 +81,7 @@ pub fn render_general(
     let show_tools = ctrl.settings.show_tool_runs_in_chat();
     let show_stats = ctrl.settings.show_response_stats_in_chat();
     let dry_run = ctrl.settings.dry_run_mode();
-    let full_access = ctrl.settings.is_full_access_mode();
+    let full_access = ctrl.is_full_access_effective();
     let autostart = ctrl.is_auto_start_enabled();
     let selected_backup = read_recover(&inputs.backup_sections).clone();
     let line = hairline(palette);
@@ -384,19 +384,58 @@ pub fn render_general(
                 .child(toggle_row(
                     "gen-full-access-toggle",
                     None,
-                    "Autonomous Execution Without Confirmation",
+                    if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode) {
+                        "Autonomous Execution Without Confirmation · Pro"
+                    } else {
+                        "Autonomous Execution Without Confirmation"
+                    },
                     if full_access {
                         "CAUTION: Full Access Mode is ACTIVE. Destructive file, shell, and desktop tools execute without asking."
+                    } else if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode) {
+                        "Full-Access Mode (Turbo) requires Gestu Pro. Activate a licence or upgrade in Settings → Account."
                     } else {
                         "Recommended OFF for day-to-day work. Turn on only when you explicitly want autonomous execution."
                     },
                     full_access,
                     palette,
                     move |_, cx| {
-                        c_full.settings.set_full_access_mode(!full_access);
+                        let next = !full_access;
+                        if next && c_full.is_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode) {
+                            c_full.notify_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode);
+                        } else {
+                            c_full.settings.set_full_access_mode(next);
+                        }
                         cx.refresh_windows();
                     },
                 ))
+                .child({
+                    let mem_master = ctrl.settings.is_memory_enabled();
+                    let mem_writes = ctrl.settings.is_memory_writes_enabled();
+                    let c_mw = ctrl.clone();
+                    toggle_row(
+                        "gen-memory-writes-toggle",
+                        Some(IconName::Bookmark),
+                        "Create New Memories",
+                        if !mem_master {
+                            "Persistent Memory is disabled in Agent settings."
+                        } else if mem_writes {
+                            "Allow Gestu to save, update, log, or forget memories during turns. Turn off in Turbo / Full Access mode to keep existing memories read-only."
+                        } else {
+                            "Paused — existing memories remain readable, but Gestu will not create or modify memories (even in Turbo / Full Access mode)."
+                        },
+                        mem_writes,
+                        palette,
+                        move |_, cx| {
+                            if !mem_master {
+                                c_mw.settings.set_memory_enabled(true);
+                                c_mw.settings.set_memory_writes_enabled(true);
+                            } else {
+                                c_mw.settings.set_memory_writes_enabled(!mem_writes);
+                            }
+                            cx.refresh_windows();
+                        },
+                    )
+                })
                 .child({
                     let current_sb = ctrl.settings.shell_sandbox_mode();
                     let sb_opts: &[(&str, &str)] = &[
@@ -492,7 +531,8 @@ pub fn render_general(
                         cx.refresh_windows();
                     },
                 ))
-                .child(field_label("Sections to include in Export / Import:", palette))
+                .child(field_label("Merge keeps existing settings and chats. New tasks and MCP servers stay inactive.", palette))
+                .child(field_label("Sections to export or merge", palette))
                 .child(
                     div()
                         .flex()
@@ -555,7 +595,7 @@ pub fn render_general(
                                                 .text_size(px(13.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(argb_to_hsla(palette.on_background))
-                                                .child("Passphrase-Encrypted Backup (.gss1)"),
+                                                .child("Encrypted backup · Android & Windows"),
                                         ),
                                 )
                                 .child(status_badge(
@@ -577,12 +617,25 @@ pub fn render_general(
                                 .gap(px(8.0))
                                 .child(action_pill_icon(
                                     "gen-export-gss1",
-                                    Some(IconName::Download),
-                                    "Export Encrypted (.gss1)",
+                                    Some(if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::SettingsExport) {
+                                        IconName::Lock
+                                    } else {
+                                        IconName::Download
+                                    }),
+                                    if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::SettingsExport) {
+                                        "Export Encrypted · Pro"
+                                    } else {
+                                        "Export Encrypted"
+                                    },
                                     true,
                                     false,
                                     palette,
                                     move |_, cx| {
+                                        if c_exp_gss1.is_feature_locked(gestu_llm::pro::ProFeature::SettingsExport) {
+                                            c_exp_gss1.notify_feature_locked(gestu_llm::pro::ProFeature::SettingsExport);
+                                            cx.refresh_windows();
+                                            return;
+                                        }
                                         let secs = read_recover(&sec_exp_gss1).clone();
                                         if secs.is_empty() {
                                             let _ = c_exp_gss1.ui_tx.send(
@@ -596,7 +649,7 @@ pub fn render_general(
                                         if pass.is_empty() {
                                             let _ = c_exp_gss1.ui_tx.send(
                                                 UiNotification::StatusMessage(
-                                                    "Enter a passphrase before exporting an encrypted .gss1 backup.".into(),
+                                                    "Enter a passphrase before exporting an encrypted backup.".into(),
                                                 ),
                                             );
                                             return;
@@ -606,14 +659,15 @@ pub fn render_general(
                                             cx,
                                             || {
                                                 rfd::FileDialog::new()
-                                                    .add_filter("Gestu Encrypted Backup", &["gss1"])
-                                                    .set_file_name("gestu-backup.gss1")
+                                                     .add_filter("Android & Windows", &["json"])
+                                                    .add_filter("Windows (legacy)", &["gss1"])
+                                                    .set_file_name("gestu-backup.json")
                                                     .save_file()
                                             },
                                             move |path, _| {
                                                 let _ = c_bg.ui_tx.send(
                                                     UiNotification::StatusMessage(
-                                                        "Encrypting and writing .gss1 backup...".into(),
+                                                        "Encrypting backup...".into(),
                                                     ),
                                                 );
                                                 let c_io = c_bg.clone();
@@ -629,7 +683,11 @@ pub fn render_general(
                                                             .map_err(|e| e.to_string())
                                                     })
                                                     .and_then(|bytes| {
-                                                        encrypt_backup_gss1(&bytes, &pass)
+                                                        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gss1")) {
+                                                            encrypt_backup_gss1(&bytes, &pass)
+                                                        } else {
+                                                            encrypt_portable_backup(&bytes, &pass)
+                                                        }
                                                     })
                                                     .and_then(|sealed| {
                                                         std::fs::write(&path, sealed)
@@ -656,7 +714,7 @@ pub fn render_general(
                                 .child(action_pill_icon(
                                     "gen-import-gss1",
                                     Some(IconName::Upload),
-                                    "Import Encrypted (.gss1)",
+                                    "Merge Encrypted",
                                     false,
                                     false,
                                     palette,
@@ -674,7 +732,7 @@ pub fn render_general(
                                         if pass.is_empty() {
                                             let _ = c_imp_gss1.ui_tx.send(
                                                 UiNotification::StatusMessage(
-                                                    "Enter the backup passphrase before importing .gss1.".into(),
+                                                    "Enter the backup passphrase before merging.".into(),
                                                 ),
                                             );
                                             return;
@@ -710,7 +768,7 @@ pub fn render_general(
                                                             .map_err(|e| e.to_string())
                                                         })
                                                         .and_then(|val| {
-                                                            import_from_json(
+                                                            merge_from_json(
                                                                 &c_io.settings,
                                                                 Some(c_io.conversations_db.as_ref()),
                                                                 &val,
@@ -723,7 +781,7 @@ pub fn render_general(
                                                                 .ui_tx
                                                                 .send(UiNotification::ThemeChanged);
                                                             format!(
-                                                                "Decrypted & imported {applied} section(s) from {}",
+                                                                "Decrypted & merged {applied} section(s) from {}",
                                                                 path.display()
                                                             )
                                                         }
@@ -770,7 +828,7 @@ pub fn render_general(
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(argb_to_hsla(sem.on_status_warn_container))
-                                        .child("Plaintext JSON is unencrypted and contains raw API keys if Services is selected. Prefer encrypted .gss1 backups."),
+                                        .child("Plaintext JSON may expose API keys, email passwords and chats. Prefer encrypted backups."),
                                 ),
                         )
                         .child(
@@ -781,11 +839,20 @@ pub fn render_general(
                                 .gap(px(8.0))
                                 .child(action_pill(
                                     "gen-export-json",
-                                    "Export Plaintext JSON...",
+                                    if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::SettingsExport) {
+                                        "Export Plaintext JSON · Pro"
+                                    } else {
+                                        "Export Plaintext JSON..."
+                                    },
                                     false,
                                     false,
                                     palette,
                                     move |_, cx| {
+                                        if c_exp_json.is_feature_locked(gestu_llm::pro::ProFeature::SettingsExport) {
+                                            c_exp_json.notify_feature_locked(gestu_llm::pro::ProFeature::SettingsExport);
+                                            cx.refresh_windows();
+                                            return;
+                                        }
                                         let secs = read_recover(&sec_exp_json).clone();
                                         if secs.is_empty() {
                                             let _ = c_exp_json.ui_tx.send(
@@ -838,7 +905,7 @@ pub fn render_general(
                                 ))
                                 .child(action_pill(
                                     "gen-import-json",
-                                    "Import Plaintext JSON...",
+                                    "Merge Plaintext JSON...",
                                     false,
                                     false,
                                     palette,
@@ -872,7 +939,7 @@ pub fn render_general(
                                                             .map_err(|e| e.to_string())
                                                         })
                                                         .and_then(|val| {
-                                                            import_from_json(
+                                                            merge_from_json(
                                                                 &c_io.settings,
                                                                 Some(c_io.conversations_db.as_ref()),
                                                                 &val,
@@ -885,7 +952,7 @@ pub fn render_general(
                                                                 .ui_tx
                                                                 .send(UiNotification::ThemeChanged);
                                                             format!(
-                                                                "Imported {applied} section(s) from {}",
+                                                                "Merged {applied} section(s) from {}",
                                                                 path.display()
                                                             )
                                                         }
@@ -1223,12 +1290,25 @@ pub fn render_agent(
                         .gap(px(8.0))
                         .child(action_pill_icon(
                             "save-soul-btn",
-                            Some(IconName::Save),
-                            "Save Soul",
+                            Some(if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::CustomSystemPrompt) {
+                                IconName::Lock
+                            } else {
+                                IconName::Save
+                            }),
+                            if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::CustomSystemPrompt) {
+                                "Save Soul · Lite+"
+                            } else {
+                                "Save Soul"
+                            },
                             true,
                             false,
                             palette,
                             move |_, cx| {
+                                if c_save_soul.is_feature_locked(gestu_llm::pro::ProFeature::CustomSystemPrompt) {
+                                    c_save_soul.notify_feature_locked(gestu_llm::pro::ProFeature::CustomSystemPrompt);
+                                    cx.refresh_windows();
+                                    return;
+                                }
                                 let val = soul_save_in.read(cx).value().to_string();
                                 c_save_soul.settings.set_soul_text(&val);
                                 let _ = c_save_soul
@@ -1281,6 +1361,33 @@ pub fn render_agent(
                         cx.refresh_windows();
                     },
                 ))
+                .child({
+                    let mem_writes = ctrl.settings.is_memory_writes_enabled();
+                    let c_mem_writes = ctrl.clone();
+                    toggle_row(
+                        "toggle-memory-writes-enabled",
+                        Some(IconName::Bookmark),
+                        "Create New Memories",
+                        if !mem_enabled {
+                            "Enable Memory above to allow reading or creating memories."
+                        } else if mem_writes {
+                            "Allow Gestu to create, update, log, reinforce, or forget memories. Toggle off to pause memory creation (especially useful in Turbo / Full Access mode)."
+                        } else {
+                            "Paused — existing memories remain readable in chat, but no new memories or daily log entries will be written."
+                        },
+                        mem_writes,
+                        palette,
+                        move |_, cx| {
+                            if !mem_enabled {
+                                c_mem_writes.settings.set_memory_enabled(true);
+                                c_mem_writes.settings.set_memory_writes_enabled(true);
+                            } else {
+                                c_mem_writes.settings.set_memory_writes_enabled(!mem_writes);
+                            }
+                            cx.refresh_windows();
+                        },
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -1356,11 +1463,26 @@ pub fn render_agent(
                         cx.refresh_windows();
                     },
                 ))
-                .child(field_label("Heartbeat Interval (minutes):", palette))
+                .child(field_label(
+                    if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::HeartbeatCustomization) {
+                        "Heartbeat Interval (minutes · Free min 180m; faster requires Pro):"
+                    } else {
+                        "Heartbeat Interval (minutes):"
+                    },
+                    palette,
+                ))
                 .child(settings_slider(
                     "hb-interval",
-                    hb.interval_minutes as f32,
-                    15.0,
+                    if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::HeartbeatCustomization) {
+                        (hb.interval_minutes.max(gestu_llm::pro::FREE_MIN_HEARTBEAT_INTERVAL_MINUTES as i32)) as f32
+                    } else {
+                        hb.interval_minutes as f32
+                    },
+                    if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::HeartbeatCustomization) {
+                        gestu_llm::pro::FREE_MIN_HEARTBEAT_INTERVAL_MINUTES as f32
+                    } else {
+                        15.0
+                    },
                     720.0,
                     15.0,
                     |v| format!("{} min", v.round() as i32),
@@ -1368,7 +1490,13 @@ pub fn render_agent(
                     slider_drag_state(&inputs.slider_drags, "hb-interval"),
                     Arc::new(move |v| {
                         let mut next = c_hb_int.heartbeat_store.config();
-                        next.interval_minutes = v.round() as i32;
+                        let requested = v.round() as i64;
+                        let clamped = gestu_llm::pro::effective_heartbeat_interval_minutes(
+                            requested,
+                            &c_hb_int.settings,
+                            chrono::Utc::now().timestamp_millis(),
+                        );
+                        next.interval_minutes = clamped as i32;
                         c_hb_int.heartbeat_store.set_config(&next);
                     }),
                 ))
@@ -1419,12 +1547,25 @@ pub fn render_agent(
                 .child(
                     div().flex().flex_row().child(action_pill_icon(
                         "save-hb-prompt-btn",
-                        Some(IconName::Save),
-                        "Save Heartbeat Prompt",
+                        Some(if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::HeartbeatCustomization) {
+                            IconName::Lock
+                        } else {
+                            IconName::Save
+                        }),
+                        if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::HeartbeatCustomization) {
+                            "Save Heartbeat Prompt · Pro"
+                        } else {
+                            "Save Heartbeat Prompt"
+                        },
                         true,
                         false,
                         palette,
                         move |_, cx| {
+                            if c_hb_prompt.is_feature_locked(gestu_llm::pro::ProFeature::HeartbeatCustomization) {
+                                c_hb_prompt.notify_feature_locked(gestu_llm::pro::ProFeature::HeartbeatCustomization);
+                                cx.refresh_windows();
+                                return;
+                            }
                             let prompt = hb_prompt_in.read(cx).value().to_string();
                             c_hb_prompt.heartbeat_store.set_prompt(&prompt);
                             let _ = c_hb_prompt.ui_tx.send(UiNotification::StatusMessage(
@@ -1745,6 +1886,43 @@ pub fn render_voice(
                 )
             },
         ))
+        .child(settings_card_with(palette, false, |card| {
+            use crate::voice::overlay::*;
+            let mut card=card.child(card_header(IconName::AudioLines, "Desktop ticker & control glow",
+                Some("Drag to move. Double-click to fold. Scroll over the ticker to adjust opacity."), palette));
+            for (key,title,hint,default) in [
+                (SHOW,"Always-on-top ticker","Show the last two voice exchanges, even when Gestu is minimized.",true),
+                (PRIVATE,"Status only","Hide conversation text on the desktop.",false),
+                (AWAKE,"Hands-free with display off","Prevent automatic sleep while voice chat or wake-word standby is on. The display can still turn off. Uses more battery.",true),
+                (GLOW,"Screen edge glow","Green for screen reading. Red and gold for mouse or keyboard control.",true),
+            ] {
+                let enabled=ctrl.settings.raw().get_bool(key).unwrap_or(default);
+                let c=ctrl.clone();
+                card=card.child(toggle_row(key,None,title,hint,enabled,palette,move |_,cx|{
+                    c.settings.raw().put_bool(key,!enabled);
+                    cx.refresh_windows();
+                }));
+            }
+            if ctrl.settings.raw().get_bool(SHOW).unwrap_or(true){
+                for (key,label,default,min,max,step,unit) in [
+                    (OPACITY,"Opacity",90,25.,100.,5.,"%"),
+                    (WIDTH,"Width",320,230.,520.,10.," px"),
+                    (SIZE,"Text size",12,10.,20.,1.," px"),
+                ]{
+                    let c=ctrl.clone();
+                    card=card.child(field_label(label,palette)).child(settings_slider(key,
+                        ctrl.settings.raw().get_int(key).unwrap_or(default) as f32,min,max,step,
+                        move |v| format!("{v:.0}{unit}"),palette,slider_drag_state(&inputs.slider_drags,key),
+                        Arc::new(move |v|c.settings.raw().put_int(key,v.round() as i32))));
+                }
+                let c=ctrl.clone();
+                card=card.child(action_pill("reset-ticker","Reset ticker to upper left",false,false,palette,move|_,cx|{
+                    for key in [POSITION,COMPACT,OPACITY,SIZE,WIDTH]{c.settings.remove(key);}
+                    cx.refresh_windows();
+                }));
+            }
+            card
+        }))
         .child(settings_card_with(
             palette,
             inputs.is_highlighted(card_ids::VOICE_TTS),
@@ -1775,11 +1953,27 @@ pub fn render_voice(
                             "voice-conversational-agent",
                             Some(IconName::Sparkles),
                             "Conversational Voice Agent",
-                            "Narrate live thought flow during long tasks and rewrite dense reports, tables, and code into friendly spoken English using your fastest idle backend.",
+                            "Talk while Gestu works. A separate voice conversation answers questions and passes actions to the main agent. Voice replies may use extra model calls.",
                             conv_agent,
                             palette,
                             move |_, cx| {
                                 c_conv.settings.set_voice_conversational_agent(!conv_agent);
+                                cx.refresh_windows();
+                            },
+                        )
+                    })
+                    .child({
+                        let enabled = ctrl.settings.voice_spoken_progress();
+                        let controller = ctrl.clone();
+                        toggle_row(
+                            "voice-spoken-progress",
+                            Some(IconName::Sparkles),
+                            "Spoken progress",
+                            "During voice conversations, share brief updates as work progresses. Turn off to hear only replies and results.",
+                            enabled,
+                            palette,
+                            move |_, cx| {
+                                controller.settings.set_voice_spoken_progress(!enabled);
                                 cx.refresh_windows();
                             },
                         )
@@ -2257,7 +2451,21 @@ pub fn render_voice(
                         .items_center()
                         .gap(px(6.0));
 
-                    if is_inst {
+                    let voice_locked = ctrl.is_sherpa_voice_locked(vid);
+                    if voice_locked {
+                        actions = actions.child(action_pill_icon(
+                            format!("voice-pro-{vid}"),
+                            Some(IconName::Lock),
+                            "Pro",
+                            false,
+                            false,
+                            palette,
+                            move |_, cx| {
+                                c_use.notify_feature_locked(gestu_llm::pro::ProFeature::PremiumVoices);
+                                cx.refresh_windows();
+                            },
+                        ));
+                    } else if is_inst {
                         if is_act {
                             actions = actions.child(status_badge(
                                 "Active",

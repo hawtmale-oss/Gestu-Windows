@@ -260,6 +260,7 @@ pub(crate) fn send_vk_tap(vk: VIRTUAL_KEY) {
             },
         },
     ];
+    let _activity = crate::activity::input();
     unsafe {
         SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }

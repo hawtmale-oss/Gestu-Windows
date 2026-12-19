@@ -242,7 +242,7 @@ impl Review {
             .text_color(argb_to_hsla(p.on_background));
         let (label, glyph) = match action {
             Action::Preference(text) => {
-                if !ctrl.settings.is_memory_enabled() {
+                if !ctrl.settings.is_memory_writes_enabled() {
                     return None;
                 }
                 card = card.child(format!("Save this preference on this PC?  “{text}”"));

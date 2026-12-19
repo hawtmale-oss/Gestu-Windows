@@ -862,13 +862,34 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
 
             let is_worktree = req.mode == "worktree";
             let mut created_branch = req.existing_branch.clone();
+            let mut resolved_repo_root: Option<PathBuf> = None;
             let run_root = if is_worktree && !req.reuse_workspace {
-                let top = gestu_tools::git::top_level(&req.workspace_dir)
-                    .map_err(|e| format!("Worktree subagent requires a git repository: {e}"))?;
+                let ws_probe = req.workspace_dir.clone();
+                let top = tokio::task::spawn_blocking(move || {
+                    gestu_tools::git::top_level(&ws_probe)
+                        .map_err(|e| format!("Worktree subagent requires a git repository: {e}"))
+                })
+                .await
+                .map_err(|e| format!("Failed resolving git repository: {e}"))??;
                 let short_id = &uuid::Uuid::new_v4().simple().to_string()[..6];
-                let branch = format!("gestu/cli-sub-{short_id}");
+                let branch = format!("gestu/sub-cli-{short_id}");
                 let wt_dir = top.join(".gestu-worktrees").join(format!("sub-{short_id}"));
-                gestu_tools::git::create_worktree(&top, &wt_dir, &branch, None)?;
+                let top_c = top.clone();
+                let wt_c = wt_dir.clone();
+                let br_c = branch.clone();
+                tokio::task::spawn_blocking(move || {
+                    gestu_tools::git::create_worktree(&top_c, &wt_c, &br_c, None)
+                })
+                .await
+                .map_err(|e| format!("Failed creating worktree: {e}"))??;
+                gestu_tools::subagent::SubagentManager::global().register_worktree(
+                    &req.agent_id,
+                    &wt_dir,
+                    &top,
+                    &branch,
+                    &data_dir,
+                );
+                resolved_repo_root = Some(top);
                 created_branch = Some(branch);
                 wt_dir
             } else {
@@ -889,10 +910,15 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
                 trust_ledger: std::sync::Arc::clone(&base_reg.context.trust_ledger),
                 gates: None,
                 attach_child_pid: None,
+                subagent_mode: Some(req.mode.clone()),
+                browser_profile: None,
             };
             let child_reg = base_reg.with_context(child_ctx);
             let is_shell_mode = req.mode == "shell";
             let full_access = child_reg.context.settings.is_full_access_mode();
+            let is_local =
+                gestu_llm::catalog::is_local_endpoint(&candidate.service, &candidate.credentials);
+            let (child_cat, child_loaded) = child_reg.catalog_sections_for(is_local);
             let scope = DispatchScope {
                 preset: if (is_worktree || is_shell_mode) && full_access {
                     SafetyPreset::FullAccess
@@ -902,14 +928,13 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
                     SafetyPreset::Safe
                 },
                 root: run_root.clone(),
-                max_wallclock_s: timeout_secs.min(180),
+                max_wallclock_s: timeout_secs.min(300),
                 unattended: true,
                 depth: 1,
-                allow_shell: full_access || is_worktree || is_shell_mode,
+                allow_shell: true,
+                allow_browser: false,
             };
             let scoped = ScopedExecutor::new(child_reg, scope);
-            let is_local =
-                gestu_llm::catalog::is_local_endpoint(&candidate.service, &candidate.credentials);
             let rt_ctx = ChatPromptRuntimeContext {
                 platform: "Windows CLI Subagent".into(),
                 model_id: candidate.credentials.model_id.clone(),
@@ -933,8 +958,8 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
                 heartbeat_additions: &[],
                 shared_folders: &[run_root.display().to_string()],
                 on_managed_route: false,
-                tool_catalog_section: None,
-                loaded_tools_section: None,
+                tool_catalog_section: child_cat.as_deref(),
+                loaded_tools_section: child_loaded.as_deref(),
                 pinned_notes: None,
                 runtime: Some(&rt_ctx),
                 dynamic_ui: false,
@@ -949,6 +974,7 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
                 sys_prompt.push_str(&ws_inst);
             }
 
+            let prior_len = req.prior_history.len();
             let mut hist = req.prior_history;
             hist.push(ChatMessage {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -968,9 +994,12 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
             let start = std::time::Instant::now();
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
             let cancel_timer_tx = cancel_tx.clone();
-            let budget = timeout_secs.min(180);
+            let budget = timeout_secs.min(300);
+            let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let timed_out_t = std::sync::Arc::clone(&timed_out);
             let timer = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(budget)).await;
+                timed_out_t.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = cancel_timer_tx.send(true);
             });
             let ext_bridge = req.cancel_rx.map(|mut ext_rx| {
@@ -1012,18 +1041,33 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
                 h.abort();
             }
 
-            let out_hist = turn.map_err(|e| format!("CLI subagent '{}' failed: {e}", req.role))?;
+            let out_hist = turn.map_err(|e| {
+                if timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+                    format!("CLI subagent '{}' timed out after {}s.", req.role, budget)
+                } else {
+                    format!("CLI subagent '{}' failed: {e}", req.role)
+                }
+            })?;
             let summary = out_hist
                 .iter()
                 .rev()
                 .find(|m| m.role == ChatRole::Assistant && !m.text().trim().is_empty())
                 .map(|m| m.text())
                 .unwrap_or_else(|| "(subagent returned empty response)".to_string());
-            let tool_calls = out_hist.iter().filter(|m| m.role == ChatRole::Tool).count();
+            let tool_calls = out_hist[prior_len..]
+                .iter()
+                .filter(|m| m.role == ChatRole::Tool)
+                .count();
             let changed = if is_worktree {
-                gestu_tools::git::status_porcelain(&run_root)
-                    .ok()
-                    .map(|v| v.join("\n"))
+                let wt_s = run_root.clone();
+                tokio::task::spawn_blocking(move || {
+                    gestu_tools::git::status_porcelain(&wt_s)
+                        .ok()
+                        .map(|v| v.join("\n"))
+                })
+                .await
+                .ok()
+                .flatten()
             } else {
                 None
             };
@@ -1032,6 +1076,7 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
                 "role": req.role,
                 "mode": req.mode,
                 "workspace": run_root.display().to_string(),
+                "repo_root": resolved_repo_root.as_ref().map(|p| p.display().to_string()),
                 "branch": created_branch,
                 "changed_files": changed,
                 "tool_calls": tool_calls,
@@ -1172,6 +1217,8 @@ fn run_standalone_exec(
             trust_ledger: Arc::new(TrustLedgerStore::new(settings.clone())),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         });
         let base_reg = std::sync::Arc::new(ToolRegistry::new(ctx.clone(), gestu_tools::all_builtin_tools()));
         let root_ctx = ToolContext {
@@ -1188,6 +1235,8 @@ fn run_standalone_exec(
             trust_ledger: Arc::clone(&ctx.trust_ledger),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         };
         let registry = base_reg.with_context(root_ctx);
         let sub_base_reg = std::sync::Arc::clone(&base_reg);
@@ -1198,6 +1247,7 @@ fn run_standalone_exec(
             unattended: true,
             depth: 0,
             allow_shell: false,
+            allow_browser: false,
         };
         let scoped = ScopedExecutor::new(registry, scope);
 

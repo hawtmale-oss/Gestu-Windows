@@ -97,6 +97,19 @@ impl McpServerManager {
 
     pub async fn sync_all(&self, registry: &ToolRegistry) {
         self.disconnect_all().await;
+        if gestu_llm::pro::is_feature_locked_now(
+            gestu_llm::pro::ProFeature::McpServers,
+            &self.settings,
+        ) {
+            for cfg in self.settings.mcp_servers() {
+                self.statuses
+                    .write()
+                    .await
+                    .insert(cfg.id, McpServerStatus::Disconnected);
+            }
+            registry.set_mcp_tools(Vec::new());
+            return;
+        }
         let servers = self.settings.mcp_servers();
         let mut all_dynamic = Vec::new();
 

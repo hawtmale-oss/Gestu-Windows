@@ -197,6 +197,7 @@ fn render_auto_scroll_anchor(state: &AutoScrollState, palette: &GestuPalette) ->
 }
 
 pub struct GestuShell {
+    workspace: super::workspace::Workspace,
     ctrl: Arc<AppController>,
     sidebar_search: Entity<InputState>,
     help_search: Entity<InputState>,
@@ -231,6 +232,8 @@ pub struct GestuShell {
     scroll_memo: std::rc::Rc<std::cell::RefCell<(String, usize, bool)>>,
     follow_lock: std::rc::Rc<std::cell::Cell<bool>>,
     transcript_window: std::rc::Rc<std::cell::Cell<usize>>,
+    sidebar_auto_collapsed: bool,
+    last_win_width_px: f32,
     _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
@@ -258,7 +261,7 @@ impl GestuShell {
         let harness_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 5)
-                .placeholder("Ask Harness agent or type /goal, /plan, /todos, /jobs...")
+                .placeholder("Ask the workspace agent…")
         });
         // S16-editor: Files-preview editor. Default multiline sizing (no
         // auto_grow, no placeholder) — value synced from the preview
@@ -277,6 +280,9 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
         let browser_address = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::ui::projects::BROWSER_ADDRESS_PLACEHOLDER)
         });
+        let browser_profile_name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Profile name...")
+        });
         let scheduled_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 5)
@@ -288,6 +294,7 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
         let projects_state = Arc::new(Mutex::new(ProjectsUiState::new(
             projects_prompt.clone(),
             browser_address.clone(),
+            browser_profile_name.clone(),
             scheduled_prompt,
             scheduled_time,
         )));
@@ -450,6 +457,35 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                             ba_ctrl.set_browser_url(&pid, &url);
                         }
                         ba_ent.update(cx, |st, c| st.set_value(url, window, c));
+                    }
+                    cx.notify();
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
+        let bp_ent = browser_profile_name.clone();
+        let bp_ctrl = ctrl.clone();
+        let bp_sub = cx.subscribe_in(
+            &browser_profile_name,
+            window,
+            move |_this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    let raw = bp_ent.read(cx).value().to_string();
+                    match crate::browser_pane::create_profile(&raw, Some(raw.trim())) {
+                        Ok(_) => {
+                            let mut ui = lock_recover(&bp_ctrl.browser_profile_ui);
+                            ui.show_new_profile = false;
+                            ui.error = None;
+                            bp_ent.update(cx, |st, c| st.set_value(String::new(), window, c));
+                        }
+                        Err(err) => {
+                            let mut ui = lock_recover(&bp_ctrl.browser_profile_ui);
+                            ui.error = Some(err);
+                        }
                     }
                     cx.notify();
                 }
@@ -715,6 +751,27 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                     let mut g = lock_recover(&this.projects_state);
                                     g.browser_popped = false;
                                 }
+                                UiNotification::BrowserTabsChanged => {
+                                    let url_now = crate::browser_pane::current_url();
+                                    let addr_ent = {
+                                        let g = lock_recover(&this.projects_state);
+                                        g.browser_address.clone()
+                                    };
+                                    let _ = cx_view.update_window(
+                                        win_handle,
+                                        |_, win, app| {
+                                            let focused = addr_ent
+                                                .read(app)
+                                                .focus_handle(app)
+                                                .is_focused(win);
+                                            if !focused {
+                                                addr_ent.update(app, |st, c| {
+                                                    st.set_value(url_now, win, c)
+                                                });
+                                            }
+                                        },
+                                    );
+                                }
                                 UiNotification::DebugOpenDialog => {
                                     crate::dialogs::run(
                                         cx_view,
@@ -754,6 +811,7 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
             plan_editor,
             harness_terminal,
             projects_state,
+            workspace: Default::default(),
             settings_inputs,
             onboarding_step: Arc::new(Mutex::new(OnboardingStep::Welcome)),
             onboarding_draft: Arc::new(Mutex::new(initial_onboarding_draft)),
@@ -769,6 +827,8 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
             auto_scroll: Arc::new(Mutex::new(None)),
             auto_scroll_running: Arc::new(AtomicBool::new(false)),
             status_banner: None,
+            sidebar_auto_collapsed: false,
+            last_win_width_px: 0.0,
             transcript_scroll: gpui_kit::ScrollHandle::new(),
             scroll_memo: Default::default(),
             follow_lock: std::rc::Rc::new(std::cell::Cell::new(true)),
@@ -786,6 +846,7 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                 s_search_sub,
                 pj_sub,
                 ba_sub,
+                bp_sub,
             ],
         }
     }
@@ -912,7 +973,7 @@ impl Render for GestuShell {
         let palette = self.ctrl.current_palette(sys_dark);
         let ui_scale = self.ctrl.settings.ui_scale().clamp(0.85, 1.35);
         let active_route = *read_recover(&self.ctrl.active_route);
-        if active_route != AppRoute::Chat
+        if !super::workspace::chat(active_route)
             && self.ctrl.voice_mode()
             && !self.ctrl.capture.hands_free.load(Ordering::SeqCst)
         {
@@ -1881,14 +1942,39 @@ impl Render for GestuShell {
         let new_folder_kb = new_folder_input.clone();
         let settings_search_kb = self.settings_inputs.search.clone();
 
+        let win_width_px = f32::from(bounds.size.width);
+        if win_width_px < 760.0 && (self.last_win_width_px == 0.0 || self.last_win_width_px >= 760.0) {
+            if win_width_px < 760.0 && !self.ctrl.sidebar_collapsed.load(Ordering::SeqCst) {
+                self.ctrl.sidebar_collapsed.store(true, Ordering::SeqCst);
+                self.sidebar_auto_collapsed = true;
+            }
+        } else if self.last_win_width_px < 860.0
+            && win_width_px >= 860.0
+            && self.sidebar_auto_collapsed
+        {
+            self.ctrl.sidebar_collapsed.store(false, Ordering::SeqCst);
+            self.sidebar_auto_collapsed = false;
+        }
+        if self.last_win_width_px != win_width_px && ctrl.composer_menu().is_some() {
+            ctrl.set_composer_menu(None);
+        }
+        self.last_win_width_px = win_width_px;
+        let compact_nav = active_route == AppRoute::Chat && crate::ui::chat::compact_nav(win_width_px, cur_geom.height);
+        let agents_visible = active_route == AppRoute::Chat && super::agents::visible(&ctrl, win_width_px);
+        let agents_panel = agents_visible.then(|| super::agents::panel(&ctrl, &palette, win_width_px));
+
         let sidebar_collapsed = self.ctrl.sidebar_collapsed.load(Ordering::SeqCst);
         let today_drawer_open = self.ctrl.today_drawer_open.load(Ordering::SeqCst);
-        let win_width_px = f32::from(bounds.size.width);
 
-        // Auto-hide chat sidebar on Settings and Harness to prevent double-sidebar crowding.
-        let sidebar_el = if matches!(active_route, AppRoute::Settings | AppRoute::Harness) {
+        let inspecting=super::workspace::panel(active_route);
+        let panel_width=if inspecting {
+            super::workspace::width(win_width_px, self.workspace.expanded.load(Ordering::SeqCst))
+        } else { 0. };
+        let chat_visible=super::workspace::chat(active_route) && panel_width<win_width_px;
+        let workspace_keys=self.workspace.clone();
+        let sidebar_el = if compact_nav || inspecting || active_route==AppRoute::Settings {
             None
-        } else if sidebar_collapsed {
+        } else if sidebar_collapsed || win_width_px < 600. || cur_geom.height < 480. {
             Some(render_collapsed_sidebar(&ctrl, &palette).into_any_element())
         } else {
             Some(
@@ -1906,8 +1992,7 @@ impl Render for GestuShell {
             )
         };
 
-        let main_el = match active_route {
-            AppRoute::Chat => render_chat(
+        let chat_el = if chat_visible {Some(render_chat(
                 &ctrl,
                 &palette,
                 &composer,
@@ -1916,14 +2001,16 @@ impl Render for GestuShell {
                 &self.dynamic_ui_inputs,
                 &mut self.reply_review,
                 &chat_callbacks,
+                panel_width,
                 window,
                 cx,
             )
-            .into_any_element(),
+            .into_any_element())}else{None};
+        let main_el = match active_route {
+            AppRoute::Chat => div().into_any_element(),
             AppRoute::Today => render_today(&ctrl, &palette, cx).into_any_element(),
             AppRoute::Studio => render_studio(&ctrl, &palette, cx).into_any_element(),
             AppRoute::Harness => {
-                let ctrl_exit = ctrl.clone();
                 // S16-editor: gated preview save. Spawns
                 // `save_harness_file` (sandbox/size/containment/gate in
                 // state.rs) on the ctrl runtime; success reloads the
@@ -1950,16 +2037,14 @@ impl Render for GestuShell {
                     });
                 });
                 render_harness(
+                    &ctrl,
                     &ctrl.harness,
                     &palette,
                     &self.harness_prompt,
                     &self.harness_terminal,
                     &self.preview_editor,
                     on_save_preview,
-                    move |app| {
-                        *write_recover(&ctrl_exit.active_route) = AppRoute::Chat;
-                        app.refresh_windows();
-                    },
+                    panel_width,
                     window,
                     cx,
                 )
@@ -1983,8 +2068,15 @@ impl Render for GestuShell {
                 if pj_guard.review_focus.is_none() {
                     pj_guard.review_focus = Some(cx.focus_handle());
                 }
-                render_projects(&ctrl, &palette, &pj_guard, &projects_callbacks, cx)
-                    .into_any_element()
+                render_projects(
+                    &ctrl,
+                    &palette,
+                    &pj_guard,
+                    &projects_callbacks,
+                    panel_width,
+                    cx,
+                )
+                .into_any_element()
             }
             AppRoute::Settings => {
                 let ctrl_back = ctrl.clone();
@@ -2039,7 +2131,9 @@ impl Render for GestuShell {
                                     ))
                                     .child("Back to Chat"),
                             )
-                            .child(
+                            .child(if win_width_px < 560.0 {
+                                crate::ui::composer::settings_overflow_button(&ctrl, &palette)
+                            } else {
                                 div()
                                     .flex()
                                     .flex_row()
@@ -2077,8 +2171,9 @@ impl Render for GestuShell {
                                                 AppRoute::Ledger;
                                             app.refresh_windows();
                                         },
-                                    )),
-                            ),
+                                    ))
+                                    .into_any_element()
+                            }),
                     )
                     .child(bar_hairline(&palette))
                     .child(
@@ -2087,6 +2182,7 @@ impl Render for GestuShell {
                             &palette,
                             &self.settings_inputs,
                             status_banner.as_deref(),
+                            win_width_px,
                             cx,
                         )),
                     )
@@ -2094,8 +2190,25 @@ impl Render for GestuShell {
             }
         };
 
-        // Today right-side drawer when on Chat and window width >= 1180px
-        let side_chat_el = if active_route == AppRoute::Chat {
+        let main_el = if super::workspace::chat(active_route) {
+            let available = if sidebar_el.is_none(){win_width_px}
+                else if sidebar_collapsed || win_width_px < 600. || cur_geom.height < 480. {win_width_px-52.}
+                else {win_width_px-264.};
+            let selection = lock_recover(&self.projects_state).selected_project_id.clone();
+            let bar=self.workspace.bar(&ctrl,active_route,&palette,available,selection,&projects_callbacks);
+            let mut row=div().w_full().min_h_0().min_w_0().flex_1().flex().flex_row().overflow_hidden();
+            if let Some(chat)=chat_el{
+                row=row.child(div().flex().flex_col().flex_1().h_full().min_w_0().overflow_hidden().child(chat));
+            }
+            if inspecting{
+                row=row.child(div().flex().flex_col().h_full().min_h_0().min_w_0().flex_shrink_0()
+                    .w(px(panel_width)).border_l_1().border_color(hairline(&palette)).overflow_hidden().child(main_el));
+            }
+            div().flex().flex_col().min_h_0().min_w_0().flex_1().w_full().child(bar).child(row).into_any_element()
+        }else{main_el};
+
+        // Side Chat drawer requires >= 960px; Today right-side drawer requires >= 1180px
+        let side_chat_el = if active_route == AppRoute::Chat && win_width_px >= 960.0 {
             crate::ui::side_chat::render_side_chat(&ctrl, &palette, &self.side_chat_input)
         } else {
             None
@@ -2257,7 +2370,7 @@ impl Render for GestuShell {
         // this there too would double-render). The gate subscribe watchers
         // in state.rs already send UiNotification::Refresh on queue changes,
         // so this re-renders without extra wakeup wiring.
-        let approve_center_el = if active_route != AppRoute::Chat {
+        let approve_center_el = if !chat_visible {
             render_approve_center(&ctrl, &palette, &self.plan_editor)
         } else {
             None
@@ -2299,7 +2412,7 @@ impl Render for GestuShell {
 
         // Inline widgets are separate windows over the transcript: hide them while anything is
         // drawn over the chat (a menu, drawer or modal) so they never cover it.
-        let widgets_covered = ctx_menu_el.is_some()
+        let widgets_covered = (agents_visible && !super::agents::docked(win_width_px)) || ctx_menu_el.is_some()
             || quota_modal_el.is_some()
             || lightbox_el.is_some()
             || help_el.is_some()
@@ -2727,7 +2840,10 @@ impl Render for GestuShell {
                         app.stop_propagation();
                         return;
                     }
-                    if lock_recover(&auto_scroll_esc).take().is_some() {
+                    if workspace_keys.picking.swap(false, Ordering::SeqCst) {
+                        app.refresh_windows();
+                        app.stop_propagation();
+                    } else if lock_recover(&auto_scroll_esc).take().is_some() {
                         app.refresh_windows();
                         app.stop_propagation();
                     } else if read_recover(&ctrl_kb.quota_lockout).is_some() {
@@ -2740,6 +2856,10 @@ impl Render for GestuShell {
                         app.stop_propagation();
                     } else if ctrl_kb.composer_menu().is_some() {
                         ctrl_kb.set_composer_menu(None);
+                        app.refresh_windows();
+                        app.stop_propagation();
+                    } else if agents_visible && !super::agents::docked(win_width_px) {
+                        super::agents::show(&ctrl_kb, false);
                         app.refresh_windows();
                         app.stop_propagation();
                     } else if lock_recover(&lb_kb).take().is_some() {
@@ -2792,6 +2912,11 @@ impl Render for GestuShell {
                     } {
                         app.refresh_windows();
                         app.stop_propagation();
+                    } else if super::workspace::panel(*read_recover(&ctrl_kb.active_route)) {
+                        *write_recover(&ctrl_kb.active_route)=AppRoute::Chat;
+                        workspace_keys.expanded.store(false,Ordering::SeqCst);
+                        app.refresh_windows();
+                        app.stop_propagation();
                     } else if ctrl_kb.is_streaming.load(Ordering::SeqCst) {
                         ctrl_kb.stop_streaming();
                         app.refresh_windows();
@@ -2818,6 +2943,7 @@ impl Render for GestuShell {
                     .when_some(approve_center_el, |el, center| el.child(center))
                     .child(main_el),
             )
+            .when_some(agents_panel, |el, panel| el.child(panel))
             .when_some(today_drawer_el, |el, drawer| el.child(drawer))
         .when_some(side_chat_el, |el, side| el.child(side))
             // Click-away layer for the composer pickers; the picker itself floats above it.

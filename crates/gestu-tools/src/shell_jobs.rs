@@ -62,12 +62,12 @@ impl Tool for BgStartTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Start a long-running background PowerShell process (e.g., dev server, file watcher, test runner) in the workspace and return its `job_id` immediately. Attached to Gestu's Job Object so zero orphan processes leak on exit. Use `bg_output` to read live logs and `bg_stop` to terminate it.".into(),
+            description: "Start a background PowerShell process (dev server, watcher, etc.) and return `job_id`. Read logs with `bg_output`, stop with `bg_stop`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "PowerShell command to run in the background" },
-                    "cwd": { "type": "string", "description": "Optional workspace subdirectory" }
+                    "command": { "type": "string", "description": "PowerShell command" },
+                    "cwd": { "type": "string", "description": "Workspace subdir" }
                 },
                 "required": ["command"]
             }),
@@ -151,13 +151,13 @@ impl Tool for BgOutputTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Read the latest stdout/stderr lines and running/exit status of a background process started with `bg_start`. Optionally wait `wait_ms` (0..10000ms) first for startup output.".into(),
+            description: "Read recent stdout/stderr and status of a `bg_start` job.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "job_id": { "type": "string", "description": "Job ID returned by bg_start" },
-                    "tail_lines": { "type": "integer", "description": "Number of recent lines per stream (1..400, default 120)" },
-                    "wait_ms": { "type": "integer", "description": "Optional milliseconds to wait before reading (0..10000)" }
+                    "job_id": { "type": "string" },
+                    "tail_lines": { "type": "integer", "description": "Lines per stream (1..400, default 120)" },
+                    "wait_ms": { "type": "integer", "description": "Wait ms before reading (0..10000)" }
                 },
                 "required": ["job_id"]
             }),
@@ -235,11 +235,11 @@ impl Tool for BgStopTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Stop and clean up a running background process started with `bg_start`.".into(),
+            description: "Stop a background job started with `bg_start`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "job_id": { "type": "string", "description": "Job ID to terminate" }
+                    "job_id": { "type": "string" }
                 },
                 "required": ["job_id"]
             }),
@@ -329,11 +329,11 @@ impl Tool for TodoWriteTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Create or update your structured multi-step engineering checklist for the active session (non-blocking progress tracker, equivalent to Claude Code TodoWrite / Codex update_plan). Pass the full ordered `items` array with `id`, `title`, and `status` ('pending', 'in_progress', 'completed', 'blocked').".into(),
+            description: "Create or update the session's non-blocking checklist (pass the full ordered `items` array).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "goal": { "type": "string", "description": "Short high-level goal summary" },
+                    "goal": { "type": "string" },
                     "items": {
                         "type": "array",
                         "items": {
@@ -449,6 +449,8 @@ mod tests {
             trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         }
     }
 

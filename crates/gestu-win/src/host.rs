@@ -10,6 +10,11 @@ pub struct WindowGeometry {
     pub height: f32,
 }
 
+impl WindowGeometry {
+    pub const MIN_WIDTH: f32 = 340.0;
+    pub const MIN_HEIGHT: f32 = 320.0;
+}
+
 impl Default for WindowGeometry {
     fn default() -> Self {
         Self {
@@ -93,12 +98,12 @@ impl WindowsHost {
             .get("window.width")
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(def.width)
-            .clamp(760.0, 3840.0);
+            .clamp(WindowGeometry::MIN_WIDTH, 3840.0);
         let h = map
             .get("window.height")
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(def.height)
-            .clamp(540.0, 2160.0);
+            .clamp(WindowGeometry::MIN_HEIGHT, 2160.0);
         WindowGeometry {
             x,
             y,
@@ -114,8 +119,8 @@ impl WindowsHost {
             .unwrap_or_default();
         map.insert("window.x".into(), format!("{:.0}", geom.x));
         map.insert("window.y".into(), format!("{:.0}", geom.y));
-        map.insert("window.width".into(), format!("{:.0}", geom.width.clamp(760.0, 3840.0)));
-        map.insert("window.height".into(), format!("{:.0}", geom.height.clamp(540.0, 2160.0)));
+        map.insert("window.width".into(), format!("{:.0}", geom.width.clamp(WindowGeometry::MIN_WIDTH, 3840.0)));
+        map.insert("window.height".into(), format!("{:.0}", geom.height.clamp(WindowGeometry::MIN_HEIGHT, 2160.0)));
 
         let mut out = String::new();
         for (k, v) in map {

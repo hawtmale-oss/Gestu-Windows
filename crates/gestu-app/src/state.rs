@@ -167,6 +167,9 @@ pub enum UiNotification {
     BrowserUrlChanged(String),
     /// Popped-out `Gestu Browser` window was closed via its titlebar `X`.
     BrowserClosed,
+    /// Built-in browser tabs or isolated user profiles changed (tab added/switched/closed/title
+    /// updated, or profile created/switched/purged).
+    BrowserTabsChanged,
     /// Debug server: open a native folder dialog through `dialogs::run`, as a button would.
     DebugOpenDialog,
 }
@@ -287,6 +290,8 @@ fn tool_context_for_root(
         trust_ledger: Arc::clone(&template.trust_ledger),
         gates: template.gates.clone(),
         attach_child_pid: template.attach_child_pid.clone(),
+        subagent_mode: template.subagent_mode.clone(),
+        browser_profile: template.browser_profile.clone(),
     }
 }
 
@@ -715,6 +720,21 @@ impl StreamRefreshThrottler {
     }
 }
 
+/// Target of an explicit destructive browser profile purge awaiting inline user confirmation in UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserPurgeConfirmTarget {
+    Profile(String),
+    AllSubagents,
+}
+
+/// Transient UI state for creating or confirming destructive purges of built-in browser profiles.
+#[derive(Debug, Clone, Default)]
+pub struct BrowserProfileUiState {
+    pub show_new_profile: bool,
+    pub pending_purge: Option<BrowserPurgeConfirmTarget>,
+    pub error: Option<String>,
+}
+
 pub struct AppController {
     pub runtime: tokio::runtime::Runtime,
     pub data_dir: PathBuf,
@@ -788,12 +808,11 @@ pub struct AppController {
     /// Hands-free voice conversation in progress (see `voice.rs`).
     pub voice_mode: AtomicBool,
     pub speech_pack: crate::voice::SpeechPack,
+    pub dialogue: crate::voice::Dialogue,
     pub capture: crate::voice::VoiceCapture,
     pub dictation_generation: AtomicUsize,
     /// Consecutive silent STT restarts in hands-free voice mode (capped at 3).
     pub voice_silent_restarts: AtomicUsize,
-    /// True while a live thought-flow narration LLM pass is running.
-    pub voice_narrating: AtomicBool,
     /// Latest live spoken narration or progress line shown in the Voice Card.
     pub voice_live_status: RwLock<String>,
     /// When true, collapses the Voice Card (and streaming voice update body) into a
@@ -830,6 +849,8 @@ pub struct AppController {
     pub browser_url_by_project: RwLock<HashMap<String, String>>,
     /// S4: Design Mode armed in the built-in browser pane.
     pub browser_design_mode: AtomicBool,
+    /// Inline UI state for browser profile creation and destructive purge confirmation.
+    pub browser_profile_ui: Arc<std::sync::Mutex<BrowserProfileUiState>>,
     /// S8b: phone-pairing window + listener handle for status.
     /// Latest available-update result from a silent/manual check (badge source).
     pub update_available: Arc<RwLock<Option<UpdateCheckResult>>>,
@@ -863,6 +884,7 @@ struct SystemPromptPinKey {
     dynamic_ui: bool,
     vector_art: bool,
     memory_enabled: bool,
+    memory_writes_enabled: bool,
     scheduling_enabled: bool,
     soul_hash: u64,
     shared_folders_hash: u64,
@@ -1487,6 +1509,8 @@ impl AppController {
             trust_ledger: trust_ledger.clone(),
             gates: Some(gates.clone()),
             attach_child_pid: attach_job.clone(),
+            subagent_mode: None,
+            browser_profile: None,
         };
         // Global registry = build for the global workspace, via the same root-override
         // helper per-dispatch registries use. Built with `ToolRegistry::new` (not
@@ -1684,11 +1708,11 @@ impl AppController {
             quota_lockout: RwLock::new(None),
             is_dictating: AtomicBool::new(false),
             voice_mode: AtomicBool::new(false),
+            dialogue: Default::default(),
             capture: crate::voice::VoiceCapture::default(),
             speech_pack: Default::default(),
             dictation_generation: AtomicUsize::new(0),
             voice_silent_restarts: AtomicUsize::new(0),
-            voice_narrating: AtomicBool::new(false),
             voice_live_status: RwLock::new(String::new()),
             voice_card_collapsed: AtomicBool::new(false),
             dictation_partial: RwLock::new(String::new()),
@@ -1712,6 +1736,7 @@ impl AppController {
             start_minimized,
             browser_url_by_project: RwLock::new(HashMap::new()),
             browser_design_mode: AtomicBool::new(false),
+            browser_profile_ui: Arc::new(std::sync::Mutex::new(BrowserProfileUiState::default())),
             update_available: Arc::new(RwLock::new(None)),
             mobile_pairing: Arc::new(crate::mobile_server::MobilePairing::default()),
             relay_poller_running: std::sync::atomic::AtomicBool::new(false),
@@ -1747,7 +1772,17 @@ impl AppController {
             }
         }));
 
-        // Wire depth-bounded `subagent` tool to real isolated ChatTurnEngine child turns
+        // Wire depth-bounded `subagent` tool to real isolated ChatTurnEngine child turns,
+        // recover any crash-orphaned subagent records from previous runs, and refresh the UI
+        // automatically whenever a subagent transitions state.
+        gestu_tools::subagent::SubagentManager::global()
+            .recover_orphaned_on_startup(&arc_ctrl.data_dir);
+        let ui_tx_sub = arc_ctrl.ui_tx.clone();
+        gestu_tools::subagent::SubagentManager::global().set_on_change_callback(Arc::new(
+            move || {
+                let _ = ui_tx_sub.send(UiNotification::Refresh);
+            },
+        ));
         gestu_tools::subagent::install_subagent_runner(Arc::new(AppSubagentRunner {
             ctrl: Arc::downgrade(&arc_ctrl),
         }));
@@ -1799,6 +1834,7 @@ impl AppController {
         let pack = gestu_win::speech::pack::location(&arc_ctrl.data_dir);
         let pack_ready = gestu_win::speech::pack::ready(&pack);
         arc_ctrl.speech_pack.ready.store(pack_ready, Ordering::Release);
+        crate::voice::overlay::start(Arc::downgrade(&arc_ctrl), arc_ctrl.shutdown_tx.subscribe());
         arc_ctrl.refresh_input_devices();
         // Auto-arm local hotword standby at launch when enabled so "Hey Gestu" / "Hey Agent" /
         // "Hey G" / "One more thing" work automatically whenever Gestu is running.
@@ -1957,6 +1993,11 @@ impl AppController {
         let geom = WindowsHost::load_window_geometry(&self.data_dir);
         lock_recover(&self.geometry_debouncer).seed_saved(geom);
         geom
+    }
+
+    pub(crate) fn current_geometry(&self) -> WindowGeometry {
+        let g = lock_recover(&self.geometry_debouncer);
+        g.pending.or(g.last_saved).unwrap_or_default()
     }
 
     pub fn save_geometry(&self, geom: WindowGeometry) {
@@ -2309,9 +2350,16 @@ impl AppController {
     }
 
     pub fn speak_message(self: &Arc<Self>, msg_id: String, text: String) {
-        if self.capture.waiting.load(Ordering::SeqCst) { return; }
+        let progress = msg_id.starts_with(crate::voice::LIVE_PROGRESS_SPEECH_PREFIX);
+        if self.capture.waiting.load(Ordering::SeqCst)
+            || (self.voice_mode() && self.capture.user_has_floor())
+            || (progress && (!self.is_streaming.load(Ordering::SeqCst)
+                || self.capture.barge_in.load(Ordering::SeqCst))) {
+            return;
+        }
         // A manually replayed message outside an active turn must not become a dictated prompt.
         if self.capture.hands_free.load(Ordering::SeqCst)
+            && !self.dialogue_enabled()
             && !self.capture.turn_dispatched.load(Ordering::SeqCst)
             && !self.capture.processing.load(Ordering::SeqCst)
             && !self.is_streaming.load(Ordering::SeqCst)
@@ -2322,21 +2370,32 @@ impl AppController {
         if preview_clean.trim().is_empty() {
             return;
         }
-        // Cut off any active mid-turn live progress narration before speaking the final reply.
+        // Reserve the slot before spawning. Progress cannot replace a final reply.
+        let mut owner = write_recover(&self.is_speaking_msg_id);
+        if progress && owner.is_some() { return; }
         self.speech_epoch.send_modify(|v| *v = v.wrapping_add(1));
         let mut cancel_rx = self.speech_epoch.subscribe();
         let my_epoch = *cancel_rx.borrow();
-        self.tts.stop();
-        self.capture.barge_in.store(false, Ordering::SeqCst);
-        // Ensure persistent local STT switches into playback/barge-in `Commands` mode right away
-        // so spoken "Stop", "Stop talking", "Hold on", or "Chill out" always cut off final replies
-        // even if the user typed the prompt or barged in previously.
-        if self.capture.persistent_mic.load(Ordering::SeqCst)
-            && self.is_dictating.load(Ordering::SeqCst)
-        {
-            self.capture.turn_dispatched.store(true, Ordering::SeqCst);
-            self.capture.ready.store(false, Ordering::SeqCst);
-            let _ = self.stt.enter_commands_mode();
+        self.tts.stop_playback();
+        *owner = Some(msg_id.clone());
+        drop(owner);
+        let conversational = self.voice_mode();
+        if conversational {
+            self.capture.playback_started();
+            if self.is_dictating.load(Ordering::SeqCst) {
+                if self.capture.persistent_mic.load(Ordering::SeqCst) {
+                    if !self.stt.enter_commands_mode() && std::env::var("GESTU_FAKE_STT").as_deref() != Ok("1") {
+                        self.end_voice_session();
+                        let _ = self.ui_tx.send(UiNotification::StatusMessage("Voice microphone disconnected.".into()));
+                        return;
+                    }
+                } else {
+                    // A one-shot Windows recognizer cannot filter playback as commands.
+                    self.dictation_generation.fetch_add(1, Ordering::SeqCst);
+                    self.is_dictating.store(false, Ordering::SeqCst);
+                    self.stt.stop();
+                }
+            }
         }
         write_recover(&self.voice_live_status).clear();
         let voice = {
@@ -2346,26 +2405,25 @@ impl AppController {
         let speed = self.settings.tts_speed();
         let pitch = self.settings.tts_pitch();
         let sherpa_req = self.active_sherpa_request();
-        *write_recover(&self.is_speaking_msg_id) = Some(msg_id.clone());
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
         let this = Arc::clone(self);
         self.runtime.spawn(async move {
-            let spoken = tokio::select! {
-                s = this.prepare_spoken_narration(&text) => s,
-                _ = cancel_rx.changed() => {
-                    return;
+            // Progress uses public tool status or the latest completed commentary.
+            // The main model already writes voice replies in the user's chosen persona.
+            let spoken = if progress || msg_id.starts_with("dialogue-") || (conversational && !this.dialogue_enabled()) {
+                preview_clean
+            } else {
+                tokio::select! {
+                    s = this.prepare_spoken_narration(&text) => s,
+                    _ = cancel_rx.changed() => return,
                 }
             };
-            if spoken.trim().is_empty()
-                || *cancel_rx.borrow() != my_epoch
-                || read_recover(&this.is_speaking_msg_id).as_deref() != Some(msg_id.as_str())
-            {
-                let mut g = write_recover(&this.is_speaking_msg_id);
-                if g.as_deref() == Some(msg_id.as_str()) {
-                    *g = None;
-                }
-                let _ = this.ui_tx.send(UiNotification::Refresh);
+            let owns_audio = || *this.speech_epoch.borrow() == my_epoch
+                && read_recover(&this.is_speaking_msg_id).as_deref() == Some(msg_id.as_str());
+            if !owns_audio() { return; }
+            if spoken.trim().is_empty() || (progress && !this.is_streaming.load(Ordering::SeqCst)) {
+                this.finish_playback(&msg_id, my_epoch);
                 return;
             }
             *write_recover(&this.voice_live_status) = spoken.clone();
@@ -2377,64 +2435,53 @@ impl AppController {
                     .speak_with_model(&spoken, voice.as_deref(), speed, pitch, None)
                     .await
             };
+            if !owns_audio() { return; }
             if let Err(error) = res {
                 let _ = this.ui_tx.send(UiNotification::StatusMessage(error));
-                {
-                    let mut g = write_recover(&this.is_speaking_msg_id);
-                    if g.as_deref() == Some(msg_id.as_str()) {
-                        *g = None;
-                    }
-                }
-                let _ = this.ui_tx.send(UiNotification::Refresh);
-                // Always hand the floor back in hands-free voice mode so a TTS error never deadlocks it.
-                this.resume_voice_listening();
+                this.finish_playback(&msg_id, my_epoch);
                 return;
             }
-            // Re-check immediately after spawn in case speech was cancelled or superseded while spawning.
-            if *cancel_rx.borrow() != my_epoch
-                || read_recover(&this.is_speaking_msg_id).as_deref() != Some(msg_id.as_str())
-            {
-                this.tts.stop();
-                return;
-            }
-            // Wait until speech finishes, is cancelled, or another message replaces it
+            // Cancellation already stopped the old child. A stale completion
+            // must not stop the new speaker or reopen its microphone.
             loop {
                 tokio::select! {
-                    _ = cancel_rx.changed() => {
-                        this.tts.stop();
-                        break;
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(if this.voice_mode() { 35 } else { 120 })) => {}
+                    _ = cancel_rx.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(if conversational { 12 } else { 120 })) => {}
                 }
-                if *cancel_rx.borrow() != my_epoch
-                    || read_recover(&this.is_speaking_msg_id).as_deref() != Some(msg_id.as_str())
-                {
-                    break;
-                }
+                if *cancel_rx.borrow() != my_epoch { return; }
                 if !this.tts.is_speaking() {
                     if this.tts.take_failure() {
-                        this.end_voice_session();
                         let _ = this.ui_tx.send(UiNotification::StatusMessage(
                             "Speech playback failed. Check the output device or switch voices in Settings.".into()));
-                        break;
+                    } else if conversational && this.dialogue_enabled() && owns_audio() {
+                        this.dialogue.heard(&spoken);
                     }
-                    {
-                        let mut g = write_recover(&this.is_speaking_msg_id);
-                        if g.as_deref() == Some(msg_id.as_str()) {
-                            *g = None;
-                            write_recover(&this.voice_live_status).clear();
-                        }
-                    }
-                    let _ = this.ui_tx.send(UiNotification::Refresh);
-                    // In a voice conversation the reply has been heard: listen for the next turn.
-                    this.resume_voice_listening();
-                    break;
+                    this.finish_playback(&msg_id, my_epoch);
+                    return;
                 }
             }
         });
     }
 
-    pub fn stop_speaking(&self) {
+    fn finish_playback(self: &Arc<Self>, msg_id: &str, epoch: u64) {
+        {
+            let mut owner = write_recover(&self.is_speaking_msg_id);
+            if *self.speech_epoch.borrow() != epoch || owner.as_deref() != Some(msg_id) { return; }
+            *owner = None;
+            write_recover(&self.voice_live_status).clear();
+        }
+        if !self.play_waiting_result() { self.hand_back_voice(); }
+        let _ = self.ui_tx.send(UiNotification::Refresh);
+    }
+
+    /// Stop only the speech. Keep an active conversation ready for a follow-up.
+    pub fn stop_speaking(self: &Arc<Self>) {
+        self.dialogue.interrupt();
+        self.cancel_playback();
+        self.hand_back_voice();
+    }
+
+    pub(crate) fn cancel_playback(&self) {
         self.speech_epoch.send_modify(|v| *v = v.wrapping_add(1));
         self.tts.stop();
         *write_recover(&self.is_speaking_msg_id) = None;
@@ -2488,6 +2535,11 @@ impl AppController {
             if this.dictation_generation.load(Ordering::SeqCst) != generation { return; }
             match ev {
             SttEvent::Ready | SttEvent::Awake => {
+                // A delayed RESUME acknowledgement can arrive after a newer reply
+                // already entered command mode. Preserve its pending handoff.
+                if this.voice_mode() && read_recover(&this.is_speaking_msg_id).is_some() {
+                    return;
+                }
                 let was_waiting = this.capture.waiting.load(Ordering::SeqCst);
                 this.capture.mark_ready(ev == SttEvent::Awake);
                 if ev == SttEvent::Awake && was_waiting {
@@ -2503,28 +2555,38 @@ impl AppController {
                 let _ = this.ui_tx.send(UiNotification::Refresh);
             }
             SttEvent::Processing => {
+                if this.voice_mode() && read_recover(&this.is_speaking_msg_id).is_some() { return; }
                 this.capture.mark_processing();
                 *write_recover(&this.dictation_partial) = "Transcribing…".into();
                 let _ = this.ui_tx.send(UiNotification::Refresh);
             }
             SttEvent::Sleep => {
+                this.dialogue.interrupt();
                 this.capture.waiting.store(true, Ordering::SeqCst);
                 this.capture.processing.store(false, Ordering::SeqCst);
                 this.capture.turn_dispatched.store(false, Ordering::SeqCst);
                 this.capture.ready.store(true, Ordering::SeqCst);
                 this.capture.barge_in.store(false, Ordering::SeqCst);
                 write_recover(&this.dictation_partial).clear();
-                this.stop_speaking();
+                this.capture.hearing_user.store(false, Ordering::SeqCst);
+                this.capture.between_updates.store(false, Ordering::SeqCst);
+                this.cancel_playback();
             }
             SttEvent::Interrupt => {
                 this.interrupt_and_listen();
             }
+            SttEvent::FollowUp(text) => {
+                this.take_spoken_interruption(&text);
+            }
             SttEvent::End => this.end_voice_session(),
             SttEvent::Partial(text) => {
+                if this.voice_mode() && read_recover(&this.is_speaking_msg_id).is_some() { return; }
+                this.capture.hearing_user.store(!text.trim().is_empty(), Ordering::SeqCst);
                 *write_recover(&this.dictation_partial) = text;
                 let _ = this.ui_tx.send(UiNotification::Refresh);
             }
             SttEvent::Final(text) => {
+                this.capture.hearing_user.store(false, Ordering::SeqCst);
                 this.voice_silent_restarts.store(0, Ordering::SeqCst);
                 this.capture.processing.store(false, Ordering::SeqCst);
                 *write_recover(&this.dictation_partial) = String::new();
@@ -2565,8 +2627,34 @@ impl AppController {
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
+    /// Effective feature-unlock tier (`Free`, `Lite`, `Pro`/`Unlock`) for this install.
+    pub fn effective_feature_plan(&self) -> gestu_llm::pro::ProPlan {
+        gestu_llm::pro::effective_feature_plan(&self.settings, Utc::now().timestamp_millis())
+    }
+
+    /// Whether a paid capability is currently locked on the user's plan.
+    pub fn is_feature_locked(&self, feature: gestu_llm::pro::ProFeature) -> bool {
+        gestu_llm::pro::is_feature_locked_now(feature, &self.settings)
+    }
+
+    /// Whether Full-Access / Turbo mode is both enabled and permitted on the user's plan.
+    pub fn is_full_access_effective(&self) -> bool {
+        self.settings.is_full_access_mode()
+            && !self.is_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode)
+    }
+
+    /// Sends the standard upgrade status message when a locked feature is attempted in the UI.
+    pub fn notify_feature_locked(&self, feature: gestu_llm::pro::ProFeature) {
+        let _ = self
+            .ui_tx
+            .send(UiNotification::StatusMessage(feature.locked_message()));
+    }
+
     pub fn disable_full_access(&self) {
         self.settings.set_full_access_mode(false);
+        if self.settings.safety_preset() == SafetyPreset::FullAccess {
+            self.settings.set_safety_preset(SafetyPreset::Standard);
+        }
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
@@ -2834,8 +2922,13 @@ impl AppController {
     /// Cancel the ACTIVE conversation's turn. (Legacy global-chat
     /// behaviour: the UI stop button only ever targets what it shows.)
     pub fn stop_streaming(&self) {
+        self.dialogue.interrupt();
+        gestu_llm::control::interrupt();
+        let conv_id = crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
         self.active_runtime().cancel();
-        self.stop_speaking();
+        gestu_tools::subagent::SubagentManager::global()
+            .kill_for_conversation(&conv_id, &self.data_dir);
+        self.cancel_playback();
     }
 
     /// Cancel a dispatch's in-flight turn by task id (Projects screen
@@ -2856,6 +2949,8 @@ impl AppController {
         };
         if let Some(conv_id) = task.conversation_id.as_deref() {
             self.runtime_for(conv_id).cancel();
+            gestu_tools::subagent::SubagentManager::global()
+                .kill_for_conversation(conv_id, &self.data_dir);
         }
         true
     }
@@ -3191,7 +3286,7 @@ impl AppController {
                         let cur = self.settings.shell_sandbox_mode();
                         let eff = gestu_tools::win_sandbox::resolve_effective_sandbox_mode(
                             &cur,
-                            self.settings.is_full_access_mode(),
+                            self.is_full_access_effective(),
                             false,
                             None,
                         );
@@ -3712,6 +3807,12 @@ impl AppController {
                 .rev()
                 .find(|m| m.role == ChatRole::User && !m.status_note)
                 .map(|m| m.text());
+            let direct = history_snapshot.last().filter(|m| m.role==ChatRole::User && !m.status_note && m.attachments.is_empty() && m.ui_submission.is_none())
+                .and_then(|m| direct_turn::select(&m.text(), this.voice_mode()));
+            let brief_turn = direct.is_some();
+            if this.voice_mode() && let Some(req)=this.active_sherpa_request() {
+                this.tts.prewarm(&req);
+            }
             let sys_prompt = candidates.first().map(|c| {
                 this.resolve_pinned_system_prompt(&conv_id, c, first_user_text.as_deref())
             });
@@ -3722,13 +3823,15 @@ impl AppController {
             let is_local_turn = candidates
                 .first()
                 .is_some_and(|c| gestu_llm::catalog::is_local_endpoint(&c.service, &c.credentials));
-            write_recover(&this.voice_live_status).clear();
+            if read_recover(&this.is_speaking_msg_id).is_none() {
+                write_recover(&this.voice_live_status).clear();
+            }
             let fwd = tokio::spawn(async move {
                 let mut throttler = StreamRefreshThrottler::new(STREAM_REFRESH_INTERVAL);
                 let mut flush_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
-                let mut voice_narrate_tick = tokio::time::interval(Duration::from_millis(1_200));
+                let mut voice_narrate_tick = tokio::time::interval(Duration::from_millis(250));
                 voice_narrate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut live_acc = crate::voice::LiveThoughtAccumulator::new(Instant::now());
+                let mut live_acc = crate::voice::LiveProgress::new(Instant::now());
                 let mut pending_created_files: Vec<CreatedFile> = Vec::new();
                 let mut last_assistant_entry: Option<(usize, ChatMessage)> = None;
                 // Count of messages this turn has appended to its
@@ -3763,7 +3866,6 @@ impl AppController {
                                         had_delta = true;
                                     }
                                     TurnEvent::ReasoningDelta(r) => {
-                                        live_acc.push_reasoning(&r);
                                         coalesced_reasoning.push_str(&r);
                                         had_delta = true;
                                     }
@@ -3836,6 +3938,18 @@ impl AppController {
                                             {
                                                 pending_created_files.push(cf);
                                             }
+                                            if name == "apply_patch" && content.starts_with("Applied patch:") {
+                                                let root = &this_ev.registry.context.workspace_dir;
+                                                for rel in content.lines().filter_map(|l|l.strip_prefix("Added: ")) {
+                                                    let path = root.join(rel);
+                                                    if let Ok(meta) = path.metadata() && meta.is_file() {
+                                                        pending_created_files.push(CreatedFile {
+                                                            path: path.display().to_string(),
+                                                            size_bytes: meta.len() as i64,
+                                                        });
+                                                    }
+                                                }
+                                            }
                                         }
                                         immediate_refresh = true;
                                     }
@@ -3877,8 +3991,7 @@ impl AppController {
                                             if is_final_assistant {
                                                 live_acc.clear_pending();
                                             } else {
-                                                // Feed intermediate assistant commentary + reasoning
-                                                // accompanying tool calls into the live voice narrator.
+                                                // Speak only completed public commentary.
                                                 let body = msg.text();
                                                 if !body.trim().is_empty() {
                                                     live_acc.push_intermediate_commentary(&body);
@@ -3979,7 +4092,7 @@ impl AppController {
                                             this_ev.report_db_error("save streamed message", &e);
                                         }
                                         if let Some((mid, mtxt)) = speak_payload {
-                                            this_ev.speak_message(mid, mtxt);
+                                            this_ev.speak_worker_result(mid, mtxt);
                                         }
                                         immediate_refresh = true;
                                     }
@@ -4117,19 +4230,32 @@ impl AppController {
                         _ = voice_narrate_tick.tick() => {
                             let origin_is_active = *read_recover(&this_ev.current_conversation_id) == conv_id;
                             let voice_enabled = this_ev.voice_mode() || this_ev.settings.read_replies_aloud();
-                            if origin_is_active
-                                && voice_enabled
-                                && !this_ev.capture.waiting.load(Ordering::SeqCst)
-                                && !this_ev.capture.barge_in.load(Ordering::SeqCst)
-                                && !this_ev.voice_narrating.load(Ordering::SeqCst)
-                                && read_recover(&this_ev.is_speaking_msg_id).is_none()
-                                && let Some(batch) = live_acc.take_batch(Instant::now())
+                            let dialogue = this_ev.dialogue_enabled();
+                            if !origin_is_active || brief_turn || !voice_enabled
+                                || this_ev.capture.waiting.load(Ordering::SeqCst)
+                                || this_ev.capture.barge_in.load(Ordering::SeqCst)
+                                || this_ev.capture.user_has_floor()
+                                || (dialogue && (!this_ev.settings.voice_spoken_progress()
+                                    || this_ev.dialogue.busy()))
                             {
-                                let preview = crate::voice::summarize_live_thought_fallback(&batch);
-                                if !preview.is_empty() {
-                                    live_acc.record_spoken(&preview);
-                                }
-                                this_ev.speak_live_progress_update(batch, is_local_turn);
+                                live_acc.skip_dialogue_update();
+                                continue;
+                            }
+                            if read_recover(&this_ev.is_speaking_msg_id).is_some() { continue; }
+                            let now = Instant::now();
+                            let update = if dialogue {
+                                if this_ev.dialogue.progress_blocked() { continue; }
+                                let tools = read_recover(&rt_ev.active_tools);
+                                let running = tools.iter()
+                                    .find(|t| t.started_at.elapsed() >= Duration::from_secs(10))
+                                    .map(|t| t.name.as_str());
+                                live_acc.conversational_line(now, running)
+                            } else {
+                                live_acc.take_line(now)
+                            };
+                            if let Some(line) = update {
+                                let id = format!("{}{}", crate::voice::LIVE_PROGRESS_SPEECH_PREFIX, uuid::Uuid::new_v4());
+                                this_ev.speak_message(id, line);
                             }
                         }
                         _ = async {
@@ -4237,6 +4363,7 @@ impl AppController {
             let turn_opts = TurnOptions {
                 total_privacy: Some(this.settings.total_privacy_mode()),
                 dry_run: Some(this.settings.dry_run_mode()),
+                direct,
                 // S1b: this turn drains ITS conversation's steering queue.
                 steering_queue: Some(turn_rt.steering_queue.as_ref()),
                 wire_tap_agent: Some(if is_local_turn {
@@ -4246,6 +4373,13 @@ impl AppController {
                 }),
                 ..Default::default()
             };
+
+            let turn_ctx = tool_context_for_root(
+                this.registry.context.as_ref(),
+                this.registry.context.workspace_dir.clone(),
+                Some(conv_id_done.clone()),
+            );
+            let turn_registry = this.registry.with_context_keeping_shared_folders(turn_ctx);
 
             let turn_res = this
                 .engine
@@ -4257,7 +4391,7 @@ impl AppController {
                         request_timeout: Some(Duration::from_secs(180)),
                         allow_tools: true,
                     },
-                    Some(this.registry.as_ref()),
+                    Some(&turn_registry),
                     Some(&ev_tx),
                     Some(&cancel_rx),
                     turn_opts,
@@ -4535,6 +4669,7 @@ impl AppController {
             dynamic_ui: true,
             vector_art: self.settings.vector_art_enabled(),
             memory_enabled: self.settings.is_memory_enabled(),
+            memory_writes_enabled: self.settings.is_memory_writes_enabled(),
             scheduling_enabled: self.settings.is_scheduling_enabled(),
             soul_hash: soul_hasher.finish(),
             shared_folders_hash: folder_hasher.finish(),
@@ -4609,6 +4744,9 @@ Fix these in your next widget, and do not repeat them.",
                 }
             }
         }
+        if let Some(browser_note) = crate::browser_pane::format_browser_state_for_model() {
+            sections.push(browser_note);
+        }
         if sections.is_empty() {
             None
         } else {
@@ -4640,7 +4778,13 @@ Fix these in your next widget, and do not repeat them.",
         user_prompt: Option<&str>,
         include_ephemeral_ui_reports: bool,
     ) -> String {
-        let all_mem = self.memory_store.get_all_memories();
+        let memory_enabled = self.settings.is_memory_enabled();
+        let memory_writes_paused = !self.settings.is_memory_writes_enabled();
+        let all_mem = if memory_enabled {
+            self.memory_store.get_all_memories()
+        } else {
+            Vec::new()
+        };
         let (mut general, mut pref, mut learn, mut err) = (vec![], vec![], vec![], vec![]);
         for m in all_mem {
             match m.category {
@@ -4704,7 +4848,8 @@ Fix these in your next widget, and do not repeat them.",
             variant: Some(variant),
             soul: &self.settings.soul_text(),
             has_tools: true,
-            memory_enabled: self.settings.is_memory_enabled(),
+            memory_enabled,
+            memory_writes_paused,
             scheduling_enabled: self.settings.is_scheduling_enabled(),
             memory_instructions: &self.settings.memory_instructions(),
             general_memories: &general,
@@ -4729,7 +4874,10 @@ Fix these in your next widget, and do not repeat them.",
             workspace_hint: workspace_hint.as_deref(),
         });
 
-        if chat_ui && self.voice_mode() {
+        if chat_ui && self.dialogue_enabled() && self.settings.voice_spoken_progress() {
+            prompt.push_str("\n\nThe user is in a live voice conversation. For meaningful discoveries or changes of plan during multi-step work, put one short, natural spoken sentence in your public update before the next tool call. Explain what changed or why it matters. Skip routine steps, repeated plans and technical syntax. No extra tool calls for updates. Honor requests for silence or exact output.");
+        }
+        if chat_ui && self.voice_mode() && !self.dialogue_enabled() {
             let persona = self.settings.voice_agent_persona();
             prompt.push_str("\n\n## Active Voice Conversation\n");
             if !persona.trim().is_empty() {
@@ -4738,7 +4886,7 @@ Fix these in your next widget, and do not repeat them.",
             }
             prompt.push_str(
                 "The user is speaking with you live in voice chat mode and will hear your reply spoken aloud by an on-device voice synthesizer. \
-                 Write naturally in smooth, warm, friendly conversational sentences with clear awareness of the active task. \
+                 Lead with the answer. Speak naturally. Honor a requested short reply exactly. For a simple click and acknowledgment, use finish:true. Give updates only for meaningful progress. \
                  Avoid bullet lists, markdown tables, em dashes, tildes, or raw code/file paths unless the user specifically asks to display them on screen (and if you show code or a table on screen, open with a brief spoken summary in plain English).",
             );
         }
@@ -5383,6 +5531,9 @@ Fix these in your next widget, and do not repeat them.",
     /// detectable, no remote URL yet, non-directory rejection) and
     /// why shared folders are NOT mutated.
     pub fn create_project_from_folder(&self, path: PathBuf) -> Result<Project, String> {
+        if self.is_feature_locked(gestu_llm::pro::ProFeature::GestuBuild) {
+            return Err(gestu_llm::pro::ProFeature::GestuBuild.locked_message());
+        }
         let project = create_project_from_folder_in(&self.conversations_db, &path)?;
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(project)
@@ -5406,6 +5557,9 @@ Fix these in your next widget, and do not repeat them.",
         prompt: &str,
         preset: Option<SafetyPreset>,
     ) -> Result<String, String> {
+        if self.is_feature_locked(gestu_llm::pro::ProFeature::GestuBuild) {
+            return Err(gestu_llm::pro::ProFeature::GestuBuild.locked_message());
+        }
         let prompt = validate_dispatch_prompt(prompt)?;
         match self.conversations_db.get_project(project_id) {
             Ok(Some(_)) => {}
@@ -6522,6 +6676,7 @@ Fix these in your next widget, and do not repeat them.",
             unattended,
             depth: 0,
             allow_shell: false,
+            allow_browser: false,
         };
         let scoped = ScopedExecutor::new(registry, scope);
 
@@ -6769,6 +6924,10 @@ Fix these in your next widget, and do not repeat them.",
     }
 
     pub fn add_mcp_server(&self, cfg: McpServerConfig, sync_after: Arc<Self>) {
+        if self.is_feature_locked(gestu_llm::pro::ProFeature::McpServers) {
+            self.notify_feature_locked(gestu_llm::pro::ProFeature::McpServers);
+            return;
+        }
         let mut servers = self.settings.mcp_servers();
         servers.push(cfg);
         self.settings.set_mcp_servers(&servers);
@@ -6783,6 +6942,10 @@ Fix these in your next widget, and do not repeat them.",
     }
 
     pub fn import_claude_mcp(&self, sync_after: Arc<Self>) -> usize {
+        if self.is_feature_locked(gestu_llm::pro::ProFeature::McpServers) {
+            self.notify_feature_locked(gestu_llm::pro::ProFeature::McpServers);
+            return 0;
+        }
         let imp = import_claude_desktop_config(None);
         if imp.servers.is_empty() {
             return 0;
@@ -6842,7 +7005,11 @@ Fix these in your next widget, and do not repeat them.",
     }
 
     pub fn shutdown(&self) {
+        if let Some(tray) = &self._tray {
+            tray.shutdown();
+        }
         self.flush_pending_geometry();
+        gestu_tools::subagent::SubagentManager::global().kill_all_running(&self.data_dir);
         self.tts.stop();
         self.stt.stop();
         let llama = self.local_llama.clone();
@@ -7250,7 +7417,7 @@ pub fn pm_snapshot_value(ctrl: &AppController) -> Value {
         .map(|(_, v)| v)
         .collect();
     json!({
-        "turbo": ctrl.settings.is_full_access_mode(),
+        "turbo": ctrl.is_full_access_effective(),
         "safety_preset": ctrl.settings.safety_preset().id(),
         "active_model": candidates.first().map(pm_candidate_value),
         "local_model_id": pm_local_instance_id(ctrl),
@@ -7456,13 +7623,17 @@ pub fn pm_task_action(
 /// Returns the settled Turbo state. Relay updates (snapshot, chat,
 /// job statuses) are unaffected by the toggle either way.
 pub fn set_pm_turbo(ctrl: &AppController, enabled: bool) -> bool {
+    if enabled && ctrl.is_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode) {
+        ctrl.notify_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode);
+        return false;
+    }
     ctrl.settings.set_full_access_mode(enabled);
     ctrl.settings.set_safety_preset(if enabled {
         SafetyPreset::FullAccess
     } else {
         SafetyPreset::Safe
     });
-    ctrl.settings.is_full_access_mode()
+    ctrl.is_full_access_effective()
 }
 
 /// Record one phone-originated action in the PM conversation as a
@@ -7935,14 +8106,33 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
 
             let is_worktree = req.mode == "worktree";
             let is_shell_mode = req.mode == "shell";
-            let full_access = ctrl.settings.is_full_access_mode()
-                || ctrl.settings.safety_preset() == SafetyPreset::FullAccess;
-            let allow_shell = full_access || is_worktree || is_shell_mode;
+            let full_access = ctrl.is_full_access_effective();
+            // Always grant `allow_shell` so `readonly` subagents get strictly sandboxed
+            // read-only PowerShell (`SandboxMode::ReadOnly`, no network, no bg daemons),
+            // while `shell` and `worktree` subagents get workspace PowerShell.
+            let allow_shell = true;
+            let allow_browser = req.browser_profile.is_some();
             let mut created_branch: Option<String> = req.existing_branch.clone();
+            let mut resolved_repo_root: Option<PathBuf> = None;
             let run_root = if is_worktree && !req.reuse_workspace {
-                let top = gestu_tools::git::top_level(&req.workspace_dir).map_err(|e| {
-                    format!("Worktree subagent requires a git repository: {e}")
-                })?;
+                let candidate_ws = req.workspace_dir.clone();
+                let harness_ws = ctrl.harness.workspace_root();
+                let top = tokio::task::spawn_blocking(move || {
+                    if let Ok(t) = gestu_tools::git::top_level(&candidate_ws) {
+                        return Ok(t);
+                    }
+                    if harness_ws.is_dir()
+                        && let Ok(t) = gestu_tools::git::top_level(&harness_ws)
+                    {
+                        return Ok(t);
+                    }
+                    Err(format!(
+                        "Worktree subagent requires a git repository (checked '{}'). Pass `workspace` pointing to a git repo folder or use mode='shell'/'readonly'.",
+                        candidate_ws.display()
+                    ))
+                })
+                .await
+                .map_err(|e| format!("Failed resolving git repository for worktree subagent: {e}"))??;
                 let slug: String = req
                     .role
                     .to_ascii_lowercase()
@@ -7955,7 +8145,22 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                 let wt_dir = top
                     .join(".gestu-worktrees")
                     .join(format!("sub-{short_id}"));
-                gestu_tools::git::create_worktree(&top, &wt_dir, &branch, None)?;
+                let top_clone = top.clone();
+                let wt_clone = wt_dir.clone();
+                let br_clone = branch.clone();
+                tokio::task::spawn_blocking(move || {
+                    gestu_tools::git::create_worktree(&top_clone, &wt_clone, &br_clone, None)
+                })
+                .await
+                .map_err(|e| format!("Failed creating git worktree: {e}"))??;
+                gestu_tools::subagent::SubagentManager::global().register_worktree(
+                    &req.agent_id,
+                    &wt_dir,
+                    &top,
+                    &branch,
+                    &ctrl.data_dir,
+                );
+                resolved_repo_root = Some(top);
                 created_branch = Some(branch);
                 wt_dir
             } else {
@@ -7969,7 +8174,17 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                 Some(child_conv_id.clone()),
             );
             ctx.unattended = true;
-            let child_registry = ctrl.registry.with_context(ctx);
+            ctx.subagent_mode = Some(req.mode.clone());
+            ctx.browser_profile = req.browser_profile.clone();
+
+            // Preserve configured Shared Folders for normal-Chat readonly/shell subagents using
+            // the default workspace, while confining worktree / explicit workspace subagents strictly.
+            let child_registry = if !is_worktree && run_root == ctrl.registry.context.workspace_dir {
+                ctrl.registry.with_context_keeping_shared_folders(ctx)
+            } else {
+                ctrl.registry.with_context(ctx)
+            };
+
             let preset = if (is_worktree || is_shell_mode) && full_access {
                 SafetyPreset::FullAccess
             } else if is_worktree || is_shell_mode {
@@ -7977,35 +8192,95 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
             } else {
                 SafetyPreset::Safe
             };
+            let budget_secs = if is_worktree || is_shell_mode { 300 } else { 180 };
             // Depth 1 strictly prevents recursive subagent spawning (DispatchScope invariant).
             let scope = DispatchScope {
                 preset,
                 root: run_root.clone(),
-                max_wallclock_s: if is_worktree || is_shell_mode { 300 } else { 180 },
+                max_wallclock_s: budget_secs,
                 unattended: true,
                 depth: 1,
                 allow_shell,
+                allow_browser,
             };
+            let is_local_target = gestu_llm::catalog::is_local_endpoint(
+                &candidates[0].service,
+                &candidates[0].credentials,
+            );
+            let (child_cat, child_loaded) = child_registry.catalog_sections_for(is_local_target);
             let scoped = ScopedExecutor::new(child_registry, scope);
 
-            let mut sys_prompt = ctrl.build_system_prompt_with_context(
-                &candidates[0],
-                false,
-                Some(&run_root),
-                Some(&req.prompt),
-            );
-            let shell_guidance = if allow_shell && !is_worktree && !is_shell_mode {
-                "- PowerShell (`execute_shell_command`) is enabled for read-only measurements, diagnostics, and inspection; do not mutate workspace files.\n"
-            } else if allow_shell {
-                "- PowerShell (`execute_shell_command`) is enabled for commands, tests, builds, and diagnostics inside your workspace.\n"
-            } else {
-                ""
+            let rt = ChatPromptRuntimeContext {
+                platform: "Windows Subagent".into(),
+                model_id: candidates[0].credentials.model_id.clone(),
+                provider_name: candidates[0].service.display_name.to_string(),
             };
+            let variant = if is_local_target {
+                SystemPromptVariant::ChatLocal
+            } else {
+                SystemPromptVariant::ChatRemote
+            };
+            let shared_dirs: Vec<String> = if !is_worktree && run_root == ctrl.registry.context.workspace_dir {
+                let mut dirs = vec![run_root.display().to_string()];
+                for sf in ctrl.settings.shared_folders() {
+                    dirs.push(sf.path);
+                }
+                dirs
+            } else {
+                vec![run_root.display().to_string()]
+            };
+            let mut sys_prompt = build_chat_system_prompt(&ChatSystemPromptParams {
+                variant: Some(variant),
+                soul: "You are an isolated child subagent working on behalf of Gestu's parent agent. Be thorough, cite exact file paths and line numbers, never fabricate outputs, and return a dense, concrete summary.",
+                has_tools: true,
+                memory_enabled: false,
+                memory_writes_paused: true,
+                scheduling_enabled: false,
+                memory_instructions: "",
+                general_memories: &[],
+                preference_memories: &[],
+                learning_memories: &[],
+                error_memories: &[],
+                heartbeat_additions: &[],
+                shared_folders: &shared_dirs,
+                on_managed_route: candidates[0].credentials.is_managed_route,
+                tool_catalog_section: child_cat.as_deref(),
+                loaded_tools_section: child_loaded.as_deref(),
+                pinned_notes: None,
+                runtime: Some(&rt),
+                dynamic_ui: false,
+                vector_art: false,
+                email_accounts: Vec::new(),
+                last_ui_issues: None,
+                last_widget_report: None,
+                installed_skill_ids: &[],
+                active_skill_ids: &[],
+                user_prompt: Some(&req.prompt),
+                workspace_hint: Some(&run_root.display().to_string()),
+            });
+            if let Some(ws_inst) = gestu_tools::harness::render_workspace_instructions(&run_root) {
+                sys_prompt.push_str("\n\n");
+                sys_prompt.push_str(&ws_inst);
+            }
+            let shell_guidance = if !is_worktree && !is_shell_mode {
+                "- PowerShell (`execute_shell_command`) is enabled in strict read-only sandbox mode (no file writes, no network) for inspection and diagnostics.\n"
+            } else {
+                "- PowerShell (`execute_shell_command`) is enabled for commands, tests, builds, and diagnostics inside your workspace.\n"
+            };
+            let browser_guidance = match req.browser_profile.as_deref() {
+                Some(prof) => format!(
+                    "- Isolated WebView2 browser profile: `{prof}` (your cookies, logins, storage, and multi-tab `browser_tabs` sessions are isolated from the user's `default` profile; do NOT attempt to switch or purge profiles).\n"
+                ),
+                None => "- Browser tools are disabled for this subagent.\n".to_string(),
+            };
+            let branch_guidance = created_branch
+                .as_deref()
+                .map(|b| format!("- Git worktree branch: `{b}`\n"))
+                .unwrap_or_default();
             sys_prompt.push_str(&format!(
                 "\n\n## Subagent Role: {} ({})\n- Mode: {}\n- Workspace root: {}\n\
-                 {shell_guidance}\
-                 - You are running in an isolated child context window on behalf of the parent agent.\n\
-                 - Be thorough, cite exact file paths and line numbers, and return a dense, concrete summary.\n",
+                 {branch_guidance}{shell_guidance}{browser_guidance}\
+                 - You cannot spawn nested subagents. Stay focused on your assigned scope and return concrete findings or verification results.\n",
                 req.role,
                 req.agent_id,
                 req.mode,
@@ -8026,15 +8301,18 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                 stat: None,
                 created_files: Vec::new(),
             };
+            let prior_len = req.prior_history.len();
             let mut turn_history = req.prior_history;
             turn_history.push(user_msg);
 
             let start = Instant::now();
             let (cancel_tx, cancel_rx) = watch::channel(false);
-            let budget_secs = if is_worktree { 300 } else { 180 };
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let timed_out_timer = Arc::clone(&timed_out);
             let cancel_tx_timer = cancel_tx.clone();
             let timer = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(budget_secs)).await;
+                timed_out_timer.store(true, Ordering::SeqCst);
                 let _ = cancel_tx_timer.send(true);
             });
             let ext_bridge = req.cancel_rx.map(|mut ext_rx| {
@@ -8142,7 +8420,7 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                         candidates,
                         history: turn_history,
                         system_prompt: Some(sys_prompt),
-                        request_timeout: Some(Duration::from_secs(180)),
+                        request_timeout: Some(Duration::from_secs(budget_secs.min(180))),
                         allow_tools: true,
                     },
                     Some(&scoped),
@@ -8173,21 +8451,38 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
             if let Some(h) = ext_bridge {
                 h.abort();
             }
-            let _ = ctrl.ui_tx.send(UiNotification::Refresh);
 
-            let history = turn_res.map_err(|e| format!("Subagent '{}' failed: {e}", req.role))?;
+            let history = turn_res.map_err(|e| {
+                if timed_out.load(Ordering::SeqCst) {
+                    format!(
+                        "Subagent '{}' timed out after {}s wallclock budget.",
+                        req.role, budget_secs
+                    )
+                } else {
+                    format!("Subagent '{}' failed: {e}", req.role)
+                }
+            })?;
             let summary = history
                 .iter()
                 .rev()
                 .find(|m| m.role == ChatRole::Assistant && !m.text().trim().is_empty())
                 .map(|m| m.text())
                 .unwrap_or_else(|| "(subagent returned empty response)".to_string());
-            let tool_calls = history.iter().filter(|m| m.role == ChatRole::Tool).count();
+            let tool_calls = history[prior_len..]
+                .iter()
+                .filter(|m| m.role == ChatRole::Tool)
+                .count();
 
             let diff_stat = if is_worktree {
-                gestu_tools::git::status_porcelain(&run_root)
-                    .ok()
-                    .map(|v| v.join("\n"))
+                let wt_stat = run_root.clone();
+                tokio::task::spawn_blocking(move || {
+                    gestu_tools::git::status_porcelain(&wt_stat)
+                        .ok()
+                        .map(|v| v.join("\n"))
+                })
+                .await
+                .ok()
+                .flatten()
             } else {
                 None
             };
@@ -8197,7 +8492,9 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                 "role": req.role,
                 "mode": req.mode,
                 "workspace": run_root.display().to_string(),
+                "repo_root": resolved_repo_root.as_ref().map(|p| p.display().to_string()),
                 "branch": created_branch,
+                "browser_profile": req.browser_profile,
                 "changed_files": diff_stat,
                 "tool_calls": tool_calls,
                 "elapsed_ms": start.elapsed().as_millis() as i64,
@@ -9097,3 +9394,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
+
+#[path = "direct_turn.rs"]
+mod direct_turn;

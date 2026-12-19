@@ -104,6 +104,9 @@ pub struct DispatchScope {
     /// Full Access or `worktree`/`shell` subagents running tests and diagnostics), while keeping
     /// file-write restrictions and the `depth >= 1` recursion guard intact.
     pub allow_shell: bool,
+    /// Explicit opt-in granting `browser_*` tools inside a subagent running with its own
+    /// isolated WebView2 profile so it can browse without affecting the user's active tab/cookies.
+    pub allow_browser: bool,
 }
 
 impl DispatchScope {
@@ -116,6 +119,7 @@ impl DispatchScope {
             unattended: false,
             depth: 0,
             allow_shell: false,
+            allow_browser: false,
         }
     }
 
@@ -289,6 +293,43 @@ pub fn enforce_tool(
         ));
     }
 
+    // Subagent isolation guardrail (depth >= 1): even when the parent is in Full Access,
+    // subagents must never silently hijack host desktop GUI, external email, soul/persona,
+    // scheduled tasks, or system audio controls.
+    if scope.depth >= 1
+        && (is_desktop_tool(canonical)
+            || matches!(
+                canonical,
+                "send_email"
+                    | "delete_email"
+                    | "setup_email"
+                    | "update_soul"
+                    | "cancel_task"
+                    | "set_volume"
+                    | "open_url"
+            ))
+    {
+        return Err(deny(
+            scope,
+            canonical,
+            effect,
+            "Subagents are isolated from host desktop GUI, email mutations, persona, and system controls.",
+        ));
+    }
+
+    // Subagent browser opt-in: allow `browser_*` when the subagent has an isolated browser profile.
+    if scope.depth >= 1 && canonical.starts_with("browser_") {
+        if scope.allow_browser {
+            return Ok(());
+        }
+        return Err(deny(
+            scope,
+            canonical,
+            effect,
+            "Subagent does not have an isolated browser profile enabled.",
+        ));
+    }
+
     // FullAccess: allow all at this layer (all predicates true, attended or
     // not). Existing consent gates inside the tools and the registry's own
     // settings-based ToolPolicy still apply underneath — nothing is bypassed.
@@ -296,9 +337,19 @@ pub fn enforce_tool(
         return Ok(());
     }
 
-    // Explicit shell opt-in (e.g., subagents when Full Access is enabled or in worktree/shell
-    // mode): permits PowerShell/bg shell execution while preserving file-edit restrictions.
+    // Explicit shell opt-in (e.g., subagents in readonly/worktree/shell mode):
+    // - In Safe (readonly subagent), allow ONLY `execute_shell_command` (which PowerShellTool
+    //   strictly pins to `SandboxMode::ReadOnly` with network disabled); keep `bg_start`/`bg_stop` blocked.
+    // - In Standard (worktree/shell subagent), allow `execute_shell_command`, `bg_start`, `bg_stop`.
     if scope.allow_shell && is_shell_tool(canonical) {
+        if preset == SafetyPreset::Safe && canonical != "execute_shell_command" {
+            return Err(deny(
+                scope,
+                canonical,
+                effect,
+                "Read-only subagents cannot launch persistent background shell processes.",
+            ));
+        }
         return Ok(());
     }
 
@@ -522,6 +573,7 @@ mod tests {
             unattended,
             depth: 0,
             allow_shell: false,
+            allow_browser: false,
         }
     }
 
@@ -781,6 +833,8 @@ mod tests {
             trust_ledger: Arc::new(gestu_storage::TrustLedgerStore::new(settings)),
             gates: None,
             attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
         }
     }
 
@@ -949,12 +1003,12 @@ mod tests {
     async fn f4_all_builtins_classification_matrix_no_silent_allow() {
         let builtins = f4_all_builtins();
         // Tripwire: a newly added builtin must be classified by a human, not
-        // silently inherit an allow. (92 builtins: skill_create/skill_delete/browser_tabs
-        // classified World — denied under Safe & Standard-unattended.)
-        assert_eq!(builtins.len(), 92, "builtin count changed — reclassify f4 matrix: {builtins:?}");
+        // silently inherit an allow. UI Automation input is a desktop mutation.)
+        assert_eq!(builtins.len(), 93, "builtin count changed — reclassify f4 matrix: {builtins:?}");
         let effect_of: std::collections::HashMap<&str, ToolEffect> =
             builtins.iter().map(|(id, e)| (id.as_str(), *e)).collect();
 
+        assert_eq!(effect_of.get("desktop_ui_action"), Some(&ToolEffect::World));
         let is_benign = |id: &str| {
             matches!(id, "send_notification" | "schedule_task" | "create_commitment" | "complete_commitment")
         };
@@ -1048,7 +1102,7 @@ mod tests {
             deny(&safe_att, id); deny(&safe_una, id); deny(&std_una, id);
         }
         // desktop: screenshot/active-window are ReadOnly but denied by prefix.
-        for id in ["desktop_screenshot", "desktop_active_window", "desktop_click", "desktop_type_text", "desktop_press_keys", "desktop_move_mouse", "desktop_scroll"] {
+        for id in ["desktop_screenshot", "desktop_active_window", "desktop_ui_action", "desktop_click", "desktop_type_text", "desktop_press_keys", "desktop_move_mouse", "desktop_scroll"] {
             deny(&safe_att, id); deny(&std_una, id);
         }
         // windows_device: World controls denied; device-state read allowed.
@@ -1611,11 +1665,34 @@ mod tests {
         sc.allow_shell = true;
 
         assert!(enforce_tool(&sc, "execute_shell_command", ToolEffect::World).is_ok());
-        assert!(enforce_tool(&sc, "bg_start", ToolEffect::World).is_ok());
+        // Background shell daemons stay blocked in Safe (`readonly`) subagent mode,
+        // while Standard (`shell`/`worktree`) subagents with `allow_shell` may use them.
+        assert!(enforce_tool(&sc, "bg_start", ToolEffect::World).is_err());
         assert!(enforce_tool(&sc, "fs_read", ToolEffect::ReadOnly).is_ok());
-        // File mutations and nested subagents stay blocked under Safe + depth 1.
+        // File mutations, browser (without opt-in), desktop, and nested subagents stay blocked under Safe + depth 1.
         assert!(enforce_tool(&sc, "fs_write", ToolEffect::World).is_err());
         assert!(enforce_tool(&sc, "fs_delete", ToolEffect::World).is_err());
+        assert!(enforce_tool(&sc, "browser_navigate", ToolEffect::World).is_err());
+        assert!(enforce_tool(&sc, "desktop_click", ToolEffect::World).is_err());
+
+        // Opting into an isolated browser profile unlocks `browser_*` without unlocking desktop/email.
+        sc.allow_browser = true;
+        assert!(enforce_tool(&sc, "browser_navigate", ToolEffect::World).is_ok());
+        assert!(enforce_tool(&sc, "browser_tabs", ToolEffect::World).is_ok());
+        assert!(enforce_tool(&sc, "desktop_click", ToolEffect::World).is_err());
+
+        // Standard (`shell`/`worktree`) subagent with `allow_shell` unlocks `bg_start` + edits,
+        // while still blocking desktop/email/soul even under FullAccess at depth >= 1.
+        let mut std_sc = scope(SafetyPreset::Standard, true);
+        std_sc.depth = 1;
+        std_sc.allow_shell = true;
+        assert!(enforce_tool(&std_sc, "bg_start", ToolEffect::World).is_ok());
+        assert!(enforce_tool(&std_sc, "fs_write", ToolEffect::World).is_ok());
+        let mut full_sub = scope(SafetyPreset::FullAccess, true);
+        full_sub.depth = 1;
+        assert!(enforce_tool(&full_sub, "desktop_click", ToolEffect::World).is_err());
+        assert!(enforce_tool(&full_sub, "send_email", ToolEffect::World).is_err());
+        assert!(enforce_tool(&full_sub, "update_soul", ToolEffect::World).is_err());
         assert!(enforce_tool(&sc, "subagent_spawn", ToolEffect::World).is_err());
     }
 }

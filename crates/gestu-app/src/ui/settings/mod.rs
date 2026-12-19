@@ -155,7 +155,7 @@ impl SettingsInputs {
         let voice_agent_persona = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 6)
-                .placeholder("Friendly voice agent persona prompt (used for live progress & spoken narration)...")
+                .placeholder("Voice style for conversation and spoken replies...")
         });
         voice_agent_persona.update(cx, |s, c| s.set_value(voice_persona_initial, window, c));
 
@@ -381,11 +381,13 @@ pub fn render_settings(
     palette: &GestuPalette,
     inputs: &SettingsInputs,
     status_banner: Option<&str>,
+    win_width_px: f32,
     cx_app: &App,
 ) -> impl IntoElement {
     let active_section = *read_recover(&ctrl.active_settings_section);
     let query = inputs.search.read(cx_app).value().trim().to_string();
     let is_searching = !query.is_empty();
+    let force_compact_rail = win_width_px < 720.0;
 
     div()
         .flex_1()
@@ -401,6 +403,7 @@ pub fn render_settings(
             inputs,
             active_section,
             is_searching,
+            force_compact_rail,
         ))
         // Centered max-w: 940px Scrollable Settings Canvas
         .child(

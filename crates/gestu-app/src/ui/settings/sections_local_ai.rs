@@ -15,7 +15,7 @@ use gestu_llm::{HardwareAdvisor, HardwareTier};
 use gestu_llm::local_llama::{
     LlamaRuntimeBackend, LocalEngineState, LocalEngineStatusSnapshot, detect_lan_ipv4,
     find_llama_server_executable, generate_lan_api_key, install_latest_llama_server,
-    recommended_llama_runtime_backend,
+    probe_llama_server_build, recommended_llama_runtime_backend,
 };
 use gestu_llm::local_models::{
     LocalModelFormat, find_sibling_basalt_pack, parse_safetensors_config,
@@ -78,6 +78,7 @@ fn resolve_selected_engine(
 pub struct LocalEngineProbeSnapshot {
     pub probed_at: Instant,
     pub llama_exe: Option<PathBuf>,
+    pub llama_build: Option<u32>,
     pub basalt_exe: Option<PathBuf>,
     pub safetensors_runtime: Option<SafeTensorsRuntime>,
     pub lan_ip: Option<String>,
@@ -119,9 +120,11 @@ impl LocalEngineProbeSnapshot {
             &extra_dirs,
         );
 
+        let llama_build = llama_exe.as_deref().and_then(probe_llama_server_build);
         Self {
             probed_at: Instant::now(),
             llama_exe,
+            llama_build,
             basalt_exe,
             safetensors_runtime,
             lan_ip: detect_lan_ipv4(),
@@ -160,6 +163,7 @@ fn get_or_refresh_probe(
     cached.unwrap_or_else(|| LocalEngineProbeSnapshot {
         probed_at: Instant::now() - Duration::from_secs(25),
         llama_exe: None,
+        llama_build: None,
         basalt_exe: None,
         safetensors_runtime: None,
         lan_ip: None,
@@ -1250,14 +1254,17 @@ fn render_gguf_engine_body(
                 .flex_col()
                 .gap(px(10.0))
                 .child(engine_status_row(
-                    if probe
-                        .llama_exe
-                        .as_deref()
-                        .is_some_and(gestu_llm::local_llama::is_bundled_cpu_runner)
-                    {
-                        "Bundled GGUF engine · CPU only"
-                    } else {
-                        "llama-server.exe (GGUF)"
+                    &match (
+                        probe
+                            .llama_exe
+                            .as_deref()
+                            .is_some_and(gestu_llm::local_llama::is_bundled_cpu_runner),
+                        probe.llama_build,
+                    ) {
+                        (true, Some(b)) => format!("Bundled GGUF engine · CPU only · b{b}"),
+                        (true, None) => "Bundled GGUF engine · CPU only".to_string(),
+                        (false, Some(b)) => format!("llama-server.exe (GGUF · b{b})"),
+                        (false, None) => "llama-server.exe (GGUF)".to_string(),
                     },
                     probe
                         .llama_exe
@@ -1308,6 +1315,8 @@ fn render_gguf_engine_body(
                                     let busy_bg = busy_flag.clone();
                                     let probe_bg = probe_slot.clone();
                                     c_inst.runtime.spawn(async move {
+                                        // Stop any managed llama-server before overwriting binaries on Windows.
+                                        c_bg.local_llama.shutdown().await;
                                         let target_dir = c_bg.data_dir.join("llama");
                                         let client = reqwest::Client::new();
                                         let res = install_latest_llama_server(

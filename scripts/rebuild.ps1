@@ -1,4 +1,4 @@
-# Rebuild Gestu Desktop and relaunch it — in the only order that works
+﻿# Rebuild Gestu Desktop and relaunch it — in the only order that works
 # on Windows: a running gestu.exe locks its image file, so `cargo build`
 # fails with "Access is denied" if any instance is alive. This script
 # centralizes the sequence: stop -> build -> launch.
@@ -15,9 +15,20 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 
-# 1. Stop any running instance so the exe image is unlocked.
-Get-Process gestu -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 800
+# 1. Stop any running instance gracefully first so its system tray icon is removed
+#    (`NIM_DELETE`) instead of leaving ghost icons in the Windows taskbar overflow.
+$running = Get-Process gestu -ErrorAction SilentlyContinue
+if ($running) {
+    foreach ($p in $running) {
+        try { $null = $p.CloseMainWindow() } catch {}
+    }
+    $deadline = (Get-Date).AddSeconds(2.5)
+    while ((Get-Date) -lt $deadline -and (Get-Process gestu -ErrorAction SilentlyContinue)) {
+        Start-Sleep -Milliseconds 150
+    }
+    Get-Process gestu -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Milliseconds 400
+}
 
 # 2. Build (reusing the prebuilt SQLCipher cache in Temp when present;
 #    a cold target dir makes the MSVC sqlcipher build spawn `cl`).

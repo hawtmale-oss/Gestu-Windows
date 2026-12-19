@@ -228,17 +228,17 @@ impl Tool for WindowsShellCommandTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Execute a PowerShell command in the active workspace (or optional workspace subdirectory `cwd`; UTF-8 output with head+tail preservation; up to 600s timeout, default 120s). Runs inside a kernel-enforced Windows sandbox by default (AppContainer workspace-write with network blocked unless FullAccess or `allow_network: true`; or `sandbox: 'read-only'` for Low-Integrity read-only isolation). Supports optional `env` overrides. Use `bg_start` for long-running servers/watchers. Do NOT use for arithmetic (use `calculate`) or charts (emit `gestu-widget`).".into(),
+            description: "Run a PowerShell command in the workspace (AppContainer sandbox by default; network blocked unless FullAccess or `allow_network`). Use `bg_start` for daemons, `calculate` for math, `gestu-widget` for charts.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "PowerShell command or script" },
-                    "cwd": { "type": "string", "description": "Optional working directory relative to (or inside) the workspace" },
-                    "env": { "type": "object", "description": "Optional environment variables (string values) to set for this command" },
-                    "sandbox": { "type": "string", "enum": ["auto", "workspace-write", "read-only", "off"], "description": "Optional kernel sandbox mode (default: auto — Windows AppContainer workspace-write unless FullAccess)" },
-                    "allow_network": { "type": "boolean", "description": "Allow outbound network inside the AppContainer sandbox (default false — network kernel-blocked)" },
-                    "as_root": { "type": "boolean", "description": "Whether elevated/admin privileges are required" },
-                    "timeout_seconds": { "type": "integer", "description": "Optional timeout (1..600s, default 120s)" }
+                    "command": { "type": "string", "description": "PowerShell command" },
+                    "cwd": { "type": "string", "description": "Workspace subdir" },
+                    "env": { "type": "object", "description": "Env vars (string values)" },
+                    "sandbox": { "type": "string", "enum": ["auto", "workspace-write", "read-only", "off"], "description": "Sandbox mode (default 'auto')" },
+                    "allow_network": { "type": "boolean", "description": "Allow outbound network in sandbox (default false)" },
+                    "as_root": { "type": "boolean", "description": "Run elevated/admin" },
+                    "timeout_seconds": { "type": "integer", "description": "Timeout 1..600s (default 120)" }
                 },
                 "required": ["command"]
             }),
@@ -326,16 +326,26 @@ impl Tool for WindowsShellCommandTool {
                 }
             }
 
-            let sandbox_mode = crate::win_sandbox::resolve_effective_sandbox_mode(
-                &ctx.settings.shell_sandbox_mode(),
-                ctx.settings.is_full_access_mode(),
-                as_root,
-                args.get("sandbox").and_then(|v| v.as_str()),
-            );
-            let allow_network = args
-                .get("allow_network")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let is_readonly_subagent = ctx.subagent_mode.as_deref() == Some("readonly");
+            let sandbox_mode = if is_readonly_subagent {
+                // Read-only subagents ALWAYS run PowerShell inside the kernel AppContainer
+                // read-only sandbox with no network, even when the parent has Full Access enabled.
+                crate::win_sandbox::SandboxMode::ReadOnly
+            } else {
+                crate::win_sandbox::resolve_effective_sandbox_mode(
+                    &ctx.settings.shell_sandbox_mode(),
+                    ctx.settings.is_full_access_mode(),
+                    as_root,
+                    args.get("sandbox").and_then(|v| v.as_str()),
+                )
+            };
+            let allow_network = if is_readonly_subagent {
+                false
+            } else {
+                args.get("allow_network")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            };
 
             #[cfg(windows)]
             if sandbox_mode != crate::win_sandbox::SandboxMode::Off {

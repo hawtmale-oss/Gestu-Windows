@@ -38,12 +38,10 @@ pub struct SidebarCallbacks {
 // S6a demotions: Today (Ctrl+2, right drawer on Chat) and Studio
 // (Ctrl+3) are off the grid — routes remain, nav entries do not.
 // Activity + Stats merged into Ledger. Settings stays in the pinned
-// footer below, not the grid. 4 entries = clean 2x2.
+// footer below. Project and harness controls now live in Chat.
 const WORKSPACE_ROUTES: &[(AppRoute, &'static str, IconName)] = &[
     (AppRoute::Chat, "Chat", IconName::MessageSquare),
-    (AppRoute::Projects, "Projects", IconName::Folder),
     (AppRoute::Ledger, "Ledger", IconName::Activity),
-    (AppRoute::Harness, "Harness", IconName::Terminal),
 ];
 
 /// S6a: running-turn marker for a conversation row — `Some("●")` while
@@ -64,6 +62,16 @@ pub fn render_collapsed_sidebar(
     let ctrl_new = ctrl.clone();
     let ctrl_settings = ctrl.clone();
 
+    let geom = ctrl.current_geometry();
+    if super::chat::compact_nav(geom.width, geom.height) {
+        return div().w(px(48.)).h_full().flex_shrink_0().pt(px(9.)).flex().flex_col().items_center()
+            .bg(argb_to_hsla(palette.surface_container_low)).border_r_1().border_color(line)
+            .child(super::composer::navigation_button(ctrl, palette))
+            .child(super::composer::icon_button("compact-chat", IconName::MessageSquare, palette, false, move |_,cx| {
+                *write_recover(&ctrl_expand.active_route) = AppRoute::Chat;
+                cx.refresh_windows();
+            }));
+    }
     let mut rail = div()
         .w(px(52.0))
         .flex_shrink_0()
@@ -1484,15 +1492,13 @@ mod tests {
     }
 
     #[test]
-    fn workspace_routes_are_the_four_demoted_entries() {
+    fn workspace_panels_belong_to_chat() {
         let routes: Vec<AppRoute> = WORKSPACE_ROUTES.iter().map(|(r, _, _)| *r).collect();
         assert_eq!(
             routes,
             vec![
                 AppRoute::Chat,
-                AppRoute::Projects,
                 AppRoute::Ledger,
-                AppRoute::Harness
             ]
         );
     }

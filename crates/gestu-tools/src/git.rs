@@ -405,6 +405,35 @@ pub fn top_level(path: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(trimmed))
 }
 
+/// Resolves the primary repository root even when `path` is inside a linked git worktree.
+/// Unlike `top_level` (which returns the worktree directory itself), this resolves
+/// `--git-common-dir` so callers can safely run `git worktree remove` or `git branch -D`
+/// from outside the linked worktree directory (required on Windows where deleting a
+/// process's own CWD fails).
+pub fn common_repo_root(path: &Path) -> Result<PathBuf, String> {
+    let text = git_stdout(path, &strings_to_args(&["rev-parse", "--git-common-dir"]))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return top_level(path);
+    }
+    let common = PathBuf::from(trimmed);
+    let resolved = if common.is_absolute() {
+        common
+    } else {
+        path.join(common)
+    };
+    let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    if canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+        && let Some(parent) = canonical.parent()
+    {
+        return Ok(parent.to_path_buf());
+    }
+    top_level(path)
+}
+
 pub fn status_porcelain(repo: &Path) -> Result<Vec<String>, String> {
     let text = git_stdout(repo, &strings_to_args(&["status", "--porcelain"]))?;
     Ok(text.lines().map(|l| l.to_string()).collect())

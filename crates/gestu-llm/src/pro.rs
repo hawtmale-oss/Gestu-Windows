@@ -52,6 +52,92 @@ pub const SOVEREIGN_MODEL_ID: &str = "deepseek-flash";
 pub const LICENCE_TERM_DAYS: i64 = 365;
 pub const MILLIS_PER_DAY: i64 = 86_400_000;
 
+/// Maximum active custom scheduled tasks (TIME / CRON) allowed on [`ProPlan::Free`].
+/// Mirrors `FREE_CUSTOM_TASK_LIMIT` in Android/KMP `ProFeature.kt`.
+pub const FREE_CUSTOM_TASK_LIMIT: usize = 2;
+
+/// Minimum heartbeat interval (in minutes) allowed on [`ProPlan::Free`] (3 hours).
+/// Mirrors `HeartbeatManager.FREE_MIN_INTERVAL_MINUTES` in Android/KMP.
+pub const FREE_MIN_HEARTBEAT_INTERVAL_MINUTES: i64 = 180;
+
+/// Paid capabilities gated across Gestu's Free / Lite / Pro tiers on Windows Desktop,
+/// matching `com.gestu.app.pro.ProFeature` in the Android/KMP codebase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProFeature {
+    /// Projects / Harness workspace and coding agents.
+    GestuBuild,
+    /// Scheduled tasks beyond [`FREE_CUSTOM_TASK_LIMIT`] (2 active TIME/CRON tasks).
+    SchedulingUnlimited,
+    /// Editing existing memories (reading, creating, and deleting stay Free).
+    MemoryManagement,
+    /// Customizing the SOUL / system prompt or promoting learnings into it.
+    CustomSystemPrompt,
+    /// Connecting and invoking external MCP servers.
+    McpServers,
+    /// Creating, installing, deleting, or running user custom skills (built-ins stay Free).
+    CustomSkills,
+    /// Full-access autonomous ("Turbo") mode without interactive confirmations.
+    FullAccessMode,
+    /// Heartbeat customization (`on_heartbeat` tasks, custom prompts, intervals < 180m, model/thinking overrides).
+    HeartbeatCustomization,
+    /// Exporting app settings to a backup file (importing stays Free).
+    SettingsExport,
+    /// Downloadable Sherpa-ONNX voices other than Jenny (Jenny & Windows TTS stay Free).
+    PremiumVoices,
+}
+
+impl ProFeature {
+    /// The lowest [`ProPlan`] tier that unlocks this feature.
+    pub fn minimum_plan(self) -> ProPlan {
+        match self {
+            Self::MemoryManagement | Self::CustomSystemPrompt | Self::SchedulingUnlimited => {
+                ProPlan::Lite
+            }
+            Self::GestuBuild
+            | Self::McpServers
+            | Self::CustomSkills
+            | Self::FullAccessMode
+            | Self::HeartbeatCustomization
+            | Self::SettingsExport
+            | Self::PremiumVoices => ProPlan::Pro,
+        }
+    }
+
+    /// Human-readable display name for lock banners and tool error messages.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::GestuBuild => "Projects & Coding Agents",
+            Self::SchedulingUnlimited => "Unlimited Scheduled Tasks",
+            Self::MemoryManagement => "Memory Editing",
+            Self::CustomSystemPrompt => "Custom System Prompt (SOUL)",
+            Self::McpServers => "MCP Servers",
+            Self::CustomSkills => "Custom Skills",
+            Self::FullAccessMode => "Full-Access Mode (Turbo)",
+            Self::HeartbeatCustomization => "Heartbeat Customization",
+            Self::SettingsExport => "Settings Export",
+            Self::PremiumVoices => "Premium Neural Voices",
+        }
+    }
+
+    /// Concise tier label shown in upgrade prompts.
+    pub fn required_tier_label(self) -> &'static str {
+        match self.minimum_plan() {
+            ProPlan::Lite => "Gestu Lite or Pro",
+            ProPlan::Pro | ProPlan::Unlock => "Gestu Pro",
+            ProPlan::Free => "Free",
+        }
+    }
+
+    /// Standard upgrade message returned by blocked tools and UI actions.
+    pub fn locked_message(self) -> String {
+        format!(
+            "{} requires {}. Activate a licence or upgrade in Settings → Account.",
+            self.display_name(),
+            self.required_tier_label(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ProPlan {
     #[default]
@@ -62,6 +148,21 @@ pub enum ProPlan {
 }
 
 impl ProPlan {
+    /// Feature-unlock tier rank (`Free = 0`, `Lite = 1`, `Unlock | Pro = 2`).
+    /// Mirrors Kotlin's `FeatureEntitlement.effectivePlan` where one-time Lifetime Unlock
+    /// grants full Pro feature access.
+    pub fn feature_rank(self) -> u8 {
+        match self {
+            Self::Free => 0,
+            Self::Lite => 1,
+            Self::Unlock | Self::Pro => 2,
+        }
+    }
+
+    pub fn is_paid(self) -> bool {
+        self.feature_rank() > 0
+    }
+
     pub fn model_alias(self) -> &'static str {
         match self {
             Self::Free | Self::Unlock => FREE_MANAGED_MODEL_ALIAS,
@@ -547,6 +648,110 @@ pub struct ProManager {
     total_privacy: Arc<AtomicBool>,
 }
 
+/// Reads the active local Sovereign DeepSeek licence state directly from [`AppSettings`].
+pub fn local_licence_state_from_settings(
+    settings: &AppSettings,
+    now_epoch_ms: i64,
+) -> LocalLicenceState {
+    let key = settings
+        .get_string(KEY_PRO_LOCAL_LICENCE_KEY)
+        .unwrap_or_default();
+    if key.trim().is_empty() {
+        return LocalLicenceState {
+            key: String::new(),
+            issued_at_epoch_ms: None,
+            expires_at_epoch_ms: None,
+            status: LicenceStatus::None,
+        };
+    }
+    if !looks_like_deepseek_key(&key) {
+        return LocalLicenceState {
+            key,
+            issued_at_epoch_ms: None,
+            expires_at_epoch_ms: None,
+            status: LicenceStatus::Invalid,
+        };
+    }
+    let issued = settings
+        .raw()
+        .get_long(KEY_PRO_LOCAL_LICENCE_ISSUED_AT)
+        .unwrap_or(now_epoch_ms);
+    let expires = issued + LICENCE_TERM_DAYS * MILLIS_PER_DAY;
+    let status = if now_epoch_ms >= expires {
+        LicenceStatus::Expired
+    } else {
+        LicenceStatus::Active
+    };
+    LocalLicenceState {
+        key,
+        issued_at_epoch_ms: Some(issued),
+        expires_at_epoch_ms: Some(expires),
+        status,
+    }
+}
+
+/// Resolves the effective feature-gating tier from persisted [`AppSettings`].
+///
+/// Mirrors `FeatureEntitlement.effectivePlan` in Android/KMP `ProFeature.kt`:
+/// - An active local licence or persisted Lifetime Unlock grants [`ProPlan::Pro`].
+/// - An active cloud entitlement (`allowed == true`) grants its plan (defaulting to `Pro` if `Free`).
+/// - Otherwise [`ProPlan::Free`].
+pub fn effective_feature_plan(settings: &AppSettings, now_epoch_ms: i64) -> ProPlan {
+    let lifetime = settings
+        .raw()
+        .get_bool(KEY_PRO_LIFETIME_UNLOCKED)
+        .unwrap_or(false);
+    if lifetime || local_licence_state_from_settings(settings, now_epoch_ms).is_active() {
+        return ProPlan::Pro;
+    }
+    let ent: ProEntitlement = settings
+        .get_string(KEY_PRO_ENTITLEMENT)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if ent.allowed {
+        match ent.plan {
+            ProPlan::Lite => ProPlan::Lite,
+            ProPlan::Unlock | ProPlan::Pro | ProPlan::Free => ProPlan::Pro,
+        }
+    } else {
+        ProPlan::Free
+    }
+}
+
+/// Whether `feature` is locked for the current persisted entitlement at `now_epoch_ms`.
+pub fn is_feature_locked(feature: ProFeature, settings: &AppSettings, now_epoch_ms: i64) -> bool {
+    effective_feature_plan(settings, now_epoch_ms).feature_rank()
+        < feature.minimum_plan().feature_rank()
+}
+
+/// Convenience wrapper over [`is_feature_locked`] using wall-clock UTC time.
+pub fn is_feature_locked_now(feature: ProFeature, settings: &AppSettings) -> bool {
+    is_feature_locked(feature, settings, chrono::Utc::now().timestamp_millis())
+}
+
+/// Maximum pending custom scheduled tasks allowed for the user's current plan.
+pub fn custom_task_limit_for_settings(settings: &AppSettings, now_epoch_ms: i64) -> usize {
+    if is_feature_locked(ProFeature::SchedulingUnlimited, settings, now_epoch_ms) {
+        FREE_CUSTOM_TASK_LIMIT
+    } else {
+        usize::MAX
+    }
+}
+
+/// Clamps a requested heartbeat interval to the Free-tier minimum (180 min) when
+/// [`ProFeature::HeartbeatCustomization`] is locked.
+pub fn effective_heartbeat_interval_minutes(
+    requested_minutes: i64,
+    settings: &AppSettings,
+    now_epoch_ms: i64,
+) -> i64 {
+    if is_feature_locked(ProFeature::HeartbeatCustomization, settings, now_epoch_ms) {
+        requested_minutes.max(FREE_MIN_HEARTBEAT_INTERVAL_MINUTES)
+    } else {
+        requested_minutes
+    }
+}
+
 impl ProManager {
     pub fn new(settings: AppSettings, provisioner: ProKeyProvisioner) -> Self {
         Self {
@@ -619,53 +824,20 @@ impl ProManager {
     }
 
     pub fn local_licence_state(&self, now_epoch_ms: i64) -> LocalLicenceState {
-        let key = self
-            .settings
-            .get_string(KEY_PRO_LOCAL_LICENCE_KEY)
-            .unwrap_or_default();
-        if key.trim().is_empty() {
-            return LocalLicenceState {
-                key: String::new(),
-                issued_at_epoch_ms: None,
-                expires_at_epoch_ms: None,
-                status: LicenceStatus::None,
-            };
-        }
-        if !looks_like_deepseek_key(&key) {
-            return LocalLicenceState {
-                key,
-                issued_at_epoch_ms: None,
-                expires_at_epoch_ms: None,
-                status: LicenceStatus::Invalid,
-            };
-        }
-        let issued = self
-            .settings
-            .raw()
-            .get_long(KEY_PRO_LOCAL_LICENCE_ISSUED_AT)
-            .unwrap_or(now_epoch_ms);
-        let expires = issued + LICENCE_TERM_DAYS * MILLIS_PER_DAY;
-        let status = if now_epoch_ms >= expires {
-            LicenceStatus::Expired
-        } else {
-            LicenceStatus::Active
-        };
-        LocalLicenceState {
-            key,
-            issued_at_epoch_ms: Some(issued),
-            expires_at_epoch_ms: Some(expires),
-            status,
-        }
+        local_licence_state_from_settings(&self.settings, now_epoch_ms)
+    }
+
+    pub fn effective_plan(&self, now_epoch_ms: i64) -> ProPlan {
+        effective_feature_plan(&self.settings, now_epoch_ms)
+    }
+
+    pub fn is_feature_locked(&self, feature: ProFeature, now_epoch_ms: i64) -> bool {
+        is_feature_locked(feature, &self.settings, now_epoch_ms)
     }
 
     pub fn is_pro_features_unlocked(&self, now_epoch_ms: i64) -> bool {
-        let ent = self.entitlement();
-        let lifetime = self
-            .settings
-            .raw()
-            .get_bool(KEY_PRO_LIFETIME_UNLOCKED)
-            .unwrap_or(false);
-        ent.allowed || lifetime || self.local_licence_state(now_epoch_ms).is_active()
+        effective_feature_plan(&self.settings, now_epoch_ms).feature_rank()
+            >= ProPlan::Pro.feature_rank()
     }
 
     /// Redeems an activation code (`GESTU-XXXXX-...`), B2B `GESTU1.` licence, or offline `sk-...` key.
@@ -1697,5 +1869,103 @@ impl FreeManagedCloudManager {
             .raw()
             .get_long(KEY_FREE_MANAGED_LAST_ATTEMPT_AT)
             .unwrap_or(0);
+    }
+}
+
+#[cfg(test)]
+mod pro_feature_tests {
+    use std::sync::Arc;
+
+    use gestu_crypto::InMemorySettings;
+    use gestu_storage::settings::{
+        AppSettings, KEY_PRO_ENTITLEMENT, KEY_PRO_LIFETIME_UNLOCKED,
+        KEY_PRO_LOCAL_LICENCE_ISSUED_AT, KEY_PRO_LOCAL_LICENCE_KEY,
+    };
+
+    use super::*;
+
+    fn fresh_settings() -> AppSettings {
+        AppSettings::new(Arc::new(InMemorySettings::default()))
+    }
+
+    const ALL_FEATURES: [ProFeature; 10] = [
+        ProFeature::GestuBuild,
+        ProFeature::SchedulingUnlimited,
+        ProFeature::MemoryManagement,
+        ProFeature::CustomSystemPrompt,
+        ProFeature::McpServers,
+        ProFeature::CustomSkills,
+        ProFeature::FullAccessMode,
+        ProFeature::HeartbeatCustomization,
+        ProFeature::SettingsExport,
+        ProFeature::PremiumVoices,
+    ];
+
+    #[test]
+    fn free_tier_locks_all_ten_paid_features_and_enforces_limits() {
+        let s = fresh_settings();
+        let now = 1_700_000_000_000i64;
+        assert_eq!(effective_feature_plan(&s, now), ProPlan::Free);
+        for f in ALL_FEATURES {
+            assert!(is_feature_locked(f, &s, now), "{f:?} must be locked on Free");
+        }
+        assert_eq!(custom_task_limit_for_settings(&s, now), FREE_CUSTOM_TASK_LIMIT);
+        assert_eq!(effective_heartbeat_interval_minutes(30, &s, now), 180);
+        assert_eq!(effective_heartbeat_interval_minutes(240, &s, now), 240);
+    }
+
+    #[test]
+    fn lite_tier_unlocks_lite_features_only_and_keeps_pro_locked() {
+        let s = fresh_settings();
+        let ent = ProEntitlement {
+            allowed: true,
+            plan: ProPlan::Lite,
+            ..Default::default()
+        };
+        s.put_string(KEY_PRO_ENTITLEMENT, &serde_json::to_string(&ent).unwrap());
+        let now = 1_700_000_000_000i64;
+
+        assert_eq!(effective_feature_plan(&s, now), ProPlan::Lite);
+        assert!(!is_feature_locked(ProFeature::MemoryManagement, &s, now));
+        assert!(!is_feature_locked(ProFeature::CustomSystemPrompt, &s, now));
+        assert!(!is_feature_locked(ProFeature::SchedulingUnlimited, &s, now));
+        assert_eq!(custom_task_limit_for_settings(&s, now), usize::MAX);
+
+        assert!(is_feature_locked(ProFeature::GestuBuild, &s, now));
+        assert!(is_feature_locked(ProFeature::McpServers, &s, now));
+        assert!(is_feature_locked(ProFeature::CustomSkills, &s, now));
+        assert!(is_feature_locked(ProFeature::FullAccessMode, &s, now));
+        assert!(is_feature_locked(ProFeature::HeartbeatCustomization, &s, now));
+        assert!(is_feature_locked(ProFeature::SettingsExport, &s, now));
+        assert!(is_feature_locked(ProFeature::PremiumVoices, &s, now));
+        assert_eq!(effective_heartbeat_interval_minutes(30, &s, now), 180);
+    }
+
+    #[test]
+    fn pro_lifetime_unlock_and_active_local_licence_unlock_everything() {
+        let now = 1_700_000_000_000i64;
+
+        // Lifetime unlock
+        let s1 = fresh_settings();
+        s1.raw().put_bool(KEY_PRO_LIFETIME_UNLOCKED, true);
+        assert_eq!(effective_feature_plan(&s1, now), ProPlan::Pro);
+        for f in ALL_FEATURES {
+            assert!(!is_feature_locked(f, &s1, now), "{f:?} should unlock on Lifetime");
+        }
+        assert_eq!(effective_heartbeat_interval_minutes(30, &s1, now), 30);
+
+        // Active Sovereign DeepSeek local licence
+        let s2 = fresh_settings();
+        s2.put_string(KEY_PRO_LOCAL_LICENCE_KEY, "sk-1234567890abcdefghij");
+        s2.raw().put_long(KEY_PRO_LOCAL_LICENCE_ISSUED_AT, now - MILLIS_PER_DAY);
+        assert_eq!(effective_feature_plan(&s2, now), ProPlan::Pro);
+        for f in ALL_FEATURES {
+            assert!(!is_feature_locked(f, &s2, now));
+        }
+
+        // Expired Sovereign DeepSeek local licence falls back to Free
+        let expired_now = now + (LICENCE_TERM_DAYS + 1) * MILLIS_PER_DAY;
+        assert_eq!(effective_feature_plan(&s2, expired_now), ProPlan::Free);
+        assert!(is_feature_locked(ProFeature::GestuBuild, &s2, expired_now));
     }
 }

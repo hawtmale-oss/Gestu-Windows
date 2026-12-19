@@ -562,6 +562,50 @@ pub fn build_openai_messages(
     tools_declared: bool,
     thinking: ThinkingDepth,
 ) -> Vec<OpenAIMessage> {
+    build_openai_messages_inner(
+        service,
+        messages,
+        system_prompt,
+        model_id,
+        tools_declared,
+        thinking,
+        false,
+    )
+}
+
+/// Builds sanitized intermediate messages for the OpenAI/DeepSeek Responses API (`/responses`).
+/// Unlike Chat Completions, the Responses API recovers server-side reasoning via exact `call_id`
+/// and natively accepts zero-reasoning `function_call` turns (e.g. DeepSeek-V4.1-Flash-1214), so
+/// we must NOT fold trace-less tool turns into synthetic `user` messages (which busts KV caching).
+/// Cross-provider unreplayable reasoning items are still handled safely by `responses::build_replay_input`.
+pub fn build_openai_responses_messages(
+    service: &ServiceDef,
+    messages: &[ChatMessage],
+    system_prompt: Option<&str>,
+    model_id: &str,
+    tools_declared: bool,
+    thinking: ThinkingDepth,
+) -> Vec<OpenAIMessage> {
+    build_openai_messages_inner(
+        service,
+        messages,
+        system_prompt,
+        model_id,
+        tools_declared,
+        thinking,
+        true,
+    )
+}
+
+fn build_openai_messages_inner(
+    service: &ServiceDef,
+    messages: &[ChatMessage],
+    system_prompt: Option<&str>,
+    model_id: &str,
+    tools_declared: bool,
+    thinking: ThinkingDepth,
+    for_responses_api: bool,
+) -> Vec<OpenAIMessage> {
     let supports_images = service.supports_images && model_supports_images(model_id);
     let supports_pdfs = service.supports_pdf && service.protocol == ApiProtocol::Responses;
     let converted: Vec<OpenAIMessage> = messages
@@ -582,7 +626,8 @@ pub fn build_openai_messages(
             reasoning_content: None,
         });
     }
-    let require_reasoning = service.reasoning_request_mode == ReasoningRequestMode::ReasoningContent
+    let require_reasoning = !for_responses_api
+        && service.reasoning_request_mode == ReasoningRequestMode::ReasoningContent
         && tools_declared
         && thinking != ThinkingDepth::Off;
     out.extend(sanitize_tool_messages(&converted, require_reasoning));

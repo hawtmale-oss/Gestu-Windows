@@ -26,7 +26,16 @@ use crate::stream::{
     LlmError, ServiceCredentials, StreamEvent, StreamingChatResponse, ToolSchema,
 };
 
-pub const MAX_TOOL_ITERATIONS: usize = 80;
+pub const MAX_TOOL_ITERATIONS: usize = 60;
+pub const FULL_ACCESS_MAX_TOOL_ITERATIONS: usize = 150;
+
+pub fn max_tool_iterations_for(full_access_enabled: bool) -> usize {
+    if full_access_enabled {
+        FULL_ACCESS_MAX_TOOL_ITERATIONS
+    } else {
+        MAX_TOOL_ITERATIONS
+    }
+}
 pub const MAX_API_RETRIES: usize = 2;
 pub const MAX_OVERFLOW_RECOVERY_RETRIES: usize = 2;
 pub const MAX_REPEATED_TOOL_BATCHES: usize = 3;
@@ -457,57 +466,8 @@ pub struct ProviderCandidate {
     pub fallback_display_name: Option<String>,
 }
 
-/// Thread-safe mid-turn steering queue matching `SteeringQueue.kt`.
-#[derive(Debug, Clone, Default)]
-pub struct SteeringQueue {
-    pending: Arc<StdMutex<VecDeque<String>>>,
-}
-
-impl SteeringQueue {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn enqueue(&self, message: impl Into<String>) {
-        let msg = message.into();
-        if msg.trim().is_empty() {
-            return;
-        }
-        lock_recover(&self.pending)
-            .push_back(msg);
-    }
-
-    pub fn has_pending(&self) -> bool {
-        !lock_recover(&self.pending).is_empty()
-    }
-
-    pub fn drain(&self) -> Vec<String> {
-        let mut guard = lock_recover(&self.pending);
-        guard.drain(..).collect()
-    }
-
-    pub fn clear(&self) {
-        lock_recover(&self.pending).clear();
-    }
-
-    /// S9b: snapshot without draining (composer queue chips).
-    pub fn snapshot(&self) -> Vec<String> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .cloned()
-            .collect()
-    }
-
-    /// S9b: remove the queued message at `index` (0 = oldest).
-    pub fn remove_at(&self, index: usize) -> Option<String> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(index)
-    }
-}
+mod steering;
+pub use steering::SteeringQueue;
 
 /// How a mid-turn user steering correction should be delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,6 +589,7 @@ pub struct TurnParams {
 /// Optional per-turn execution controls (keeps `TurnParams` struct literals backwards-compatible).
 #[derive(Default)]
 pub struct TurnOptions<'a> {
+    pub direct: Option<crate::direct::DirectTurn>,
     pub total_privacy: Option<bool>,
     pub dry_run: Option<bool>,
     pub steering_rx: Option<&'a mut mpsc::UnboundedReceiver<String>>,
@@ -880,7 +841,20 @@ impl ChatTurnEngine {
             );
         }
 
-        for iteration in 0..MAX_TOOL_ITERATIONS {
+        let effective_full_access = self.settings.as_ref().is_some_and(|s| {
+            s.is_full_access_mode()
+                && !crate::pro::is_feature_locked_now(crate::pro::ProFeature::FullAccessMode, s)
+        });
+        let max_tool_iterations = max_tool_iterations_for(effective_full_access);
+        let mut control_session = crate::control::Session::new(cancel_rx.cloned(), options.steering_queue.cloned());
+        if let Some(user) = working_history.iter().rev().find(|m|m.role==ChatRole::User && !m.status_note) {
+            control_session.user_instruction(&user.text());
+        }
+
+        let mut next_iteration = 0;
+        while next_iteration < max_tool_iterations {
+            let iteration = next_iteration;
+            next_iteration += 1;
             if cancel_rx.is_some_and(|c| *c.borrow()) {
                 if let Some(dir) = active_trace_dir {
                     crate::trace_log::append_trace_event(
@@ -909,6 +883,13 @@ impl ChatTurnEngine {
                 &mut request_history,
                 events_tx,
             );
+            if steered > 0 {
+                control_session.lifetime = std::sync::Arc::new(());
+                control_session.id = Uuid::new_v4().to_string();
+                if let Some(user)=working_history.iter().rev().find(|m|m.role==ChatRole::User && !m.status_note){
+                    control_session.user_instruction(&user.text());
+                }
+            }
             if steered > 0
                 && let Some(dir) = active_trace_dir
             {
@@ -930,13 +911,19 @@ impl ChatTurnEngine {
             let target_cand = &remote_candidates[active_candidate_idx];
             let target_is_local =
                 crate::catalog::is_local_endpoint(&target_cand.service, &target_cand.credentials);
-            let schemas = if params.allow_tools && !force_final_answer {
+            let mut schemas = if params.allow_tools && !force_final_answer {
                 executor
                     .map(|e| e.tool_schemas_for(target_is_local))
                     .unwrap_or_default()
             } else {
                 Vec::new()
             };
+            let direct = options.direct.as_ref().filter(|plan| {
+                iteration == 0 && steered == 0 && !effective_dry_run && params.allow_tools
+                    && plan.reduce(&mut schemas)
+            }).cloned();
+            let focused_prompt = direct.as_ref().map(|plan|
+                plan.prompt(params.system_prompt.as_deref().unwrap_or_default()));
             let local_ctx = self
                 .local_llama
                 .as_ref()
@@ -961,7 +948,7 @@ impl ChatTurnEngine {
             );
             let compaction = PromptBudgetArbitrator::compact_history_if_needed(
                 &request_history,
-                params.system_prompt.as_deref(),
+                focused_prompt.as_deref().or(params.system_prompt.as_deref()),
                 &schemas,
                 ctx_window,
                 threshold,
@@ -1038,11 +1025,11 @@ impl ChatTurnEngine {
             }
 
             let iter_start = Instant::now();
-            let (resp, iter_decode_elapsed) = loop {
+            let completed_stream = loop {
                 let prev_response_id = last_assistant_response_id(&request_history);
                 let allow_overflow_return =
                     overflow_recovery_attempts < MAX_OVERFLOW_RECOVERY_RETRIES;
-                let stream_resp = self
+                let stream = self
                     .call_with_fallback(
                         &remote_candidates,
                         &mut active_candidate_idx,
@@ -1054,11 +1041,20 @@ impl ChatTurnEngine {
                         allow_overflow_return,
                         events_tx,
                         cancel_rx,
-                    )
-                    .await;
+                    );
+                let stream_resp = tokio::select! {
+                    biased;
+                    _ = SteeringQueue::wait_for_priority(options.steering_queue) => {
+                        // No tool has started. Drop the old completion before dispatch,
+                        // clear its partial UI via MessageAppended and retry this iteration.
+                        next_iteration = iteration;
+                        break None;
+                    }
+                    response = stream => response,
+                };
 
                 match stream_resp {
-                    Ok(r) => break r,
+                    Ok(r) => break Some(r),
                     Err((e, false))
                         if is_context_overflow_error(&e)
                             && overflow_recovery_attempts < MAX_OVERFLOW_RECOVERY_RETRIES =>
@@ -1183,6 +1179,10 @@ impl ChatTurnEngine {
                 }
             };
 
+            let Some((mut resp, iter_decode_elapsed)) = completed_stream else { continue };
+            // The stream records the interval from its first non-empty text, reasoning
+            // or tool delta until completion. Keep provider wait and generation separate.
+            let response_elapsed = iter_start.elapsed();
             let active = &remote_candidates[active_candidate_idx];
             if (resp.tool_calls.is_empty() || executor.is_none())
                 && !resp.text.trim().is_empty()
@@ -1308,6 +1308,10 @@ impl ChatTurnEngine {
                         "service": active.service.id,
                         "model": active.credentials.model_id,
                         "duration_ms": iter_start.elapsed().as_millis() as u64,
+                        "first_delta_ms": (!iter_decode_elapsed.is_zero()).then(||
+                            response_elapsed.saturating_sub(iter_decode_elapsed).as_millis() as u64),
+                        "after_first_delta_ms": (!iter_decode_elapsed.is_zero()).then(||
+                            iter_decode_elapsed.as_millis() as u64),
                         "request_msgs": request_history.len(),
                         "offered_tools": schemas.len(),
                         "input_tokens": iter_in,
@@ -1332,6 +1336,11 @@ impl ChatTurnEngine {
                 );
             }
 
+            let prepared = direct.as_ref().is_some_and(|plan| plan.prepare(&mut resp.tool_calls));
+            if direct.is_some() && !prepared && !resp.tool_calls.is_empty() {
+                // Never execute a malformed plan against the previous document.
+                continue;
+            }
             let mut parts = Vec::new();
             if let Some(reasoning) = resp.reasoning.clone().filter(|r| !r.is_empty()) {
                 parts.push(MessagePart::Reasoning(reasoning));
@@ -1646,6 +1655,7 @@ impl ChatTurnEngine {
             }
 
             // 3. Classify deduplication (cross-iteration write ledger + intra-batch dedup + dry-run).
+            let ordered = calls.iter().any(|c| crate::control::is_control(&c.name));
             let mut batch_seen: HashMap<String, usize> = HashMap::new();
             let mut exec_indices = Vec::new();
             let mut dry_run_indices = Vec::new();
@@ -1671,7 +1681,7 @@ impl ChatTurnEngine {
                     });
                     continue;
                 }
-                if let Some(&orig_idx) = batch_seen.get(&key) {
+                if (!ordered || exec.is_write_tool(&call.name)) && let Some(&orig_idx) = batch_seen.get(&key) {
                     reuse_from_batch[idx] = Some(orig_idx);
                     continue;
                 }
@@ -1797,9 +1807,50 @@ impl ChatTurnEngine {
                 );
             }
 
-            // Execute non-deduplicated calls in parallel.
-            let futs = exec_indices.iter().map(|&idx| exec.execute_tool(&calls[idx]));
-            let results = join_all(futs).await;
+            // A click, its dependent keystrokes and observation must not race, even across turns.
+            let run_batch = async {
+                if !ordered {
+                    return join_all(exec_indices.iter().map(|&idx| exec.execute_tool(&calls[idx]))).await;
+                }
+                crate::control::execute_ordered(&control_session,exec,&calls,&exec_indices).await
+            };
+            let shell = exec_indices.iter().any(|&i| calls[i].name == "execute_shell_command");
+            let pending = options.steering_queue;
+            let batch_with_chat = async {
+                let Some(queue) = pending.filter(|_| !exec_indices.is_empty()) else {
+                    return (run_batch.await, Vec::new());
+                };
+                let (done, finished) = tokio::sync::oneshot::channel();
+                let work = async {
+                    let result = run_batch.await;
+                    let _ = done.send(());
+                    result
+                };
+                // Poll the original future exactly once. Keep its timeout, approvals,
+                // output and cancellation alive while handling conversational requests.
+                tokio::join!(work, self.during_tools(queue, shell, finished, active,
+                    &request_history, events_tx, cancel_rx))
+            };
+            let (results, exchanges) = if let Some(rx) = cancel_rx {
+                let mut rx_clone = rx.clone();
+                if *rx_clone.borrow() {
+                    return Err(LlmError::Cancelled);
+                }
+                tokio::select! {
+                    res = batch_with_chat => res,
+                    _ = async {
+                        while !*rx_clone.borrow() {
+                            if rx_clone.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => {
+                        return Err(LlmError::Cancelled);
+                    }
+                }
+            } else {
+                batch_with_chat.await
+            };
 
             for (pos, output) in exec_indices.iter().zip(results) {
                 let idx = *pos;
@@ -1853,8 +1904,17 @@ impl ChatTurnEngine {
                 planned_outputs[idx] = Some(output);
             }
             last_batch_progressed = any_progressed;
+            let click_idx = calls.len()-1;
+            let single_action = (calls.len()==1 && exec_indices==[0]) ||
+                (prepared && calls.len()==2 && calls[0].name=="browser_navigate"
+                    && exec_indices==[0,1] && planned_outputs[0].as_ref().is_some_and(|o|o.succeeded));
+            let local_receipt = if !effective_dry_run && single_action {
+                planned_outputs[click_idx].as_ref().and_then(|out|
+                    crate::control::receipt_text(&calls[click_idx].name,&calls[click_idx].arguments,out))
+            }else{None};
 
             let mut batch_output_hasher = DefaultHasher::new();
+            let mut deferred_inline_user_msgs: Vec<(ChatMessage, bool)> = Vec::new();
 
             for idx in 0..calls.len() {
                 if let Some(orig) = reuse_from_batch[idx]
@@ -1897,8 +1957,8 @@ impl ChatTurnEngine {
                             let dims = (
                                 v.get("width").and_then(|n| n.as_u64()),
                                 v.get("height").and_then(|n| n.as_u64()),
-                                v.get("viewport_width").and_then(|n| n.as_u64()),
-                                v.get("viewport_height").and_then(|n| n.as_u64()),
+                                v.get("viewport_width").and_then(|n| n.as_f64()).map(|n|n as u64),
+                                v.get("viewport_height").and_then(|n| n.as_f64()).map(|n|n as u64),
                             );
                             (path, dims)
                         })
@@ -1937,7 +1997,7 @@ impl ChatTurnEngine {
                 request_history.push(request_tool_msg);
                 let mut hashed_image = false;
                 if let Some(img_path) = inline_image_path
-                    && let Ok(img_bytes) = std::fs::read(&img_path)
+                    && let Ok(img_bytes) = control_session.read(&img_path)
                     && !img_bytes.is_empty()
                     && img_bytes.len() <= 4 * 1024 * 1024
                 {
@@ -1947,7 +2007,7 @@ impl ChatTurnEngine {
                     img_bytes.hash(&mut batch_output_hasher);
                     hashed_image = true;
 
-                    let is_ephemeral_screen_shot = matches!(
+                    let is_ephemeral_screen_shot = crate::control::is_control(&out_tool_name) || matches!(
                         out_tool_name.as_str(),
                         "browser_screenshot" | "desktop_screenshot"
                     );
@@ -1955,29 +2015,32 @@ impl ChatTurnEngine {
                         && last_attached_screenshot_sig.get(&out_tool_name) == Some(&img_hash);
 
                     if is_duplicate_frame {
-                        request_history.push(ChatMessage {
-                            id: Uuid::new_v4().to_string(),
-                            role: ChatRole::User,
-                            parts: vec![MessagePart::Text(format!(
-                                "[{out_tool_name} frame is pixel-identical to the previous attached screenshot — duplicate image omitted to save vision tokens. Pass wait_ms=1500..3000 if waiting for an animation, or act directly on the previous frame.]"
-                            ))],
-                            attachments: Vec::new(),
-                            ui_submission: None,
-                            pending: false,
-                            fallback_service_name: None,
-                            status_note: true,
-                            responses_id: None,
-                            timestamp_epoch_ms: Utc::now().timestamp_millis(),
-                            stat: None,
-                            created_files: Vec::new(),
-                        });
+                        deferred_inline_user_msgs.push((
+                            ChatMessage {
+                                id: Uuid::new_v4().to_string(),
+                                role: ChatRole::User,
+                                parts: vec![MessagePart::Text(format!(
+                                    "[{out_tool_name} frame is pixel-identical to the previous attached screenshot — duplicate image omitted to save vision tokens. Use the latest frame_id for the unchanged image. Verify any uncertain action before repeating.]"
+                                ))],
+                                attachments: Vec::new(),
+                                ui_submission: None,
+                                pending: false,
+                                fallback_service_name: None,
+                                status_note: true,
+                                responses_id: None,
+                                timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                                stat: None,
+                                created_files: Vec::new(),
+                            },
+                            false,
+                        ));
                     } else {
                         if is_ephemeral_screen_shot {
                             last_attached_screenshot_sig.insert(out_tool_name.clone(), img_hash);
                         }
                         use base64::Engine as _;
                         let (img_name, img_note) = match out_tool_name.as_str() {
-                            "browser_screenshot" => {
+                            name if name.starts_with("browser_") => {
                                 let dim_hint = match browser_shot_dims {
                                     (Some(w), Some(h), Some(vw), Some(vh)) => format!(
                                         " ({w}x{h} image, {vw}x{vh} CSS viewport)"
@@ -1988,7 +2051,7 @@ impl ChatTurnEngine {
                                 (
                                     "browser_screenshot.jpg".to_string(),
                                     format!(
-                                        "Inline screenshot attached from browser_screenshot{dim_hint}. To click, select, hover, or drag inside this browser WITHOUT touching the user's mouse or keyboard, call browser_click(x, y, coord_space='screenshot') (add end_x/end_y to drag or select text) and browser_type for keys — never use desktop_click/desktop_type_text for the built-in browser."
+                                        "Browser view{dim_hint}. Pass its frame_id with coord_space='screenshot' for image pixels, including crops. Grid labels use 'viewport'. Use browser tools only."
                                     ),
                                 )
                             }
@@ -2002,7 +2065,7 @@ impl ChatTurnEngine {
                             ),
                             _ => (
                                 "desktop_screenshot.jpg".to_string(),
-                                "Inline desktop screenshot attached from desktop_screenshot (use coord_space='screenshot' for pixels on this image, or screen coordinates from desktop_ui_tree).".to_string(),
+                                "Desktop view. Use its frame_id and coord_space='screenshot' for image pixels, including crops. UI tree and grid labels use 'screen'.".to_string(),
                             ),
                         };
                         let mime = if img_path.to_ascii_lowercase().ends_with(".png") {
@@ -2019,48 +2082,119 @@ impl ChatTurnEngine {
                             file_name: Some(img_name),
                             uri: Some(img_path),
                         };
-                        request_history.push(ChatMessage {
-                            id: Uuid::new_v4().to_string(),
-                            role: ChatRole::User,
-                            parts: vec![MessagePart::Text(img_note)],
-                            attachments: vec![att],
-                            ui_submission: None,
-                            pending: false,
-                            fallback_service_name: None,
-                            status_note: true,
-                            responses_id: None,
-                            timestamp_epoch_ms: Utc::now().timestamp_millis(),
-                            stat: None,
-                            created_files: Vec::new(),
-                        });
-                        if is_ephemeral_screen_shot {
-                            let (trigger, keep) = if target_is_local {
-                                (
-                                    INLINE_SCREENSHOT_BATCH_TRIGGER_LOCAL,
-                                    INLINE_SCREENSHOT_KEEP_LOCAL,
-                                )
-                            } else {
-                                (
-                                    INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE,
-                                    INLINE_SCREENSHOT_KEEP_REMOTE,
-                                )
-                            };
-                            let pruned =
-                                prune_inline_screenshots_batch(&mut request_history, trigger, keep);
-                            if pruned > 0 {
-                                debug!(
-                                    pruned_screenshots = pruned,
-                                    keep_recent = keep,
-                                    "batch-pruned older inline screenshots to reduce vision tokens"
-                                );
-                            }
-                        }
+                        deferred_inline_user_msgs.push((
+                            ChatMessage {
+                                id: Uuid::new_v4().to_string(),
+                                role: ChatRole::User,
+                                parts: vec![MessagePart::Text(img_note)],
+                                attachments: vec![att],
+                                ui_submission: None,
+                                pending: false,
+                                fallback_service_name: None,
+                                status_note: true,
+                                responses_id: None,
+                                timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                                stat: None,
+                                created_files: Vec::new(),
+                            },
+                            is_ephemeral_screen_shot,
+                        ));
                     }
                 }
                 if !hashed_image {
                     out_content_hash.hash(&mut batch_output_hasher);
                 }
                 emit(events_tx, TurnEvent::MessageAppended(Box::new(tool_msg)));
+            }
+
+            // Append synthetic inline screenshot user messages only AFTER every `ChatRole::Tool`
+            // output in the batch has been appended, so parallel tool calls (e.g. DeepSeek-V4.1-Flash-1214)
+            // never have their `function_call_output` / `tool` replies split by a `user` message.
+            for (inline_msg, is_ephemeral_screen_shot) in deferred_inline_user_msgs {
+                request_history.push(inline_msg);
+                if is_ephemeral_screen_shot {
+                    let (trigger, keep) = if target_is_local {
+                        (
+                            INLINE_SCREENSHOT_BATCH_TRIGGER_LOCAL,
+                            INLINE_SCREENSHOT_KEEP_LOCAL,
+                        )
+                    } else {
+                        (
+                            INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE,
+                            INLINE_SCREENSHOT_KEEP_REMOTE,
+                        )
+                    };
+                    let pruned =
+                        prune_inline_screenshots_batch(&mut request_history, trigger, keep);
+                    if pruned > 0 {
+                        debug!(
+                            pruned_screenshots = pruned,
+                            keep_recent = keep,
+                            "batch-pruned older inline screenshots to reduce vision tokens"
+                        );
+                    }
+                }
+            }
+
+            if !exchanges.is_empty() {
+                // Keep all tool results adjacent to their calls, even in persisted history.
+                if let Some(q) = pending { q.clear_preview(); }
+                for exchange in exchanges {
+                    for msg in exchange.messages {
+                        working_history.push(msg.clone());
+                        request_history.push(msg.clone());
+                        emit(events_tx, TurnEvent::MessageAppended(Box::new(msg)));
+                    }
+                    total_input_tokens += exchange.input;
+                    total_output_tokens += exchange.output;
+                    total_cache_hit_tokens += exchange.hit;
+                    total_cache_miss_tokens += exchange.miss;
+                    total_decode_ms += exchange.decode_ms;
+                }
+                control_session.lifetime = Arc::new(());
+                control_session.id = Uuid::new_v4().to_string();
+                if let Some(user) = working_history.iter().rev().find(|m| m.role==ChatRole::User && !m.status_note) {
+                    control_session.user_instruction(&user.text());
+                }
+                request_history.push(steering::plain(ChatRole::User,
+                    "The tool batch has now returned. Use the actual results above. Resume the task with my latest corrections. Do not repeat an answered aside or rerun completed work.".into()));
+                continue;
+            }
+
+            if let Some(ref verified_reply)=local_receipt && control_session.lease().valid() {
+                if inject_steering_notes(&mut options, &mut working_history, &mut request_history, events_tx) > 0 {
+                    control_session.lifetime = std::sync::Arc::new(());
+                    continue;
+                }
+                let ack = direct.as_ref().filter(|_| prepared)
+                    .map_or(verified_reply.as_str(), |plan| plan.acknowledgement.as_str());
+                let receipt = ChatMessage {
+                    id: Uuid::new_v4().to_string(), role: ChatRole::Assistant,
+                    parts: vec![MessagePart::Text(ack.to_string())],
+                    attachments: Vec::new(), ui_submission: None, pending: false,
+                    fallback_service_name: fallback_label.clone(), status_note: false,
+                    responses_id: None, timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                    stat: None, created_files: Vec::new(),
+                };
+                working_history.push(receipt.clone());
+                emit(events_tx, TurnEvent::MessageAppended(Box::new(receipt)));
+                let stats = emit_turn_telemetry(events_tx, active, total_input_tokens, total_output_tokens,
+                    total_cache_hit_tokens, total_cache_miss_tokens, timings_predicted_tokens,
+                    timings_predicted_ms, last_reported_tok_per_sec, total_decode_ms, turn_start.elapsed());
+                if let Some(dir) = active_trace_dir {
+                    crate::trace_log::append_trace_event(dir,json!({
+                        "event":"turn_complete","turn_id":turn_id,"agent":trace_agent,
+                        "iter":iteration,"reason":"click_receipt","used_service":active.service.id,
+                        "used_model":active.credentials.model_id,"elapsed_ms":turn_start.elapsed().as_millis() as u64,
+                        "total_input_tokens":total_input_tokens,"total_output_tokens":total_output_tokens,
+                        "total_cache_hit_tokens":total_cache_hit_tokens,"total_cache_miss_tokens":total_cache_miss_tokens,
+                        "final_text_preview":ack
+                    }));
+                }
+                emit(events_tx,TurnEvent::Completed{final_messages:working_history.clone(),
+                    used_service_id:active.service.id.to_string(),used_model_id:active.credentials.model_id.clone(),
+                    fallback_service_name:fallback_label,stats});
+                return Ok(working_history);
             }
 
             // If a repeated batch actually produced NEW output (e.g., new browser frame, updated
@@ -2167,7 +2301,7 @@ impl ChatTurnEngine {
             } else {
                 consecutive_research_batches = 0;
                 research_nudge_injected = false;
-                if iteration + 2 == MAX_TOOL_ITERATIONS && !force_final_answer {
+                if iteration + 2 == max_tool_iterations && !force_final_answer {
                     force_final_answer = true;
                     request_history.push(ChatMessage {
                         id: Uuid::new_v4().to_string(),
@@ -2195,7 +2329,7 @@ impl ChatTurnEngine {
             id: Uuid::new_v4().to_string(),
             role: ChatRole::Assistant,
             parts: vec![MessagePart::Text(
-                format!("Reached maximum tool-call iterations ({MAX_TOOL_ITERATIONS}). Stopping here."),
+                format!("Reached maximum tool-call iterations ({max_tool_iterations}). Stopping here."),
             )],
             attachments: Vec::new(),
             ui_submission: None,
@@ -2229,7 +2363,7 @@ impl ChatTurnEngine {
                     "event": "turn_complete",
                     "turn_id": turn_id,
                     "agent": trace_agent,
-                    "iter": MAX_TOOL_ITERATIONS,
+                    "iter": max_tool_iterations,
                     "reason": "max_tool_iterations",
                     "used_service": active.service.id,
                     "used_model": active.credentials.model_id,
@@ -3073,5 +3207,13 @@ mod tests {
         assert_eq!(hist[4].attachments.len(), 1);
         assert_eq!(hist[5].attachments.len(), 1);
         assert!(hist[1].responses_id.is_none());
+    }
+
+    #[test]
+    fn tool_iteration_ceiling_is_60_default_and_150_in_full_access() {
+        assert_eq!(MAX_TOOL_ITERATIONS, 60);
+        assert_eq!(FULL_ACCESS_MAX_TOOL_ITERATIONS, 150);
+        assert_eq!(max_tool_iterations_for(false), 60);
+        assert_eq!(max_tool_iterations_for(true), 150);
     }
 }

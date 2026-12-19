@@ -27,23 +27,19 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::browser_pane::{
-    CaptureMetrics, CdpKeySpec, click_script, eval_user_script, normalize_address,
-    parse_cdp_key_spec, resolve_browser_css_coords, scroll_script, snapshot_script, type_script,
+    CdpKeySpec, click_script, eval_user_script, normalize_address,
+    parse_cdp_key_spec, scroll_script, snapshot_script, type_script,
 };
 
 const CHROME_PROFILE_DIR_NAME: &str = "chrome-debug-profile";
 
 static ACTIVE_TARGET_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static LAST_CHROME_CAPTURE: OnceLock<Mutex<Option<CaptureMetrics>>> = OnceLock::new();
 static NEXT_CDP_ID: AtomicU64 = AtomicU64::new(1);
 
 fn active_target_slot() -> &'static Mutex<Option<String>> {
     ACTIVE_TARGET_ID.get_or_init(|| Mutex::new(None))
 }
 
-fn last_capture_slot() -> &'static Mutex<Option<CaptureMetrics>> {
-    LAST_CHROME_CAPTURE.get_or_init(|| Mutex::new(None))
-}
 
 fn cdp_http_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -300,6 +296,9 @@ async fn open_new_tab(
 async fn resolve_active_tab(port: u16) -> Result<ChromeTabInfo, String> {
     let client = cdp_http_client();
     let tabs = list_page_tabs(&client, port).await?;
+    if let Some(id) = gestu_tools::control::tab() {
+        return tabs.into_iter().find(|t|t.id==id).ok_or_else(||"The requested browser tab is no longer open.".into());
+    }
     let wanted = active_target_slot().lock().ok().and_then(|g| g.clone());
     if let Some(id) = wanted
         && let Some(found) = tabs.iter().find(|t| t.id == id)
@@ -529,6 +528,9 @@ impl CdpWsClient {
         params: Value,
         timeout_secs: u64,
     ) -> Result<Value, String> {
+        if !matches!(params["type"].as_str(),Some("mouseReleased"|"keyUp")){
+            gestu_tools::control::check()?;
+        }
         let id = NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "id": id,
@@ -646,26 +648,15 @@ impl CdpWsClient {
                 .await
                 && matches!(v.as_str(), Some("complete" | "interactive"))
             {
-                tokio::time::sleep(Duration::from_millis(220)).await;
+                self.settle().await;
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }
 
-    async fn query_viewport(&mut self) -> Option<(f64, f64, String, String)> {
-        let v = self
-            .eval_body(
-                "return { vw: Math.max(1, window.innerWidth || 0), vh: Math.max(1, window.innerHeight || 0), url: location.href, title: document.title || '' };",
-                4,
-            )
-            .await
-            .ok()?;
-        let vw = v.get("vw").and_then(|n| n.as_f64()).filter(|&n| n > 0.0)?;
-        let vh = v.get("vh").and_then(|n| n.as_f64()).filter(|&n| n > 0.0)?;
-        let url = v.get("url").and_then(|s| s.as_str()).unwrap_or("").to_string();
-        let title = v.get("title").and_then(|s| s.as_str()).unwrap_or("").to_string();
-        Some((vw, vh, url, title))
+    async fn settle(&mut self) {
+        let _ = self.eval_body(crate::vision::SETTLE, 2).await;
     }
 
     async fn snapshot_with_retry(
@@ -701,6 +692,7 @@ async fn connect_active_tab(settings: &AppSettings, data_dir: &Path) -> Result<(
     let port = ensure_chrome_ready(settings, data_dir).await?;
     let tab = resolve_active_tab(port).await?;
     let ws = CdpWsClient::connect(&tab.ws_url).await?;
+    gestu_tools::control::check()?;
     Ok((port, tab, ws))
 }
 
@@ -783,6 +775,7 @@ pub async fn click(
     text: Option<String>,
 ) -> Result<Value, String> {
     let (_port, _tab, mut ws) = connect_active_tab(settings, data_dir).await?;
+    claim_action(&mut ws,_port,&_tab,"click").await?;
     let script = click_script(index, selector.as_deref(), text.as_deref());
     match ws.eval_body(&script, 10).await {
         Ok(click_res) => {
@@ -793,11 +786,14 @@ pub async fn click(
                 .get("navigating")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if !navigating && gestu_tools::browser::direct_label_click() {
+                return Ok(click_res);
+            }
             if navigating {
                 tokio::time::sleep(Duration::from_millis(350)).await;
                 ws.wait_for_ready_state(6_000).await;
             } else {
-                tokio::time::sleep(Duration::from_millis(280)).await;
+                ws.settle().await;
             }
             let summary = format!(
                 "{} \"{}\"",
@@ -821,13 +817,24 @@ pub async fn click(
             }
         }
         Err(_) => {
-            // Anchor click may navigate and destroy the old execution context; reconnect & snapshot.
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            let (_p, _t, mut ws2) = connect_active_tab(settings, data_dir).await?;
-            ws2.wait_for_ready_state(6_000).await;
-            ws2.snapshot_with_retry(2_200, 35, None, false).await
+            // Lost acknowledgment. Observe the same target without resending input.
+            ws.wait_for_ready_state(1_200).await;
+            let mut result=ws.snapshot_with_retry(2_200,35,None,false).await.unwrap_or_else(|_|json!({}));
+            result["success"]=json!(false);
+            result["error"]=json!("Click outcome unknown. Inspect before repeating.");
+            Ok(result)
         }
     }
+}
+
+pub async fn hover(settings: &AppSettings, data_dir: &Path, script: &str) -> Result<Value,String> {
+    let (port, tab, mut ws) = connect_active_tab(settings, data_dir).await?;
+    claim_action(&mut ws,port,&tab,"hover").await?;
+    let point = ws.eval_body(script, 10).await?;
+    let params = crate::browser_pane::hover_params(&point)?;
+    gestu_tools::control::check()?;
+    ws.call("Input.dispatchMouseEvent", params, 5).await?;
+    Ok(json!({"success":true,"hovered":true}))
 }
 
 pub async fn click_at(
@@ -836,32 +843,13 @@ pub async fn click_at(
     action: BrowserPointerAction,
 ) -> Result<Value, String> {
     let (_port, _tab, mut ws) = connect_active_tab(settings, data_dir).await?;
-    let mut metrics = last_capture_slot().lock().ok().and_then(|g| *g);
-    if metrics.is_none()
-        && let Some((vw, vh, _, _)) = ws.query_viewport().await
-    {
-        let m = CaptureMetrics {
-            image_w: vw,
-            image_h: vh,
-            viewport_w: vw,
-            viewport_h: vh,
-        };
-        if let Ok(mut g) = last_capture_slot().lock() {
-            *g = Some(m);
-        }
-        metrics = Some(m);
+    let view = crate::vision::View::new(format!("cdp:{_port}:{}",_tab.id),ws.eval_body(crate::vision::VIEW, 3).await?)?;
+    let (mut css_x,mut css_y,drag_end) = view.coords(&action)?;
+    if let Some((lock,params))=view.motion(&action,css_x,css_y)?{
+        let image=ws.call("Page.captureScreenshot",params,3).await?;
+        let state=ws.eval_body(crate::vision::VIEW,2).await?;
+        (css_x,css_y)=view.locate(&lock,&image,&state)?;
     }
-
-    let (css_x, css_y) = resolve_browser_css_coords(action.x, action.y, &action.coord_space, metrics);
-    let drag_end = match (action.end_x, action.end_y) {
-        (Some(ex), Some(ey)) => Some(resolve_browser_css_coords(
-            ex,
-            ey,
-            &action.coord_space,
-            metrics,
-        )),
-        _ => None,
-    };
 
     let button = match action.button.as_str() {
         "right" => "right",
@@ -904,6 +892,10 @@ pub async fn click_at(
         .await?;
         const DRAG_STEPS: usize = 10;
         for step in 1..=DRAG_STEPS {
+            if let Err(e)=gestu_tools::control::check(){
+                let _=ws.call("Input.dispatchMouseEvent",json!({"type":"mouseReleased","x":css_x,"y":css_y,"button":button,"buttons":0,"clickCount":1}),2).await;
+                return Err(e)
+            }
             let t = (step as f64) / (DRAG_STEPS as f64);
             let mx = css_x + (end_css_x - css_x) * t;
             let my = css_y + (end_css_y - css_y) * t;
@@ -970,7 +962,7 @@ pub async fn click_at(
         }
     }
 
-    tokio::time::sleep(Duration::from_millis(if action.hover_only { 120 } else { 240 })).await;
+    ws.settle().await;
 
     let probe = ws
         .eval_body(
@@ -1015,6 +1007,8 @@ pub async fn click_at(
     if let Some(obj) = out.as_object_mut() {
         obj.insert("browser_engine".into(), Value::String("chrome_cdp".into()));
         obj.insert("input_method".into(), Value::String("chrome_cdp".into()));
+        obj.insert("delivery".into(), json!("dispatched"));
+        obj.insert("verification".into(), json!("unknown"));
         obj.insert("pointer_action".into(), Value::String(kind.into()));
         obj.insert("css_x".into(), json!(css_x.round() as i64));
         obj.insert("css_y".into(), json!(css_y.round() as i64));
@@ -1031,6 +1025,17 @@ pub async fn click_at(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn prepare_input(settings:&AppSettings,data_dir:&Path)->Result<Value,String>{
+    let (port,tab,mut ws)=connect_active_tab(settings,data_dir).await?;
+    crate::vision::View::new(format!("cdp:{port}:{}",tab.id),ws.eval_body(crate::vision::VIEW,3).await?)?.bind()?;
+    Ok(json!({}))
+}
+
+async fn claim_action(ws:&mut CdpWsClient,port:u16,tab:&ChromeTabInfo,action:&str)->Result<(),String>{
+    let view=crate::vision::View::new(format!("cdp:{port}:{}",tab.id),ws.eval_body(crate::vision::VIEW,3).await?)?;
+    view.claim_action(action)
+}
+
 pub async fn type_text(
     settings: &AppSettings,
     data_dir: &Path,
@@ -1043,6 +1048,10 @@ pub async fn type_text(
     press_key: Option<String>,
 ) -> Result<Value, String> {
     let (_port, _tab, mut ws) = connect_active_tab(settings, data_dir).await?;
+    claim_action(&mut ws,_port,&_tab,"type_text").await?;
+    if press_key.as_deref().is_some_and(|s|parse_cdp_key_spec(s).is_none()){
+        return Err("Unsupported shortcut".into());
+    }
     let has_target = index.is_some() || selector.is_some() || label.is_some();
 
     if has_target {
@@ -1063,9 +1072,9 @@ pub async fn type_text(
         && !txt.is_empty()
     {
         if clear && let Some(spec) = parse_cdp_key_spec("Ctrl+A") {
-            let _ = ws.dispatch_key_spec(&spec).await;
+            ws.dispatch_key_spec(&spec).await?;
             if let Some(bs) = parse_cdp_key_spec("Backspace") {
-                let _ = ws.dispatch_key_spec(&bs).await;
+                ws.dispatch_key_spec(&bs).await?;
             }
         }
         ws.call("Input.insertText", json!({ "text": txt }), 5)
@@ -1081,7 +1090,7 @@ pub async fn type_text(
         ws.dispatch_key_spec(&spec).await?;
     }
 
-    tokio::time::sleep(Duration::from_millis(if submit { 400 } else { 180 })).await;
+    ws.settle().await;
     let mut snap = ws.snapshot_with_retry(2_000, 35, None, false).await?;
     if let Some(obj) = snap.as_object_mut() {
         obj.insert("input_method".into(), Value::String("chrome_cdp".into()));
@@ -1101,10 +1110,11 @@ pub async fn scroll(
     selector: Option<String>,
 ) -> Result<Value, String> {
     let (_port, _tab, mut ws) = connect_active_tab(settings, data_dir).await?;
+    claim_action(&mut ws,_port,&_tab,"scroll").await?;
     let _ = ws
         .eval_body(&scroll_script(&direction, amount, index, selector.as_deref()), 10)
         .await?;
-    tokio::time::sleep(Duration::from_millis(220)).await;
+    ws.settle().await;
     let mut snap = ws.snapshot_with_retry(2_000, 35, None, false).await?;
     if let Some(obj) = snap.as_object_mut() {
         obj.insert("scrolled".into(), Value::String(direction));
@@ -1132,153 +1142,32 @@ pub async fn screenshot_with_options(
     region: Option<gestu_tools::browser::BrowserScreenshotRegion>,
     grid_overlay: bool,
 ) -> Result<Value, String> {
-    let (overview_max_dim, overview_quality) = settings.vision_overview_spec();
-    let (_port, tab, mut ws) = connect_active_tab(settings, data_dir).await?;
-    let vp = ws.query_viewport().await;
-    let metrics = last_capture_slot().lock().ok().and_then(|g| *g);
-
-    let (cdp_params, clip_info) = if let Some(ref reg) = region {
-        let (vw, vh) = vp
-            .as_ref()
-            .map(|(w, h, _, _)| (*w, *h))
-            .or_else(|| metrics.map(|m| (m.viewport_w, m.viewport_h)))
-            .unwrap_or((1280.0, 800.0));
-        let (scale_x, scale_y) = if reg.coord_space.eq_ignore_ascii_case("screenshot")
-            && let Some(m) = metrics
-            && m.image_w > 0.0
-            && m.image_h > 0.0
-        {
-            (m.viewport_w / m.image_w, m.viewport_h / m.image_h)
-        } else {
-            (1.0, 1.0)
-        };
-        let cw = (reg.width * scale_x).clamp(24.0, vw.max(24.0));
-        let ch = (reg.height * scale_y).clamp(24.0, vh.max(24.0));
-        let raw_x = if reg.centered {
-            reg.x * scale_x - cw * 0.5
-        } else {
-            reg.x * scale_x
-        };
-        let raw_y = if reg.centered {
-            reg.y * scale_y - ch * 0.5
-        } else {
-            reg.y * scale_y
-        };
-        let cx = raw_x.clamp(0.0, (vw - cw).max(0.0));
-        let cy = raw_y.clamp(0.0, (vh - ch).max(0.0));
-        let z = reg.zoom.clamp(1.0, 4.0);
-        (
-            json!({
-                "format": "jpeg",
-                "quality": 90,
-                "clip": { "x": cx, "y": cy, "width": cw, "height": ch, "scale": z }
-            }),
-            Some((cx, cy, cw, ch, z)),
-        )
-    } else {
-        (
-            json!({ "format": "jpeg", "quality": overview_quality }),
-            None,
-        )
-    };
-
-    let cdp_res = ws.call("Page.captureScreenshot", cdp_params, 10).await?;
-    let b64 = cdp_res
-        .get("data")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Chrome CDP Page.captureScreenshot returned empty image data.".to_string())?;
-    let raw_bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .map_err(|e| format!("Failed decoding Chrome screenshot base64: {e}"))?;
-    let mut dyn_img = image::load_from_memory(&raw_bytes)
-        .map_err(|e| format!("Failed decoding Chrome screenshot image: {e}"))?;
-    let max_dim = if clip_info.is_some() {
-        1280
-    } else {
-        overview_max_dim
-    };
-    if dyn_img.width() > max_dim || dyn_img.height() > max_dim {
-        dyn_img = dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
+    let (port, tab, mut ws) = connect_active_tab(settings, data_dir).await?;
+    let view = crate::vision::View::new(format!("cdp:{port}:{}",tab.id),ws.eval_body(crate::vision::VIEW, 3).await?)?;
+    let plan = view.plan(region.as_ref(),settings.vision_overview_spec())?;
+    if let Some(mut out)=view.crop(&plan,grid_overlay,&out_dir,"chrome_cdp")?{
+        out["tab_id"]=json!(tab.id);
+        return Ok(out)
     }
-    let final_w = dyn_img.width();
-    let final_h = dyn_img.height();
-    let (vw, vh, url, title) = vp.unwrap_or((
-        final_w as f64,
-        final_h as f64,
-        tab.url.clone(),
-        tab.title.clone(),
-    ));
-    let mut rgb = dyn_img.to_rgb8();
-    if grid_overlay {
-        let (ox, oy, sw, sh) = clip_info
-            .map(|(cx, cy, cw, ch, _)| (cx, cy, cw, ch))
-            .unwrap_or((0.0, 0.0, vw, vh));
-        gestu_tools::browser::draw_coordinate_grid(&mut rgb, ox, oy, sw, sh);
-    }
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("Failed creating screenshot directory: {e}"))?;
-    let prefix = if clip_info.is_some() { "chrome_zoom" } else { "chrome" };
-    let out_path = out_dir.join(format!("{prefix}_{}.jpg", chrono::Utc::now().timestamp_millis()));
-    let mut file = std::fs::File::create(&out_path)
-        .map_err(|e| format!("Failed creating Chrome screenshot file: {e}"))?;
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-        &mut file,
-        if clip_info.is_some() {
-            90
-        } else {
-            overview_quality
-        },
-    );
-    enc.encode_image(&rgb)
-        .map_err(|e| format!("Failed encoding Chrome screenshot JPEG: {e}"))?;
-
-    if clip_info.is_none()
-        && let Ok(mut g) = last_capture_slot().lock()
-    {
-        *g = Some(CaptureMetrics {
-            image_w: final_w as f64,
-            image_h: final_h as f64,
-            viewport_w: vw,
-            viewport_h: vh,
-        });
-    }
-    let mut out = json!({
-        "success": true,
-        "browser_engine": "chrome_cdp",
-        "capture_method": "chrome_cdp",
-        "path": out_path.display().to_string(),
-        "_inline_image_path": out_path.display().to_string(),
-        "width": final_w,
-        "height": final_h,
-        "viewport_width": vw.round() as u32,
-        "viewport_height": vh.round() as u32,
-        "scale_x": vw / (final_w.max(1) as f64),
-        "scale_y": vh / (final_h.max(1) as f64),
-        "url": url,
-        "title": title,
-        "grid_overlay": grid_overlay,
+    let url = tab.ws_url.clone();
+    let params = plan.params.clone();
+    let hot = view.watch(&plan.params, move || {
+        let (url,params)=(url.clone(),params.clone());
+        async move {
+            let mut ws=CdpWsClient::connect(&url).await?;
+            let state=ws.eval_body(crate::vision::VIEW,2).await?;
+            if state["private"]==true || state["visible"]!=true {return Err("Tab paused".into())}
+            let shot=ws.call("Page.captureScreenshot",params,2).await?;
+            Ok((state,shot))
+        }
     });
-    if let Some((cx, cy, cw, ch, z)) = clip_info
-        && let Some(obj) = out.as_object_mut()
-    {
-        obj.insert("zoomed".into(), json!(true));
-        obj.insert("clip_x".into(), json!(cx.round() as u32));
-        obj.insert("clip_y".into(), json!(cy.round() as u32));
-        obj.insert("clip_width".into(), json!(cw.round() as u32));
-        obj.insert("clip_height".into(), json!(ch.round() as u32));
-        obj.insert("zoom_scale".into(), json!(z));
-        obj.insert(
-            "note".into(),
-            json!(format!(
-                "Hi-DPI {z:.1}x zoomed Chrome viewport crop x={}..{}, y={}..{}. Grid labels are exact CSS viewport coordinates for browser_click(coord_space='viewport').",
-                cx.round() as u32,
-                (cx + cw).round() as u32,
-                cy.round() as u32,
-                (cy + ch).round() as u32
-            )),
-        );
-    }
+    let data = match hot {
+        Some(data)=>data,
+        None=>ws.call("Page.captureScreenshot",plan.params.clone(),8).await?,
+    };
+    if !view.same(&ws.eval_body(crate::vision::VIEW,3).await?) {return Err("Document changed during capture".into())}
+    let mut out=view.finish(plan,grid_overlay,&out_dir,"chrome_cdp",data)?;
+    out["tab_id"]=json!(tab.id);
     Ok(out)
 }
 

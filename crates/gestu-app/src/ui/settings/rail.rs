@@ -100,8 +100,9 @@ pub fn render_category_rail(
     inputs: &SettingsInputs,
     active_section: SettingsSection,
     searching: bool,
+    force_collapsed: bool,
 ) -> Div {
-    let collapsed = *read_recover(&inputs.rail_collapsed);
+    let collapsed = force_collapsed || *read_recover(&inputs.rail_collapsed);
     let line = hairline(palette);
     let width = if collapsed {
         RAIL_COLLAPSED_WIDTH

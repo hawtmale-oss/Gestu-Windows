@@ -26,6 +26,7 @@ pub const KEY_APP_LANGUAGE: &str = "app_language";
 
 pub const KEY_SOUL: &str = "soul_text";
 pub const KEY_MEMORY_ENABLED: &str = "memory_enabled";
+pub const KEY_MEMORY_WRITES_ENABLED: &str = "memory_writes_enabled";
 pub const KEY_MEMORY_INSTRUCTIONS: &str = "memory_instructions";
 pub const KEY_AGENT_MEMORIES: &str = "agent_memories";
 pub const KEY_AGENT_EVICTED_MEMORIES: &str = "agent_evicted_memories";
@@ -46,6 +47,7 @@ pub const KEY_DRY_RUN_MODE: &str = "dry_run_mode";
 pub const KEY_FIRST_NIGHT_COMPLETED: &str = "first_night_completed";
 pub const KEY_READ_REPLIES_ALOUD: &str = "read_replies_aloud";
 pub const KEY_VOICE_CONVERSATIONAL_AGENT: &str = "voice_conversational_agent";
+pub const KEY_VOICE_SPOKEN_PROGRESS: &str = "voice_spoken_progress";
 pub const KEY_VOICE_AGENT_PERSONA: &str = "voice_agent_persona";
 pub const KEY_BROWSER_ENGINE: &str = "browser_engine";
 pub const KEY_CHROME_DEBUG_PORT: &str = "chrome_debug_port";
@@ -510,6 +512,23 @@ impl AppSettings {
         self.store.put_bool(KEY_MEMORY_ENABLED, enabled);
     }
 
+    /// Raw persisted value of the memory-creation toggle (independent of master `memory_enabled`).
+    pub fn raw_memory_writes_enabled(&self) -> bool {
+        self.store
+            .get_bool(KEY_MEMORY_WRITES_ENABLED)
+            .unwrap_or(true)
+    }
+
+    /// Whether Gestu is allowed to create, update, log, reinforce, forget, or promote memories.
+    /// Turning this off pauses all memory writes (including in Turbo / Full Access mode) while
+    /// keeping existing saved memories readable when master `memory_enabled` is on.
+    pub fn is_memory_writes_enabled(&self) -> bool {
+        self.is_memory_enabled() && self.raw_memory_writes_enabled()
+    }
+    pub fn set_memory_writes_enabled(&self, enabled: bool) {
+        self.store.put_bool(KEY_MEMORY_WRITES_ENABLED, enabled);
+    }
+
     pub fn memory_instructions(&self) -> String {
         self.store.get_string(KEY_MEMORY_INSTRUCTIONS).unwrap_or_default()
     }
@@ -956,6 +975,13 @@ impl AppSettings {
         self.store.put_bool(KEY_VOICE_CONVERSATIONAL_AGENT, enabled);
     }
 
+    pub fn voice_spoken_progress(&self) -> bool {
+        self.store.get_bool(KEY_VOICE_SPOKEN_PROGRESS).unwrap_or(true)
+    }
+    pub fn set_voice_spoken_progress(&self, enabled: bool) {
+        self.store.put_bool(KEY_VOICE_SPOKEN_PROGRESS, enabled);
+    }
+
     pub fn voice_agent_persona(&self) -> String {
         self.store
             .get_string(KEY_VOICE_AGENT_PERSONA)
@@ -1067,6 +1093,13 @@ impl AppSettings {
         self.store.put_bool(KEY_WAKE_WORD_ALWAYS_ON, enabled);
     }
 
+    pub fn live_observation(&self) -> bool {
+        self.store.get_bool("live_observation").unwrap_or(false)
+    }
+    pub fn set_live_observation(&self, enabled:bool) {
+        self.store.put_bool("live_observation",enabled);
+    }
+
     /// Vision screenshot sizing preset for full-viewport browser/desktop captures:
     /// `"eco"` (720px, Q72 — lowest vision token cost),
     /// `"compact"` (896px, Q76 — default balanced clarity & ~50% fewer tiles than 1280px),
@@ -1172,9 +1205,12 @@ impl AppSettings {
     }
 
     pub fn stt_pause_timeout(&self) -> f32 {
+        self.pause_for_mode(false)
+    }
+    pub fn pause_for_mode(&self, conversational: bool) -> f32 {
         self.store
             .get_float(KEY_STT_PAUSE_TIMEOUT)
-            .unwrap_or(1.6)
+            .unwrap_or(if conversational { 1.0 } else { 1.6 })
             .clamp(0.7, 3.5)
     }
     pub fn set_stt_pause_timeout(&self, secs: f32) {
@@ -1628,6 +1664,9 @@ mod tests {
         settings.set_stt_asr_model("parakeet-tdt-0.6b-v2");
         assert_eq!(settings.stt_asr_model(), "parakeet-tdt-0.6b-v2");
 
+        assert_eq!(settings.pause_for_mode(true), 1.0);
+        settings.set_stt_pause_timeout(1.6);
+        assert_eq!(settings.pause_for_mode(true), 1.6);
         settings.set_stt_pause_timeout(0.1);
         assert!((settings.stt_pause_timeout() - 0.7).abs() < 1e-4);
         settings.set_stt_pause_timeout(9.9);

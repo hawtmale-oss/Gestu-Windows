@@ -555,14 +555,14 @@ impl Tool for SetupEmailTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Configure an IMAP/SMTP email account (auto-detects Gmail, Outlook, iCloud, Yahoo, Fastmail, Zoho, Proton Bridge, or custom servers).".into(),
+            description: "Configure an IMAP/SMTP email account (auto-detects major providers or custom hosts).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "email": { "type": "string", "description": "Email address" },
-                    "password": { "type": "string", "description": "Password or app-specific password (stored encrypted)" },
-                    "username": { "type": "string", "description": "Optional login username (defaults to email)" },
-                    "label": { "type": "string", "description": "Optional display label" },
+                    "email": { "type": "string" },
+                    "password": { "type": "string", "description": "Password or app password (encrypted)" },
+                    "username": { "type": "string", "description": "Login username (default: email)" },
+                    "label": { "type": "string" },
                     "imap_host": { "type": "string" },
                     "imap_port": { "type": "integer" },
                     "imap_use_tls": { "type": "boolean" },
@@ -734,14 +734,14 @@ impl Tool for ListEmailsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "List recent emails from an IMAP mailbox.".into(),
+            description: "Browse newest chronological message summaries in a folder without search criteria (optional unseen-only toggle).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "account": { "type": "string", "description": "Optional account id, label, or email" },
-                    "mailbox": { "type": "string", "description": "Mailbox name (default INBOX)" },
-                    "limit": { "type": "integer", "description": "Max emails to return (default 15, max 50)" },
-                    "unread_only": { "type": "boolean" }
+                    "account": { "type": "string", "description": "Account id, label, or address" },
+                    "mailbox": { "type": "string", "description": "Folder to browse (default INBOX)" },
+                    "limit": { "type": "integer", "description": "Recent messages to fetch (1..50, default 15)" },
+                    "unread_only": { "type": "boolean", "description": "Restrict listing to unseen messages" }
                 }
             }),
         }
@@ -802,13 +802,13 @@ impl Tool for ReadEmailTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Read the headers and body of an email by IMAP UID.".into(),
+            description: "Read an email's headers and body by IMAP UID.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "uid": { "type": "integer", "description": "IMAP UID of the message" },
+                    "uid": { "type": "integer" },
                     "account": { "type": "string" },
-                    "mailbox": { "type": "string", "description": "Mailbox name (default INBOX)" }
+                    "mailbox": { "type": "string", "description": "Default INBOX" }
                 },
                 "required": ["uid"]
             }),
@@ -858,14 +858,14 @@ impl Tool for SearchEmailsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Search emails in an IMAP mailbox by keyword.".into(),
+            description: "Filter stored correspondence via full-text query matching sender, subject, keyword, or body phrase (IMAP TEXT match).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search query" },
-                    "account": { "type": "string" },
-                    "mailbox": { "type": "string", "description": "Mailbox name (default INBOX)" },
-                    "limit": { "type": "integer", "description": "Max results (default 15, max 50)" }
+                    "query": { "type": "string", "description": "Keyword, sender, subject, or phrase to match" },
+                    "account": { "type": "string", "description": "Connected profile selector (optional)" },
+                    "mailbox": { "type": "string", "description": "Target folder scope (omitted uses primary inbox)" },
+                    "limit": { "type": "integer", "description": "Maximum matching hits (default 15, cap 50)" }
                 },
                 "required": ["query"]
             }),
@@ -929,12 +929,12 @@ impl Tool for SendEmailTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Send an email via SMTP (requires user confirmation).".into(),
+            description: "Send an email via SMTP (requires confirmation).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "to": { "type": "string", "description": "Recipient email(s), comma-separated" },
-                    "cc": { "type": "string", "description": "Optional CC recipient(s), comma-separated" },
+                    "to": { "type": "string", "description": "Recipient(s), comma-separated" },
+                    "cc": { "type": "string", "description": "CC recipient(s)" },
                     "subject": { "type": "string" },
                     "body": { "type": "string" },
                     "account": { "type": "string" }
@@ -1011,13 +1011,13 @@ impl Tool for DeleteEmailTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Permanently delete an email by IMAP UID (requires user confirmation).".into(),
+            description: "Permanently delete an email by IMAP UID (requires confirmation).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "uid": { "type": "integer", "description": "IMAP UID of the message to delete" },
+                    "uid": { "type": "integer" },
                     "account": { "type": "string" },
-                    "mailbox": { "type": "string", "description": "Mailbox name (default INBOX)" }
+                    "mailbox": { "type": "string", "description": "Default INBOX" }
                 },
                 "required": ["uid"]
             }),

@@ -592,7 +592,7 @@ pub fn all_services() -> Vec<ServiceDef> {
             models_url: Some("https://api.deepseek.com/models"),
             default_model: Some("deepseek-flash"),
             reasoning_request_mode: ReasoningRequestMode::ReasoningContent,
-            reasoning_summaries: true,
+            reasoning_summaries: false,
             reasoning_off_effort: true,
             accepts_reasoning_effort: true,
             reasoning_effort_scale: ReasoningEffortScale::DeepSeekV4

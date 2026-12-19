@@ -494,12 +494,14 @@ pub fn run_with_options(mode: &str, root: &Path, opts: &SpeakOptions) -> Result<
             session::listen(root, session::SessionStart::HandsFree, &ListenOptions::default())
         }
         "speak" => {
+            // Initialize synthesis while the parent is waiting for the model response.
+            let (tts, sid) = build_tts(root, opts)?;
             let mut text = String::new();
             io::stdin()
                 .take(128 * 1024)
                 .read_to_string(&mut text)
                 .map_err(|e| e.to_string())?;
-            let (tts, sid) = build_tts(root, opts)?;
+            if text.trim().is_empty() { return Ok(()); }
             let chunks = phrases(&text);
             let silence = opts.tuning.clamped().silence_scale;
             audio::play(

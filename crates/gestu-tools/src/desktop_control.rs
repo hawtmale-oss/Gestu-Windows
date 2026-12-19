@@ -1,10 +1,10 @@
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use gestu_llm::stream::ToolSchema;
-use image::{ImageBuffer, Rgba, codecs::jpeg::JpegEncoder};
+use image::codecs::jpeg::JpegEncoder;
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::core::BOOL;
@@ -41,38 +41,11 @@ use crate::gates::DestructiveActionType;
 use crate::registry::{Tool, ToolContext, ToolEffect};
 
 const MAX_TYPED_CHARS: usize = 4000;
-const SCREENSHOT_MAX_DIM: i32 = 1280;
-
-/// Maps `(x, y)` into physical Win32 screen coordinates. When `coord_space == "screenshot"`,
-/// converts coordinates read off a `desktop_screenshot` JPEG (max 1280px) back to native
-/// `SM_CXSCREEN × SM_CYSCREEN` pixels.
-fn resolve_screen_coords(x: i32, y: i32, coord_space: &str) -> (i32, i32) {
-    if !coord_space.eq_ignore_ascii_case("screenshot") {
-        return (x, y);
-    }
-    unsafe {
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(1);
-        let sh = GetSystemMetrics(SM_CYSCREEN).max(1);
-        let (iw, ih) = screenshot_scaled_dims(sw, sh);
-        let sx = ((x as f64) * (sw as f64) / (iw as f64)).round() as i32;
-        let sy = ((y as f64) * (sh as f64) / (ih as f64)).round() as i32;
-        (sx.clamp(0, sw - 1), sy.clamp(0, sh - 1))
-    }
-}
-
-fn screenshot_scaled_dims(screen_w: i32, screen_h: i32) -> (u32, u32) {
-    let sw = screen_w.max(1) as u32;
-    let sh = screen_h.max(1) as u32;
-    let max_d = SCREENSHOT_MAX_DIM as u32;
-    if sw <= max_d && sh <= max_d {
-        return (sw, sh);
-    }
-    let ratio = (max_d as f64 / sw as f64).min(max_d as f64 / sh as f64);
-    (
-        ((sw as f64) * ratio).round().max(1.0) as u32,
-        ((sh as f64) * ratio).round().max(1.0) as u32,
-    )
-}
+#[path = "desktop_input.rs"] mod input;
+#[path = "capture.rs"] mod capture;
+#[path = "graphics_capture.rs"] mod graphics;
+#[path = "native_action.rs"] mod native;
+#[path = "window_target.rs"] pub(crate) mod target;
 
 async fn confirm_desktop(ctx: &ToolContext, action_desc: &str, detail: &str) -> bool {
     let Some(gates) = &ctx.gates else {
@@ -144,6 +117,11 @@ impl Tool for DesktopMoveMouseTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "frame_id": {"type":"string","description":"ID from the latest desktop image"},
+                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
+                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "timeout_ms": {"type":"integer","maximum":10000},
+                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "coord_space": { "type": "string", "enum": ["screen", "screenshot"] }
@@ -154,19 +132,7 @@ impl Tool for DesktopMoveMouseTool {
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let Some(raw_x) = args.get("x").and_then(|v| v.as_i64()).map(|n| n as i32) else {
-                return json!({ "success": false, "error": "x is required" });
-            };
-            let Some(raw_y) = args.get("y").and_then(|v| v.as_i64()).map(|n| n as i32) else {
-                return json!({ "success": false, "error": "y is required" });
-            };
-            let coord_space = args.get("coord_space").and_then(|v| v.as_str()).unwrap_or("screen");
-            let (x, y) = resolve_screen_coords(raw_x, raw_y, coord_space);
-            if !confirm_desktop(ctx, "Move mouse", &format!("({x}, {y})")).await {
-                return json!({ "success": false, "error": "User declined desktop_move_mouse." });
-            }
-            let ok = unsafe { SetCursorPos(x, y).is_ok() };
-            json!({ "success": ok, "x": x, "y": y })
+            input::run(self.id(), args, ctx).await.unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
@@ -178,10 +144,25 @@ impl Tool for DesktopClickTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Click mouse button (left, right, middle) on the Windows OS desktop (moves user's physical mouse — for Gestu's built-in browser ALWAYS use `browser_click(x, y)` instead so you never hijack the user's cursor). Pass coord_space='screenshot' when using desktop_screenshot pixel coordinates.".into(),
+            description: "Click a Windows control once. Supply target and a window title or ID for local inspection and a screen click. Alternatively pass UI Automation click_x/click_y as screen x,y.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "frame_id": {"type":"string","description":"ID from the latest desktop image"},
+                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
+                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "timeout_ms": {"type":"integer","maximum":10000},
+                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
+                    "track":{"type":"boolean","description":"For a moving pixel target click its center from one screenshot. Reacquire locally just before input."},
+                    "report_expected":{"type":"boolean","description":"With finish and expect_text, return the exact verified text as final answer."},
+                    "finish":{"type":"boolean","description":"End immediately on final click. Return Done or the verified expected text."},
+                    "window_id":{"type":"string"},
+                    "window_title":{"type":"string"},
+                    "target":{"type":"string","description":"Unique label, word or number from the requested control"},
+                    "role":{"type":"string"},
+                    "expect_text":{"type":"string","description":"Check visible window text after dispatch"},
+                    "current_position":{"type":"boolean","description":"Click at the pointer without a label or coordinates"},
+                    "modifiers":{"type":"string","description":"Example ctrl+shift"},
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
@@ -193,43 +174,13 @@ impl Tool for DesktopClickTool {
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let button = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
-            let double = args.get("double").and_then(|v| v.as_bool()).unwrap_or(false);
-            let coord_space = args.get("coord_space").and_then(|v| v.as_str()).unwrap_or("screen");
-            let (x, y) = match (
-                args.get("x").and_then(|v| v.as_i64()).map(|n| n as i32),
-                args.get("y").and_then(|v| v.as_i64()).map(|n| n as i32),
-            ) {
-                (Some(rx), Some(ry)) => {
-                    let (sx, sy) = resolve_screen_coords(rx, ry, coord_space);
-                    (Some(sx), Some(sy))
-                }
-                (ox, oy) => (ox, oy),
+            let result = if ["target", "window_id", "window_title", "expect_text"]
+                .iter().any(|k| args.get(k).is_some()) {
+                target::click(args, ctx).await
+            } else {
+                input::run(self.id(), args, ctx).await
             };
-
-            if !confirm_desktop(ctx, &format!("{button} click"), &format!("x={x:?}, y={y:?}, double={double}")).await {
-                return json!({ "success": false, "error": "User declined desktop_click." });
-            }
-            unsafe {
-                if let (Some(cx), Some(cy)) = (x, y) {
-                    let _ = SetCursorPos(cx, cy);
-                }
-                let (down, up) = match button {
-                    "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-                    "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-                    _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-                };
-                let clicks = if double { 2 } else { 1 };
-                for _ in 0..clicks {
-                    let inputs = [
-                        INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: down, ..Default::default() } } },
-                        INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: up, ..Default::default() } } },
-                    ];
-                    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-                    std::thread::sleep(std::time::Duration::from_millis(40));
-                }
-            }
-            json!({ "success": true, "button": button, "clicks": if double { 2 } else { 1 } })
+            result.unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
@@ -245,6 +196,12 @@ impl Tool for DesktopScrollTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "frame_id": {"type":"string","description":"ID from the latest desktop image"},
+                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
+                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "timeout_ms": {"type":"integer","maximum":10000},
+                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
+                    "coord_space":{"type":"string","enum":["screen","screenshot"]},
                     "amount": { "type": "integer" },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" }
@@ -255,32 +212,7 @@ impl Tool for DesktopScrollTool {
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let Some(amount) = args.get("amount").and_then(|v| v.as_i64()).map(|n| n as i32) else {
-                return json!({ "success": false, "error": "amount is required" });
-            };
-            if !confirm_desktop(ctx, "Scroll", &format!("amount={amount}")).await {
-                return json!({ "success": false, "error": "User declined desktop_scroll." });
-            }
-            unsafe {
-                if let (Some(cx), Some(cy)) = (
-                    args.get("x").and_then(|v| v.as_i64()).map(|n| n as i32),
-                    args.get("y").and_then(|v| v.as_i64()).map(|n| n as i32),
-                ) {
-                    let _ = SetCursorPos(cx, cy);
-                }
-                let input = [INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            mouseData: (amount * 120) as u32,
-                            dwFlags: MOUSEEVENTF_WHEEL,
-                            ..Default::default()
-                        },
-                    },
-                }];
-                SendInput(&input, std::mem::size_of::<INPUT>() as i32);
-            }
-            json!({ "success": true, "amount": amount })
+            input::run(self.id(), args, ctx).await.unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
@@ -292,52 +224,22 @@ impl Tool for DesktopTypeTextTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Type text into an external focused Windows app via Win32 Unicode SendInput (up to 4000 chars; steals user's keyboard — for Gestu's built-in browser ALWAYS use `browser_type` instead).".into(),
+            description: "Type text into an external focused Windows app (steals OS keyboard; use `browser_type` for built-in browser).".into(),
             parameters: json!({
                 "type": "object",
-                "properties": { "text": { "type": "string" } },
+                "properties": {
+                    "frame_id": {"type":"string","description":"ID from the latest desktop image"},
+                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
+                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "timeout_ms": {"type":"integer","maximum":10000},
+                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"}, "text": { "type": "string" } },
                 "required": ["text"]
             }),
         }
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let Some(text) = args.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-                return json!({ "success": false, "error": "text is required" });
-            };
-            if text.chars().count() > MAX_TYPED_CHARS {
-                return json!({ "success": false, "error": format!("text exceeds {MAX_TYPED_CHARS} characters") });
-            }
-            if !confirm_desktop(ctx, "Type text", &text.chars().take(80).collect::<String>()).await {
-                return json!({ "success": false, "error": "User declined desktop_type_text." });
-            }
-            let mut inputs = Vec::new();
-            for unit in text.encode_utf16() {
-                inputs.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE,
-                            ..Default::default()
-                        },
-                    },
-                });
-                inputs.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                            ..Default::default()
-                        },
-                    },
-                });
-            }
-            unsafe {
-                SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-            }
-            json!({ "success": true, "chars": text.chars().count() })
+            input::run(self.id(), args, ctx).await.unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
@@ -352,45 +254,20 @@ impl Tool for DesktopPressKeysTool {
             description: "Press key combinations like 'ctrl+s', 'alt+tab', or comma-separated chords.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": { "keys": { "type": "string" } },
+                "properties": {
+                    "frame_id": {"type":"string","description":"ID from the latest desktop image"},
+                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
+                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "timeout_ms": {"type":"integer","maximum":10000},
+                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
+                    "hold_ms":{"type":"integer","minimum":0,"maximum":2000}, "keys": { "type": "string" } },
                 "required": ["keys"]
             }),
         }
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let Some(keys) = args.get("keys").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
-                return json!({ "success": false, "error": "keys is required" });
-            };
-            let mut strokes = Vec::new();
-            for combo in keys.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let Some(st) = parse_combo(combo) else {
-                    return json!({ "success": false, "error": format!("Unknown key in '{combo}'") });
-                };
-                strokes.push(st);
-            }
-            if strokes.is_empty() {
-                return json!({ "success": false, "error": "keys is required" });
-            }
-            if !confirm_desktop(ctx, "Press keys", keys).await {
-                return json!({ "success": false, "error": "User declined desktop_press_keys." });
-            }
-            unsafe {
-                for (mods, key) in &strokes {
-                    let mut seq = Vec::new();
-                    for &m in mods {
-                        seq.push(vk_input(m, false));
-                    }
-                    seq.push(vk_input(*key, false));
-                    seq.push(vk_input(*key, true));
-                    for &m in mods.iter().rev() {
-                        seq.push(vk_input(m, true));
-                    }
-                    SendInput(&seq, std::mem::size_of::<INPUT>() as i32);
-                    std::thread::sleep(std::time::Duration::from_millis(35));
-                }
-            }
-            json!({ "success": true, "strokes": strokes.len() })
+            input::run(self.id(), args, ctx).await.unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
@@ -413,8 +290,18 @@ fn parse_combo(combo: &str) -> Option<(Vec<VIRTUAL_KEY>, VIRTUAL_KEY)> {
     if parts.is_empty() {
         return None;
     }
-    let key = resolve_vk(parts.last()?)?;
+    let name = *parts.last()?;
     let mut mods = Vec::new();
+    let key = if let Some(key) = resolve_vk(name) { key } else {
+        let sym = match name { "plus" => "+", "minus" => "-", "comma"=>",", other=>other };
+        if sym.encode_utf16().count()!=1 {return None;}
+        let encoded = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW(sym.encode_utf16().next()?) };
+        if encoded == -1 {return None;}
+        for (bit,modifier) in [(1,VK_SHIFT),(2,VK_CONTROL),(4,VK_MENU)] {
+            if (encoded >> 8) & bit != 0 { mods.push(modifier); }
+        }
+        VIRTUAL_KEY(encoded as u16 & 255)
+    };
     for &p in &parts[..parts.len() - 1] {
         let m = match p.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => VK_CONTROL,
@@ -423,7 +310,7 @@ fn parse_combo(combo: &str) -> Option<(Vec<VIRTUAL_KEY>, VIRTUAL_KEY)> {
             "win" | "windows" | "super" | "meta" => VK_LWIN,
             _ => return None,
         };
-        mods.push(m);
+        if !mods.contains(&m) { mods.push(m); }
     }
     Some((mods, key))
 }
@@ -448,7 +335,7 @@ fn resolve_vk(name: &str) -> Option<VIRTUAL_KEY> {
         "printscreen" => Some(VK_SNAPSHOT),
         "pause" => Some(VK_PAUSE),
         "win" | "windows" => Some(VK_LWIN),
-        s if s.starts_with('f') => {
+        s if s.len() > 1 && s.starts_with('f') => {
             let n: u16 = s[1..].parse().ok()?;
             (1..=12).contains(&n).then_some(VIRTUAL_KEY(VK_F1.0 + n - 1))
         }
@@ -472,18 +359,22 @@ impl Tool for DesktopScreenshotTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Capture the primary Windows desktop to a JPEG (max 1280px) and attach it for vision models, reporting both native physical screen resolution and image scale. Supports optional region crop + zoom (`x`, `y`, `width`, `height`, `zoom: 1.5..4`, `grid_overlay: true`) at full native physical resolution, or `image_path` to zoom into any saved/attached image.".into(),
+            description: "Capture window_id or window_title, otherwise monitor. For window images use frame_id and coord_space=screenshot for clicks and crops.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "wait_ms": { "type": "integer", "description": "Optional delay in milliseconds (0..10000, default 0) before capturing" },
-                    "x": { "type": "number", "description": "Optional physical screen X (or image X with image_path) to zoom/crop" },
-                    "y": { "type": "number", "description": "Optional physical screen Y (or image Y with image_path) to zoom/crop" },
-                    "width": { "type": "number", "description": "Optional crop width (defaults to centered 420px box if omitted)" },
-                    "height": { "type": "number", "description": "Optional crop height (defaults to centered 280px box if omitted)" },
-                    "zoom": { "type": "number", "description": "Zoom scale factor 1.0..4.0 (default 2.0 when cropping)" },
-                    "grid_overlay": { "type": "boolean", "description": "Draw physical coordinate grid lines + labels (default true when zooming)" },
-                    "image_path": { "type": "string", "description": "Optional path to an existing image file to crop & zoom directly" }
+                    "frame_id":{"type":"string"}, "coord_space":{"type":"string","enum":["screen","screenshot"]},
+                    "window_id":{"type":"string"},"window_title":{"type":"string"},
+                    "monitor_x":{"type":"integer"}, "monitor_y":{"type":"integer"},
+                    "wait_for_change_ms":{"type":"integer","minimum":0,"maximum":2500,"description":"Wait locally for visible change since the last full image."},
+                    "wait_ms":{"type":"integer","minimum":0,"maximum":10000},
+                    "x": { "type": "number", "description": "Physical display X coordinate" },
+                    "y": { "type": "number", "description": "Physical display Y coordinate" },
+                    "width": { "type": "number", "description": "Closeup box width in screen pixels (default 420)" },
+                    "height": { "type": "number", "description": "Closeup box height in screen pixels (default 280)" },
+                    "zoom": { "type": "number", "description": "Upscale ratio 1.0..4.0 for native-DPI closeup (default 2.0)" },
+                    "grid_overlay": { "type": "boolean", "description": "Draw screen-coordinate reference ticks (default false)" },
+                    "image_path": { "type": "string", "description": "Previously captured display file to enlarge locally" }
                 }
             }),
         }
@@ -511,7 +402,7 @@ impl Tool for DesktopScreenshotTool {
                 let grid = args
                     .get("grid_overlay")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                    .unwrap_or(false);
                 return match crate::browser::zoom_image_file(
                     &src,
                     &out_dir,
@@ -527,200 +418,18 @@ impl Tool for DesktopScreenshotTool {
                 };
             }
 
-            let wait_ms = args
-                .get("wait_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .min(10_000);
-            if wait_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            let mut r=capture::shot(&args,ctx).await;
+            let wait=args["wait_for_change_ms"].as_u64().unwrap_or(0).min(2500);
+            let start=std::time::Instant::now();
+            let mut poll=args.clone();
+            poll["wait_ms"]=json!(0);poll["fresh"]=json!(true);
+            while x.is_none() && wait>0 && start.elapsed().as_millis()<u128::from(wait)
+                && r.as_ref().is_ok_and(|v|v["visual_change"]==false)
+                && gestu_llm::control::TURN.try_with(|_|()).is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+                r=capture::shot(&poll,ctx).await;
             }
-            let region = match (x, y) {
-                (Some(rx), Some(ry)) => Some((rx, ry, width, height, zoom)),
-                _ => None,
-            };
-            let grid_overlay = args
-                .get("grid_overlay")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(region.is_some());
-            let (overview_max_dim, overview_quality) = ctx.settings.vision_overview_spec();
-            let res = tokio::task::spawn_blocking(move || {
-                capture_desktop_jpeg_with_options(
-                    &out_dir,
-                    region,
-                    grid_overlay,
-                    overview_max_dim,
-                    overview_quality,
-                )
-            })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            match res {
-                Ok(cap) => {
-                    let mut out = json!({
-                        "success": true,
-                        "path": cap.path.display().to_string(),
-                        "_inline_image_path": cap.path.display().to_string(),
-                        "width": cap.image_w,
-                        "height": cap.image_h,
-                        "screen_width": cap.screen_w,
-                        "screen_height": cap.screen_h,
-                        "scale_x": (cap.screen_w as f64) / (cap.image_w.max(1) as f64),
-                        "scale_y": (cap.screen_h as f64) / (cap.image_h.max(1) as f64),
-                        "grid_overlay": grid_overlay,
-                        "active_window": read_active_window(),
-                    });
-                    if let Some((cx, cy, cw, ch)) = cap.clip
-                        && let Some(obj) = out.as_object_mut()
-                    {
-                        obj.insert("zoomed".into(), json!(true));
-                        obj.insert("clip_x".into(), json!(cx));
-                        obj.insert("clip_y".into(), json!(cy));
-                        obj.insert("clip_width".into(), json!(cw));
-                        obj.insert("clip_height".into(), json!(ch));
-                    }
-                    out
-                }
-                Err(e) => json!({ "success": false, "error": e }),
-            }
-        })
-    }
-}
-
-struct CapturedDesktop {
-    path: PathBuf,
-    image_w: u32,
-    image_h: u32,
-    screen_w: u32,
-    screen_h: u32,
-    clip: Option<(u32, u32, u32, u32)>,
-}
-
-fn capture_desktop_jpeg_with_options(
-    out_dir: &Path,
-    region: Option<(f64, f64, Option<f64>, Option<f64>, f64)>,
-    grid_overlay: bool,
-    overview_max_dim: u32,
-    overview_quality: u8,
-) -> Result<CapturedDesktop, String> {
-    use std::path::{Path, PathBuf};
-    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    unsafe {
-        let w = GetSystemMetrics(SM_CXSCREEN);
-        let h = GetSystemMetrics(SM_CYSCREEN);
-        if w <= 0 || h <= 0 {
-            return Err("Invalid screen metrics".into());
-        }
-        let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
-        let old = SelectObject(hdc_mem, hbm.into());
-        let blit_ok = BitBlt(hdc_mem, 0, 0, w, h, Some(hdc_screen), 0, 0, SRCCOPY);
-        let mut bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-        let lines = if blit_ok.is_ok() {
-            GetDIBits(
-                hdc_mem,
-                hbm,
-                0,
-                h as u32,
-                Some(bgra.as_mut_ptr().cast()),
-                &mut bi,
-                DIB_RGB_COLORS,
-            )
-        } else {
-            0
-        };
-        SelectObject(hdc_mem, old);
-        let _ = DeleteObject(hbm.into());
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(None, hdc_screen);
-
-        if lines == 0 {
-            return Err("BitBlt/GetDIBits failed".into());
-        }
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px.swap(0, 2); // BGRA -> RGBA
-            px[3] = 255;
-        }
-        let img_buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_raw(w as u32, h as u32, bgra).ok_or("ImageBuffer failed")?;
-        let dyn_img = image::DynamicImage::ImageRgba8(img_buf);
-        let (scaled, clip_rect) = if let Some((rx, ry, rw, rh, zoom)) = region {
-            let centered = rw.is_none() && rh.is_none();
-            let cw_f = rw.unwrap_or(420.0).max(24.0);
-            let ch_f = rh.unwrap_or(280.0).max(24.0);
-            let cx = (if centered { rx - cw_f * 0.5 } else { rx })
-                .clamp(0.0, (w - 1) as f64)
-                .round() as u32;
-            let cy = (if centered { ry - ch_f * 0.5 } else { ry })
-                .clamp(0.0, (h - 1) as f64)
-                .round() as u32;
-            let cw = (cw_f.round() as u32).clamp(16, (w as u32).saturating_sub(cx).max(1));
-            let ch = (ch_f.round() as u32).clamp(16, (h as u32).saturating_sub(cy).max(1));
-            let cropped = dyn_img.crop_imm(cx, cy, cw, ch);
-            let mut tw = ((cw as f64) * zoom.clamp(1.0, 4.0)).round() as u32;
-            let mut th = ((ch as f64) * zoom.clamp(1.0, 4.0)).round() as u32;
-            if tw > SCREENSHOT_MAX_DIM as u32 || th > SCREENSHOT_MAX_DIM as u32 {
-                let ratio = (SCREENSHOT_MAX_DIM as f64) / (tw.max(th) as f64);
-                tw = ((tw as f64) * ratio).round().max(1.0) as u32;
-                th = ((th as f64) * ratio).round().max(1.0) as u32;
-            }
-            let out_img = cropped.resize_exact(tw, th, image::imageops::FilterType::Lanczos3);
-            (out_img, Some((cx, cy, cw, ch)))
-        } else if (w as u32) > overview_max_dim || (h as u32) > overview_max_dim {
-            (
-                dyn_img.resize(
-                    overview_max_dim,
-                    overview_max_dim,
-                    image::imageops::FilterType::Triangle,
-                ),
-                None,
-            )
-        } else {
-            (dyn_img, None)
-        };
-        let out_w = scaled.width();
-        let out_h = scaled.height();
-        let mut rgb = scaled.to_rgb8();
-        if grid_overlay {
-            let (ox, oy, sw, sh) = clip_rect
-                .map(|(cx, cy, cw, ch)| (cx as f64, cy as f64, cw as f64, ch as f64))
-                .unwrap_or((0.0, 0.0, w as f64, h as f64));
-            crate::browser::draw_coordinate_grid(&mut rgb, ox, oy, sw, sh);
-        }
-        let filename = format!(
-            "desktop-{}-{}.jpg",
-            if clip_rect.is_some() { "zoom" } else { "full" },
-            chrono::Utc::now().timestamp_millis()
-        );
-        let out_path: PathBuf = Path::new(out_dir).join(filename);
-        let mut file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
-        let mut encoder = JpegEncoder::new_with_quality(
-            &mut file,
-            if clip_rect.is_some() { 90 } else { overview_quality },
-        );
-        encoder
-            .encode_image(&rgb)
-            .map_err(|e| format!("JPEG encode failed: {e}"))?;
-        Ok(CapturedDesktop {
-            path: out_path,
-            image_w: out_w,
-            image_h: out_h,
-            screen_w: w as u32,
-            screen_h: h as u32,
-            clip: clip_rect,
+            r.unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
@@ -736,6 +445,12 @@ impl Tool for DesktopDragTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "frame_id": {"type":"string","description":"ID from the latest desktop image"},
+                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
+                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "timeout_ms": {"type":"integer","maximum":10000},
+                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
+                    "modifiers":{"type":"string","description":"Example ctrl+shift"},
                     "from_x": { "type": "integer" },
                     "from_y": { "type": "integer" },
                     "to_x": { "type": "integer" },
@@ -749,52 +464,7 @@ impl Tool for DesktopDragTool {
     }
     fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let Some(fx) = args.get("from_x").and_then(|v| v.as_i64()).map(|n| n as i32) else {
-                return json!({ "success": false, "error": "from_x is required" });
-            };
-            let Some(fy) = args.get("from_y").and_then(|v| v.as_i64()).map(|n| n as i32) else {
-                return json!({ "success": false, "error": "from_y is required" });
-            };
-            let Some(tx) = args.get("to_x").and_then(|v| v.as_i64()).map(|n| n as i32) else {
-                return json!({ "success": false, "error": "to_x is required" });
-            };
-            let Some(ty) = args.get("to_y").and_then(|v| v.as_i64()).map(|n| n as i32) else {
-                return json!({ "success": false, "error": "to_y is required" });
-            };
-            let button = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
-            let coord_space = args.get("coord_space").and_then(|v| v.as_str()).unwrap_or("screen");
-            let (x1, y1) = resolve_screen_coords(fx, fy, coord_space);
-            let (x2, y2) = resolve_screen_coords(tx, ty, coord_space);
-            if !confirm_desktop(ctx, &format!("Drag ({button})"), &format!("({x1}, {y1}) -> ({x2}, {y2})")).await {
-                return json!({ "success": false, "error": "User declined desktop_drag." });
-            }
-            let (down, up) = if button == "right" {
-                (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
-            } else {
-                (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
-            };
-            unsafe {
-                let _ = SetCursorPos(x1, y1);
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                let press = [INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: down, ..Default::default() } },
-                }];
-                SendInput(&press, std::mem::size_of::<INPUT>() as i32);
-                let steps = 12;
-                for i in 1..=steps {
-                    let ix = x1 + ((x2 - x1) * i) / steps;
-                    let iy = y1 + ((y2 - y1) * i) / steps;
-                    let _ = SetCursorPos(ix, iy);
-                    std::thread::sleep(std::time::Duration::from_millis(12));
-                }
-                let release = [INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: up, ..Default::default() } },
-                }];
-                SendInput(&release, std::mem::size_of::<INPUT>() as i32);
-            }
-            json!({ "success": true, "from": [x1, y1], "to": [x2, y2], "button": button })
+            input::run(self.id(), args, ctx).await.unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
@@ -806,30 +476,25 @@ impl Tool for DesktopUiTreeTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Inspect Windows UI Automation controls (buttons, text fields, menus, tabs, cells) of the foreground window or a window matching window_title, returning exact physical screen click_x/click_y targets.".into(),
+            description: "Read Windows controls. Reuse window_id. Pass since=snapshot_id for changes. Apply zero-based [index,control] replacements then truncate to length.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "window_title": { "type": "string", "description": "Optional case-insensitive substring of a visible top-level window title (defaults to foreground window)" },
-                    "max_depth": { "type": "integer", "description": "Max UI tree depth (default 5, max 8)" },
-                    "max_elements": { "type": "integer", "description": "Max controls returned (default 100, max 250)" }
+                    "window_id":{"type":"string"},"since":{"type":"string"},
+                    "window_title": { "type": "string", "description": "Unique title substring (default foreground)" },
+                    "max_depth": { "type": "integer", "description": "Max depth (default 5, max 8)" },
+                    "max_elements": { "type": "integer", "description": "Max controls (default 100, max 250)" }
                 }
             }),
         }
     }
     fn execute<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let title_filter = args
-                .get("window_title")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(5).clamp(1, 8) as usize;
-            let max_elements = args.get("max_elements").and_then(|v| v.as_u64()).unwrap_or(100).clamp(10, 250) as usize;
-            tokio::task::spawn_blocking(move || inspect_ui_tree(title_filter.as_deref(), max_depth, max_elements))
-                .await
-                .unwrap_or_else(|e| json!({ "success": false, "error": e.to_string() }))
+            let result = async {
+                let win = target::select(&args, _ctx)?;
+                target::read(&win, &args, true).await
+            }.await;
+            result.unwrap_or_else(|e: String| json!({"success":false,"error":e}))
         })
     }
 }
@@ -858,7 +523,7 @@ fn control_type_name(ct: UIA_CONTROLTYPE_ID) -> &'static str {
 fn find_window_by_title(needle: &str) -> Option<HWND> {
     struct Search {
         needle_lower: String,
-        found: Option<HWND>,
+        found: Vec<(HWND,bool)>,
     }
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
@@ -871,8 +536,7 @@ fn find_window_by_title(needle: &str) -> Option<HWND> {
             if len > 0 {
                 let title = String::from_utf16_lossy(&buf[..len as usize]);
                 if title.to_ascii_lowercase().contains(&state.needle_lower) {
-                    state.found = Some(hwnd);
-                    return BOOL(0);
+                    state.found.push((hwnd,title.to_ascii_lowercase()==state.needle_lower));
                 }
             }
             BOOL(1)
@@ -880,12 +544,15 @@ fn find_window_by_title(needle: &str) -> Option<HWND> {
     }
     let mut search = Search {
         needle_lower: needle.to_ascii_lowercase(),
-        found: None,
+        found: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM((&mut search as *mut Search) as isize));
     }
-    search.found
+    if search.found.len()==1{return Some(search.found[0].0)}
+    let mut exact=search.found.into_iter().filter(|(_,exact)|*exact);
+    let h=exact.next()?.0;
+    exact.next().is_none().then_some(h)
 }
 
 fn walk_uia_node(
@@ -895,6 +562,7 @@ fn walk_uia_node(
     max_depth: usize,
     max_elements: usize,
     out: &mut Vec<Value>,
+    incomplete: &mut bool,
 ) {
     if out.len() >= max_elements {
         return;
@@ -908,12 +576,12 @@ fn walk_uia_node(
         let rect = el.CurrentBoundingRectangle().unwrap_or_default();
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
-        let value = el
+        let value = if el.CurrentIsPassword().map_or(true, |p| p.as_bool()) { None } else { el
             .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             .ok()
             .and_then(|p| p.CurrentValue().ok())
             .map(|b| b.to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty()) };
 
         let interesting = !name.trim().is_empty()
             || !auto_id.trim().is_empty()
@@ -937,12 +605,15 @@ fn walk_uia_node(
             }
             out.push(item);
         }
+        if depth >= max_depth && walker.GetFirstChildElement(el).is_ok() {
+            *incomplete = true;
+        }
         if depth >= max_depth || out.len() >= max_elements {
             return;
         }
         if let Ok(mut child) = walker.GetFirstChildElement(el) {
             loop {
-                walk_uia_node(walker, &child, depth + 1, max_depth, max_elements, out);
+                walk_uia_node(walker, &child, depth + 1, max_depth, max_elements, out, incomplete);
                 if out.len() >= max_elements {
                     break;
                 }
@@ -955,15 +626,9 @@ fn walk_uia_node(
     }
 }
 
-fn inspect_ui_tree(window_title: Option<&str>, max_depth: usize, max_elements: usize) -> Value {
+fn inspect_ui_tree(hwnd: HWND, max_depth: usize, max_elements: usize) -> Value {
     unsafe {
-        let hwnd = match window_title {
-            Some(q) => match find_window_by_title(q) {
-                Some(h) => h,
-                None => return json!({ "success": false, "error": format!("No visible window matching '{q}'") }),
-            },
-            None => GetForegroundWindow(),
-        };
+
         if hwnd.0.is_null() {
             return json!({ "success": false, "error": "No target window handle available." });
         }
@@ -973,6 +638,7 @@ fn inspect_ui_tree(window_title: Option<&str>, max_depth: usize, max_elements: u
 
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let did_init = hr.is_ok();
+        let mut incomplete = false;
         let result = (|| -> Result<Vec<Value>, String> {
             let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("UI Automation COM init failed: {e}"))?;
@@ -983,7 +649,7 @@ fn inspect_ui_tree(window_title: Option<&str>, max_depth: usize, max_elements: u
                 .ControlViewWalker()
                 .map_err(|e| format!("ControlViewWalker failed: {e}"))?;
             let mut controls = Vec::new();
-            walk_uia_node(&walker, &root, 0, max_depth, max_elements, &mut controls);
+            walk_uia_node(&walker, &root, 0, max_depth, max_elements, &mut controls, &mut incomplete);
             Ok(controls)
         })();
         if did_init {
@@ -996,7 +662,7 @@ fn inspect_ui_tree(window_title: Option<&str>, max_depth: usize, max_elements: u
                 "screen_width": GetSystemMetrics(SM_CXSCREEN),
                 "screen_height": GetSystemMetrics(SM_CYSCREEN),
                 "control_count": controls.len(),
-                "truncated": controls.len() >= max_elements,
+                "truncated": incomplete || controls.len() >= max_elements,
                 "controls": controls,
             }),
             Err(e) => json!({ "success": false, "error": e }),
@@ -1004,10 +670,14 @@ fn inspect_ui_tree(window_title: Option<&str>, max_depth: usize, max_elements: u
     }
 }
 
+#[cfg(test)]
+#[path = "control_bench.rs"] mod control_bench;
+
 pub fn desktop_control_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(DesktopActiveWindowTool),
         Arc::new(DesktopUiTreeTool),
+        Arc::new(native::NativeAction),
         Arc::new(DesktopMoveMouseTool),
         Arc::new(DesktopClickTool),
         Arc::new(DesktopDragTool),

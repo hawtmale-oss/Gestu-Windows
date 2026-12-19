@@ -440,6 +440,14 @@ fn record_row(
                 false,
                 p,
                 move |_, cx| {
+                    if c.is_feature_locked(gestu_llm::pro::ProFeature::MemoryManagement) {
+                        write_recover(&status).notice = Some((
+                            gestu_llm::pro::ProFeature::MemoryManagement.locked_message(),
+                            true,
+                        ));
+                        cx.refresh_windows();
+                        return;
+                    }
                     let value = input.read(cx).value().to_string();
                     let result = c
                         .memory_store
@@ -453,14 +461,24 @@ fn record_row(
         let input = inputs.memory_edit_input.clone();
         let panel = panel.clone();
         let original = item.clone();
+        let c_edit = ctrl.clone();
+        let edit_locked = ctrl.is_feature_locked(gestu_llm::pro::ProFeature::MemoryManagement);
         actions = actions.child(action_pill_icon(
             format!("{id}-edit"),
-            Some(IconName::Pencil),
-            "Edit",
+            Some(if edit_locked { IconName::Lock } else { IconName::Pencil }),
+            if edit_locked { "Edit · Lite+" } else { "Edit" },
             false,
             false,
             p,
             move |window, cx| {
+                if c_edit.is_feature_locked(gestu_llm::pro::ProFeature::MemoryManagement) {
+                    write_recover(&panel).notice = Some((
+                        gestu_llm::pro::ProFeature::MemoryManagement.locked_message(),
+                        true,
+                    ));
+                    cx.refresh_windows();
+                    return;
+                }
                 input.update(cx, |s, c| s.set_value(text.clone(), window, c));
                 let mut state = write_recover(&panel);
                 state.editing = Some(original.clone());

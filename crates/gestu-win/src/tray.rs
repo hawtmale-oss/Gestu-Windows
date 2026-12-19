@@ -25,6 +25,7 @@ pub enum TrayAction {
 pub struct SystemTrayController {
     thread_id: Arc<Mutex<Option<u32>>>,
     shutdown: Arc<AtomicBool>,
+    win32_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl SystemTrayController {
@@ -35,7 +36,7 @@ impl SystemTrayController {
         let tid_ref = thread_id.clone();
         let shutdown_ref = shutdown.clone();
 
-        std::thread::Builder::new()
+        let win32_handle = std::thread::Builder::new()
             .name("gestu-tray-win32".into())
             .spawn(move || {
                 // Force creation of the Win32 thread message queue before publishing our thread ID
@@ -75,7 +76,7 @@ impl SystemTrayController {
                 if let Some(ic) = icon {
                     builder = builder.with_icon(ic);
                 }
-                let _tray: Option<TrayIcon> = builder.build().ok();
+                let tray: Option<TrayIcon> = builder.build().ok();
 
                 let menu_rx = MenuEvent::receiver().clone();
                 let tray_rx = TrayIconEvent::receiver().clone();
@@ -119,6 +120,10 @@ impl SystemTrayController {
                     }
                 }
 
+                // Drop the TrayIcon immediately on the Win32 thread so `Shell_NotifyIconW(NIM_DELETE)`
+                // removes the notification-area icon cleanly before the process exits.
+                drop(tray);
+
                 shutdown_ref.store(true, Ordering::SeqCst);
                 if let Some(handle) = events_handle {
                     let _ = handle.join();
@@ -130,9 +135,29 @@ impl SystemTrayController {
             Self {
                 thread_id,
                 shutdown,
+                win32_handle: Mutex::new(win32_handle),
             },
             rx,
         )
+    }
+
+    /// Signals the Win32 tray thread to exit and waits for `TrayIcon::drop` (`NIM_DELETE`)
+    /// so no ghost icon lingers in the Windows notification area. Safe to call multiple times.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(tid) = *self.thread_id.lock().unwrap_or_else(|e| e.into_inner()) {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, Default::default(), Default::default());
+            }
+        }
+        let handle = self
+            .win32_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
     }
 }
 
@@ -151,12 +176,7 @@ where
 
 impl Drop for SystemTrayController {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        if let Some(tid) = *self.thread_id.lock().unwrap_or_else(|e| e.into_inner()) {
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, Default::default(), Default::default());
-            }
-        }
+        self.shutdown();
     }
 }
 

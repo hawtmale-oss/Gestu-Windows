@@ -1224,14 +1224,16 @@ fn render_highlighted_preview(code: &str, lang: &str, palette: &GestuPalette) ->
 }
 
 /// Renders the 3-pane Native Rust Gestu Harness IDE workspace.
+#[allow(clippy::too_many_arguments)]
 pub fn render_harness(
+    ctrl: &Arc<crate::state::AppController>,
     state: &Arc<HarnessWorkspaceState>,
     palette: &GestuPalette,
     prompt_input: &Entity<TextareaState>,
     terminal_input: &Entity<InputState>,
     preview_editor: &Entity<TextareaState>,
     on_save_preview: HarnessSavePreviewCallback,
-    on_exit: impl Fn(&mut App) + Clone + 'static,
+    win_width_px: f32,
     window: &mut Window,
     cx_app: &mut App,
 ) -> impl IntoElement {
@@ -1240,7 +1242,12 @@ pub fn render_harness(
     let active_tab = state.active_tab();
     let sandbox = state.sandbox_mode();
     let plan_mode = state.plan_mode();
-    let inspector_open = state.inspector_open();
+    let inspector_open = state.inspector_open() && win_width_px >= 860.0;
+    let show_explorer = win_width_px >= 720.0 || active_tab == HarnessTab::Files;
+    let explorer_width = (win_width_px * 0.34).clamp(128., 252.);
+    let center_width = win_width_px
+        - if show_explorer { explorer_width } else { 0. }
+        - if inspector_open { 284. } else { 0. };
     state.apply_follow();
     let follow_enabled = state.follow_enabled();
     let split_on = state.center_split();
@@ -1281,6 +1288,7 @@ pub fn render_harness(
         .text_color(argb_to_hsla(palette.on_background))
         // --- Top Bar + Gold Hairline ---
         .child(render_top_bar(
+            ctrl,
             state,
             palette,
             &workspace_root,
@@ -1289,7 +1297,7 @@ pub fn render_harness(
             follow_enabled,
             split_on,
             inspector_open,
-            on_exit,
+            win_width_px,
         ))
         .child(bar_hairline(palette))
         // --- Main 3-Pane Body ---
@@ -1302,14 +1310,17 @@ pub fn render_harness(
                 .overflow_hidden()
                 .flex()
                 .flex_row()
-                // Left Pane: File Explorer + Instructions + Skills
-                .child(render_left_explorer_pane(state, palette, line))
+                // Keep the file picker reachable even at minimum window width.
+                .when(show_explorer, |el| {
+                    el.child(render_left_explorer_pane(state, palette, line, explorer_width))
+                })
                 // Center Pane: Tabbed Agent / PowerShell / File Preview
                 .child(render_center_pane(
                     state,
                     palette,
                     line,
                     active_tab,
+                    center_width,
                     prompt_input,
                     terminal_input,
                     preview_editor,
@@ -1327,6 +1338,7 @@ pub fn render_harness(
 
 #[allow(clippy::too_many_arguments)]
 fn render_top_bar(
+    ctrl: &Arc<crate::state::AppController>,
     state: &Arc<HarnessWorkspaceState>,
     palette: &GestuPalette,
     workspace_root: &Path,
@@ -1335,8 +1347,9 @@ fn render_top_bar(
     follow_enabled: bool,
     split_on: bool,
     inspector_open: bool,
-    on_exit: impl Fn(&mut App) + Clone + 'static,
+    win_width_px: f32,
 ) -> impl IntoElement {
+    let compact_topbar = win_width_px < 940.0;
     let line = hairline(palette);
     let st_open = state.clone();
     let st_plan = state.clone();
@@ -1395,10 +1408,10 @@ fn render_top_bar(
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(argb_to_hsla(palette.on_primary_container))
-                                .child("Harness"),
+                                .child(state.active_tab().label()),
                         ),
                 )
-                .child(
+                .when(win_width_px >= 520., |row| row.child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -1432,7 +1445,7 @@ fn render_top_bar(
                                 .text_color(argb_alpha(palette.on_surface_variant, 0.78))
                                 .child(workspace_root.display().to_string()),
                         ),
-                )
+                ))
                 .child(
                     div()
                         .id("harness-open-folder")
@@ -1468,7 +1481,7 @@ fn render_top_bar(
                         .child("Open"),
                 ),
         )
-        // Right: Sandbox Switcher + Plan Mode + Inspector + Exit
+        // Sandbox, plan mode and inspector collapse into the overflow menu.
         .child(
             div()
                 .flex()
@@ -1476,8 +1489,17 @@ fn render_top_bar(
                 .items_center()
                 .gap(px(8.0))
                 .flex_shrink_0()
+                .when(compact_topbar, |row| {
+                    row.child(crate::ui::composer::harness_overflow_button(
+                        ctrl,
+                        state,
+                        palette,
+                        win_width_px,
+                    ))
+                })
                 // Sandbox switcher pill group
-                .child(
+                .when(!compact_topbar, |row| {
+                    row.child(
                     div()
                         .flex()
                         .flex_row()
@@ -1698,37 +1720,7 @@ fn render_top_bar(
                         ))
                         .child("Inspector"),
                 )
-                // Exit button
-                .child(
-                    div()
-                        .id("harness-exit-btn")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .on_click(move |_, _, cx| {
-                            on_exit(cx);
-                        })
-                        .child(icon(
-                            IconName::ArrowLeft,
-                            px(13.0),
-                            argb_to_hsla(palette.on_surface_variant),
-                        ))
-                        .child("Exit"),
-                ),
+                })
         )
 }
 
@@ -1736,6 +1728,7 @@ fn render_left_explorer_pane(
     state: &Arc<HarnessWorkspaceState>,
     palette: &GestuPalette,
     line: gpui_kit::Hsla,
+    width_px: f32,
 ) -> impl IntoElement {
     let root = state.workspace_root();
     let browse = state.current_browse_dir();
@@ -1747,7 +1740,7 @@ fn render_left_explorer_pane(
     let st_ref = state.clone();
 
     div()
-        .w(px(252.0))
+        .w(px(width_px))
         .h_full()
         .flex_shrink_0()
         .flex()
@@ -1772,7 +1765,7 @@ fn render_left_explorer_pane(
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child("WORKSPACE FILES"),
+                        .child(if width_px < 190. { "FILES" } else { "WORKSPACE FILES" }),
                 )
                 .child(
                     div()
@@ -2076,6 +2069,7 @@ fn render_center_pane(
     palette: &GestuPalette,
     line: gpui_kit::Hsla,
     active_tab: HarnessTab,
+    center_width: f32,
     prompt_input: &Entity<TextareaState>,
     terminal_input: &Entity<InputState>,
     preview_editor: &Entity<TextareaState>,
@@ -2084,11 +2078,6 @@ fn render_center_pane(
     prompt_has_text: bool,
     term_has_text: bool,
 ) -> impl IntoElement {
-    let tabs = [
-        (HarnessTab::Agent, IconName::Bot),
-        (HarnessTab::PowerShell, IconName::Terminal),
-        (HarnessTab::Files, IconName::FileCode),
-    ];
 
     div()
         .flex_1()
@@ -2097,73 +2086,13 @@ fn render_center_pane(
         .overflow_hidden()
         .flex()
         .flex_col()
-        // Tab bar
-        .child(
-            div()
-                .w_full()
-                .h(px(40.0))
-                .px(px(12.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .border_b_1()
-                .border_color(line)
-                .bg(argb_to_hsla(palette.surface_container_low))
-                .children(tabs.into_iter().map(|(tab, tab_icon)| {
-                    let is_active = tab == active_tab;
-                    let st_tab = state.clone();
-                    div()
-                        .id(SharedString::from(format!("harness-tab-{tab:?}")))
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .border_1()
-                        .border_color(if is_active {
-                            argb_alpha(palette.secondary, 0.45)
-                        } else {
-                            argb_alpha(palette.background, 0.0)
-                        })
-                        .when(is_active, |el| {
-                            el.bg(argb_to_hsla(palette.secondary_container))
-                                .text_color(argb_to_hsla(palette.on_secondary_container))
-                                .font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .when(!is_active, |el| {
-                            el.text_color(argb_to_hsla(palette.on_surface_variant))
-                                .hover(|s| s.bg(argb_to_hsla(palette.surface_container)))
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(12.5))
-                        .on_click(move |_, _, cx| {
-                            st_tab.set_active_tab(tab);
-                            cx.refresh_windows();
-                        })
-                        .child(icon(
-                            tab_icon,
-                            px(13.5),
-                            argb_to_hsla(if is_active {
-                                palette.on_secondary_container
-                            } else {
-                                palette.on_surface_variant
-                            }),
-                        ))
-                        .child(tab.label())
-                })),
-        )
         // Active tab body
         .child(match active_tab {
             HarnessTab::Agent => {
                 let agent_el =
                     render_agent_tab(state, palette, line, prompt_input, prompt_has_text)
                         .into_any_element();
-                if state.center_split() {
+                if state.center_split() && center_width >= 620. {
                     // S14/S15: split center — Agent left, Files preview right.
                     // The preview width is state-held (`split_preview_width`,
                     // clamped 220..=640) and resized by dragging the divider.
@@ -2184,7 +2113,7 @@ fn render_center_pane(
                     // button is still held; a release outside ends the drag
                     // via `on_mouse_up_out`, and a later move with no button
                     // pressed also ends a stale drag.
-                    let preview_width = state.split_preview_width();
+                    let preview_width = state.split_preview_width().min(center_width - 390.);
                     let st_divider = state.clone();
                     let st_move = state.clone();
                     let st_up = state.clone();
@@ -2247,6 +2176,7 @@ fn render_center_pane(
                                         state,
                                         palette,
                                         line,
+                                        preview_width,
                                         preview_editor,
                                         preview_dirty,
                                         on_save_preview.clone(),
@@ -2267,6 +2197,7 @@ fn render_center_pane(
                 state,
                 palette,
                 line,
+                center_width,
                 preview_editor,
                 preview_dirty,
                 on_save_preview,
@@ -2449,7 +2380,7 @@ fn render_agent_tab(
                                         .text_size(px(24.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(argb_to_hsla(palette.on_background))
-                                        .child("Gestu Harness"),
+                                        .child("Workspace agent"),
                                 )
                                 .child(accent_rule(palette, 56.0))
                                 .child(
@@ -2460,42 +2391,8 @@ fn render_agent_tab(
                                         .line_height(px(19.5))
                                         .text_color(argb_to_hsla(palette.on_surface_variant))
                                         .child(format!(
-                                            "Scoped coding & automation workbench attached to {workspace_name}."
+                                            "Working in {workspace_name}"
                                         )),
-                                ),
-                        )
-                        // Non-wrapping command pill reference (fixes mid-token wrap defect #6)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .justify_center()
-                                .gap(px(6.0))
-                                .children(
-                                    [
-                                        "/goal <objective>",
-                                        "/plan",
-                                        "/todos",
-                                        "/jobs",
-                                        "/help",
-                                    ]
-                                    .into_iter()
-                                    .map(|cmd| {
-                                        div()
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
-                                            .px(px(9.0))
-                                            .py(px(4.0))
-                                            .rounded(px(GestuRadius::PILL))
-                                            .bg(argb_to_hsla(palette.surface_container))
-                                            .border_1()
-                                            .border_color(line)
-                                            .font_family("JetBrains Mono")
-                                            .text_size(px(11.0))
-                                            .text_color(argb_to_hsla(palette.primary))
-                                            .child(cmd)
-                                    }),
                                 ),
                         )
                         // 2×2 starter cards
@@ -3023,6 +2920,7 @@ fn render_file_preview_tab(
     state: &Arc<HarnessWorkspaceState>,
     palette: &GestuPalette,
     line: gpui_kit::Hsla,
+    width: f32,
     preview_editor: &Entity<TextareaState>,
     preview_dirty: bool,
     on_save_preview: HarnessSavePreviewCallback,
@@ -3051,7 +2949,9 @@ fn render_file_preview_tab(
                 div()
                     .text_size(px(12.5))
                     .text_color(argb_to_hsla(palette.on_surface_variant))
-                    .child("Select any file from the workspace explorer on the left to inspect it with syntax highlighting."),
+                    .px(px(12.))
+                    .text_center()
+                    .child("Choose a file in the explorer to preview it here."),
             )
             .into_any_element();
     };
@@ -3066,6 +2966,12 @@ fn render_file_preview_tab(
     let can_save = preview_dirty && !truncated;
     let pe_save = preview_editor.clone();
     let save_path = path_str.clone();
+    let stacked = width < 500.;
+    let file_label = if stacked {
+        path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    } else {
+        path_str
+    };
 
     div()
         .flex_1()
@@ -3082,14 +2988,17 @@ fn render_file_preview_tab(
                 .border_color(line)
                 .bg(argb_to_hsla(palette.surface_container_low))
                 .flex()
-                .flex_row()
+                .when(stacked, |el| el.flex_col())
+                .when(!stacked, |el| el.flex_row())
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(if stacked { 6. } else { 10. }))
                 .child(
                     div()
-                        .flex_1()
+                        .when(!stacked, |el| el.flex_1())
+                        .when(stacked, |el| el.w_full())
                         .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -3105,9 +3014,9 @@ fn render_file_preview_tab(
                                 .text_size(px(12.0))
                                 .font_family("JetBrains Mono")
                                 .text_color(argb_to_hsla(palette.on_background))
-                                .child(path_str),
+                                .child(file_label),
                         )
-                        .when(!lang.is_empty(), |el| {
+                        .when(!lang.is_empty() && !truncated && width >= 300., |el| {
                             el.child(
                                 div()
                                     .flex_shrink_0()
@@ -3203,7 +3112,7 @@ fn render_file_preview_tab(
                                     px(12.0),
                                     argb_to_hsla(palette.on_surface_variant),
                                 ))
-                                .child("Copy Path"),
+                                .when(width >= 275., |el| el.child("Copy Path")),
                         )
                         .child(
                             div()
@@ -3228,7 +3137,7 @@ fn render_file_preview_tab(
                                     px(12.0),
                                     argb_to_hsla(palette.on_surface_variant),
                                 ))
-                                .child("Reveal"),
+                                .when(width >= 275., |el| el.child("Reveal")),
                         ),
                 ),
         )

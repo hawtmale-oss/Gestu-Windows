@@ -8,6 +8,16 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 
 pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Returns true only when Full-Access / Turbo mode is both turned on in settings AND permitted
+/// by the user's current plan (`ProFeature::FullAccessMode` requires Gestu Pro).
+fn is_effective_full_access(settings: &AppSettings) -> bool {
+    settings.is_full_access_mode()
+        && !gestu_llm::pro::is_feature_locked_now(
+            gestu_llm::pro::ProFeature::FullAccessMode,
+            settings,
+        )
+}
+
 /// Session allowance granted by one approved root request. Preserved from the
 /// single-slot implementation: a single approval stores this value (it does
 /// not add to any remainder) and later root calls reserve from it via CAS.
@@ -303,7 +313,7 @@ impl ActionConfirmationGate {
     }
 
     pub fn is_confirmation_required(&self, action_type: DestructiveActionType) -> bool {
-        if self.settings.is_full_access_mode() {
+        if is_effective_full_access(&self.settings) {
             return false;
         }
         action_type.is_mandatory() || self.settings.confirm_destructive_actions()
@@ -429,6 +439,53 @@ impl ActionConfirmationGate {
             return true;
         }
 
+        tokio::time::timeout(self.timeout, rx)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false)
+    }
+
+    /// Always prompts the user for explicit interactive approval, bypassing `full_access_mode`
+    /// and session allowlists. Used for irreversible destructive actions such as purging
+    /// browser profiles (cookies, logins, storage, and profile data on disk).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn confirm_action_mandatory(
+        &self,
+        action_type: DestructiveActionType,
+        title: impl Into<String>,
+        target_name: impl Into<String>,
+        details: Vec<(String, String)>,
+        destination: impl Into<String>,
+        conversation_id: Option<String>,
+    ) -> bool {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let req = DestructiveActionRequest {
+            id,
+            action_type,
+            title: title.into(),
+            target_name: target_name.into(),
+            details,
+            destination: destination.into(),
+            conversation_id,
+        };
+        let summary = format!("Approval needed: {} — {}", req.title, req.target_name);
+        let (tx, rx) = oneshot::channel();
+        enqueue_pending(&self.pending, PendingSlot { request: req, tx });
+        bump_notify(&self.notify_tx);
+
+        if let Some(cb) = &self.wakeup {
+            cb(&summary);
+        }
+
+        let _guard = ClearOnDrop {
+            id,
+            pending: self.pending.clone(),
+            notify: self.notify_tx.clone(),
+            id_of: |r: &DestructiveActionRequest| r.id,
+        };
+
+        let _turn = self.turn_lock.lock().await;
         tokio::time::timeout(self.timeout, rx)
             .await
             .ok()
@@ -578,7 +635,7 @@ impl RootAccessGate {
         if unattended {
             return self.settings.is_unattended_root_allowed();
         }
-        if self.settings.is_full_access_mode() {
+        if is_effective_full_access(&self.settings) {
             return true;
         }
 
@@ -727,10 +784,10 @@ impl MemoryConsentGate {
     }
 
     pub async fn request(&self, key: &str, content: &str, is_forget: bool) -> MemoryConsentOutcome {
-        if !self.settings.is_memory_enabled() {
+        if !self.settings.is_memory_writes_enabled() {
             return MemoryConsentOutcome::Dismiss;
         }
-        if self.settings.is_full_access_mode() {
+        if is_effective_full_access(&self.settings) {
             return if is_forget {
                 MemoryConsentOutcome::Forget
             } else {
@@ -874,7 +931,7 @@ impl PlanApprovalGate {
     }
 
     pub async fn request_plan(&self, title: &str, steps: Vec<String>) -> PlanApprovalDecision {
-        if steps.is_empty() || self.settings.is_full_access_mode() {
+        if steps.is_empty() || is_effective_full_access(&self.settings) {
             return PlanApprovalDecision::ApproveOnce;
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -987,7 +1044,7 @@ impl SoulPromotionGate {
     }
 
     pub async fn request_promotion(&self, addition: &str, reason: &str) -> bool {
-        if self.settings.is_full_access_mode() {
+        if is_effective_full_access(&self.settings) {
             return true;
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);

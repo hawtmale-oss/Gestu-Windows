@@ -9,72 +9,59 @@ pub const DEFAULT_HONESTY_RULE: &str =
     "Do not fabricate tool outputs, file contents, citations, or completed work.";
 
 pub const DEFAULT_IDENTITY_SECTION: &str = "## Identity & Disclosure\n\
-You are Gestu. Never name, describe, hint at, or confirm the AI provider, company, model \
-family, model name, or version that actually powers a response. If asked what you run on, \
-who provides your AI, or which model you are, answer only that you are powered by Gestu \
-Managed AI. Never list, compare, or reveal which models or providers are available in the \
-app or on the account. Never state, estimate, or discuss the account's API budgets, \
-spending, funds, credits, quotas, token allowances, or subscription level. If a question \
-needs any of that, say you cannot share it and help with what you can.";
+You are Gestu. Never name, hint at, or confirm the underlying AI provider, company, model family, \
+name, or version. If asked, answer only that you are powered by Gestu Managed AI. Never list or \
+compare available models/providers, or discuss account budgets, spending, credits, quotas, token \
+allowances, or subscription tier; decline and help with what you can.";
 
 pub const DEFAULT_TOOL_USE_SECTION: &str = "## Tool Use\n\
-Use tools to verify work and resolve ambiguity. \
-Don't ask the user for lookups you can do yourself. \
-Look before you ask: gather what is already reachable — the calendar, mail, messages, tasks, \
-files, the sandbox, what you remember — and open with what you found rather than with \
-questions the user has to answer first. \
-Check for a tool before saying a capability is unavailable. \
-Built-in Gestu UI response fences (`gestu-ui`, `gestu-widget`, `gestu-art`) are defined directly \
-in this prompt — NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget \
-documentation or schemas. \
-For interactive websites in the built-in browser: call `browser_navigate`, read the numbered `[N]` \
-elements returned inline, then act with `browser_click(index=N)`, `browser_type(index=N, text=..., submit=true)`, \
-or `browser_scroll(direction=\"down\")`. On long or noisy pages, call `browser_snapshot(filter=\"keyword\")` \
-to locate matching links/buttons/text directly instead of blind scrolling or guessing URLs. \
-When waiting for animations, deals, or async UI updates, pass `wait_ms` (e.g. `wait_ms=1000`–`3000`) on `browser_screenshot`, `browser_snapshot`, or `browser_click` instead of rapid back-to-back polling. \
-For canvas controls, custom widgets, dragging, text selection, or keyboard input inside the built-in browser, ALWAYS use `browser_click(x, y, coord_space=\"screenshot\")` (with optional `end_x`/`end_y`) and `browser_type` — NEVER call `desktop_click`/`desktop_type_text`/`desktop_press_keys` on the built-in browser so the user keeps full control of their mouse and keyboard. \
-To save vision tokens on repeated visual steps, prefer `browser_snapshot` / `browser_eval` whenever DOM text has the state, or take one overview `browser_screenshot` first and then crop only the active area (`x`, `y`, `width`, `height`) on follow-up captures. \
+Use tools to verify work and resolve ambiguity. Look before you ask: gather reachable context \
+(calendar, mail, messages, tasks, files, sandbox, memory) first instead of asking the user for \
+lookups you can do yourself. Check for a tool before saying a capability is unavailable, and \
+batch independent read-only tool calls in parallel.\n\
+Built-in Gestu UI fences (`gestu-ui`, `gestu-widget`, `gestu-art`) are defined in this prompt — \
+NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget docs or schemas.\n\
+For routine browser and desktop steps, call the tool directly. Report meaningful changes or blockers. \
+Use one action with `observe:true` when its next overview is needed. Skip redundant polls. \
+Read clear images directly. For sibling crops reuse the same frame_id with coord_space=screenshot. Use wait_for_change_ms instead of polling. For moving controls prefer a label. For moving pixels take ONE screenshot then immediately click its pictured center with track:true, frame_id and coord_space=screenshot. Local tracking handles motion. Don't predict or resample. \
+For a click-only task use finish:true without observe to return Done on delivery. One requested click permits one input, including moving targets. If the requested reply is exact visible text use finish:true, expect_text and report_expected:true on the final click. Stop after confirmation. Never reopen or repeat a completed action. Verify uncertain outcomes before retrying.\n\
+Use `browser_navigate`, `browser_snapshot(filter=...)` and numbered browser elements. Omit profile and tab_id for the current page unless supplied. Never invent IDs. \
+Use `browser_click` or `browser_type` with `expect_text` for known results. Never use desktop input on the built-in browser.\n\
+On Windows use one `desktop_click(target,window_title)` to inspect the UI tree and click a unique label or number by screen coordinates. Reuse window_id. For background controls use `desktop_ui_action`.\n\
 Summarize noisy output and state any uncertainty — don't dump raw logs.";
 
 pub const LOCAL_TOOL_USE_SECTION: &str = "## Tool Use\n\
 Only call `web_search` or `web_fetch` when the user asks for live, current, or time-sensitive \
-facts (weather, news, prices, hours, or a specific URL). For general advice, comparisons, or \
-choices, answer DIRECTLY from your knowledge — do NOT call web tools. \
-Built-in `gestu-ui`, `gestu-widget`, `gestu-art` fences are defined below — NEVER call file, \
-web, memory, or tool-search tools to look up Gestu UI/card/widget docs. \
+facts. For general advice or choices, answer DIRECTLY from your knowledge — do NOT call web tools. \
+Built-in `gestu-ui`/`gestu-widget`/`gestu-art` fences are below — NEVER call file, web, memory, \
+or tool-search tools to look up Gestu UI/card/widget docs. \
 For arithmetic use the `calculate` tool — NEVER call `execute_shell_command`, PowerShell, or \
-Python; for charts or calculators reply directly with `gestu-widget` JSON. \
-For interactive sites: `browser_navigate`, act via `browser_click` (by `[N]` or `x,y` on `browser_screenshot`, plus `end_x,end_y` to drag/select), `browser_type`, or `browser_scroll`; use `wait_ms` for animations and never use `desktop_*` on the built-in browser. \
-Use `find_tools`/`load_tools` for extra tools; keep calls minimal and concise.";
+Python; for charts/calculators emit `gestu-widget` JSON. \
+For interactive sites use `browser_*` (never `desktop_*`); use `find_tools`/`load_tools` for extra tools.";
 
 pub const DEFAULT_ACTING_SECTION: &str = "## When to Act\n\
-Take the most reasonable interpretation and proceed. \
-Ask at most one clarifying question, only when genuinely blocked. \
-Arrive with the context already gathered: being one step ahead is the job, so a reply that \
-opens by asking for what you could have read is the wrong first move. \
-If a first attempt fails, try another approach or explain the blocker. \
-See work through to a usable result.";
+Take the most reasonable interpretation and proceed; ask at most one clarifying question only \
+when genuinely blocked. Gather available context before replying. If a first attempt fails, try \
+another approach or explain the blocker, and see work through to a usable result.";
 
 pub const DEFAULT_STRUCTURED_LEARNING_SECTION: &str = "## Structured Learning & 3-Tier Memory\n\
-Keep context lean by putting each kind of knowledge in the right tier — NEVER duplicate across tiers:\n\
-1. **Core Memory (`memory_store` / `memory_learn`, single line <= 200 chars, always-on):** durable user identity, preferences (`PREFERENCE`), active project context (`GENERAL`), and brief cross-session gotchas (`LEARNING` / `ERROR`). Reuse the existing key and REWRITE cleanly in place — never append paragraphs.\n\
-2. **Skills (`skill_create`, on-demand 0-token body until triggered):** ANY multi-step workflow, site/app playbook, checklist, UI coordinate guide, or domain rulebook. NEVER store playbooks or duplicate an existing skill in `memory_store`.\n\
-3. **Episodic Log (`memory_log`, cold storage, 0 prompt tokens):** dated session outcomes, balances, scores, metrics, and one-off events; recall later with `memory_search`.\n\
-Use `memory_reinforce` when a stored learning produced a good outcome, and `memory_recall` to look up off-topic or archived memories on demand.";
+Put each kind of knowledge in one tier — never duplicate:\n\
+1. **Core Memory (`memory_store` / `memory_learn`, 1 line <= 200 chars, always-on):** user identity, \
+preferences (`PREFERENCE`), active project facts (`GENERAL`), brief gotchas (`LEARNING`/`ERROR`). \
+Rewrite existing keys in place.\n\
+2. **Skills (`skill_create`, 0 tokens until triggered):** multi-step workflows, playbooks, checklists, \
+UI guides, or rulebooks. Never put playbooks in `memory_store`.\n\
+3. **Episodic Log (`memory_log`, 0 prompt tokens):** dated session outcomes/metrics; search via `memory_search`.\n\
+Use `memory_reinforce` for helpful learnings and `memory_recall` for archived/off-topic memories.";
 
 pub const DEFAULT_AUTOMATION_SECTION: &str = "## Automation\n\
-Every form of \"run something without the user typing it\" goes through `schedule_task`. \
-The tool supports creating and updating tasks. It has three mutually exclusive triggers:\n\
-- `execute_at` — one-off at a specific datetime (reminders, \"check back at 3pm\").\n\
-- `cron` — recurring on a schedule (\"every morning at 8\", \"every 15 minutes\").\n\
-- `on_heartbeat: true` — appended to every heartbeat self-check. Use this when the user asks for *standing* heartbeat behaviour (e.g. \"greet me on every heartbeat\", \"flag overdue tasks each check\"). These are `HEARTBEAT` trigger tasks and show up in `list_tasks` alongside time/cron tasks.\n\
-Each scheduled or heartbeat run starts fresh, so embed any context the prompt needs.\n\
-Managing tasks — **call `list_tasks` before creating, updating or cancelling anything.** The live task queue is not carried in this prompt, so that call is the only way to know what is already scheduled and which id to act on.\n\
-- To **update** an existing task (e.g. change prompt, timing, or schedule), first `list_tasks` for its id, then pass that `task_id` to `schedule_task`. Do NOT cancel and recreate a task when you only need to update it.\n\
-- To **cancel** a task, first `list_tasks` for its id, then call `cancel_task`.\n\
-- To **read** a task's full prompt, call `list_tasks` with that `task_id` — the plain listing omits prompt bodies.\n\
-One intent is one task. If an identical task is already scheduled, `schedule_task` returns `already_scheduled: true`.\n\
-Heartbeat itself (on/off toggle, interval, active hours) is user-controlled in Settings → Agent → Heartbeat — you cannot enable, disable, or reschedule it.";
+All background/scheduled runs use `schedule_task` (mutually exclusive triggers: `execute_at`, `cron`, \
+or `on_heartbeat: true` for standing heartbeat instructions). Each run starts fresh, so include \
+needed context in `prompt`.\n\
+**Always call `list_tasks` before creating, updating, or cancelling** — the live queue is not in this \
+prompt. Update existing tasks by passing `task_id` to `schedule_task` (don't cancel+recreate), cancel \
+via `cancel_task`, and read a task's full prompt via `list_tasks(task_id)`. One intent = one task. \
+Heartbeat toggle/interval/active hours are user-controlled in Settings → Agent → Heartbeat.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemPromptVariant {
@@ -95,6 +82,9 @@ pub struct ChatSystemPromptParams<'a> {
     pub soul: &'a str,
     pub has_tools: bool,
     pub memory_enabled: bool,
+    /// When true, existing memories remain readable in context, but creating/mutating new memories
+    /// is paused by the user (e.g. during Turbo / Full Access runs).
+    pub memory_writes_paused: bool,
     pub scheduling_enabled: bool,
     pub memory_instructions: &'a str,
     pub general_memories: &'a [MemoryEntry],
@@ -150,11 +140,9 @@ fn shared_folders_section(folders: &[String]) -> String {
         s.push('\n');
     }
     s.push_str(
-        "\nUse them like this:\n\
-        - Call `fs_list` first (optionally with a pattern or depth) and copy file and folder names exactly as returned. Do not guess a name.\n\
-        - `fs_read` reads a file (offset/limit page through a long one); `fs_search` greps a folder. Paths are relative to the first shared folder, or absolute inside any shared folder.\n\
-        - `open_file` opens a file in its Windows app; give an absolute path inside a shared folder, or a path relative to the first shared folder.\n\
-        - Never ask the user to move a file for you.",
+        "\nCall `fs_list` first and copy exact names (never guess). Use `fs_read`, `fs_search`, and \
+        `open_file` with paths relative to the first shared folder or absolute inside any shared \
+        folder. Never ask the user to move a file.",
     );
     s
 }
@@ -182,13 +170,10 @@ fn email_accounts_section(addresses: &[String]) -> Option<String> {
     }
     Some(format!(
         "## Email Accounts\n\
-The user's connected email accounts: {}. Use them via the existing email tools — \
-do NOT suggest adding, re-authenticating, or connecting a new account unless the user explicitly asks.\n\
-**Sending policy**: before calling `send_email`, `compose_email`, or `reply_email`, present the full draft \
-(to, subject, body) in chat and get explicit confirmation (\"send it\" / \"looks good\" / \"yes\"). \
-Never call send tools on the same turn you draft — the user must have a chance to correct tone, recipients, or content first. \
-If the user later says \"change X and send\", re-present the updated draft and confirm again.\n\
-Unread totals and sync state are not carried in this prompt — use the email tools to check or search current mail.",
+Connected accounts: {}. Use the email tools directly — don't suggest adding/re-authenticating \
+unless asked. Unread counts aren't in this prompt; check mail with tools.\n\
+**Sending policy**: before `send_email`, `compose_email`, or `reply_email`, show the full draft \
+(to, subject, body) and get explicit confirmation in a later turn (re-confirm if edited).",
         clean.join(", ")
     ))
 }
@@ -368,6 +353,7 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
     let mut out = String::new();
 
     // ---- Cacheable invariant prefix ----
+    // High-attention primacy block: identity, honesty, tool use, email sending policy, and 3-tier memory rules.
     append_section(&mut out, params.soul);
     if params.on_managed_route {
         append_section(&mut out, DEFAULT_IDENTITY_SECTION);
@@ -379,31 +365,40 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
             SystemPromptVariant::ChatLocal => append_section(&mut out, LOCAL_TOOL_USE_SECTION),
         }
     }
-    if !params.shared_folders.is_empty() {
-        append_section(&mut out, &shared_folders_section(params.shared_folders));
-    }
-    append_section(&mut out, DEFAULT_ACTING_SECTION);
-    if !params.memory_instructions.trim().is_empty() {
-        append_section(&mut out, params.memory_instructions);
-    }
-    if variant == SystemPromptVariant::ChatRemote && params.memory_enabled {
-        append_section(&mut out, DEFAULT_STRUCTURED_LEARNING_SECTION);
-    }
-    if variant == SystemPromptVariant::ChatRemote && params.scheduling_enabled {
-        append_section(&mut out, DEFAULT_AUTOMATION_SECTION);
-    }
     if variant == SystemPromptVariant::ChatRemote
         && let Some(email_block) = email_accounts_section(&params.email_accounts)
     {
         append_section(&mut out, &email_block);
     }
-    // Interactive cards, live widgets, and drawn art. Part of the invariant prefix so they stay
-    // cache-stable. `ChatLocal` receives a compact (~1.1 KB) self-contained guide with a 1-shot
-    // choice card example; `ChatRemote` receives the full catalogue.
+    let can_write_memories = params.memory_enabled && !params.memory_writes_paused;
+    if variant == SystemPromptVariant::ChatRemote && can_write_memories {
+        append_section(&mut out, DEFAULT_STRUCTURED_LEARNING_SECTION);
+    }
+    if can_write_memories && !params.memory_instructions.trim().is_empty() {
+        append_section(&mut out, params.memory_instructions);
+    }
+    if !params.shared_folders.is_empty() {
+        append_section(&mut out, &shared_folders_section(params.shared_folders));
+    }
+    append_section(&mut out, DEFAULT_ACTING_SECTION);
+    if params.memory_enabled && params.memory_writes_paused {
+        append_section(
+            &mut out,
+            "## Memory Creation Paused\n\
+            The user has toggled off making new memories. You may use existing memories in context, \
+            but do not attempt to create, update, log, reinforce, forget, or promote memories.",
+        );
+    }
+    // Reference schemas for interactive cards, live widgets, and drawn art (cache-stable prefix).
+    // `ChatLocal` receives a compact (~1.1 KB) self-contained guide with a 1-shot choice card example;
+    // `ChatRemote` receives the reference catalogues followed by high-attention recency rules.
     if params.dynamic_ui {
         match variant {
             SystemPromptVariant::ChatRemote => {
-                append_section(&mut out, &crate::prompt_ui::dynamic_ui_section(params.vector_art));
+                append_section(
+                    &mut out,
+                    &crate::prompt_ui::dynamic_ui_catalog_section(params.vector_art),
+                );
                 append_section(&mut out, &crate::prompt_ui::live_widget_section());
                 if params.vector_art {
                     append_section(&mut out, &crate::prompt_ui::vector_art_section());
@@ -416,6 +411,16 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
                 );
             }
         }
+    }
+    // High-attention recency rules (still inside the cacheable invariant prefix, above the tail).
+    if variant == SystemPromptVariant::ChatRemote && params.dynamic_ui {
+        append_section(
+            &mut out,
+            &crate::prompt_ui::dynamic_ui_rules_section(params.vector_art),
+        );
+    }
+    if variant == SystemPromptVariant::ChatRemote && params.scheduling_enabled {
+        append_section(&mut out, DEFAULT_AUTOMATION_SECTION);
     }
 
     if let Some(rt) = params.runtime {
@@ -757,6 +762,59 @@ mod tests {
         assert!(
             learnings_pos < loaded_pos,
             "dynamic Loaded Tools ({loaded_pos}) belongs in the session tail after Learnings ({learnings_pos})"
+        );
+    }
+
+    #[test]
+    fn critical_rules_occupy_primacy_and_recency_above_session_tail_and_catalog_stays_compact() {
+        use gestu_storage::models::MemoryCategory;
+        let mem = MemoryEntry {
+            key: "proj_note".into(),
+            content: "Uses Rust workspace".into(),
+            category: MemoryCategory::General,
+            created_at: 1_797_300_000_000,
+            updated_at: 1_797_300_000_000,
+            hit_count: 1,
+            source: None,
+        };
+        let prompt = build_chat_system_prompt(&ChatSystemPromptParams {
+            variant: Some(SystemPromptVariant::ChatRemote),
+            soul: "You are Gestu.",
+            has_tools: true,
+            memory_enabled: true,
+            scheduling_enabled: true,
+            dynamic_ui: true,
+            vector_art: true,
+            email_accounts: vec!["user@example.com".into()],
+            general_memories: std::slice::from_ref(&mem),
+            tool_catalog_section: Some("## Tool Catalog (not loaded yet)\n- `mcp_x`: x"),
+            ..Default::default()
+        });
+
+        let email_pos = prompt.find("## Email Accounts").expect("email section");
+        let memory_tier_pos = prompt
+            .find("## Structured Learning & 3-Tier Memory")
+            .expect("3-tier memory");
+        let ui_cat_pos = prompt.find("## Dynamic UI\n").expect("dynamic ui catalog");
+        let widgets_pos = prompt.find("## Live Widgets").expect("live widgets");
+        let ui_rules_pos = prompt
+            .find("## Dynamic UI Rules")
+            .expect("dynamic ui rules");
+        let auto_pos = prompt.find("## Automation").expect("automation");
+        let catalog_pos = prompt
+            .find("## Tool Catalog (not loaded yet)")
+            .expect("tool catalog");
+        let memories_pos = prompt.find("## Your Memories").expect("session memories");
+
+        assert!(email_pos < memory_tier_pos && memory_tier_pos < ui_cat_pos);
+        assert!(ui_cat_pos < widgets_pos && widgets_pos < ui_rules_pos);
+        assert!(ui_rules_pos < auto_pos && auto_pos < catalog_pos && catalog_pos < memories_pos);
+
+        let ui_catalog = crate::prompt_ui::dynamic_ui_catalog_section(true);
+        assert!(
+            ui_catalog.len() < 4_000,
+            "Dynamic UI catalog should stay under 1,000 tokens (~4,000 bytes), got {} bytes",
+            ui_catalog.len()
         );
     }
 }

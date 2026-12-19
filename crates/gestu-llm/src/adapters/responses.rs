@@ -10,7 +10,7 @@ use crate::adapters::{StreamRequest, parse_retry_after_secs};
 use crate::catalog::{ReasoningEffortScale, ReasoningRequestMode, responses_endpoint};
 use crate::messages::{
     MAX_REQUEST_MESSAGE_CHARS, OpenAIMessage, OpenAIToolCall, build_openai_chained_messages,
-    build_openai_messages, cap_for_request, with_current_time,
+    build_openai_responses_messages, cap_for_request, with_current_time,
 };
 use crate::sse::{ResponsesStreamState, SseOrBody, read_response_sse_cancellable};
 use crate::stream::{
@@ -114,7 +114,7 @@ where
         let wire = build_openai_chained_messages(req.service, tail, &model_id);
         build_chained_input(&wire)
     } else {
-        let wire = build_openai_messages(
+        let wire = build_openai_responses_messages(
             req.service,
             &prepped,
             req.system_prompt,
@@ -775,9 +775,6 @@ fn normalize_replay_item(
             .get("content")
             .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))?;
         out.insert("content".to_string(), content.clone());
-        if let Some(sum) = raw.get("summary").filter(|v| v.is_array()) {
-            out.insert("summary".to_string(), sum.clone());
-        }
         Some(out)
     }
 }
@@ -860,5 +857,176 @@ fn convert_user_content(content: Option<&Value>) -> Vec<Value> {
             })
             .collect(),
         Some(other) => vec![json!({ "type": "input_text", "text": other.to_string() })],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::service_by_id;
+    use gestu_storage::models::{ChatRole, MessagePart};
+
+    fn make_msg(role: ChatRole, parts: Vec<MessagePart>) -> ChatMessage {
+        ChatMessage {
+            id: "m".into(),
+            role,
+            parts,
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 0,
+            stat: None,
+            created_files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn deepseek_flash_responses_preserves_zero_reasoning_tool_turn_with_exact_call_id() {
+        let svc = service_by_id("deepseek");
+        let history = vec![
+            make_msg(ChatRole::User, vec![MessagePart::Text("Check cart".into())]),
+            make_msg(
+                ChatRole::Assistant,
+                vec![MessagePart::ToolCall {
+                    id: "call_00_yj6v4F3Ko3QS7sHip5a60950".into(),
+                    name: "browser_navigate".into(),
+                    arguments: "{\"url\":\"https://example.com\"}".into(),
+                    thought_signature: None,
+                    responses_reasoning_items: None,
+                }],
+            ),
+            make_msg(
+                ChatRole::Tool,
+                vec![MessagePart::ToolResult {
+                    tool_call_id: Some("call_00_yj6v4F3Ko3QS7sHip5a60950".into()),
+                    tool_name: Some("browser_navigate".into()),
+                    content: "{\"ok\":true}".into(),
+                    duration_ms: Some(120),
+                }],
+            ),
+        ];
+
+        let wire = build_openai_responses_messages(
+            &svc,
+            &history,
+            Some("sys"),
+            "deepseek-flash",
+            true,
+            ThinkingDepth::High,
+        );
+        let input = build_replay_input(&wire, false, false, false, true);
+        let items = input.as_array().expect("input array");
+
+        // Must retain structured function_call + function_call_output with exact call_id
+        // instead of folding into a synthetic user message.
+        assert!(
+            items.iter().any(|it| {
+                it.get("type").and_then(|v| v.as_str()) == Some("function_call")
+                    && it.get("call_id").and_then(|v| v.as_str())
+                        == Some("call_00_yj6v4F3Ko3QS7sHip5a60950")
+            }),
+            "expected preserved function_call item, got: {items:?}"
+        );
+        assert!(
+            items.iter().any(|it| {
+                it.get("type").and_then(|v| v.as_str()) == Some("function_call_output")
+                    && it.get("call_id").and_then(|v| v.as_str())
+                        == Some("call_00_yj6v4F3Ko3QS7sHip5a60950")
+            }),
+            "expected preserved function_call_output item, got: {items:?}"
+        );
+        assert!(
+            !items.iter().any(|it| it.to_string().contains("reasoning trace for the calls below")),
+            "must not fold zero-reasoning Responses API tool call into synthetic user message"
+        );
+    }
+
+    #[test]
+    fn deepseek_flash_responses_replays_interleaved_reasoning_without_summary() {
+        let svc = service_by_id("deepseek");
+        assert!(!svc.reasoning_summaries);
+
+        let mut raw_reasoning = Map::new();
+        raw_reasoning.insert("type".into(), Value::String("reasoning".into()));
+        raw_reasoning.insert("summary".into(), json!([]));
+        raw_reasoning.insert(
+            "content".into(),
+            json!([{ "type": "reasoning_text", "text": "Need to search both files." }]),
+        );
+
+        let history = vec![
+            make_msg(ChatRole::User, vec![MessagePart::Text("Inspect repo".into())]),
+            make_msg(
+                ChatRole::Assistant,
+                vec![
+                    MessagePart::Reasoning("Need to search both files.".into()),
+                    MessagePart::ToolCall {
+                        id: "call_00_a".into(),
+                        name: "fs_read".into(),
+                        arguments: "{\"path\":\"a.rs\"}".into(),
+                        thought_signature: None,
+                        responses_reasoning_items: Some(vec![raw_reasoning]),
+                    },
+                    MessagePart::ToolCall {
+                        id: "call_00_b".into(),
+                        name: "fs_read".into(),
+                        arguments: "{\"path\":\"b.rs\"}".into(),
+                        thought_signature: None,
+                        responses_reasoning_items: None,
+                    },
+                ],
+            ),
+            make_msg(
+                ChatRole::Tool,
+                vec![MessagePart::ToolResult {
+                    tool_call_id: Some("call_00_a".into()),
+                    tool_name: Some("fs_read".into()),
+                    content: "fn a() {}".into(),
+                    duration_ms: Some(4),
+                }],
+            ),
+            make_msg(
+                ChatRole::Tool,
+                vec![MessagePart::ToolResult {
+                    tool_call_id: Some("call_00_b".into()),
+                    tool_name: Some("fs_read".into()),
+                    content: "fn b() {}".into(),
+                    duration_ms: Some(5),
+                }],
+            ),
+        ];
+
+        let wire = build_openai_responses_messages(
+            &svc,
+            &history,
+            None,
+            "deepseek-flash",
+            true,
+            ThinkingDepth::Default,
+        );
+        let input = build_replay_input(&wire, false, false, false, true);
+        let items = input.as_array().expect("input array");
+
+        let reasoning_item = items
+            .iter()
+            .find(|it| it.get("type").and_then(|v| v.as_str()) == Some("reasoning"))
+            .expect("reasoning item should be replayed");
+        assert!(
+            reasoning_item.get("summary").is_none(),
+            "plaintext reasoning replay should omit unsupported summary field: {reasoning_item}"
+        );
+        let call_count = items
+            .iter()
+            .filter(|it| it.get("type").and_then(|v| v.as_str()) == Some("function_call"))
+            .count();
+        let out_count = items
+            .iter()
+            .filter(|it| it.get("type").and_then(|v| v.as_str()) == Some("function_call_output"))
+            .count();
+        assert_eq!(call_count, 2);
+        assert_eq!(out_count, 2);
     }
 }

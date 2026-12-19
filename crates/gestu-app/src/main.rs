@@ -1,6 +1,8 @@
 #![cfg_attr(any(not(debug_assertions), feature = "portable-preview"), windows_subsystem = "windows")]
 
 mod browser_pane;
+mod vision;
+#[cfg(test)] mod control_bench;
 mod chrome_cdp;
 mod mobile_server;
 mod relay_client;
@@ -303,9 +305,8 @@ fn main() {
         }
     };
 
-    let mut geom = ctrl.load_geometry();
-    geom.width = geom.width.max(900.0);
-    geom.height = geom.height.max(620.0);
+    use gestu_win::host::WindowGeometry;
+    let geom = ctrl.load_geometry();
     crate::live_widget::set_controller(Arc::clone(&ctrl));
     crate::inline_widget::set_ui_sender(ctrl.ui_tx.clone());
     crate::inline_widget::set_data_dir(ctrl.data_dir.clone());
@@ -341,7 +342,7 @@ fn main() {
             focus: !ctrl_run.start_minimized,
             show: !ctrl_run.start_minimized,
             app_id: Some("ca.gestu.app".into()),
-            window_min_size: Some(size(px(760.0), px(520.0))),
+            window_min_size: Some(size(px(WindowGeometry::MIN_WIDTH), px(WindowGeometry::MIN_HEIGHT))),
             ..Default::default()
         };
 
