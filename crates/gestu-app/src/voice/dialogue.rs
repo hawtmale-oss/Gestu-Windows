@@ -1,6 +1,7 @@
 //! A short-lived, tool-free conversation alongside the active work turn.
 mod handoff;
 mod context;
+mod phrasing;
 use super::*;
 use gestu_llm::engine::TurnEvent;
 use handoff::Route;
@@ -444,7 +445,9 @@ impl AppController {
         } else {
             worker_context(&chat, "")
         };
-        if let Some(heard) = self.dialogue.recent_speech() {
+        // The local prompt already has the spoken discussion. Injecting the
+        // most recent TTS fragment again can turn a sign-off into a pattern.
+        if !route.local && let Some(heard) = self.dialogue.recent_speech() {
             context.push_str("\nLast spoken words (resolve follow-ups like 'why that?'): ");
             context.push_str(&heard);
         }
@@ -463,9 +466,11 @@ impl AppController {
         // another candidate from an unrelated chat, progress line or queue.
         let voice_decision = has_voice_context && (handoff::confirmation(&utterance)
             || (route.local && context::decision(&utterance)));
+        let persona = self.settings.voice_agent_persona();
+        let literal = phrasing::literal(&utterance);
         let stable = format!(
             "You're Gestu's conversational voice. {}\nHave a natural back-and-forth. Answer directly, usually in one to three short spoken sentences. Connect follow-ups to what the person just heard and the latest developments. Explain what changed and why it matters when relevant. Ask a brief follow-up when useful. Avoid repeated updates and canned acknowledgements. Distinguish drafts, intentions, pending requests and confirmed results. You have no tools. Never invent results. {routing}",
-            self.settings.voice_agent_persona(),
+            persona,
         );
         let snapshot = format!(
             "Worker active={}\nOperations={}\n{}",
@@ -495,7 +500,7 @@ impl AppController {
                 let system = if voice_decision {
                     instructions.to_owned()
                 } else {
-                    format!("{}\n{instructions}", self.settings.voice_agent_persona())
+                    format!("Voice assistant persona (describes you):\n{persona}\n\n{instructions}\nAddress the speaker as 'you'. Never call the speaker by your own name. Respond to the newest request directly. Skip stock greetings, reassurances and sign-offs. Only report completion when main Chat confirms it.")
                 };
                 (system, vec![request], open)
             } else {
@@ -522,7 +527,7 @@ impl AppController {
                 let res = route.engine
                     .run_turn_with_options(
                         TurnParams {
-                            candidates: vec![route.candidate],
+                            candidates: vec![route.candidate.clone()],
                             history,
                             system_prompt: Some(prompt),
                             request_timeout: Some(deadline),
@@ -555,6 +560,7 @@ impl AppController {
                         TurnEvent::TextDelta(t) if spoken.is_empty() => {
                             streamed.push_str(&t);
                             if open_choice.is_none() && let Some(first) = first_sentence(&streamed)
+                                && (literal || phrasing::clean(first, &persona) == first)
                                 && current()
                             {
                                 spoken = first.to_owned();
@@ -601,6 +607,35 @@ impl AppController {
                     }
                 }
             };
+            // A stock acknowledgement alone contains no answer. Give the
+            // local speaker one fresh, tool-free try without its previous
+            // replies. It may only speak, never delegate or retry an action.
+            let mut reply = reply;
+            if local && !literal && !voice_decision && open_choice.is_none()
+                && spoken.is_empty() && current()
+                && reply.as_deref().is_some_and(|s| !s.trim().is_empty() && phrasing::clean(s, &persona).is_empty())
+            {
+                let retry = route.engine.run_turn_with_options(
+                    TurnParams {
+                        candidates: vec![route.candidate],
+                        history: vec![line(ChatRole::User, &utterance)],
+                        system_prompt: Some("Answer the user's latest words directly in one short sentence. Ask for the missing detail if needed. No names, actions, completion claims or sign-offs.".into()),
+                        request_timeout: Some(Duration::from_secs(5)),
+                        allow_tools: false,
+                    },
+                    None, None, None,
+                    TurnOptions { total_privacy: Some(true), dry_run: Some(true), ..Default::default() },
+                );
+                reply = tokio::select! {
+                    biased;
+                    _ = epoch.changed() => return,
+                    result = tokio::time::timeout(Duration::from_secs(5), retry) => result.ok()
+                        .and_then(Result::ok)
+                        .and_then(|h| h.last().filter(|m| m.role == ChatRole::Assistant).map(|m| m.text()))
+                        .filter(|s| !s.to_ascii_uppercase().contains("[WORK]") && !handoff::internal_record(s))
+                        .map(|s| phrasing::clean(&s, &persona)).filter(|s| !s.is_empty()),
+                };
+            }
             if epoch.has_changed().unwrap_or(true) {
                 return;
             }
@@ -643,7 +678,10 @@ impl AppController {
                 Route::Clarify => {
                     format!("{spoken} Which option should I use, and what should I do with it?")
                 }
-                Route::Speak => without_filler(answer, &spoken, &read_recover(&this.dialogue.memory)),
+                Route::Speak => {
+                    let answer = if literal { answer } else { phrasing::clean(&answer, &persona) };
+                    without_filler(answer, &spoken, &read_recover(&this.dialogue.memory))
+                }
             };
             this.dialogue.remember(&utterance, &answer);
             let rest = answer.strip_prefix(&spoken).unwrap_or_default().trim();
