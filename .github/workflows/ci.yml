@@ -48,6 +48,11 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Test
+        # Avoid the hosted user's 8.3 profile alias (RUNNER~1) in fixture
+        # paths. Filesystem and AppContainer tests use canonical paths.
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: |
           & .\scripts\prepare-sherpa.ps1
           cargo test --workspace
