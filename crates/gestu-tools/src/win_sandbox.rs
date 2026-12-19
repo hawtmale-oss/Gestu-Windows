@@ -701,6 +701,7 @@ pub mod imp {
     }
 
     fn read_head_tail_sync(mut file: File, cap_bytes: usize) -> (Vec<u8>, bool) {
+        let count=crate::progress::current();
         let head_cap = (cap_bytes / 4).max(512).min(cap_bytes);
         let tail_cap = cap_bytes.saturating_sub(head_cap);
         let mut head = Vec::with_capacity(head_cap.min(8192));
@@ -714,6 +715,7 @@ pub mod imp {
                 Ok(0) => break,
                 Ok(n) => {
                     total += n;
+                    count.add(n);
                     let mut slice = &buf[..n];
                     if head.len() < head_cap {
                         let take = (head_cap - head.len()).min(slice.len());
@@ -893,8 +895,10 @@ pub mod imp {
         let out_file = unsafe { File::from_raw_handle(out_r as *mut std::ffi::c_void) };
         let err_file = unsafe { File::from_raw_handle(err_r as *mut std::ffi::c_void) };
 
-        let out_thread = std::thread::spawn(move || read_head_tail_sync(out_file, max_stdout));
-        let err_thread = std::thread::spawn(move || read_head_tail_sync(err_file, max_stderr));
+        let count=crate::progress::current();
+        let err_count=count.clone();
+        let out_thread = std::thread::spawn(move || count.run(||read_head_tail_sync(out_file, max_stdout)));
+        let err_thread = std::thread::spawn(move || err_count.run(||read_head_tail_sync(err_file, max_stderr)));
 
         let start = Instant::now();
         let mut timed_out = false;

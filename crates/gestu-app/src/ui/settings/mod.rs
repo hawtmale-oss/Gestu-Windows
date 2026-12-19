@@ -89,6 +89,8 @@ pub struct SettingsInputs {
     pub provider_expanded: Arc<RwLock<Option<std::collections::HashSet<String>>>>,
     /// Local AI: Local Models / Engine cards start expanded; advanced flags start collapsed.
     pub local_models_open: Arc<RwLock<bool>>,
+    pub voice_models_open: Arc<RwLock<bool>>,
+    pub voice_persona_open: Arc<RwLock<bool>>,
     pub local_engines_open: Arc<RwLock<bool>>,
     pub local_advanced_open: Arc<RwLock<bool>>,
     pub backup_sections: Arc<RwLock<BTreeSet<ImportSection>>>,
@@ -258,6 +260,8 @@ impl SettingsInputs {
             mcp_preset_open: Arc::new(RwLock::new(false)),
             provider_expanded: Arc::new(RwLock::new(None)),
             local_models_open: Arc::new(RwLock::new(true)),
+            voice_models_open: Arc::new(RwLock::new(false)),
+            voice_persona_open: Arc::new(RwLock::new(false)),
             local_engines_open: Arc::new(RwLock::new(true)),
             local_advanced_open: Arc::new(RwLock::new(false)),
             backup_sections: Arc::new(RwLock::new(all_backup)),

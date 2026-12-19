@@ -89,6 +89,35 @@ pub struct LiveToolCall {
     pub started_at: Instant,
 }
 
+impl LiveToolCall {
+    /// Only aggregate counts reach the desktop. The command may contain secrets.
+    pub fn progress(&self, now:Instant)->Option<String>{
+        let secs=now.saturating_duration_since(self.started_at).as_secs();
+        if secs<2 {return None}
+        let amount=gestu_tools::progress::amount(&self.id).unwrap_or(0);
+        let time=format!("{}:{:02}",secs/60,secs%60);
+        let label=match self.name.as_str(){
+            "fs_search" if amount>0 => format!("Scanning files · {amount} checked"),
+            "fs_search"|"fs_list" => "Scanning files".into(),
+            "fs_read" => "Reading a file".into(),
+            "execute_shell_command" => {
+                let cmd=self.detail.to_ascii_lowercase();
+                let action=if ["get-childitem","select-string","-recurse","rg ","dir /s","enumeratefiles"].iter().any(|p|cmd.contains(p)){
+                    "Scanning files"
+                }else if cmd.contains("get-content") || cmd.contains("readalltext") {
+                    "Reading files"
+                }else{"PowerShell"};
+                if amount==0 {format!("{action} · waiting for output")}
+                else if amount>=1048576 {format!("{action} · {:.1} MB received",amount as f64/1048576.)}
+                else if amount>=1024 {format!("{action} · {} KB received",amount/1024)}
+                else {format!("{action} · {amount} B received")}
+            }
+            _=>return None
+        };
+        Some(format!("{time} · {label}"))
+    }
+}
+
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.chars().count() <= max_chars {

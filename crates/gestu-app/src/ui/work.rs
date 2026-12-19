@@ -86,6 +86,11 @@ fn cached(messages: &Arc<Vec<ChatMessage>>) -> Arc<Contents> {
     })
 }
 
+/// Same confirmed outputs as Work, without scanning the disk or chat links.
+pub(crate) fn created_files(messages: &Arc<Vec<ChatMessage>>) -> Vec<CreatedFile> {
+    cached(messages).files.clone()
+}
+
 fn collect(messages: &[ChatMessage]) -> Contents {
     let mut data = Contents::default();
     let mut plans = HashMap::new();

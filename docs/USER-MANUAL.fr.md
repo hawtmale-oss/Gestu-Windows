@@ -513,7 +513,8 @@ que vous puissiez le relire.
    bloqué en mode **Total Privacy**. Les voix Windows restent disponibles.
 3. Sélectionnez **Voice** ou appuyez sur **F9**. Parlez en anglais, puis
    marquez une pause. Les mots affichés en direct sont provisoires.
-   Gestu envoie la transcription finale au service sélectionné.
+   L’agent vocal reçoit la transcription finale. Si vous désactivez cet
+   agent, la transcription passe directement au service de discussion.
 4. Le micro s’arrête pendant la préparation et la lecture de la réponse.
    Attendez que **Listening** réapparaisse pour reprendre la parole.
 5. Dites **stop listening** pendant l’écoute, cliquez sur **End** ou
@@ -521,10 +522,54 @@ que vous puissiez le relire.
    Quitter Chat, changer de conversation ou de service arrête l’écoute.
 
 Jenny utilise Sherpa-ONNX sur ce PC. Zipformer affiche les mots et
-repère les pauses. Whisper affine les transcriptions de moins de
-28 secondes. Au-delà, Gestu utilise la transcription en direct. L’audio
+repère les pauses. Le modèle local sélectionné peut corriger les mots
+en direct. Il vérifie ensuite la transcription finale, en découpant les
+longs enregistrements en plusieurs segments si nécessaire. L’audio
 reste en mémoire. Le texte envoyé est conservé dans la conversation.
 Des silences répétés mettent fin à la session.
+
+### Choisir le modèle et le style de l’agent vocal
+
+Dans **Settings → Local AI → Voice agent model**, cliquez sur **Choose local
+model**. Sélectionnez **Use for voice** à côté du modèle ou **Browse for
+GGUF…** pour choisir un fichier sur ce PC. Attendez que **Ready** apparaisse.
+Le modèle reste en mémoire pour les conversations et les résumés vocaux.
+Le modèle de discussion habituel exécute les tâches que vous confiez à Gestu.
+Si ce modèle est hébergé à distance, les consignes peuvent quitter le PC.
+Cliquez sur **Use automatic** pour libérer la mémoire du modèle dédié.
+
+Cliquez sur **Edit persona** pour préciser le style des réponses. Par exemple,
+« Réponds brièvement et rappelle mon choix avant de transmettre la tâche. »
+Cliquez sur **Save persona**. Le changement prend effet dès la prochaine
+réponse vocale et laisse intactes les consignes de discussion.
+
+### Relire les dernières réponses sur le bureau
+
+Le bandeau s’agrandit pendant les longues réponses. Utilisez la molette
+pour lire la suite ou cliquez sur **−** pour masquer le texte plus tôt.
+Après la lecture, l’échange le plus ancien s’efface en premier. Survolez
+le bandeau pour relire les deux derniers échanges. Maintenez **Ctrl** en
+utilisant la molette pour régler l’opacité. Pour masquer le texte même au
+survol, activez **Settings → Voice & Audio → Desktop ticker & control glow
+→ Status only**.
+
+Cliquez sur le bandeau pour le garder ouvert. **History** affiche jusqu’à
+120 messages récents de la discussion et de la session vocale en cours.
+Utilisez la molette ou les flèches pour parcourir les messages. **Jump to
+latest** revient aux derniers échanges. Les échanges vocaux disparaissent
+à la fin de la session. Les messages de la discussion restent accessibles.
+
+**Files** regroupe les fichiers créés et signalés dans cette discussion.
+Cliquez sur un dossier pour en afficher ou masquer le contenu. Cliquez
+sur un fichier pour le sélectionner dans l’Explorateur. Cliquez sur le
+titre ou sur **×** pour fermer le panneau.
+
+Pendant une recherche, la discussion et le bandeau indiquent le temps
+écoulé et le nombre de fichiers examinés. Pour PowerShell, le compteur
+affiche le volume de données reçues. Une commande peut rester silencieuse
+pendant son exécution. Gestu conserve jusqu’à 8 Mio de sortie standard
+et 1 Mio d’erreurs par commande. L’outil **read_result** permet de
+parcourir ces données par pages ou d’y chercher du texte.
 
 ### Mot d’activation facultatif sous Windows
 

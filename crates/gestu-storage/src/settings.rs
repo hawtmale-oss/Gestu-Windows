@@ -47,6 +47,7 @@ pub const KEY_DRY_RUN_MODE: &str = "dry_run_mode";
 pub const KEY_FIRST_NIGHT_COMPLETED: &str = "first_night_completed";
 pub const KEY_READ_REPLIES_ALOUD: &str = "read_replies_aloud";
 pub const KEY_VOICE_CONVERSATIONAL_AGENT: &str = "voice_conversational_agent";
+const KEY_LOCAL_VOICE_MODEL: &str = "windows_local_voice_gguf";
 pub const KEY_VOICE_SPOKEN_PROGRESS: &str = "voice_spoken_progress";
 pub const KEY_VOICE_AGENT_PERSONA: &str = "voice_agent_persona";
 pub const KEY_BROWSER_ENGINE: &str = "browser_engine";
@@ -973,6 +974,20 @@ impl AppSettings {
     }
     pub fn set_voice_conversational_agent(&self, enabled: bool) {
         self.store.put_bool(KEY_VOICE_CONVERSATIONAL_AGENT, enabled);
+    }
+
+    /// An empty path retains automatic model selection. This is independent
+    /// of the service and model used for chat and tool execution.
+    pub fn local_voice_model(&self) -> String {
+        self.store.get_string(KEY_LOCAL_VOICE_MODEL).unwrap_or_default()
+    }
+
+    pub fn set_local_voice_model(&self, path: &str) {
+        if path.trim().is_empty() {
+            self.store.remove(KEY_LOCAL_VOICE_MODEL);
+        } else {
+            self.store.put_string(KEY_LOCAL_VOICE_MODEL, path.trim());
+        }
     }
 
     pub fn voice_spoken_progress(&self) -> bool {

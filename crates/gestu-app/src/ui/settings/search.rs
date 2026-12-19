@@ -35,6 +35,7 @@ pub mod card_ids {
 
     pub const SERVICES_PROVIDERS: &str = "services.providers";
     pub const SERVICES_LOCAL_MODELS: &str = "services.local_models";
+    pub const LOCAL_VOICE: &str = "services.local_voice";
     pub const SERVICES_LOCAL_ENGINES: &str = "services.local_engines";
     pub const SERVICES_PRO: &str = "services.free_pro";
 
@@ -201,6 +202,14 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             "free cloud trial 5 replies pro unlock one time monthly subscription managed ai licence license activation code key quota seat upgrade buy",
         ),
         // 4. Local AI
+        (
+            "svc-local-voice",
+            card_ids::LOCAL_VOICE,
+            SettingsSection::LocalAi,
+            "Voice agent model",
+            "Choose a local GGUF for spoken conversations and summaries",
+            "local voice agent language model gguf bonsai hands free context dialogue speech persona system prompt instructions",
+        ),
         (
             "svc-local-models",
             card_ids::SERVICES_LOCAL_MODELS,

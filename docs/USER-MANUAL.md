@@ -468,8 +468,10 @@ starts dictation and leaves the words in the message field for you to review.
    build, installation downloads about 301 MB. It requires a connection
    and is disabled under Total Privacy. You can also choose a Windows voice.
 3. Choose **Voice** in the composer or press **F9**. Wait for **Listening**, speak in English
-   and pause. Live words are provisional. Gestu sends the finished text
-   to your selected chat service automatically.
+   and pause. When the local speech pack is active, Gestu revisits recent
+   audio as you speak. The live words can change. The voice agent receives the
+   finished transcript. With the conversational agent off, the transcript
+   goes directly to your chat service.
 4. Gestu pauses the microphone while it answers and reads the reply.
    Wait for **Listening** before speaking again.
 5. Say **stop listening** during a listening turn, click **End**, or press
@@ -477,10 +479,51 @@ starts dictation and leaves the words in the message field for you to review.
    Chat, changing conversations or changing the service ends voice chat.
 
 Jenny uses Sherpa-ONNX on your PC. Zipformer produces partial text and
-detects pauses. For turns under 28 seconds, Whisper refines the transcript.
-Longer turns use the streaming transcript. The audio stays in memory
+detects pauses. Your selected offline recognizer checks the final transcript,
+splitting longer recordings into chunks as needed. The audio stays in memory
 and the sent text becomes part of the chat. Short, distinct turns work
 best. After repeated silence, the microphone session ends.
+
+### Choose a voice model and persona
+
+In **Settings → Local AI → Voice agent model**, click **Choose local model**.
+Click **Use for voice** next to a model or **Browse for GGUF…** to choose a
+file on this PC. Wait for **Ready**. The model stays in memory for voice
+conversations and spoken summaries. Your chat model still handles tasks
+you ask Gestu to carry out. If it uses a cloud provider, task instructions
+can leave the PC. Select **Use automatic** to release the dedicated model.
+
+Choose **Edit persona** to describe how Gestu should respond. For example,
+“Keep replies brief and repeat my chosen option before sending work.”
+Click **Save persona**. The change applies to the next voice reply and
+leaves your chat instructions intact.
+
+### Read recent replies on the desktop
+
+The ticker expands during long replies. Scroll to read more or click
+**−** to tuck the text away early. After playback, the older exchange
+fades first. Hover over the status bar to read the last two exchanges
+again. Hold **Ctrl** while scrolling to adjust opacity. For a private
+display, enable **Settings → Voice & Audio → Desktop ticker & control
+glow → Status only**. Hovering then keeps the words hidden.
+
+Click the ticker to keep it open. **History** shows up to 120 recent
+messages from this chat and the current voice session. Use the wheel or
+arrows to move through them. **Jump to latest** returns to new messages.
+Ending voice clears the voice session. Chat messages remain available.
+
+**Files** groups the outputs recorded by this chat by folder. Click a
+folder to expand or collapse it. Click a file to select it in Explorer.
+The list reflects what Gestu recorded when it created the files. Changes
+made in other applications may leave an old entry. Click the header or
+**×** to close the panel. Drag to reposition the ticker.
+
+During a file search, Chat and the unpinned ticker show the elapsed time
+and number of files checked. For PowerShell, the counter measures output
+received. A command may stay quiet while working. Large results can be
+searched or read in pages using **read_result**. Gestu captures up to
+8 MiB of standard output and 1 MiB of errors per command. Above these
+limits, ask for a smaller range of the source file.
 
 ### Optional wake word on Windows
 

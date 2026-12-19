@@ -719,134 +719,147 @@ impl Tool for FsSearchTool {
             if !resolved.path.is_dir() {
                 return Value::String(format!("Error: {} is not a folder.", resolved.path.display()));
             }
-            let pattern = args.get("pattern").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
-            let compiled_glob = pattern.and_then(compile_glob);
-            let use_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
-            let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
-            let context_lines = args
-                .get("context_lines")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).min(6))
-                .unwrap_or(0);
-            let mode = args
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_else(|| "content".to_string());
-            let include_ignored = args
-                .get("include_ignored")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            // Keep the runtime free for voice and steering. Dropping the
+            // awaiting future also stops the walk at the next entry.
+            let query = query.to_owned();
+            let visited = crate::progress::current();
+            let searching = std::sync::Arc::new(());
+            let alive = std::sync::Arc::downgrade(&searching);
+            let result = tokio::task::spawn_blocking(move || {
+                let query = query.as_str();
+                let pattern = args.get("pattern").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                let compiled_glob = pattern.and_then(compile_glob);
+                let use_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+                let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
+                let context_lines = args
+                    .get("context_lines")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).min(6))
+                    .unwrap_or(0);
+                let mode = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "content".to_string());
+                let include_ignored = args
+                    .get("include_ignored")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
 
-            let compiled_re = if use_regex {
-                match regex::RegexBuilder::new(query)
-                    .case_insensitive(!case_sensitive)
-                    .size_limit(2 * 1024 * 1024)
-                    .build()
-                {
-                    Ok(re) => Some(re),
-                    Err(e) => return Value::String(format!("Error: invalid regex '{query}': {e}")),
-                }
-            } else {
-                None
-            };
-            let q_lower = query.to_ascii_lowercase();
-            let line_matches = |line: &str| -> bool {
-                if let Some(ref re) = compiled_re {
-                    re.is_match(line)
-                } else if case_sensitive {
-                    line.contains(query)
-                } else {
-                    line.to_ascii_lowercase().contains(&q_lower)
-                }
-            };
-
-            let mut hits = Vec::new();
-            let mut hit_count = 0usize;
-            let mut truncated = false;
-            walk_dir_respecting_ignore(
-                &resolved.path,
-                &resolved.root_path,
-                SEARCH_DEPTH,
-                include_ignored,
-                &mut |p, rel| {
-                    if p.is_dir() {
-                        return true;
-                    }
-                    if let Some(pat) = pattern
-                        && !glob_matches_compiled(compiled_glob.as_ref(), pat, rel)
+                let compiled_re = if use_regex {
+                    match regex::RegexBuilder::new(query)
+                        .case_insensitive(!case_sensitive)
+                        .size_limit(2 * 1024 * 1024)
+                        .build()
                     {
-                        return true;
+                        Ok(re) => Some(re),
+                        Err(e) => return Value::String(format!("Error: invalid regex '{query}': {e}")),
                     }
-                    let Ok(meta) = fs::metadata(p) else { return true; };
-                    if meta.len() > SEARCH_MAX_FILE_BYTES { return true; }
-                    let Ok(bytes) = fs::read(p) else { return true; };
-                    if is_binary(&bytes) { return true; }
-                    let text = String::from_utf8_lossy(&bytes);
-                    let lines: Vec<&str> = text.lines().collect();
-                    let mut file_matches = Vec::new();
-                    for (idx, line) in lines.iter().enumerate() {
-                        if line_matches(line) {
-                            file_matches.push(idx);
+                } else {
+                    None
+                };
+                let q_lower = query.to_ascii_lowercase();
+                let line_matches = |line: &str| -> bool {
+                    if let Some(ref re) = compiled_re {
+                        re.is_match(line)
+                    } else if case_sensitive {
+                        line.contains(query)
+                    } else {
+                        line.to_ascii_lowercase().contains(&q_lower)
+                    }
+                };
+
+                let mut hits = Vec::new();
+                let mut hit_count = 0usize;
+                let mut truncated = false;
+                walk_dir_respecting_ignore(
+                    &resolved.path,
+                    &resolved.root_path,
+                    SEARCH_DEPTH,
+                    include_ignored,
+                    &mut |p, rel| {
+                        if alive.strong_count() == 0 { return false; }
+                        if p.is_dir() {
+                            return true;
                         }
-                    }
-                    if file_matches.is_empty() {
-                        return true;
-                    }
-                    match mode.as_str() {
-                        "files_with_matches" => {
-                            hits.push(rel.to_string());
-                            hit_count += 1;
-                            if hit_count >= SEARCH_HIT_CAP {
-                                truncated = true;
-                                return false;
+                        visited.add(1);
+                        if let Some(pat) = pattern
+                            && !glob_matches_compiled(compiled_glob.as_ref(), pat, rel)
+                        {
+                            return true;
+                        }
+                        let Ok(meta) = fs::metadata(p) else { return true; };
+                        if meta.len() > SEARCH_MAX_FILE_BYTES { return true; }
+                        let Ok(bytes) = fs::read(p) else { return true; };
+                        if is_binary(&bytes) { return true; }
+                        let text = String::from_utf8_lossy(&bytes);
+                        let lines: Vec<&str> = text.lines().collect();
+                        let mut file_matches = Vec::new();
+                        for (idx, line) in lines.iter().enumerate() {
+                            if line_matches(line) {
+                                file_matches.push(idx);
                             }
                         }
-                        "count" => {
-                            hits.push(format!("{rel}: {}", file_matches.len()));
-                            hit_count += 1;
-                            if hit_count >= SEARCH_HIT_CAP {
-                                truncated = true;
-                                return false;
-                            }
+                        if file_matches.is_empty() {
+                            return true;
                         }
-                        _ => {
-                            for m_idx in file_matches {
-                                if context_lines > 0 {
-                                    let lo = m_idx.saturating_sub(context_lines);
-                                    let hi = (m_idx + context_lines).min(lines.len() - 1);
-                                    for j in lo..=hi {
-                                        let sep = if j == m_idx { ':' } else { '-' };
-                                        let snippet: String = lines[j].chars().take(240).collect();
-                                        hits.push(format!("{rel}{sep}{}{sep} {snippet}", j + 1));
-                                    }
-                                    hits.push("--".to_string());
-                                } else {
-                                    let snippet: String = lines[m_idx].trim().chars().take(240).collect();
-                                    hits.push(format!("{rel}:{}: {snippet}", m_idx + 1));
-                                }
+                        match mode.as_str() {
+                            "files_with_matches" => {
+                                hits.push(rel.to_string());
                                 hit_count += 1;
                                 if hit_count >= SEARCH_HIT_CAP {
                                     truncated = true;
                                     return false;
                                 }
                             }
+                            "count" => {
+                                hits.push(format!("{rel}: {}", file_matches.len()));
+                                hit_count += 1;
+                                if hit_count >= SEARCH_HIT_CAP {
+                                    truncated = true;
+                                    return false;
+                                }
+                            }
+                            _ => {
+                                for m_idx in file_matches {
+                                    if context_lines > 0 {
+                                        let lo = m_idx.saturating_sub(context_lines);
+                                        let hi = (m_idx + context_lines).min(lines.len() - 1);
+                                        for j in lo..=hi {
+                                            let sep = if j == m_idx { ':' } else { '-' };
+                                            let snippet: String = lines[j].chars().take(240).collect();
+                                            hits.push(format!("{rel}{sep}{}{sep} {snippet}", j + 1));
+                                        }
+                                        hits.push("--".to_string());
+                                    } else {
+                                        let snippet: String = lines[m_idx].trim().chars().take(240).collect();
+                                        hits.push(format!("{rel}:{}: {snippet}", m_idx + 1));
+                                    }
+                                    hit_count += 1;
+                                    if hit_count >= SEARCH_HIT_CAP {
+                                        truncated = true;
+                                        return false;
+                                    }
+                                }
+                            }
                         }
+                        true
+                    },
+                );
+                if hits.is_empty() {
+                    Value::String("No matches.".into())
+                } else {
+                    let mut body = hits.join("\n");
+                    if truncated {
+                        body.push_str(&format!(
+                            "\n…[truncated at {SEARCH_HIT_CAP} hits; narrow with path/pattern or use mode='files_with_matches']"
+                        ));
                     }
-                    true
-                },
-            );
-            if hits.is_empty() {
-                Value::String("No matches.".into())
-            } else {
-                let mut body = hits.join("\n");
-                if truncated {
-                    body.push_str(&format!(
-                        "\n…[truncated at {SEARCH_HIT_CAP} hits; narrow with path/pattern or use mode='files_with_matches']"
-                    ));
+                    Value::String(body)
                 }
-                Value::String(body)
-            }
+            }).await;
+            drop(searching);
+            result.unwrap_or_else(|e| Value::String(format!("Error: file search stopped: {e}")))
         })
     }
 }

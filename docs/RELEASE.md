@@ -36,7 +36,7 @@ There is exactly **one version number** for a release:
 
 | Source | Value |
 |---|---|
-| `Cargo.toml` → `[workspace.package] version` (currently `2.8.2`) | **the** version |
+| `Cargo.toml` → `[workspace.package] version` | Current release version |
 | Every crate (`gestu-app`, `gestu-win`, …) | `version.workspace = true` — inherits the above |
 | MSI version / filename `Gestu-<version>.msi` | parsed from `Cargo.toml` by `scripts/build-msi.ps1` |
 | Git tag | `v<version>`, e.g. `v2.8.2` |

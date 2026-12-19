@@ -556,10 +556,15 @@ impl ToolRegistry {
             let reading = matches!(resolved_name, "desktop_screenshot" | "desktop_ui_tree"
                 | "desktop_active_window" | "browser_snapshot" | "browser_screenshot"
                 | "browser_read" | "desktop_find" | "desktop_observe").then(crate::activity::reading);
-            let out_val = if gestu_llm::control::is_control(resolved_name) {
+            let mut out_val = if gestu_llm::control::is_control(resolved_name) {
                 crate::control::scope(&self.context,&args,job).await
+            } else if matches!(resolved_name,"fs_search"|"execute_shell_command") {
+                crate::progress::track(call_id,job).await
             } else { job.await };
             drop(reading);
+            if resolved_name == "execute_shell_command" {
+                crate::powershell::page_output(&mut out_val,&self.result_store);
+            }
             let mut raw_content = match &out_val {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),

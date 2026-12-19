@@ -77,19 +77,38 @@ impl ToolResultStore {
         tool_name: Option<&str>,
         content: &str,
     ) -> Option<StoredToolResult> {
+        self.record_bounded(result_id, tool_name, content, self.max_result_chars)
+    }
+
+    // Pipe capture has already bounded each stream. Keep it page-able without
+    // running a second, much smaller cap over the middle and tail.
+    pub(crate) fn record_shell(&self, content: &str) -> Option<StoredToolResult> {
+        let id = format!("ps_{}", uuid::Uuid::new_v4().simple());
+        self.record_bounded(
+            &id,
+            Some("execute_shell_command"),
+            content,
+            8 * 1024 * 1024 + 512,
+        )
+    }
+
+    fn record_bounded(
+        &self,
+        result_id: &str,
+        tool_name: Option<&str>,
+        content: &str,
+        limit: usize,
+    ) -> Option<StoredToolResult> {
         let safe_id = Self::sanitize_id(result_id)?;
         let _ = fs::create_dir_all(&self.dir);
 
         let original_chars = content.chars().count();
-        let (stored_text, is_capped) = if original_chars <= self.max_result_chars {
+        let (stored_text, is_capped) = if original_chars <= limit {
             (content.to_string(), false)
         } else {
-            let prefix: String = content.chars().take(self.max_result_chars).collect();
+            let prefix: String = content.chars().take(limit).collect();
             (
-                format!(
-                    "{prefix}\n…[cut at {} of {original_chars} chars]",
-                    self.max_result_chars
-                ),
+                format!("{prefix}\n…[cut at {} of {original_chars} chars]", limit),
                 true,
             )
         };
@@ -177,9 +196,8 @@ impl ToolResultStore {
             };
         }
 
-        let chars: Vec<char> = content.chars().collect();
-        let total = chars.len();
-        let start = offset.unwrap_or(0);
+        let total = content.chars().count();
+        let start = offset.unwrap_or(0).min(total);
         let req_len = length.unwrap_or(0);
         let page_len = if req_len == 0 {
             DEFAULT_READ_RESULT_LENGTH
@@ -188,12 +206,7 @@ impl ToolResultStore {
         }
         .clamp(MIN_READ_RESULT_LENGTH, MAX_READ_RESULT_LENGTH);
 
-        let end = start.saturating_add(page_len).min(total);
-        let page: String = if start >= total {
-            String::new()
-        } else {
-            chars[start..end].iter().collect()
-        };
+        let page: String = content.chars().skip(start).take(page_len).collect();
         let actual_end = start + page.chars().count();
 
         let mut out = format!("[chars {start}–{actual_end} of {total}]\n{page}");
@@ -210,8 +223,19 @@ impl ToolResultStore {
             if hits.len() >= max_lines {
                 break;
             }
-            if line.to_ascii_lowercase().contains(&needle) {
-                let snippet: String = line.trim_end_matches('\r').chars().take(MAX_GREP_LINE_CHARS).collect();
+            if let Some(at) = line.to_ascii_lowercase().find(&needle) {
+                // A single line can be a multi-megabyte JSON document. Return
+                // the actual match instead of always showing the first bytes.
+                let from = line[..at]
+                    .char_indices()
+                    .rev()
+                    .nth(76)
+                    .map_or(0, |(i, _)| i);
+                let snippet: String = line[from..]
+                    .trim_end_matches('\r')
+                    .chars()
+                    .take(MAX_GREP_LINE_CHARS)
+                    .collect();
                 hits.push(format!("{}: {snippet}", idx + 1));
             }
         }

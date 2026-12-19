@@ -16,6 +16,7 @@ pub mod lsp;
 pub mod mcp;
 pub mod patch_tool;
 pub mod powershell;
+pub mod progress;
 pub mod registry;
 pub mod scoped_fs;
 pub mod shell_jobs;
@@ -365,6 +366,43 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn powershell_large_file_middle_is_searchable_after_a_real_read() {
+        let tmp=tempfile_dir("ps_read");
+        let settings=AppSettings::new(Arc::new(InMemorySettings::new()));
+        let reg=ToolRegistry::new(test_context(settings,tmp.clone()), crate::all_builtin_tools());
+        let data=format!("FIRST{}MIDDLE_CHECK{}LAST","A".repeat(1_100_000),"B".repeat(1_100_000));
+        std::fs::write(tmp.join("big.txt"),data).unwrap();
+        let id="ps-file-test";
+        let read=reg.invoke_by_name_with_id(id,"execute_shell_command",
+            json!({"command":"$ErrorActionPreference='Stop'; [Console]::Out.WriteLine((Get-Content -LiteralPath .\\big.txt -Raw)); [Console]::Out.Flush(); Start-Sleep -Milliseconds 500"}));
+        tokio::pin!(read);
+        let mut measured=0;
+        let out=loop {
+            tokio::select!{
+                v=&mut read=>break v,
+                _=tokio::time::sleep(std::time::Duration::from_millis(25))=>{
+                    measured=measured.max(crate::progress::amount(id).unwrap_or(0));
+                }
+            }
+        };
+        assert!(out.succeeded,"{}",out.content.chars().take(3000).collect::<String>());
+        assert!(measured>1_000_000,"received {measured} during command. {}",out.content.chars().take(640).collect::<String>());
+        assert_eq!(crate::progress::amount(id),None);
+        assert!(out.content.len()<16000);
+        let result:Value=serde_json::from_str(&out.content).unwrap();
+        assert_eq!(result["stdout_capture_capped"],false);
+        assert!(out.content.contains("FIRST") && out.content.contains("LAST"));
+        assert!(!out.content.contains("MIDDLE_CHECK"));
+        for query in [json!({"grep":"middle_check"}),json!({"offset":1_099_990,"length":500})] {
+            let mut args=query;
+            args["id"]=result["stdout_id"].clone();
+            let page=reg.invoke_by_name("read_result",args).await;
+            assert!(page.succeeded && page.content.contains("MIDDLE_CHECK"),"{}",page.content);
+        }
+        let _=std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
@@ -1313,6 +1351,11 @@ mod tests {
             r2.stdout
         );
 
+        let huge=session.run("[Console]::Write('BEGIN' + ('X' * 2000000) + 'LAST')",Duration::from_secs(12)).await.unwrap();
+        assert!(huge.success && huge.truncated && huge.stdout.starts_with("BEGIN") && huge.stdout.ends_with("LAST"));
+        assert!(huge.stdout.len()<33000);
+        let after=session.run("Write-Output 'READY_AGAIN'",Duration::from_secs(10)).await.unwrap();
+        assert_eq!(after.stdout,"READY_AGAIN");
         session.close().await;
         #[cfg(windows)]
         {

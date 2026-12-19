@@ -2,6 +2,9 @@
 //! speech in this process and never forward a transcript outside an open turn.
 use super::{FinalRecognizer, ListenOptions, Listener, audio};
 use crate::preprocess;
+#[cfg(test)]
+mod live_replay;
+mod preview;
 use std::{
     collections::VecDeque,
     io::{self, BufRead},
@@ -377,7 +380,8 @@ fn run_session(
 ) -> Result<(), String> {
     let hands_free = mode != Mode::Once;
     let mut listener: Option<Listener> = None;
-    let mut final_rec: Option<FinalRecognizer> = None;
+    let mut final_rec = None;
+    let mut preview = preview::Preview::default();
     let mut speech: Vec<f32> = Vec::new();
     let mut pre_roll: VecDeque<f32> = VecDeque::new();
     let mut speech_started = false;
@@ -410,6 +414,7 @@ fn run_session(
                         interrupted_at = None;
                         keep_cue_audio = false;
                         if mode.enter_playback() {
+                            preview.reset();
                             quiet = 0;
                             if let Some(eng) = listener.as_mut() {
                                 eng.reset();
@@ -434,10 +439,10 @@ fn run_session(
         if listener.is_none() {
             emit("READY");
             listener = Some(Listener::new(root, opts.pause_timeout_secs)?);
-            if hands_free && final_rec.is_none() {
+            if final_rec.is_none() {
                 // Keep the offline recognizer warm in persistent voice sessions so hotwords
                 // ("Hey G", "Agent", "One more ting", "Chill out") and replies verify in ~150ms.
-                final_rec = FinalRecognizer::load(root, &opts.asr_model_id).ok();
+                final_rec = FinalRecognizer::load(root, &opts.asr_model_id).ok().map(std::sync::Arc::new);
             }
         }
         let engine = listener.as_mut().unwrap();
@@ -448,6 +453,7 @@ fn run_session(
             // Only a leading, explicit cue can keep the current utterance.
             // Ordinary playback boundaries must discard queued speaker echo.
             if !keep_cue_audio {
+                preview.reset();
                 engine.reset();
                 speech.clear();
                 pre_roll.clear();
@@ -523,8 +529,14 @@ fn run_session(
         }
 
         let elapsed = captured.duration_since(*start.get_or_insert(captured));
-        if changed && mode.accepts_turn() && !engine.partial.is_empty() {
-            emit(&format!("PARTIAL:{}", engine.partial));
+        // A revised caption is display-only. Wake, interruption, endpoint
+        // detection and the final fallback all use the original stream.
+        if mode.accepts_turn() && !engine.partial.is_empty() && !done {
+            if let Some(caption) = preview.update(
+                &engine.partial, &speech, rate, trailing_quiet_ms, final_rec.as_ref(),
+            ) {
+                emit(&format!("PARTIAL:{caption}"));
+            }
         }
         // Waiting for silence while the speakers are playing can prevent a
         // barge-in or stop-recording command entirely. Fire immediately on a
@@ -583,6 +595,7 @@ fn run_session(
         if !done && !vad_done && (mode.accepts_turn() || elapsed < Duration::from_secs(5)) {
             return Ok(false);
         }
+        preview.reset();
         let text = std::mem::take(&mut engine.partial);
         if mode == Mode::Once {
             final_turn = Some((text, rate));
@@ -606,7 +619,7 @@ fn run_session(
             // Verify short spoken bursts with our warm cached Whisper/Parakeet recognizer!
             if speech_active_ms >= 160 && !speech.is_empty() {
                 if final_rec.is_none() {
-                    final_rec = FinalRecognizer::load(root, &opts.asr_model_id).ok();
+                    final_rec = FinalRecognizer::load(root, &opts.asr_model_id).ok().map(std::sync::Arc::new);
                 }
                 if let Some(rec) = final_rec.as_ref()
                     && let Ok(refined) = rec.transcribe(&text, rate, &speech)
@@ -651,7 +664,7 @@ fn run_session(
                 quiet = 0;
                 emit("PROCESSING");
                 if final_rec.is_none() {
-                    final_rec = Some(FinalRecognizer::load(root, &opts.asr_model_id)?);
+                    final_rec = Some(std::sync::Arc::new(FinalRecognizer::load(root, &opts.asr_model_id)?));
                 }
                 let result = final_rec
                     .as_ref()
@@ -699,7 +712,7 @@ fn run_session(
         emit("PROCESSING");
         let rec = match final_rec {
             Some(r) => r,
-            None => FinalRecognizer::load(root, &opts.asr_model_id)?,
+            None => std::sync::Arc::new(FinalRecognizer::load(root, &opts.asr_model_id)?),
         };
         let text = rec.transcribe(&partial, hz, &speech)?;
         if !text.is_empty() {

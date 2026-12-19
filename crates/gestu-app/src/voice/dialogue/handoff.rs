@@ -107,7 +107,22 @@ fn payload(answer: &str) -> Option<&str> {
     None
 }
 
+pub(super) fn asks_for_choice(s: &str) -> bool {
+    let lower = s.trim().to_lowercase();
+    let question = lower.rsplit(['.', '!', '\n']).next().unwrap_or("").trim();
+    question.ends_with('?') && (question.starts_with("which ") || question.contains(" or "))
+}
+
+pub(super) fn internal_record(s: &str) -> bool {
+    let start = s.trim_start();
+    start.starts_with("Sent for work, completion unconfirmed:")
+        || start.starts_with('{') || start.starts_with("```json")
+}
+
 pub(super) fn resolve(answer: &str, utterance: &str, has_voice_context: bool) -> Route {
+    if internal_record(answer) {
+        return Route::Clarify;
+    }
     let Some(body) = payload(answer) else {
         if answer
             .trim_start()
@@ -168,6 +183,17 @@ pub(super) fn resolve(answer: &str, utterance: &str, has_voice_context: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_choice_is_different_from_approval_and_receipts_are_never_spoken() {
+        assert!(asks_for_choice("I can prepare either. PDF or HTML?"));
+        assert!(asks_for_choice("Which one should I use?"));
+        assert!(!asks_for_choice("Prepare the notes for tomorrow?"));
+        assert!(matches!(
+            resolve("Sent for work, completion unconfirmed: Create a document", "go ahead", true),
+            Route::Clarify
+        ));
+    }
 
     #[test]
     fn confirmation_becomes_selected_task_with_constraints() {

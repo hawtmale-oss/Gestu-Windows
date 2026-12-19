@@ -1889,7 +1889,7 @@ pub fn render_voice(
         .child(settings_card_with(palette, false, |card| {
             use crate::voice::overlay::*;
             let mut card=card.child(card_header(IconName::AudioLines, "Desktop ticker & control glow",
-                Some("Drag to move. Double-click to fold. Scroll over the ticker to adjust opacity."), palette));
+                Some("Click for History and Files. Drag to move. Hover for recent messages. Click − to hide early or double-click to keep it folded. Scroll long text or hold Ctrl and scroll to adjust opacity."), palette));
             for (key,title,hint,default) in [
                 (SHOW,"Always-on-top ticker","Follow the active task and switch to voice automatically when you talk. Shows the last two exchanges between tasks.",true),
                 (PRIVATE,"Status only","Hide conversation text and live task summaries on the desktop.",false),
@@ -1958,6 +1958,12 @@ pub fn render_voice(
                             palette,
                             move |_, cx| {
                                 c_conv.settings.set_voice_conversational_agent(!conv_agent);
+                                if conv_agent {
+                                    let voice = c_conv.voice_llama.clone();
+                                    c_conv.runtime.spawn(async move { voice.shutdown().await; });
+                                } else {
+                                    c_conv.warm_voice_model();
+                                }
                                 cx.refresh_windows();
                             },
                         )
@@ -1978,61 +1984,7 @@ pub fn render_voice(
                             },
                         )
                     })
-                    .child(field_label("Voice Agent Persona Prompt", palette))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                            .child("Shapes the voice agent's spoken personality and live task narration. Say “Hold on” or “Hey Gestu” to interrupt mid-sentence, or “Chill out” to stop recording."),
-                    )
-                    .child(themed_textarea_box(
-                        palette,
-                        Textarea::new(&inputs.voice_agent_persona),
-                    ))
-                    .child({
-                        let persona_in = inputs.voice_agent_persona.clone();
-                        let persona_reset_in = inputs.voice_agent_persona.clone();
-                        let c_save_p = ctrl.clone();
-                        let c_reset_p = ctrl.clone();
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .child(action_pill_icon(
-                                "voice-persona-save",
-                                Some(IconName::Save),
-                                "Save Persona",
-                                true,
-                                false,
-                                palette,
-                                move |_, cx| {
-                                    let val = persona_in.read(cx).value().to_string();
-                                    c_save_p.settings.set_voice_agent_persona(&val);
-                                    let _ = c_save_p.ui_tx.send(UiNotification::StatusMessage(
-                                        "Voice agent persona saved.".into(),
-                                    ));
-                                    cx.refresh_windows();
-                                },
-                            ))
-                            .child(action_pill_icon(
-                                "voice-persona-reset",
-                                Some(IconName::RotateCcw),
-                                "Reset Friendly Default",
-                                false,
-                                false,
-                                palette,
-                                move |window, cx| {
-                                    let def = gestu_storage::settings::DEFAULT_VOICE_AGENT_PERSONA;
-                                    c_reset_p.settings.set_voice_agent_persona(def);
-                                    persona_reset_in.update(cx, |s, c| s.set_value(def, window, c));
-                                    let _ = c_reset_p.ui_tx.send(UiNotification::StatusMessage(
-                                        "Voice agent persona reset to friendly default.".into(),
-                                    ));
-                                    cx.refresh_windows();
-                                },
-                            ))
-                    })
+                    .child(voice_persona_editor(ctrl, palette, inputs))
                     .child(
                         div()
                             .flex()
@@ -3058,4 +3010,69 @@ pub fn render_voice(
                 )
             },
         ))
+}
+
+pub(super) fn voice_persona_editor(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    inputs: &SettingsInputs,
+) -> Div {
+    div().w_full().min_w_0().flex().flex_col().gap(px(8.0))
+        .child(field_label("Voice persona prompt", palette))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child("Describe how the voice agent should speak, handle corrections and ask questions. Changes apply to the next voice reply and spoken summaries. Chat instructions stay separate."),
+        )
+        .child(themed_textarea_box(
+            palette,
+            Textarea::new(&inputs.voice_agent_persona),
+        ))
+        .child({
+            let persona_in = inputs.voice_agent_persona.clone();
+            let persona_reset_in = inputs.voice_agent_persona.clone();
+            let c_save_p = ctrl.clone();
+            let c_reset_p = ctrl.clone();
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(action_pill_icon(
+                    "voice-persona-save",
+                    Some(IconName::Save),
+                    "Save persona",
+                    true,
+                    false,
+                    palette,
+                    move |window, cx| {
+                        let val = persona_in.read(cx).value().to_string();
+                        c_save_p.settings.set_voice_agent_persona(&val);
+                        let saved = c_save_p.settings.voice_agent_persona();
+                        persona_in.update(cx, |s, c| s.set_value(saved, window, c));
+                        let _ = c_save_p.ui_tx.send(UiNotification::StatusMessage(
+                            "Voice agent persona saved.".into(),
+                        ));
+                        cx.refresh_windows();
+                    },
+                ))
+                .child(action_pill_icon(
+                    "voice-persona-reset",
+                    Some(IconName::RotateCcw),
+                    "Restore default",
+                    false,
+                    false,
+                    palette,
+                    move |window, cx| {
+                        let def = gestu_storage::settings::DEFAULT_VOICE_AGENT_PERSONA;
+                        c_reset_p.settings.set_voice_agent_persona(def);
+                        persona_reset_in.update(cx, |s, c| s.set_value(def, window, c));
+                        let _ = c_reset_p.ui_tx.send(UiNotification::StatusMessage(
+                            "Voice agent persona reset to friendly default.".into(),
+                        ));
+                        cx.refresh_windows();
+                    },
+                ))
+        })
 }

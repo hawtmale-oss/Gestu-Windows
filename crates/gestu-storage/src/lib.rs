@@ -169,6 +169,28 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_voice_settings_reopen_without_changing_chat() {
+        let store = Arc::new(InMemorySettings::new());
+        let s = AppSettings::new(store.clone());
+        let chat = s.current_service_id();
+        let config = s.local_engine_launch_config();
+        let default_persona = s.voice_agent_persona();
+        assert!(s.local_voice_model().is_empty());
+        s.set_local_voice_model(r"C:\Models\sample.gguf");
+        s.set_voice_agent_persona("Keep it short. Ask before acting.");
+        let next = AppSettings::new(store);
+        assert_eq!(next.current_service_id(), chat);
+        assert_eq!(next.local_engine_launch_config(), config);
+        assert_eq!(next.local_voice_model(), r"C:\Models\sample.gguf");
+        assert_eq!(next.voice_agent_persona(), "Keep it short. Ask before acting.");
+        next.set_local_voice_model("");
+        assert!(s.local_voice_model().is_empty());
+        assert_eq!(next.voice_agent_persona(), "Keep it short. Ask before acting.");
+        next.set_voice_agent_persona(" ");
+        assert_eq!(next.voice_agent_persona(), default_persona);
+    }
+
+    #[test]
     fn memory_store_enforces_50_entry_cap_and_evicts_lowest_hit_count() {
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
         let store = MemoryStore::new(settings);

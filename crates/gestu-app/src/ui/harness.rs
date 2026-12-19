@@ -35,7 +35,7 @@ use crate::ui::tokens::{
 
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_TERMINAL_LINES: usize = 600;
-const SHELL_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+const SHELL_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessSandboxMode {
@@ -171,6 +171,7 @@ pub struct HarnessWorkspaceState {
     preview_editor_synced: RwLock<Option<PathBuf>>,
     terminal_lines: RwLock<Vec<HarnessTerminalLine>>,
     terminal_running: RwLock<bool>,
+    terminal_elapsed: RwLock<u64>,
     observed_files: RwLock<Vec<PathBuf>>,
     modified_files: RwLock<Vec<PathBuf>>,
     ps_session: Arc<tokio::sync::Mutex<Option<PersistentPowerShellSession>>>,
@@ -264,6 +265,7 @@ impl HarnessWorkspaceState {
                 is_error: false,
             }]),
             terminal_running: RwLock::new(false),
+            terminal_elapsed: RwLock::new(0),
             observed_files: RwLock::new(Vec::new()),
             modified_files: RwLock::new(Vec::new()),
             ps_session: Arc::new(tokio::sync::Mutex::new(None)),
@@ -980,6 +982,7 @@ impl HarnessWorkspaceState {
             return;
         }
 
+        *write_recover(&self.terminal_elapsed)=0;
         *write_recover(&self.terminal_running) = true;
         self.trigger_refresh();
 
@@ -1000,7 +1003,18 @@ impl HarnessWorkspaceState {
             }
 
             let run_res = if let Some(session) = slot.as_ref() {
-                session.run(&cmd, SHELL_COMMAND_TIMEOUT).await
+                let started=std::time::Instant::now();
+                let run=session.run(&cmd,SHELL_COMMAND_TIMEOUT);
+                tokio::pin!(run);
+                loop {
+                    tokio::select!{
+                        result=&mut run=>break result,
+                        _=tokio::time::sleep(Duration::from_secs(1))=>{
+                            *write_recover(&this.terminal_elapsed)=started.elapsed().as_secs();
+                            this.trigger_refresh();
+                        }
+                    }
+                }
             } else {
                 Err("PowerShell session unavailable".to_string())
             };
@@ -2772,7 +2786,7 @@ fn render_powershell_tab(
                                     .whitespace_nowrap()
                                     .text_size(px(11.0))
                                     .text_color(argb_to_hsla(palette.primary))
-                                    .child("Running…"),
+                                    .child(format!("Running · {}s", *read_recover(&state.terminal_elapsed))),
                             )
                         }),
                 )

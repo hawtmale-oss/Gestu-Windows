@@ -2189,7 +2189,10 @@ pub fn render_chat(
                             .gap(px(22.0))
                             .children(rendered_messages)
                             .when(is_streaming, |el| {
-                                let status_label = if stream_status.is_empty() {
+                                let status_label = if let Some(progress)=active_tools.iter()
+                                    .find_map(|t|t.progress(std::time::Instant::now())) {
+                                    progress
+                                } else if stream_status.is_empty() {
                                     "Answering…".to_string()
                                 } else {
                                     stream_status.clone()

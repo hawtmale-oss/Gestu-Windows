@@ -1,5 +1,6 @@
 //! A short-lived, tool-free conversation alongside the active work turn.
 mod handoff;
+mod context;
 use super::*;
 use gestu_llm::engine::TurnEvent;
 use handoff::Route;
@@ -109,24 +110,12 @@ impl Dialogue {
         let preview = reply
             .strip_prefix("Sent for work, completion unconfirmed: ")
             .unwrap_or(reply);
-        items.push((excerpt(user, 180), excerpt(preview, 180)));
+        items.push((excerpt(user, 1200), excerpt(preview, 1800)));
         drop(items);
         let mut m = write_recover(&self.memory);
         m.push(line(ChatRole::User, user));
         m.push(line(ChatRole::Assistant, reply));
-        // Up to 16 exchanges. Keep complete pairs under a character budget.
-        let mut chars = 0;
-        let keep = m
-            .rchunks_exact(2)
-            .take(16)
-            .take_while(|pair| {
-                chars += pair.iter().map(|v| v.text().chars().count()).sum::<usize>();
-                chars <= 12_000
-            })
-            .count()
-            * 2;
-        let discard = m.len() - keep;
-        m.drain(..discard);
+        context::trim(&mut m);
     }
     pub fn caption(&self) -> Option<String> {
         self.recent_speech()
@@ -143,10 +132,20 @@ impl Dialogue {
         }
         items
     }
+
+    /// A pinned ticker can read recent completed turns without copying the
+    /// session archive on each refresh. Ending voice clears this source.
+    pub(super) fn ticker_log(&self, last: &mut String) -> Option<Vec<ChatMessage>> {
+        let memory = read_recover(&self.memory);
+        let newest = memory.last().map_or("", |m| m.id.as_str());
+        if newest == last { return None; }
+        *last = newest.to_owned();
+        Some(memory[memory.len().saturating_sub(120)..].to_vec())
+    }
 }
 
 /// Retain the latest detail even when the beginning of the message is long.
-fn excerpt(text: &str, limit: usize) -> String {
+pub(super) fn excerpt(text: &str, limit: usize) -> String {
     let s = text.trim();
     if s.chars().take(limit + 1).count() <= limit {
         return s.to_owned();
@@ -253,7 +252,7 @@ fn direct_work(text: &str) -> bool {
 
 pub(super) fn first_sentence(s: &str) -> Option<&str> {
     // Wait for a word boundary so a decimal or partial control token is never spoken.
-    if s.trim_start()
+    if handoff::internal_record(s) || s.trim_start()
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("[WORK"))
     {
@@ -286,18 +285,18 @@ impl AppController {
         if self.dialogue_enabled() {
             let request = self.active_voice_task_context().unwrap_or_default();
             let mut items = write_recover(&self.dialogue.ticker);
-            let request = excerpt(&request, 180);
+            let request = excerpt(&request, 1200);
             if let Some(last) = items
                 .iter_mut()
                 .rev()
                 .find(|(q, a)| *q == request || *a == request)
             {
-                last.1 = excerpt(&text, 180);
+                last.1 = excerpt(&text, 1800);
             } else {
                 if items.len() >= 2 {
                     items.remove(0);
                 }
-                items.push((request, excerpt(&text, 180)));
+                items.push((request, excerpt(&text, 1800)));
             }
         }
         // Publish before checking the floor so a simultaneous handoff cannot miss us.
@@ -353,17 +352,17 @@ impl AppController {
         }
         let utterance = text.trim().to_owned();
         let has_voice_context = !read_recover(&self.dialogue.memory).is_empty();
+        let dedicated = !self.settings.local_voice_model().is_empty();
         let needs_context =
             handoff::confirmation(text) || (has_voice_context && handoff::refers_back(text));
-        if !needs_context
-            && (direct_work(text)
-                || (self.active_runtime().is_active() && correction(text))
-                || !read_recover(&self.pending_attachments).is_empty())
+        if !needs_context && (!read_recover(&self.pending_attachments).is_empty()
+            || (!dedicated && (direct_work(text)
+                || (self.active_runtime().is_active() && correction(text)))))
         {
             self.pass_to_worker(text, utterance, "");
             return true;
         }
-        let Some(candidate) = self.voice_narrator_candidate(true) else {
+        let Some(route) = self.voice_route() else {
             if needs_context {
                 self.say_dialogue("Which action and option should I use?".into());
             } else {
@@ -414,9 +413,12 @@ impl AppController {
         // A short acceptance belongs to the spoken proposal. Do not offer
         // another candidate from an unrelated chat, progress line or queue.
         let voice_decision = has_voice_context && handoff::confirmation(&utterance);
-        let prompt = format!(
-            "You're Gestu's conversational voice. {}\nHave a natural back-and-forth. Answer directly, usually in one to three short spoken sentences. Connect follow-ups to what the person just heard and the latest developments. Explain what changed and why it matters when relevant. Ask a brief follow-up when useful. Avoid repeated updates and canned acknowledgements. Distinguish drafts, intentions, pending requests and confirmed results. You have no tools. Never invent results. {routing}\nSeparate worker snapshot (context only)\nWorker active={}\nOperations={}\n{}",
+        let stable = format!(
+            "You're Gestu's conversational voice. {}\nHave a natural back-and-forth. Answer directly, usually in one to three short spoken sentences. Connect follow-ups to what the person just heard and the latest developments. Explain what changed and why it matters when relevant. Ask a brief follow-up when useful. Avoid repeated updates and canned acknowledgements. Distinguish drafts, intentions, pending requests and confirmed results. You have no tools. Never invent results. {routing}",
             self.settings.voice_agent_persona(),
+        );
+        let snapshot = format!(
+            "Worker active={}\nOperations={}\n{}",
             rt.is_active(),
             if voice_decision { "" } else { &tools },
             if voice_decision {
@@ -429,8 +431,28 @@ impl AppController {
                 )
             }
         );
-        let mut history = read_recover(&self.dialogue.memory).clone();
-        history.push(line(ChatRole::User, &utterance));
+        let local = route.local;
+        let (prompt, history, open_choice) = {
+            let m = read_recover(&self.dialogue.memory);
+            if local {
+                let open = voice_decision.then(|| m.last().map(|v| v.text())).flatten()
+                    .filter(|s| handoff::asks_for_choice(s));
+                let mut history = context::local(&m, &utterance);
+                history.push(context::request(&utterance, &snapshot, voice_decision));
+                (format!("{stable}\n{}", context::RULES), history, open)
+            } else {
+                let mut history = context::automatic(&m);
+                history.push(line(ChatRole::User, &utterance));
+                (format!("{stable}\nSeparate worker snapshot (context only)\n{snapshot}"), history, None)
+            }
+        };
+        let deadline = if !local {
+            Duration::from_secs(10)
+        } else if self.voice_llama.status_snapshot().state == LocalEngineState::Ready {
+            Duration::from_secs(25)
+        } else {
+            Duration::from_secs(75)
+        };
         let this = self.clone();
         self.runtime.spawn(async move {
             // STT and debug callers may be outside Tokio. The warm speaker owns a timer.
@@ -439,21 +461,20 @@ impl AppController {
             }
             let (tx, mut rx) = mpsc::unbounded_channel();
             let turn = async {
-                let res = this
-                    .engine
+                let res = route.engine
                     .run_turn_with_options(
                         TurnParams {
-                            candidates: vec![candidate],
+                            candidates: vec![route.candidate],
                             history,
                             system_prompt: Some(prompt),
-                            request_timeout: Some(Duration::from_secs(10)),
+                            request_timeout: Some(deadline),
                             allow_tools: false,
                         },
                         None,
                         Some(&tx),
                         None,
                         TurnOptions {
-                            total_privacy: Some(this.settings.total_privacy_mode()),
+                            total_privacy: Some(local || this.settings.total_privacy_mode()),
                             dry_run: Some(true),
                             wire_tap_agent: Some("main/voice-dialogue".into()),
                             ..Default::default()
@@ -475,7 +496,7 @@ impl AppController {
                     match event {
                         TurnEvent::TextDelta(t) if spoken.is_empty() => {
                             streamed.push_str(&t);
-                            if let Some(first) = first_sentence(&streamed)
+                            if open_choice.is_none() && let Some(first) = first_sentence(&streamed)
                                 && current()
                             {
                                 spoken = first.to_owned();
@@ -507,8 +528,20 @@ impl AppController {
             let reply = tokio::select! {
                 biased;
                 _=epoch.changed()=>return,
-                res=tokio::time::timeout(Duration::from_secs(10),run)=>res.ok().and_then(Result::ok)
-                    .and_then(|h|h.last().filter(|m|m.role==ChatRole::Assistant).map(|m|m.text()))
+                res=tokio::time::timeout(deadline,run)=>match res {
+                    Ok(Ok(h))=>h.last().filter(|m|m.role==ChatRole::Assistant).map(|m|m.text()),
+                    other => {
+                        if local {
+                            let reason = match other {
+                                Ok(Err(e)) => e.to_string(),
+                                _ => "Timed out waiting for the local model.".to_owned(),
+                            };
+                            let _ = this.ui_tx.send(UiNotification::StatusMessage(
+                                format!("Local voice model could not answer. {reason}")));
+                        }
+                        None
+                    }
+                }
             };
             if epoch.has_changed().unwrap_or(true) {
                 return;
@@ -519,7 +552,7 @@ impl AppController {
                 this.hand_back_voice();
                 return;
             }
-            let answer = reply.unwrap_or_else(|| {
+            let answer = open_choice.or(reply).unwrap_or_else(|| {
                 if spoken.is_empty() {
                     "I couldn't answer that just now. Could you try again?".into()
                 } else {
@@ -730,7 +763,7 @@ mod tests {
         for n in 0..20 {
             d.remember("question", &format!("reply {n}"));
         }
-        assert_eq!(read_recover(&d.memory).len(), 32);
+        assert_eq!(context::automatic(&read_recover(&d.memory)).len(), 32);
         let epoch = d.epoch.subscribe();
         d.thinking.store(true, Ordering::SeqCst);
         *write_recover(&d.tail) = Some("old speech".into());

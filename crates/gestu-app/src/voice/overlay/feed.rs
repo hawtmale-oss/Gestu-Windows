@@ -46,9 +46,13 @@ fn task(rt: &TurnRuntime, now: Instant) -> Option<Card> {
 
     // Use only tool names and a few known status categories. Neither tool
     // arguments/output nor private reasoning belong on an always-on-top window.
-    let tool = read_recover(&rt.active_tools)
-        .first()
-        .map(|t| humanize_tool_name(&t.name));
+    let tool = {
+        let tools=read_recover(&rt.active_tools);
+        if let Some(progress)=tools.iter().find_map(|t|t.progress(now)) {
+            return Some(Card{title:"Task in progress".into(),text:progress,follow_tail:false})
+        }
+        tools.first().map(|t| humanize_tool_name(&t.name))
+    };
     let status = read_recover(&rt.stream_status);
     let mut action = if let Some(name) = tool {
         name
@@ -92,7 +96,12 @@ fn source(signal: Signal, user_speaking: bool, pending: bool) -> Source {
     }
 }
 
-pub(super) fn current(c: &AppController, rt: &TurnRuntime, signal: Signal) -> Option<Card> {
+pub(super) fn current(
+    c: &AppController,
+    rt: &TurnRuntime,
+    signal: Signal,
+    hover: bool,
+) -> Option<Card> {
     let voice = c.voice_mode();
     match source(
         signal,
@@ -102,7 +111,7 @@ pub(super) fn current(c: &AppController, rt: &TurnRuntime, signal: Signal) -> Op
         Source::VoiceReply => {
             let spoken = read_recover(&c.voice_live_status)
                 .chars()
-                .take(650)
+                .take(4000)
                 .collect::<String>();
             if !spoken.trim().is_empty() {
                 return Some(Card {
@@ -132,6 +141,20 @@ pub(super) fn current(c: &AppController, rt: &TurnRuntime, signal: Signal) -> Op
                 text,
                 follow_tail: true,
             });
+        }
+        // Once playback ends the header remains as the hover target. While
+        // the worker is active its public progress still has the floor.
+        Source::Task if !rt.is_active() && voice => None,
+        Source::Task if !rt.is_active() && hover => {
+            let last = read_recover(&rt.latest_public)
+                .clone()
+                .filter(|p| p.final_reply)?;
+            let text = clean(&last.text);
+            (!text.is_empty()).then(|| Card {
+                title: "Task · Result".into(),
+                text,
+                follow_tail: false,
+            })
         }
         Source::Task => task(rt, Instant::now()),
     }
@@ -183,6 +206,12 @@ mod tests {
         let card = task(&rt, now).unwrap();
         assert_eq!(card.title, "Task · Running a command");
         assert_eq!(card.text, "Checking two.");
+        let waiting = task(&rt,now+Duration::from_secs(13)).unwrap();
+        assert!(waiting.text.contains("waiting for output") && !waiting.text.contains("private"));
+        rt.finish_tool("id","execute_shell_command");
+        rt.start_tool("scan".into(),"execute_shell_command".into(),r#"{"command":"Get-ChildItem -Recurse private"}"#);
+        let scan = task(&rt,now+Duration::from_secs(80)).unwrap();
+        assert!(scan.text.contains("Scanning files") && !scan.text.contains("private"));
         assert!(task(&TurnRuntime::new("other"), now).is_none());
         *write_recover(&rt.latest_public) = Some(PublicExcerpt {
             at: now,

@@ -2,6 +2,7 @@
 //! labels feed the progress channel. Final responses supersede progress.
 
 mod dialogue;
+pub(crate) mod local;
 pub(crate) mod overlay;
 pub use dialogue::Dialogue;
 
@@ -997,9 +998,14 @@ impl AppController {
             return fallback;
         }
 
-        let Some(narrator) = self.voice_narrator_candidate(true) else {
+        let Some(route) = self.voice_route() else {
             return fallback;
         };
+        // A spoken result can use the built-in cleaner immediately while the
+        // dedicated model is answering a question or loading for the first time.
+        if route.local && (self.voice_llama.is_busy() || self.voice_llama.status_snapshot().state != LocalEngineState::Ready) {
+            return fallback;
+        }
 
         let persona = self.settings.voice_agent_persona();
         let task_ctx = self.active_voice_task_context();
@@ -1026,9 +1032,9 @@ impl AppController {
             created_files: Vec::new(),
         };
 
-        let rewrite_fut = self.engine.run_turn_with_options(
+        let rewrite_fut = route.engine.run_turn_with_options(
             TurnParams {
-                candidates: vec![narrator],
+                candidates: vec![route.candidate],
                 history: vec![req_msg],
                 system_prompt: Some(sys_prompt),
                 request_timeout: Some(Duration::from_secs(7)),
@@ -1038,7 +1044,7 @@ impl AppController {
             None,
             None,
             TurnOptions {
-                total_privacy: Some(self.settings.total_privacy_mode()),
+                total_privacy: Some(route.local || self.settings.total_privacy_mode()),
                 dry_run: Some(true),
                 wire_tap_agent: Some("main/voice-reply".to_string()),
                 ..Default::default()
@@ -1214,7 +1220,7 @@ impl AppController {
         {
             return;
         }
-        if self.chat_setup_issue().is_some() {
+        if self.voice_setup_issue().is_some() {
             return;
         }
         self.end_voice_session();
@@ -1224,6 +1230,7 @@ impl AppController {
         self.capture.waiting.store(true, Ordering::SeqCst);
         self.capture.barge_in.store(false, Ordering::SeqCst);
         self.voice_mode.store(true, Ordering::SeqCst);
+        self.warm_voice_model();
         self.toggle_dictation();
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
@@ -1240,10 +1247,11 @@ impl AppController {
         self.capture.waiting.store(hands_free, Ordering::SeqCst);
         self.capture.barge_in.store(false, Ordering::SeqCst);
         self.voice_mode.store(true, Ordering::SeqCst);
+        self.warm_voice_model();
         // Even if an agent turn is ALREADY streaming when the user activates Voice Mode, arm the
         // persistent command mic so barge-in ("Hold on") and "Chill out" work immediately.
         if persistent && !self.is_dictating.load(Ordering::SeqCst) {
-            if let Some(issue) = self.chat_setup_issue() {
+            if let Some(issue) = self.voice_setup_issue() {
                 self.end_voice_session();
                 let _ = self.ui_tx.send(UiNotification::StatusMessage(issue));
                 return;
@@ -1289,7 +1297,7 @@ impl AppController {
             return;
         }
         if !self.is_dictating.load(Ordering::SeqCst) {
-            if let Some(issue) = self.chat_setup_issue() {
+            if let Some(issue) = self.voice_setup_issue() {
                 self.end_voice_session();
                 let _ = self.ui_tx.send(UiNotification::StatusMessage(issue));
                 return;

@@ -29,6 +29,40 @@ const DELETE_PREFIX: &str = "*** Delete File: ";
 const UPDATE_PREFIX: &str = "*** Update File: ";
 
 const MAX_SESSION_OUTPUT_CHARS: usize = 32_000;
+
+/// Bound each read even if a tool writes a huge line (minified JSON, logs,
+/// Console.Write). Consume all bytes and keep both ends of the response.
+async fn read_session_output<R:tokio::io::AsyncBufRead+Unpin>(
+    reader:&mut R,marker:&str
+) -> Result<(String,i32,bool),String> {
+    use tokio::io::AsyncReadExt;
+    let mut buffer=Vec::with_capacity(8192);
+    let mut head=Vec::new();
+    let mut tail=VecDeque::new();
+    let mut total=0usize;
+    let mut at_start=true;
+    loop {
+        buffer.clear();
+        let n=(&mut *reader).take(8192).read_until(b'\n',&mut buffer).await
+            .map_err(|e|format!("Failed reading persistent PowerShell stdout: {e}"))?;
+        if n==0{return Err("Persistent PowerShell session exited unexpectedly".into())}
+        if at_start && let Some(bytes)=buffer.strip_prefix(marker.as_bytes()){
+            let code=String::from_utf8_lossy(bytes).trim().parse::<i32>()
+                .map_err(|_|"Invalid PowerShell completion code".to_string())?;
+            let truncated=total>head.len()+tail.len();
+            if truncated { head.extend_from_slice(b"\n[... middle of output omitted ...]\n"); }
+            head.extend(tail);
+            let text=String::from_utf8_lossy(&head);
+            return Ok((text.trim_end_matches(['\r','\n']).into(),code,truncated))
+        }
+        at_start=buffer.ends_with(b"\n");
+        total=total.saturating_add(n);
+        let take=(MAX_SESSION_OUTPUT_CHARS/4-head.len()).min(n);
+        head.extend_from_slice(&buffer[..take]);
+        tail.extend(buffer[take..].iter().copied());
+        tail.drain(..tail.len().saturating_sub(MAX_SESSION_OUTPUT_CHARS*3/4));
+    }
+}
 const MAX_JOB_LOG_LINES: usize = 500;
 const MAX_INSTRUCTION_FILE_BYTES: u64 = 32 * 1024;
 
@@ -1015,39 +1049,7 @@ impl PersistentPowerShellSession {
             .await
             .map_err(|e| format!("Failed flushing persistent PowerShell stdin: {e}"))?;
 
-        let read_res = tokio::time::timeout(timeout, async {
-            let mut stdout_acc = String::new();
-            let mut truncated = false;
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let n = inner
-                    .stdout
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|e| format!("Failed reading persistent PowerShell stdout: {e}"))?;
-                if n == 0 {
-                    return Err("Persistent PowerShell session exited unexpectedly".to_string());
-                }
-                let trimmed_eol = line.trim_end_matches(['\r', '\n']);
-                if let Some(code_str) = trimmed_eol.strip_prefix(&marker_prefix) {
-                    let exit_code = code_str.trim().parse::<i32>().unwrap_or(0);
-                    return Ok((stdout_acc, exit_code, truncated));
-                }
-                if stdout_acc.len() < MAX_SESSION_OUTPUT_CHARS {
-                    let remaining = MAX_SESSION_OUTPUT_CHARS - stdout_acc.len();
-                    if line.len() <= remaining {
-                        stdout_acc.push_str(&line);
-                    } else {
-                        let clipped: String = line.chars().take(remaining).collect();
-                        stdout_acc.push_str(&clipped);
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-        })
+        let read_res = tokio::time::timeout(timeout,read_session_output(&mut inner.stdout,&marker_prefix))
         .await;
 
         match read_res {
@@ -1143,6 +1145,7 @@ fn build_persistent_ps_loop_script() -> &'static str {
          $code = 1; \
        } \
        [Console]::Error.Flush(); \
+       [Console]::Out.WriteLine(); \
        [Console]::Out.WriteLine('__GESTU_DONE_' + $nonce + '__:' + $code); \
        [Console]::Out.Flush(); \
      }"

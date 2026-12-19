@@ -1,6 +1,7 @@
 //! Win32 layered windows. The edge strips have no input surface. DIBs are
 //! composed offscreen and submitted atomically, never cleared between frames.
 #![allow(unsafe_op_in_unsafe_fn)]
+mod panel;
 use super::*;
 use std::cell::Cell;
 use windows::{
@@ -28,9 +29,11 @@ unsafe extern "system" {
 
 thread_local! {
     static LOCKED:Cell<bool>=const{Cell::new(false)};
-    static DRAG:Cell<Option<(i32,i32)>>=const{Cell::new(None)};
+    static DRAG:Cell<Option<(i32,i32,bool)>>=const{Cell::new(None)};
     static MOVED:Cell<bool>=const{Cell::new(false)};
     static FOLD:Cell<bool>=const{Cell::new(false)};
+    static CLICK:Cell<Option<(i32,i32)>>=const{Cell::new(None)};
+    static OPACITY_WHEEL:Cell<bool>=const{Cell::new(false)};
     static WHEEL:Cell<i32>=const{Cell::new(0)};
     static DISPLAY:Cell<bool>=const{Cell::new(false)};
 }
@@ -38,15 +41,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
-            let mut cursor = POINT::default();
-            let mut r = RECT::default();
-            if GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut r).is_ok() {
-                DRAG.set(Some((cursor.x - r.left, cursor.y - r.top)));
-                SetCapture(hwnd);
-            }
+            DRAG.set(Some((l.0 as i16 as i32, (l.0 >> 16) as i16 as i32, false)));
+            SetCapture(hwnd);
         }
         WM_MOUSEMOVE => {
-            if let Some((x, y)) = DRAG.get() {
+            if let Some((x, y, moved)) = DRAG.get() {
+                let dx = l.0 as i16 as i32 - x;
+                let dy = (l.0 >> 16) as i16 as i32 - y;
+                if !moved && dx.abs().max(dy.abs()) < (GetDpiForWindow(hwnd).max(96) as i32 / 24) {
+                    return LRESULT(0);
+                }
+                DRAG.set(Some((x, y, true)));
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() {
                     let _ = SetWindowPos(
@@ -62,13 +67,22 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            if DRAG.take().is_some() {
-                MOVED.set(true);
-                let _ = ReleaseCapture();
+            if let Some((x, y, moved)) = DRAG.take() {
+                if moved {
+                    MOVED.set(true)
+                } else if msg == WM_LBUTTONUP {
+                    CLICK.set(Some((x, y)))
+                }
+                if msg == WM_LBUTTONUP {
+                    let _ = ReleaseCapture();
+                }
             }
         }
         WM_LBUTTONDBLCLK | WM_RBUTTONUP => FOLD.set(true),
-        WM_MOUSEWHEEL => WHEEL.set(WHEEL.get() + ((w.0 >> 16) as i16 as i32).signum() * 5),
+        WM_MOUSEWHEEL => {
+            OPACITY_WHEEL.set(w.0 & 8 != 0); // MK_CONTROL
+            WHEEL.set(WHEEL.get() + ((w.0 >> 16) as i16 as i32).signum() * 5);
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED => DISPLAY.set(true),
         WM_WTSSESSION_CHANGE => {
             if w.0 == WTS_SESSION_LOCK as usize
@@ -229,8 +243,8 @@ impl Canvas {
         size: i32,
         bold: bool,
         rgb: u32,
-        wrap: Option<bool>,
-    ) {
+        wrap: Option<i32>,
+    ) -> i32 {
         let font = CreateFontW(
             -size,
             0,
@@ -251,28 +265,19 @@ impl Canvas {
         SetBkMode(self.dc, TRANSPARENT);
         SetTextColor(self.dc, COLORREF(rgb.swap_bytes() >> 8));
         let mut s = text.encode_utf16().collect::<Vec<_>>();
-        if let Some(follow_tail) = wrap {
-            // Measure with the same typeface and width used to draw. Advance
-            // by whole lines so the latest words stay visible as text grows.
+        let mut measured = 0;
+        if let Some(offset) = wrap {
             let flags = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
-            let mut measured = *r;
-            let height = DrawTextW(self.dc, &mut s, &mut measured, flags | DT_CALCRECT);
-            let state = SaveDC(self.dc);
-            if state != 0 {
-                let _ = IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom);
-                if follow_tail && height > r.bottom - r.top {
-                    let mut line = *r;
-                    let line_h = DrawTextW(
-                        self.dc,
-                        &mut [b'M' as u16],
-                        &mut line,
-                        DT_CALCRECT | DT_SINGLELINE,
-                    )
-                    .max(1);
-                    r.top -= (height - line_h * 2).max(0);
+            if r.bottom <= r.top {
+                measured = DrawTextW(self.dc, &mut s, r, flags | DT_CALCRECT);
+            } else {
+                let state = SaveDC(self.dc);
+                if state != 0 {
+                    let _ = IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom);
+                    r.top -= offset;
+                    DrawTextW(self.dc, &mut s, r, flags);
+                    let _ = RestoreDC(self.dc, state);
                 }
-                DrawTextW(self.dc, &mut s, r, flags);
-                let _ = RestoreDC(self.dc, state);
             }
         } else {
             DrawTextW(
@@ -284,6 +289,7 @@ impl Canvas {
         }
         SelectObject(self.dc, old);
         let _ = DeleteObject(font.into());
+        measured
     }
 }
 unsafe fn monitor(pt: POINT) -> MONITORINFO {
@@ -300,6 +306,7 @@ fn fit(v: i32, lo: i32, hi: i32) -> i32 {
 }
 // Keep the text and rounded background cached while the meter animates.
 struct TickerFrame {
+    max_scroll: i32,
     canvas: Canvas,
     x: i32,
     y: i32,
@@ -322,7 +329,15 @@ impl TickerFrame {
         );
     }
 }
+#[cfg(test)]
 unsafe fn render_ticker(v: &View, dpi: i32) -> Option<TickerFrame> {
+    render_surface(v, dpi, None)
+}
+unsafe fn render_surface(
+    v: &View,
+    dpi: i32,
+    panel: Option<&mut panel::Panel>,
+) -> Option<TickerFrame> {
     let scale = |n: i32| (n * dpi + 48) / 96;
     let primary = monitor(POINT { x: 0, y: 0 }).rcWork;
     let (x, y) = v
@@ -333,15 +348,58 @@ unsafe fn render_ticker(v: &View, dpi: i32) -> Option<TickerFrame> {
     let head = size + scale(17);
     let row = size + scale(5);
     let pad = scale(12);
-    let w = scale(if v.compact { v.width.min(240) } else { v.width }).min(area.right - area.left);
-    let h = head
-        + if v.card.is_some() {
-            scale(9) + row * 3
-        } else if v.items.is_empty() {
-            0
-        } else {
-            scale(7) + (row * 2 + scale(5)) * v.items.len() as i32
-        };
+    let pinned = panel.is_some();
+    let w = scale(if pinned {
+        v.width.max(382)
+    } else if v.compact {
+        v.width.min(240)
+    } else {
+        v.width
+    })
+    .min(area.right - area.left);
+    let history_step = 2 * row + scale(6);
+    let mut h = head + v.history.len() as i32 * history_step;
+    let mut max_scroll = 0;
+    let mut offset = 0;
+    if pinned {
+        h = scale(398)
+            .min((area.bottom - area.top) * 3 / 5)
+            .max(head + size * 4 + scale(64))
+            .min(area.bottom - area.top);
+        if h < head + 2 * size + scale(50) || w < scale(120) {
+            return None;
+        }
+    } else if let Some(card) = &v.card {
+        h += row + scale(9);
+        if !card.text.is_empty() {
+            let probe = Canvas::new(1, 1)?;
+            let measure = |s| {
+                probe.text(
+                    s,
+                    &mut RECT {
+                        right: w - 2 * pad,
+                        ..Default::default()
+                    },
+                    size,
+                    false,
+                    0,
+                    Some(0),
+                )
+            };
+            let line = measure("M").max(1);
+            let lines = (measure(&card.text) + line - 1) / line;
+            let visible = lines.min(((area.bottom - area.top) * 2 / 5 / line).clamp(2, 12));
+            max_scroll = (lines - visible).max(0);
+            let scroll = v.scroll.clamp(0, max_scroll);
+            offset = line
+                * if card.follow_tail {
+                    max_scroll - scroll
+                } else {
+                    scroll
+                };
+            h += visible * line;
+        }
+    }
     let mut buf = Canvas::new(w, h)?;
     let tint = match v.activity {
         Some(Activity::Input) => 0xffb361,
@@ -397,7 +455,13 @@ unsafe fn render_ticker(v: &View, dpi: i32) -> Option<TickerFrame> {
         if activity.is_some() { tint } else { 0xf0f6ff },
     );
     buf.label(
-        if v.compact { "+" } else { "−" },
+        if pinned {
+            "×"
+        } else if v.compact {
+            "+"
+        } else {
+            "−"
+        },
         rect(w - 2 * pad, 0, w, head),
         size + scale(2),
         true,
@@ -405,8 +469,13 @@ unsafe fn render_ticker(v: &View, dpi: i32) -> Option<TickerFrame> {
     );
     if let Some(card) = &v.card {
         let top = head + scale(3);
+        let title = if max_scroll > 0 {
+            format!("{}  ·  Scroll to read", card.title)
+        } else {
+            card.title.clone()
+        };
         buf.label(
-            &card.title,
+            &title,
             rect(pad, top, w - pad, top + row),
             size - 1,
             true,
@@ -419,29 +488,27 @@ unsafe fn render_ticker(v: &View, dpi: i32) -> Option<TickerFrame> {
                 size,
                 false,
                 0xe9eff8,
-                Some(card.follow_tail),
+                Some(offset),
             );
         }
     }
-    for (i, (q, a)) in v.items.iter().enumerate() {
-        let top = head + scale(3) + i as i32 * (row * 2 + scale(5));
-        for (offset, who, words, color) in [(0, "You", q, 0xa7b6ce), (row, "Gestu", a, tint)] {
-            let yy = top + offset;
+    for (i, (q, a, _)) in v.history.iter().enumerate() {
+        let top = head + i as i32 * history_step + scale(3);
+        for (offset, who, text, color) in [(0, "You", q, 0xbccade), (row, "Gestu", a, tint)] {
+            let y = top + offset;
+            let split = pad + size * 3;
+            buf.label(who, rect(pad, y, split, y + row), size - 1, true, color);
             buf.label(
-                who,
-                rect(pad, yy, pad + size * 3, yy + row),
-                size - 1,
-                true,
-                color,
-            );
-            buf.label(
-                words,
-                rect(pad + size * 3, yy, w - pad, yy + row),
+                text,
+                rect(split, y, w - pad, y + row),
                 size,
                 false,
-                if offset == 0 { 0xbccade } else { 0xf4f7ff },
+                0xf0f6ff,
             );
         }
+    }
+    if let Some(panel) = panel {
+        panel.paint(&mut buf, head, size, dpi);
     }
     let _ = GdiFlush();
     let radius = scale(11);
@@ -458,8 +525,17 @@ unsafe fn render_ticker(v: &View, dpi: i32) -> Option<TickerFrame> {
             *p = 0x344358;
         }
         *p |= 0xff000000;
+        if py >= head && !v.history.is_empty() {
+            let alpha = v.history[((py - head) / history_step) as usize].2 as u32;
+            let scaled = |channel: u32| channel * alpha / 255;
+            *p = (alpha << 24)
+                | (scaled((*p >> 16) & 255) << 16)
+                | (scaled((*p >> 8) & 255) << 8)
+                | scaled(*p & 255);
+        }
     }
     Some(TickerFrame {
+        max_scroll,
         canvas: buf,
         x: fit(x, area.left, area.right - w),
         y: fit(y, area.top, area.bottom - h),
@@ -615,7 +691,7 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
         };
         let _ = WTSRegisterSessionNotification(ticker.0, 0);
         let mut last = None;
-        let mut frame = None;
+        let mut frame: Option<TickerFrame> = None;
         let mut pulse = pulse::Pulse::default();
         let start = Instant::now();
         let mut painted = start;
@@ -624,6 +700,8 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
         let mut awake = false;
         let mut next = Instant::now();
         let mut show_glow = true;
+        let mut reveal = Reveal::default();
+        let mut panel: Option<panel::Panel> = None;
         loop {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -663,7 +741,15 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
                 Signal::from_phase(phase, level)
             };
             let mut dirty = false;
+            let mut cursor = POINT::default();
+            let inside = shown
+                && !LOCKED.get()
+                && GetCursorPos(&mut cursor).is_ok()
+                && WindowFromPoint(cursor) == ticker.0;
+            let hover_changed = reveal.hover(inside, now);
             if now >= next
+                || hover_changed
+                || CLICK.get().is_some()
                 || (shown
                     && last
                         .as_ref()
@@ -694,30 +780,114 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
                             .put_string(POSITION, &format!("{},{}", rect.left, rect.top));
                     }
                 }
+                let private = prefs.get_bool(PRIVATE).unwrap_or(false);
+                let mut redraw = false;
+                let click = CLICK.take();
+                if private || LOCKED.get() || panel.as_ref().is_some_and(|p| !p.belongs_to(&c)) {
+                    redraw = panel.take().is_some();
+                    if redraw {
+                        reveal.fold();
+                    }
+                } else if let Some((x, y)) = click
+                    && shown
+                    && let Some(frame) = frame.as_ref()
+                {
+                    let header = y <= frame.meter_y * 2 + 1;
+                    let corner = header && x >= frame.canvas.w - (30.0 * frame.scale) as i32;
+                    if let Some(p) = panel.as_mut() {
+                        if header {
+                            panel = None;
+                            reveal.fold();
+                        } else if let Some(path) = p.click(x, y) {
+                            // Select the item in Explorer. Never execute a file from a ticker.
+                            c.runtime.spawn_blocking(move || {
+                                let _ = crate::ui::file_paths::reveal_in_explorer(&path);
+                            });
+                        }
+                    } else if corner && last.as_ref().is_some_and(|v| !v.compact) {
+                        reveal.fold();
+                    } else {
+                        panel = Some(panel::Panel::new(
+                            read_recover(&c.current_conversation_id).clone(),
+                        ));
+                    }
+                    redraw = true;
+                }
                 if FOLD.take() {
-                    prefs.put_bool(COMPACT, !prefs.get_bool(COMPACT).unwrap_or(false));
+                    panel = None;
+                    redraw = true;
+                    let folded = !prefs.get_bool(COMPACT).unwrap_or(false);
+                    prefs.put_bool(COMPACT, folded);
+                    if folded {
+                        reveal.fold();
+                    } else {
+                        reveal = Reveal::default();
+                    }
                 }
                 let delta = WHEEL.take();
                 if delta != 0 {
-                    prefs.put_int(
-                        OPACITY,
-                        (prefs.get_int(OPACITY).unwrap_or(90) + delta).clamp(25, 100),
-                    );
+                    let limit = frame.as_ref().map_or(0, |f: &TickerFrame| f.max_scroll);
+                    let opacity = OPACITY_WHEEL.take();
+                    if let Some(p) = panel.as_mut()
+                        && !opacity
+                    {
+                        p.wheel(delta);
+                        redraw = true;
+                    } else if limit > 0 && !opacity {
+                        let tail = last
+                            .as_ref()
+                            .and_then(|v| v.card.as_ref())
+                            .is_some_and(|v| v.follow_tail);
+                        reveal.scroll = (reveal.scroll
+                            + delta.signum() * if tail { 2 } else { -2 })
+                        .clamp(0, limit);
+                    } else {
+                        prefs.put_int(
+                            OPACITY,
+                            (prefs.get_int(OPACITY).unwrap_or(90) + delta).clamp(25, 100),
+                        );
+                    }
                 }
                 if DISPLAY.take() {
                     last = None;
                 }
                 shown = !LOCKED.get() && prefs.get_bool(SHOW).unwrap_or(true);
                 if shown {
-                    let view = snapshot(&c, activity, signal);
-                    if last.as_ref() != Some(&view) && DRAG.get().is_none() {
+                    if last.as_ref().is_some_and(|v| v.signal == Signal::Speaking)
+                        && signal != Signal::Speaking
+                    {
+                        reveal.finish_reading(now);
+                    }
+                    if !c.voice_mode() || signal == Signal::Speaking {
+                        reveal.ended = None;
+                    }
+                    if let Some(end) = reveal.ended {
+                        if now.saturating_duration_since(end) < Duration::from_secs(6) {
+                            next = now + Duration::from_millis(45);
+                        } else {
+                            reveal.ended = None;
+                        }
+                    }
+                    if last.as_ref().is_some_and(|v| {
+                        v.signal != signal || v.working != c.is_streaming.load(Ordering::Relaxed)
+                    }) {
+                        reveal.dismissed = false;
+                        reveal.scroll = 0;
+                    }
+                    if let Some(p) = panel.as_mut() {
+                        redraw |= p.sync(&c);
+                    }
+                    let view = snapshot(&c, activity, signal, &mut reveal, panel.is_some());
+                    if (redraw || last.as_ref() != Some(&view)) && DRAG.get().is_none() {
                         let dpi = GetDpiForWindow(ticker.0).clamp(96, 384) as i32;
-                        frame = render_ticker(&view, dpi);
+                        frame = render_surface(&view, dpi, panel.as_mut());
                         dirty = true;
                         last = Some(view);
                     }
                 } else {
                     ticker.hide();
+                    panel = None;
+                    reveal = Reveal::default();
                     last = None;
                     frame = None;
                 }
@@ -762,7 +932,7 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
 mod tests {
     use super::*;
 
-    fn fixture(signal: Signal) -> View {
+    pub(super) fn fixture(signal: Signal) -> View {
         View {
             pos: None,
             width: 320,
@@ -776,8 +946,55 @@ mod tests {
                 text: "The latest line should stay visible.".into(),
                 follow_tail: true,
             }),
-            items: vec![],
+            scroll: 0,
+            history: Vec::new(),
             activity: None,
+        }
+    }
+
+    #[test]
+    fn history_fades_without_dimming_the_hover_target() {
+        unsafe {
+            let mut v = fixture(Signal::Listening);
+            v.card = None;
+            v.history = vec![
+                ("New".into(), "Ready.".into(), 220),
+                ("Earlier".into(), "Done.".into(), 65),
+            ];
+            let mut frame = render_ticker(&v, 96).unwrap();
+            let w = frame.canvas.w as usize;
+            let pixels = frame.canvas.pixels();
+            assert_eq!(pixels[w * 12 + w / 2] >> 24, 255);
+            assert_eq!(pixels[w * 39 + w / 2] >> 24, 220);
+            assert_eq!(pixels[w * 85 + w / 2] >> 24, 65);
+        }
+    }
+
+    #[test]
+    fn long_speech_grows_scrolls_and_returns_to_a_single_header() {
+        unsafe {
+            for dpi in [96, 144, 192] {
+                let mut v = fixture(Signal::Speaking);
+                v.card.as_mut().unwrap().follow_tail = false;
+                v.card.as_mut().unwrap().text = "Brief answer.".into();
+                let short = render_ticker(&v, dpi).unwrap();
+                assert_eq!(short.max_scroll, 0);
+                v.card.as_mut().unwrap().text =
+                    format!("First paragraph. {}Last.", "More detail here. ".repeat(130));
+                let mut first = render_ticker(&v, dpi).unwrap();
+                assert!(first.canvas.h > short.canvas.h);
+                assert!(first.max_scroll > 0);
+                v.scroll = first.max_scroll;
+                let mut end = render_ticker(&v, dpi).unwrap();
+                assert_eq!(end.canvas.h, first.canvas.h);
+                assert_ne!(first.canvas.pixels(), end.canvas.pixels());
+                let work = monitor(POINT { x: 0, y: 0 }).rcWork;
+                assert!(end.y + end.canvas.h <= work.bottom);
+                v.compact = true;
+                v.card = None;
+                let idle = render_ticker(&v, dpi).unwrap();
+                assert!(idle.canvas.h < short.canvas.h);
+            }
         }
     }
 

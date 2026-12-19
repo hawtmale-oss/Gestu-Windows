@@ -316,6 +316,7 @@ pub fn render_local_ai(
         .flex_col()
         .gap(px(16.0))
         .child(page_header(meta.label, meta.page_subtitle, palette))
+        .child(voice_model_card(ctrl, palette, inputs, &models))
         .when(engines_first, |el| {
             el.child(render_local_engines_card(
                 ctrl,
@@ -343,6 +344,108 @@ pub fn render_local_ai(
                 selected_label.as_deref(),
             ))
         })
+}
+
+fn voice_model_card(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    inputs: &SettingsInputs,
+    models: &[gestu_llm::local_llama::LocalModelEntry],
+) -> Div {
+    let selected = ctrl.settings.local_voice_model();
+    let enabled = ctrl.settings.voice_conversational_agent();
+    let status = ctrl.voice_llama.status_snapshot();
+    let open = *read_recover(&inputs.voice_models_open);
+    let toggle = inputs.voice_models_open.clone();
+    let editing = *read_recover(&inputs.voice_persona_open);
+    let edit = inputs.voice_persona_open.clone();
+    let choose = ctrl.clone();
+    let auto = ctrl.clone();
+    let retry = ctrl.clone();
+    let usable = models.iter().filter_map(|m| m.file_path.as_ref())
+        .filter(|p| crate::voice::local::voice_file(p)).collect::<Vec<_>>();
+    let name = Path::new(&selected).file_name().map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Automatic".into());
+    let (label, tone) = match (enabled, selected.is_empty(), status.state) {
+        (false, _, _) => ("Voice agent off".to_string(), BadgeTone::Neutral),
+        (_, true, _) => ("Shared".into(), BadgeTone::Neutral),
+        (_, _, LocalEngineState::Ready) if status.active_model_id.as_deref() == Some(selected.as_str()) =>
+            (format!("Ready · {}K", status.context_window_tokens / 1024), BadgeTone::Ok),
+        (_, _, LocalEngineState::Error) => ("Unavailable".into(), BadgeTone::Error),
+        (_, _, LocalEngineState::Uninitialized) => ("Not loaded".into(), BadgeTone::Neutral),
+        _ => ("Loading…".into(), BadgeTone::Info),
+    };
+    settings_card_with(palette, inputs.is_highlighted(card_ids::LOCAL_VOICE), |card| {
+        card.gap(px(12.0))
+            .child(card_header(IconName::AudioLines, "Voice agent model", Some(
+                if selected.is_empty() {
+                    "Automatic uses an available local model or your chat provider. Choose a GGUF to keep voice conversations on this PC."
+                } else {
+                    "This model stays loaded for dialogue and summaries. Approved tasks go to your usual chat agent. A second local model needs extra memory."
+                }), palette))
+            .child(div().flex().items_center().gap(px(8.0)).min_w_0()
+                .child(div().flex_1().min_w_0().truncate().text_size(px(13.0))
+                    .text_color(argb_to_hsla(palette.on_background)).font_weight(FontWeight::SEMIBOLD).child(name))
+                .child(status_badge(label, None, tone, palette)))
+            .child(div().flex().flex_wrap().gap(px(6.0))
+                .child(action_pill_icon("choose-voice-model",
+                    Some(if open { IconName::ChevronUp } else { IconName::ChevronDown }),
+                    if selected.is_empty() { "Choose local model" } else { "Change model" },
+                    true, false, palette, move |_, cx| {
+                        *write_recover(&toggle) = !open;
+                        cx.refresh_windows();
+                    }))
+                .child(chip_pill("voice-edit-persona", if editing { "Hide persona" } else { "Edit persona" },
+                    editing, palette, move |_, cx| {
+                        *write_recover(&edit) = !editing;
+                        cx.refresh_windows();
+                    }))
+                .when(!selected.is_empty(), |row| row.child(chip_pill(
+                    "voice-auto", "Use automatic", false, palette, move |_, cx| {
+                        auto.select_voice_model(None);
+                        cx.refresh_windows();
+                    })))
+                .when(!selected.is_empty() && (!enabled || matches!(status.state, LocalEngineState::Error | LocalEngineState::Uninitialized)), |row| {
+                    let path = PathBuf::from(&selected);
+                    row.child(chip_pill("retry-voice", if enabled { "Load" } else { "Enable" }, false, palette, move |_, cx| {
+                        retry.select_voice_model(Some(path.clone()));
+                        cx.refresh_windows();
+                    }))
+                }))
+            .when(editing, |card| card.child(super::sections_core::voice_persona_editor(ctrl, palette, inputs)))
+            .when(open, |card| {
+                let close = inputs.voice_models_open.clone();
+                card.child(div().flex().flex_col().gap(px(8.0)).min_w_0()
+                    .children(usable.into_iter().map(|p| {
+                        let file = p.clone();
+                        let select = ctrl.clone();
+                        let close = inputs.voice_models_open.clone();
+                        let current = p == Path::new(&selected);
+                        div().flex().items_center().min_w_0().gap(px(8.0))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.0))
+                                .text_color(argb_to_hsla(palette.on_background))
+                                .child(p.file_name().unwrap_or_default().to_string_lossy().into_owned()))
+                            .child(chip_pill(format!("voice-file-{}", p.display()),
+                                if current { "Selected" } else { "Use for voice" }, current, palette, move |_, cx| {
+                                    *write_recover(&close) = false;
+                                    select.select_voice_model(Some(file.clone()));
+                                    cx.refresh_windows();
+                                }))
+                    }))
+                    .child(div().flex().child(action_pill_icon("browse-voice-gguf", Some(IconName::HardDrive),
+                        "Browse for GGUF…", false, false, palette, move |_, cx| {
+                            let c = choose.clone();
+                            let close = close.clone();
+                            crate::dialogs::run(cx, || rfd::FileDialog::new()
+                                .set_title("Choose the voice agent's language model")
+                                .add_filter("GGUF language model", &["gguf"]).pick_file(),
+                                move |path, _| {
+                                    *write_recover(&close) = false;
+                                    c.select_voice_model(Some(path));
+                                });
+                        }))))
+            })
+    })
 }
 
 fn render_system_capabilities_card(
@@ -1317,6 +1420,7 @@ fn render_gguf_engine_body(
                                     c_inst.runtime.spawn(async move {
                                         // Stop any managed llama-server before overwriting binaries on Windows.
                                         c_bg.local_llama.shutdown().await;
+                                        c_bg.voice_llama.shutdown().await;
                                         let target_dir = c_bg.data_dir.join("llama");
                                         let client = reqwest::Client::new();
                                         let res = install_latest_llama_server(

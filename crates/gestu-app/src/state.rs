@@ -752,6 +752,8 @@ pub struct AppController {
     pub pro_manager: Arc<ProManager>,
     pub free_cloud: Arc<FreeManagedCloudManager>,
     pub local_llama: Arc<LocalLlamaEngine>,
+    pub voice_llama: Arc<LocalLlamaEngine>,
+    pub(crate) local_voice_engine: Arc<ChatTurnEngine>,
     pub engine: Arc<ChatTurnEngine>,
     pub tts: Arc<WindowsTts>,
     pub stt: Arc<WindowsStt>,
@@ -1555,6 +1557,14 @@ impl AppController {
         local_llama_engine.set_basalt_exe_path(settings.basalt_exe_path());
         local_llama_engine.set_safetensors_runtime_cmd(settings.safetensors_runtime_cmd());
         let local_llama = Arc::new(local_llama_engine);
+        // No cloud providers, tools, external server, wire tap or LAN sharing on this engine.
+        let voice_cfg = crate::voice::local::config(local_llama.config());
+        let voice_llama = LocalLlamaEngine::new(http_client.clone(), voice_cfg);
+        voice_llama.set_child_pid_callback(attach_job.clone());
+        let voice_llama = Arc::new(voice_llama);
+        let local_voice_engine = Arc::new(
+            ChatTurnEngine::new(http_client.clone(), None).with_local_llama(voice_llama.clone()),
+        );
         let engine = Arc::new(
             ChatTurnEngine::new(http_client, Some(pro_manager.clone()))
                 .with_free_cloud(free_cloud.clone())
@@ -1672,6 +1682,8 @@ impl AppController {
             pro_manager: pro_manager.clone(),
             free_cloud,
             local_llama: local_llama.clone(),
+            voice_llama,
+            local_voice_engine,
             engine: engine.clone(),
             tts,
             stt,
@@ -1929,6 +1941,9 @@ impl AppController {
             arc_ctrl.ui_tx.clone(),
         );
         // A local model in force starts loading now, so the first message does not wait for it.
+        if !arc_ctrl.start_minimized && std::env::var("GESTU_NO_WARMUP").as_deref() != Ok("1") {
+            arc_ctrl.warm_voice_model();
+        }
         if arc_ctrl.active_is_local()
             && !arc_ctrl.start_minimized
             && std::env::var("GESTU_NO_WARMUP").as_deref() != Ok("1")
@@ -2342,6 +2357,7 @@ impl AppController {
             &self.data_dir,
         );
         self.local_llama.update_config(cfg);
+        self.voice_llama.update_config(crate::voice::local::config(self.local_llama.config()));
         self.local_llama
             .set_basalt_exe_path(self.settings.basalt_exe_path());
         self.local_llama
@@ -3859,6 +3875,7 @@ impl AppController {
                 let mut throttler = StreamRefreshThrottler::new(STREAM_REFRESH_INTERVAL);
                 let mut flush_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
                 let mut voice_narrate_tick = tokio::time::interval(Duration::from_millis(250));
+                let mut last_tool_refresh=Instant::now();
                 voice_narrate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut live_acc = crate::voice::LiveProgress::new(Instant::now());
                 let mut pending_created_files: Vec<CreatedFile> = Vec::new();
@@ -4259,6 +4276,13 @@ impl AppController {
                         }
                         _ = voice_narrate_tick.tick() => {
                             let origin_is_active = *read_recover(&this_ev.current_conversation_id) == conv_id;
+                            // A busy tool can be quiet for minutes. Refresh elapsed time
+                            // and local counters even with voice narration switched off.
+                            if origin_is_active && rt_ev.has_active_tools()
+                                && last_tool_refresh.elapsed()>=Duration::from_secs(1) {
+                                last_tool_refresh=Instant::now();
+                                let _=this_ev.ui_tx.send(UiNotification::Refresh);
+                            }
                             let voice_enabled = this_ev.voice_mode() || this_ev.settings.read_replies_aloud();
                             let dialogue = this_ev.dialogue_enabled();
                             if !origin_is_active || brief_turn || !voice_enabled
@@ -7044,8 +7068,11 @@ Fix these in your next widget, and do not repeat them.",
         self.tts.stop();
         self.stt.stop();
         let llama = self.local_llama.clone();
+        let voice = self.voice_llama.clone();
         self.block_on_runtime(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(3), llama.shutdown()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(llama.shutdown(), voice.shutdown());
+            }).await;
         });
         let _ = self.shutdown_tx.send(true);
         if let Some(srv) = &self.debug_server {
