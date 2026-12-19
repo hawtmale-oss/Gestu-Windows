@@ -40,6 +40,8 @@ use crate::stream::{
 };
 use crate::{lock_recover, read_recover, write_recover};
 
+mod voice_device;
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -101,7 +103,6 @@ pub const MIN_MODEL_FILE_BYTES: u64 = 1_000_000;
 pub const LOCAL_IMAGE_TOKENS: u64 = 1_100;
 pub const MAX_IMAGE_MESSAGES: usize = 2;
 
-pub const BONSAI_DESKTOP_LLAMA_DIR: &str = r"C:\Users\BIG_R\Desktop\Bonsai Desktop\llama";
 pub const KEY_LOCAL_ENGINE_LAUNCH_CONFIG: &str = "gestu_local_engine_launch_config_v1";
 
 const DEFAULT_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -1375,8 +1376,7 @@ fn check_runner_build_advisory(build: Option<u32>, model: &Path) -> Result<(), L
 /// 4. Caller-injected `extra_search_dirs`
 /// 5. Current app executable directory & current working directory
 /// 6. Gestu storage root (`%LOCALAPPDATA%\Gestu Data`, `%LOCALAPPDATA%\Gestu`)
-/// 7. `C:\Users\BIG_R\Desktop\Bonsai Desktop\llama` (and parent)
-/// 8. System `PATH`
+/// 7. System `PATH`
 pub fn find_llama_server_executable(
     configured_path: Option<&str>,
     model_file: Option<&Path>,
@@ -1480,21 +1480,7 @@ pub fn find_llama_server_executable(
         }
     }
 
-    // 7. Bonsai Desktop llama bundle directory
-    let bonsai_llama = PathBuf::from(BONSAI_DESKTOP_LLAMA_DIR);
-    if let Some(found) = probe_dir_for_llama(&bonsai_llama, false)
-        && let Some(chosen) = consider(found)
-    {
-        return Some(chosen);
-    }
-    if let Some(parent) = bonsai_llama.parent()
-        && let Some(found) = probe_dir_for_llama(parent, false)
-        && let Some(chosen) = consider(found)
-    {
-        return Some(chosen);
-    }
-
-    // 8. System PATH
+    // 7. System PATH
     if let Some(path_os) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_os) {
             for bin in executable_names() {
@@ -1878,6 +1864,9 @@ struct LocalLlamaInner {
     /// Serializes concurrent local inference requests (e.g. parent chat + parallel subagents)
     /// so single-slot (`-np 1`) local servers never thrash KV cache or race restarts.
     inference_lock: AsyncMutex<()>,
+    voice_peer: std::sync::OnceLock<std::sync::Weak<LocalLlamaInner>>,
+    dedicated_voice: AtomicBool,
+    voice_cpu_only: AtomicBool,
     active_requests: AtomicUsize,
     last_activity_epoch_ms: AtomicI64,
     status: StdRwLock<LocalEngineStatusSnapshot>,
@@ -1948,6 +1937,9 @@ impl LocalLlamaEngine {
                 idle_unload_override_ms: AtomicI64::new(0),
                 lifecycle: AsyncMutex::new(ManagedServerState::default()),
                 inference_lock: AsyncMutex::new(()),
+                voice_peer: Default::default(),
+                dedicated_voice: AtomicBool::new(false),
+                voice_cpu_only: AtomicBool::new(false),
                 active_requests: AtomicUsize::new(0),
                 last_activity_epoch_ms: AtomicI64::new(Utc::now().timestamp_millis()),
                 status: StdRwLock::new(LocalEngineStatusSnapshot::default()),
@@ -2047,6 +2039,9 @@ impl LocalLlamaEngine {
 
     pub(crate) fn effective_launch_config(&self) -> LlamaLaunchConfig {
         let mut cfg = self.config();
+        if self.inner.voice_cpu_only.load(Ordering::Acquire) {
+            voice_device::cpu_config(&mut cfg);
+        }
         if self.is_cuda_safe_mode() {
             cfg.vram_headroom_mb = cfg.vram_headroom_mb.max(SAFE_MODE_VRAM_HEADROOM_MB);
             let has_ub = cfg.extra_args.iter().any(|a| {
@@ -2177,11 +2172,29 @@ impl LocalLlamaEngine {
         model_id_or_path: &str,
         cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<LocalEngineStatusSnapshot, LocalLlamaError> {
+        // A picker warm-up must not replace a server underneath a streaming
+        // request. stream_chat already holds this lock across its retry loop.
+        let _guard = tokio::select! {
+            biased;
+            _ = wait_for_cancelled(cancel_rx) => return Err(LocalLlamaError::Cancelled),
+            guard = self.inner.inference_lock.lock() => guard,
+        };
+        self.ensure_started_locked(model_id_or_path, cancel_rx).await
+    }
+
+    async fn ensure_started_locked(
+        &self,
+        model_id_or_path: &str,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+    ) -> Result<LocalEngineStatusSnapshot, LocalLlamaError> {
         if is_cancelled(cancel_rx) {
             return Err(LocalLlamaError::Cancelled);
         }
 
         let cfg = self.effective_launch_config();
+        if cfg.external_server_url.is_empty() {
+            self.reserve_chat_device().await;
+        }
 
         // Dispatch `.basalt` packs and HuggingFace SafeTensors directories to their dedicated
         // loopback engines (unless an external server URL is explicitly overriding local spawning).
@@ -2515,6 +2528,9 @@ impl LocalLlamaEngine {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
+                if self.inner.voice_cpu_only.load(Ordering::Acquire) {
+                    cmd.env("CUDA_VISIBLE_DEVICES", "-1");
+                }
                 if cuda_safe_mode && gpu_layers != 0 {
                     cmd.env("GGML_CUDA_DISABLE_GRAPHS", "1");
                 }
@@ -2952,6 +2968,7 @@ impl LocalLlamaEngine {
         {
             // Shut down any running llama-server before delegating to Basalt or SafeTensors so
             // two large local models never compete for VRAM/RAM simultaneously.
+            self.reserve_chat_device().await;
             self.shutdown_gguf_only().await;
             return match resolved.format {
                 LocalModelFormat::Basalt => {
@@ -2982,7 +2999,7 @@ impl LocalLlamaEngine {
         }
 
         for attempt in 0..2 {
-            self.ensure_started(model_selector, cancel_rx).await?;
+            self.ensure_started_locked(model_selector, cancel_rx).await?;
             let (base_url, api_key, vision_enabled, context_window_tokens, owns_process, lease) = {
                 let st = self.inner.lifecycle.lock().await;
                 (
@@ -3010,6 +3027,7 @@ impl LocalLlamaEngine {
                 api_key.as_deref(),
                 &cfg,
                 Some(active_model_hint.as_str()),
+                self.inner.dedicated_voice.load(Ordering::Acquire),
                 vision_enabled,
                 context_window_tokens,
                 req.messages,
@@ -3779,6 +3797,7 @@ where
         api_key,
         config,
         None,
+        false,
         vision_enabled,
         context_window_tokens,
         messages,
@@ -3799,6 +3818,7 @@ async fn stream_llama_chat_completions_with_model_hint<F>(
     api_key: Option<&str>,
     config: &LlamaLaunchConfig,
     model_hint: Option<&str>,
+    dedicated_voice: bool,
     vision_enabled: bool,
     context_window_tokens: u32,
     messages: &[ChatMessage],
@@ -3817,7 +3837,13 @@ where
     }
 
     let wire_messages = build_local_openai_messages(messages, system_prompt, vision_enabled);
-    let (temperature, top_p, top_k, min_p) = sampling_for_local_model(model_hint, thinking);
+    let (temperature, top_p, top_k, min_p) = if dedicated_voice {
+        // Small conversational models must copy corrections and file paths
+        // faithfully. Chat and agent sampling remain model-specific.
+        (0.2, 0.9, 20, 0.0)
+    } else {
+        sampling_for_local_model(model_hint, thinking)
+    };
     let mut body = json!({
         "messages": wire_messages,
         "stream": true,
@@ -4315,7 +4341,7 @@ mod tests {
         assert_eq!(llama_build("version: 1.1.1-dev (build 13334, commit f294bd888)"), Some(13334));
         assert_eq!(llama_build("CUDA 13010"), None);
 
-        let qwen4_model = PathBuf::from(r"D:\Models\Qwen4-35B-A3B-Heretic-Q4_K_M.gguf");
+        let qwen4_model = PathBuf::from(r"models\Qwen4-example-Q4_K_M.gguf");
         assert!(check_runner_build_advisory(Some(10743), &qwen4_model).is_err());
         assert!(check_runner_build_advisory(Some(11556), &qwen4_model).is_err());
         assert!(check_runner_build_advisory(Some(13334), &qwen4_model).is_ok());
@@ -4407,7 +4433,7 @@ mod tests {
 
         // Qwen4 GGUF enables 3-tier lazy NVMe PLE (`--lazy-mode auto --load-mode none`),
         // preserves native `-fit on`, and auto-tunes physical CPU decode threads (`-t`/`-tb`).
-        let qwen4_model = PathBuf::from(r"D:\Models\Qwen4-35B-A3B-Heretic-Q4_K_M.gguf");
+        let qwen4_model = PathBuf::from(r"models\Qwen4-example-Q4_K_M.gguf");
         let qwen4_args = cfg.build_launch_args(
             &qwen4_model,
             None,

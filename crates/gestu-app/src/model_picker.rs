@@ -486,8 +486,8 @@ impl AppController {
             self.select_trial();
             return;
         }
-        if self.voice_mode() { self.end_voice_session(); }
         self.settings.set_current_service_id(instance_id);
+        self.chat_model_changed();
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
@@ -506,7 +506,6 @@ impl AppController {
 
     /// Points chat at a local model (`.gguf`, `.basalt`, or SafeTensors directory) and starts loading it.
     pub fn select_local_model(self: &Arc<Self>, path: &Path) {
-        if self.voice_mode() { self.end_voice_session(); }
         let selector = path
             .to_string_lossy()
             .trim()
@@ -520,7 +519,25 @@ impl AppController {
         self.settings.set_instance_model_id(&inst.instance_id, &selector);
         self.settings.set_current_service_id(&inst.instance_id);
         self.update_local_engine_config(|cfg| cfg.selected_local_model_id = selector.clone());
+        self.chat_model_changed();
         self.warm_up_local_model();
+    }
+
+    pub(crate) fn chat_model_changed(&self) {
+        if !self.active_is_local() {
+            WARMUP_GENERATION.fetch_add(1, Ordering::SeqCst);
+            if let Some(prev) = lock_recover(&WARMUP_CANCEL).take() {
+                let _ = prev.send(true);
+            }
+            *lock_recover(&WARMUP_STARTED) = None;
+        }
+        // A dedicated voice session is independent of the worker, including
+        // its microphone, queued reports, spoken corrections and pending reply.
+        if self.settings.local_voice_model().is_empty() {
+            if self.voice_mode() { self.end_voice_session(); }
+        } else {
+            self.warm_voice_model();
+        }
     }
 
     /// Saves a change to the local engine configuration and applies it to the live engine.

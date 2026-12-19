@@ -377,6 +377,18 @@ Messages you send become part of that conversation's history.
 2. Type your message.
 3. Press **Enter** to send, or tap the send button (↑).
 
+### Coordinate agents and browse files
+
+Open **Agents** in Chat to view workers in this conversation. Turn on
+**Automatic delegation** to let Chat assign independent parts of complex
+requests to workers. Each worker can add inference cost. Leave it off to
+delegate by asking. Choose **Summarize results in Chat** to collect results.
+
+Open **Files** and choose **Open folder**. Expand branches independently.
+Select a file to preview it, then use **Full screen** and **Esc** to enter
+and leave the focused view. **Folders** returns to the tree. Files larger
+than 256 KB show a read-only excerpt.
+
 ### Mention files with @
 
 Typing `@` followed by part of a file name suggests files from
@@ -485,6 +497,10 @@ and the sent text becomes part of the chat. Short, distinct turns work
 best. After repeated silence, the microphone session ends.
 
 ### Choose a voice model and persona
+
+In **Settings → Local AI**, choose **Download from Hugging Face** for a
+public, single-file GGUF. The dedicated voice model uses CPU while local
+chat needs the GPU and can use a compatible GPU runner with cloud chat.
 
 In **Settings → Local AI → Voice agent model**, click **Choose local model**.
 Click **Use for voice** next to a model or **Browse for GGUF…** to choose a
@@ -1326,14 +1342,14 @@ there is no plugin marketplace in Gestu.
 
 ## 14. Updating Gestu
 
-Gestu updates itself from its GitHub releases page
-(`hawtmale-oss/Gestu-Windows`). The update only ever moves **forward**
-to a newer version; there is no in-app downgrade.
+Starting in 3.2.1, Gestu checks the Windows update feed at
+`dl.gestu.ca` on Cloudflare R2. Versions through 3.2.0 check GitHub.
+Install a newer MSI once to switch channels. Updates only move forward.
 
 ### Check now
 
 1. Settings → **Developer & Diagnostics** → App Updates card.
-2. Tap the check button ("Checking GitHub Releases…" while it
+2. Tap the check button ("Checking gestu.ca…" while it
    runs).
 3. Results read plainly, for example **"Update available:
    v⟨version⟩"**, or up-to-date. A version badge shown elsewhere
@@ -1393,7 +1409,7 @@ Find your symptom. Each row gives the likely cause and the fix.
 | Dictation captures nothing | Wrong/default mic, or Windows mic permission off | Settings → Voice & Audio dictation test; allow microphone access in Windows Settings → Privacy |
 | "File is too large to save here." (Harness preview) | Preview saves are capped at 256 KB | Edit the file in your normal editor instead; the preview is for quick fixes |
 | Save refused: "Read-Only sandbox…" | Harness sandbox is Read-Only (the default) | Switch the Harness sandbox to Workspace or Full Access (chapter 10), then save |
-| Update check failed / "Download failed" | No network, GitHub unreachable, or Total Privacy Mode blocks it | Check your connection; turn off Total Privacy Mode for a manual check; try again later (chapter 14) |
+| Update check failed / "Download failed" | No network, dl.gestu.ca unreachable, or Total Privacy Mode blocks it | Check your connection; turn off Total Privacy Mode for a manual check; try again later (chapter 14) |
 | "Couldn't verify this download." | The release gave no checksum, or the download didn't match it | Gestu refused on purpose. Retry later; do not install that file by hand from elsewhere |
 | Create PR fails | `gh` (GitHub CLI) missing/not signed in, or job not pushed yet | Push first (chapter 7), install `gh`, run `gh auth login`, retry |
 | Approvals pile up unanswered | Each request expires after 2 minutes as "No" | Answer in Chat banners or the Approve Center; the depth suffix ("+N more waiting") shows queue depth — work through the queue promptly |

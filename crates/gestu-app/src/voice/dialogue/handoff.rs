@@ -119,6 +119,26 @@ pub(super) fn internal_record(s: &str) -> bool {
         || start.starts_with('{') || start.starts_with("```json")
 }
 
+/// Only an explicit approval in an existing spoken discussion can use a
+/// plain brief. This avoids broken JSON escapes in Windows filenames.
+pub(super) fn approved(answer: &str, utterance: &str) -> Route {
+    if let Some(task) = answer.trim().strip_prefix("[WORK]").map(str::trim)
+        && !task.starts_with(['{', '~', '`', '['])
+    {
+        if task.split_whitespace().count() < 4 || task.contains('?') || confirmation(task) {
+            return Route::Clarify;
+        }
+        let brief = serde_json::json!({"task":task});
+        return match resolve(&format!("[WORK] {brief}"), utterance, true) {
+            Route::Forward(work) => Route::Forward(format!(
+                "{work}\n\nThe user just approved this step. Keep all other restrictions, including any limits on sending or sharing."
+            )),
+            other => other,
+        };
+    }
+    resolve(answer, utterance, true)
+}
+
 pub(super) fn resolve(answer: &str, utterance: &str, has_voice_context: bool) -> Route {
     if internal_record(answer) {
         return Route::Clarify;
@@ -183,6 +203,16 @@ pub(super) fn resolve(answer: &str, utterance: &str, has_voice_context: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_approval_keeps_windows_paths_and_rejects_vague_or_unfinished_tasks() {
+        let Route::Forward(task) = approved(r"[WORK] Save the draft to D:\Review\Draft.csv", "go ahead") else { panic!() };
+        assert!(task.starts_with(r"Save the draft to D:\Review\Draft.csv"));
+        assert!(task.contains("approved this step"));
+        for reply in ["[WORK] Go ahead", "[WORK] Should I choose the second?", "[WORK] {"] {
+            assert!(matches!(approved(reply, "go ahead"), Route::Clarify));
+        }
+    }
 
     #[test]
     fn a_choice_is_different_from_approval_and_receipts_are_never_spoken() {

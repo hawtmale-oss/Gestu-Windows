@@ -91,6 +91,25 @@ if (-not (Test-Path $IconPath)) {
     throw "Icon file not found at '$IconPath'."
 }
 
+# Fail before packaging if source locations expose the Windows build account.
+# Check both native Rust strings and UTF-16 Windows resources.
+foreach ($image in @($BinaryPath, $CliPath)) {
+    $raw = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $image).Path)
+    $ascii = [Text.Encoding]::ASCII.GetString($raw)
+    foreach ($root in @($env:USERPROFILE, $RepoRoot, $env:CARGO_TARGET_DIR)) {
+        if (-not $root -or -not [IO.Path]::IsPathRooted($root)) { continue }
+        foreach ($literal in @($root, $root.Replace('\','/'))) {
+            $wide = [Text.Encoding]::ASCII.GetString([Text.Encoding]::Unicode.GetBytes($literal))
+            if ($ascii.IndexOf($literal, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $ascii.IndexOf($wide, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "Private build path found in $([IO.Path]::GetFileName($image)). Run . .\scripts\release-paths.ps1 before cargo build."
+            }
+        }
+    }
+    $raw = $null
+    $ascii = $null
+}
+
 # Locate WiX Toolset v3 binaries
 function Resolve-WixBinDir {
     $candidates = @()

@@ -274,6 +274,7 @@ pub fn summarize_live_tool_call(name: &str, arguments: &str) -> (String, Option<
 /// exactly (`AtomicBool` guard, `RwLock<String>` stream buffers,
 /// `watch::Sender<bool>` cancel slot, engine `SteeringQueue`).
 pub struct TurnRuntime {
+    pub coordinate_agents: AtomicBool,
     pub is_streaming: AtomicBool,
     pub stream_text: RwLock<String>,
     pub stream_reasoning: RwLock<String>,
@@ -300,6 +301,7 @@ pub struct PublicExcerpt {
 impl TurnRuntime {
     pub fn new(_conversation_id: &str) -> Self {
         Self {
+            coordinate_agents: AtomicBool::new(false),
             is_streaming: AtomicBool::new(false),
             stream_text: RwLock::new(String::new()),
             stream_reasoning: RwLock::new(String::new()),

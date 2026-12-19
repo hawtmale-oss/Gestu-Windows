@@ -169,6 +169,19 @@ mod tests {
     }
 
     #[test]
+    fn clean_windows_profile_has_no_developer_services_paths_or_voice_selection() {
+        let s = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let cfg = s.local_engine_launch_config();
+        assert!(s.configured_service_instances().is_empty());
+        assert!(s.local_voice_model().is_empty());
+        assert!(cfg.selected_local_model_id.is_empty() && cfg.model_folders.is_empty());
+        assert!(cfg.server_exe_path.is_empty() && cfg.external_url.is_empty());
+        assert!(cfg.external_api_key.is_empty() && cfg.lan_api_key.is_empty());
+        assert!(!cfg.share_on_lan && !s.is_full_access_mode() && !s.is_root_access_enabled());
+        assert!(!s.is_daemon_enabled() && !s.update_check_enabled());
+    }
+
+    #[test]
     fn dedicated_voice_settings_reopen_without_changing_chat() {
         let store = Arc::new(InMemorySettings::new());
         let s = AppSettings::new(store.clone());

@@ -1,4 +1,5 @@
 use std::fs;
+mod files;
 use crate::turn_runtime::{write_recover, read_recover};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -145,6 +146,7 @@ pub type HarnessSavePreviewCallback =
 
 /// Thread-safe state backing the 3-pane Native Rust Gestu Harness workspace.
 pub struct HarnessWorkspaceState {
+    files: files::Browser,
     workspace_root: RwLock<PathBuf>,
     current_browse_dir: RwLock<PathBuf>,
     active_tab: RwLock<HarnessTab>,
@@ -234,6 +236,7 @@ impl HarnessWorkspaceState {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         };
         let state = Arc::new(Self {
+            files: Default::default(),
             workspace_root: RwLock::new(initial_dir.clone()),
             current_browse_dir: RwLock::new(initial_dir),
             active_tab: RwLock::new(HarnessTab::Agent),
@@ -566,6 +569,7 @@ impl HarnessWorkspaceState {
             return;
         }
         *write_recover(&self.workspace_root) = new_root.clone();
+        self.files.reset();
         *write_recover(&self.current_browse_dir) = new_root;
         *write_recover(&self.preview_path) = None;
         *write_recover(&self.preview_content) = String::new();
@@ -662,14 +666,20 @@ impl HarnessWorkspaceState {
     }
 
     pub fn open_file_preview(&self, path: &Path) {
-        let Ok(bytes) = fs::read(path) else {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        if fs::File::open(path).and_then(|f| f.take(MAX_PREVIEW_BYTES as u64 + 1).read_to_end(&mut bytes)).is_err() {
+            self.files.notice("Unable to open this file.");
             self.append_transcript(
                 HarnessEntryRole::System,
                 format!("Could not read `{}`.", path.display()),
             );
             return;
         };
-        let _ = self.tracker.observe_bytes(path, &bytes);
+        if bytes.len() <= MAX_PREVIEW_BYTES {
+            let _ = self.tracker.observe_bytes(path, &bytes);
+        }
+        self.files.select();
         self.record_observed_file(path.to_path_buf());
 
         let truncated = bytes.len() > MAX_PREVIEW_BYTES;
@@ -1253,6 +1263,11 @@ pub fn render_harness(
 ) -> impl IntoElement {
     let line = hairline(palette);
     let workspace_root = state.workspace_root();
+    let dirty_before_follow = read_recover(&state.preview_path).is_some()
+        && !*read_recover(&state.preview_truncated)
+        && read_recover(&state.preview_editor_synced).is_some()
+        && preview_is_dirty(&read_recover(&state.preview_content), &preview_editor.read(cx_app).value().to_string());
+    if !dirty_before_follow { state.apply_follow(); }
     let active_tab = state.active_tab();
     let sandbox = state.sandbox_mode();
     let plan_mode = state.plan_mode();
@@ -1262,7 +1277,6 @@ pub fn render_harness(
     let center_width = win_width_px
         - if show_explorer { explorer_width } else { 0. }
         - if inspector_open { 284. } else { 0. };
-    state.apply_follow();
     let follow_enabled = state.follow_enabled();
     let split_on = state.center_split();
 
@@ -1286,11 +1300,14 @@ pub fn render_harness(
         state.mark_preview_editor_synced(&sync_path);
     }
     let preview_dirty = {
-        let (_, saved, _) = state.preview_snapshot();
+        let (loaded, saved, truncated) = state.preview_snapshot();
         let edited = preview_editor.read(cx_app).value().to_string();
-        preview_is_dirty(&saved, &edited)
+        loaded.is_some() && !truncated && preview_is_dirty(&saved, &edited)
     };
 
+    if active_tab == HarnessTab::Files {
+        return files::render(state, palette, win_width_px, preview_editor, preview_dirty, on_save_preview);
+    }
     div()
         .flex_1()
         .min_w_0()
@@ -1347,7 +1364,7 @@ pub fn render_harness(
                 .when(inspector_open, |el| {
                     el.child(render_right_inspector_pane(state, palette, line))
                 }),
-        )
+        ).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3186,6 +3203,8 @@ fn render_file_preview_tab(
                 .child(
                     div().flex_1().min_h_0().w_full().child(
                         Textarea::new(preview_editor)
+                            .h(gpui_kit::relative(1.))
+                            .readonly(state.sandbox_mode() == HarnessSandboxMode::ReadOnly)
                             .appearance(false)
                             .bordered(false),
                     ),

@@ -1799,6 +1799,8 @@ impl AppController {
             ctrl: Arc::downgrade(&arc_ctrl),
         }));
 
+        // Install the pairing before any scheduled task or warm-up can start.
+        arc_ctrl.local_llama.pair_voice(&arc_ctrl.voice_llama, arc_ctrl.active_is_local());
         // Spawn scheduler + MCP initial sync + TTS voice discovery + gate/tray/hotkey forwarders inside Tokio runtime
         let weak_sched_ctrl = Arc::downgrade(&arc_ctrl);
         let sched_dispatch: ScheduledDispatchFn = Arc::new(move |project_id, prompt, preset_id, title| {
@@ -2086,8 +2088,8 @@ impl AppController {
     }
 
     pub fn select_trial(&self) {
-        if self.voice_mode() { self.end_voice_session(); }
         if self.free_cloud.select_for_chat() {
+            self.chat_model_changed();
             let _ = self.ui_tx.send(UiNotification::Refresh);
         } else {
             let reason = self.free_cloud.check_trial().err()
@@ -3508,7 +3510,7 @@ impl AppController {
         }
 
         if let Some(issue) = self.chat_setup_issue() {
-            if self.voice_mode() { self.end_voice_session(); }
+            if self.voice_mode() && self.voice_setup_issue().is_some() { self.end_voice_session(); }
             let _ = self.ui_tx.send(UiNotification::StatusMessage(issue));
             return;
         }
@@ -3859,7 +3861,26 @@ impl AppController {
                 this.tts.prewarm(&req);
             }
             let sys_prompt = candidates.first().map(|c| {
-                this.resolve_pinned_system_prompt(&conv_id, c, first_user_text.as_deref())
+                let mut prompt = this.resolve_pinned_system_prompt(&conv_id, c, first_user_text.as_deref());
+                if !brief_turn && this.registry.is_tool_enabled("subagent_spawn")
+                    && this.registry.is_tool_enabled("subagent_status") {
+                    let auto = turn_rt.coordinate_agents.load(Ordering::Relaxed);
+                    let workers = gestu_tools::subagent::SubagentManager::global().panel_rows(&conv_id);
+                    prompt.push_str("\nMain Chat coordinates this conversation. Keep simple requests here. ");
+                    prompt.push_str(if auto {
+                        "For complex tasks delegate independent parts where useful, with distinct roles and scopes. "
+                    } else {
+                        "Delegate when the user asks for agents or parallel work. "
+                    });
+                    prompt.push_str("Use subagent_spawn with the least required access, default readonly. Reuse relevant workers. Collect results with subagent_status(wait_seconds=30), reconcile findings and report one answer including failures or pending work. Respect the user's constraints and approvals.\n");
+                    // Only bounded identifiers and states from this conversation enter the prompt.
+                    for row in workers.iter().take(12) {
+                        let id = row["agent_id"].as_str().unwrap_or_default();
+                        let status = row["status"].as_str().unwrap_or_default();
+                        prompt.push_str(&format!("Worker {id} ({status})\n"));
+                    }
+                }
+                prompt
             });
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
@@ -4974,6 +4995,7 @@ Fix these in your next widget, and do not repeat them.",
         list.push(inst.clone());
         self.settings.set_configured_service_instances(&list);
         self.settings.set_current_service_id(&iid);
+        self.chat_model_changed();
         let _ = self.ui_tx.send(UiNotification::Refresh);
         inst
     }
@@ -4987,6 +5009,7 @@ Fix these in your next widget, and do not repeat them.",
             && let Some(first) = list.first()
         {
             self.settings.set_current_service_id(&first.instance_id);
+            self.chat_model_changed();
         }
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }

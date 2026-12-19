@@ -52,11 +52,6 @@ use crate::{lock_recover, read_recover, write_recover};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub const DEFAULT_ADAMANT_BASALT_EXE: &str =
-    r"C:\Users\BIG_R\Desktop\Projects\research\adamant\bin\basalt.exe";
-pub const DEFAULT_ALT_ADAMANT_BASALT_EXE: &str =
-    r"C:\Users\BIG_R\Desktop\Projects\adamant\bin\basalt.exe";
-
 pub const DEFAULT_BASALT_PORT: u16 = 8190;
 pub const DEFAULT_SAFETENSORS_PORT: u16 = 8290;
 
@@ -722,7 +717,6 @@ fn probe_dir_for_basalt(dir: &Path) -> Option<PathBuf> {
         dir.join("bin"),
         dir.join("adamant").join("bin"),
         dir.join("basalt").join("bin"),
-        dir.join("research").join("adamant").join("bin"),
     ];
     for sub in subdirs {
         for name in basalt_exe_names() {
@@ -740,8 +734,7 @@ fn probe_dir_for_basalt(dir: &Path) -> Option<PathBuf> {
 /// 2. `GESTU_BASALT_EXE` environment override
 /// 3. Caller-supplied `extra_dirs`
 /// 4. App executable directory & current working directory (and sibling `adamant/bin`)
-/// 5. `C:\Users\BIG_R\Desktop\Projects\research\adamant\bin\basalt.exe` (and `Projects\adamant\bin`)
-/// 6. System `PATH`
+/// 5. System `PATH`
 pub fn find_basalt_executable(
     configured_path: Option<&str>,
     extra_dirs: &[PathBuf],
@@ -796,13 +789,6 @@ pub fn find_basalt_executable(
     for dir in local_dirs {
         if let Some(found) = probe_dir_for_basalt(&dir) {
             return Some(found);
-        }
-    }
-
-    for known in [DEFAULT_ADAMANT_BASALT_EXE, DEFAULT_ALT_ADAMANT_BASALT_EXE] {
-        let p = PathBuf::from(known);
-        if p.is_file() {
-            return Some(p);
         }
     }
 
@@ -894,7 +880,6 @@ pub fn discover_cuda_runtime_bin_dirs(extra_roots: &[PathBuf]) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         let known_roots = [
-            r"C:\Users\BIG_R\Desktop\Projects\tools\_cuda13",
             r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA",
         ];
         for known in known_roots {
@@ -1465,10 +1450,7 @@ impl LocalBasaltEngine {
             &extra_dirs,
         )
         .ok_or_else(|| {
-            let msg = format!(
-                "basalt.exe not found. Install Adamant/Basalt (e.g. {}) or set Basalt Executable Path in Settings -> Local AI.",
-                DEFAULT_ADAMANT_BASALT_EXE
-            );
+            let msg = "Choose the installed basalt.exe in Settings → Local AI, or add it to PATH.".to_string();
             let mut snap = write_recover(&self.inner.status);
             snap.state = LocalEngineState::Error;
             snap.last_error = Some(msg.clone());
@@ -1662,7 +1644,7 @@ fn format_basalt_startup_error(
     let lower = logs_tail.to_ascii_lowercase();
     if lower.contains("sm_120") || lower.contains("compute capability") || lower.contains("blackwell") {
         return format!(
-            "Basalt binary rejected this GPU architecture ({logs_tail}). Use the Ampere/Ada Adamant build (sm_86/sm_89) at {DEFAULT_ADAMANT_BASALT_EXE}."
+            "Basalt binary rejected this GPU architecture ({logs_tail}). Choose a Basalt build compatible with your GPU in Settings → Local AI."
         );
     }
     if lower.contains("modulenotfounderror") || lower.contains("no module named") {

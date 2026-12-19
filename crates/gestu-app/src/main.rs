@@ -12,6 +12,7 @@ mod icons;
 mod inline_widget;
 mod live_widget;
 mod model_picker;
+mod hugging_face;
 mod pro_checkout;
 mod project_memory;
 mod subscription_auth_flow;

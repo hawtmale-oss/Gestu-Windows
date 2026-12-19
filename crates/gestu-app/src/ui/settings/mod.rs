@@ -1,7 +1,7 @@
 //! Android-parity redesigned Settings workspace (`CategoryRail`, cross-category `SettingsSearch`,
 //! Cinzel page headers, 16 px card plates, real pill switches, 3-group visual `ThemeTile` gallery,
 //! unified GGUF/Basalt/SafeTensors local engines, encrypted `.gss1` backups, Claude Desktop MCP
-//! import, and GitHub Releases updater).
+//! import, and Gestu website updater).
 
 pub mod backup_crypto;
 mod components;
@@ -13,6 +13,7 @@ mod rail;
 pub mod search;
 mod sections_core;
 mod sections_local_ai;
+mod hub;
 mod sections_platform;
 mod sync_panel;
 mod sections_services;
@@ -89,6 +90,8 @@ pub struct SettingsInputs {
     pub provider_expanded: Arc<RwLock<Option<std::collections::HashSet<String>>>>,
     /// Local AI: Local Models / Engine cards start expanded; advanced flags start collapsed.
     pub local_models_open: Arc<RwLock<bool>>,
+    hub_query: Entity<InputState>,
+    hub: Arc<hub::Downloads>,
     pub voice_models_open: Arc<RwLock<bool>>,
     pub voice_persona_open: Arc<RwLock<bool>>,
     pub local_engines_open: Arc<RwLock<bool>>,
@@ -201,7 +204,7 @@ impl SettingsInputs {
             local_external_url: cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(local_cfg.external_url)
-                    .placeholder("Optional LAN Hub or loopback URL (e.g. http://192.168.1.50:8089)")
+                    .placeholder("Optional local server URL (for example http://127.0.0.1:8089)")
             }),
             local_external_api_key: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -230,7 +233,7 @@ impl SettingsInputs {
             memory_panel: Arc::default(),
             sync_panel: Arc::default(),
             email_address: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("you@gmail.com (auto-detects IMAP/SMTP)")
+                InputState::new(window, cx).placeholder("you@example.com (detect mail server settings)")
             }),
             email_password: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -260,6 +263,8 @@ impl SettingsInputs {
             mcp_preset_open: Arc::new(RwLock::new(false)),
             provider_expanded: Arc::new(RwLock::new(None)),
             local_models_open: Arc::new(RwLock::new(true)),
+            hub_query: cx.new(|cx| InputState::new(window, cx).placeholder("owner/model or a Hugging Face GGUF link")),
+            hub: Arc::default(),
             voice_models_open: Arc::new(RwLock::new(false)),
             voice_persona_open: Arc::new(RwLock::new(false)),
             local_engines_open: Arc::new(RwLock::new(true)),

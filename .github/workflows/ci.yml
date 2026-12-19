@@ -129,6 +129,7 @@ jobs:
       - name: Build release binaries
         run: |
           & .\scripts\prepare-sherpa.ps1
+          . .\scripts\release-paths.ps1
           cargo build --release -p gestu-app --bins
 
       # scripts/build-msi.ps1 does NOT build the binaries itself: it expects

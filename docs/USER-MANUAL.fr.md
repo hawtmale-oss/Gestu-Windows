@@ -411,6 +411,19 @@ cette conversation.
 3. Appuyez sur **Enter** pour envoyer, ou touchez le bouton
    d'envoi (↑).
 
+### Coordonner les agents et parcourir les fichiers
+
+Ouvrez **Agents** dans Chat pour suivre les agents de la conversation.
+Activez **Automatic delegation** pour laisser Chat répartir les tâches
+complexes. Chaque agent peut entraîner des frais d’inférence. Sinon,
+demandez la délégation au cas par cas. **Summarize results in Chat**
+regroupe les résultats dans la conversation.
+
+Dans **Files**, choisissez **Open folder**. Dépliez les dossiers et
+sélectionnez un fichier. **Full screen** ouvre l’aperçu en plein écran.
+Appuyez sur **Échap** pour en sortir. **Folders** ramène à l’arborescence.
+Au-delà de 256 Ko, seul un extrait en lecture seule est affiché.
+
 ### Mentionner des fichiers avec @
 
 Taper `@` suivi d'une partie d'un nom de fichier suggère des
@@ -529,6 +542,11 @@ reste en mémoire. Le texte envoyé est conservé dans la conversation.
 Des silences répétés mettent fin à la session.
 
 ### Choisir le modèle et le style de l’agent vocal
+
+Dans **Settings → Local AI**, utilisez **Download from Hugging Face** pour
+un modèle GGUF public en un seul fichier. Le modèle vocal dédié utilise le
+processeur quand le modèle local de Chat mobilise le GPU. Avec Chat dans
+le nuage, un moteur compatible peut utiliser le GPU pour la voix.
 
 Dans **Settings → Local AI → Voice agent model**, cliquez sur **Choose local
 model**. Sélectionnez **Use for voice** à côté du modèle ou **Browse for
@@ -1434,15 +1452,15 @@ il n'y a aucun marketplace de plugins dans Gestu.
 
 ## 14. Mettre à jour Gestu
 
-Gestu se met à jour depuis sa page de releases GitHub
-(`hawtmale-oss/Gestu-Windows`). La mise à jour avance **toujours**
-vers une version plus récente ; il n'y a aucun retour en arrière
-dans l'application.
+Depuis la version 3.2.1, Gestu consulte le canal Windows de
+`dl.gestu.ca` sur Cloudflare R2. Les versions jusqu’à 3.2.0 consultent
+GitHub. Installez une fois un MSI plus récent pour changer de canal.
+Les mises à jour se font uniquement vers une version plus récente.
 
 ### Vérifier maintenant
 
 1. Settings → **Developer & Diagnostics** → carte App Updates.
-2. Touchez le bouton de vérification (« Checking GitHub Releases… »
+2. Touchez le bouton de vérification (« Checking gestu.ca… »
    pendant qu'elle tourne).
 3. Les résultats se lisent clairement, par exemple **« Update
    available: v⟨version⟩ »**, ou à jour. Un badge de version
@@ -1507,7 +1525,7 @@ le correctif.
 | La dictation ne capture rien | Mauvais micro/micro par défaut, ou autorisation micro Windows désactivée | Test de dictation dans Settings → Voice & Audio ; autorisez l'accès au microphone dans Windows Settings → Privacy |
 | « File is too large to save here. » (aperçu Harness) | Les enregistrements d'aperçu sont plafonnés à 256 KB | Modifiez le fichier dans votre éditeur habituel ; l'aperçu sert aux correctifs rapides |
 | Enregistrement refusé : « Read-Only sandbox… » | Le sandbox du Harness est Read-Only (le défaut) | Basculez le sandbox du Harness sur Workspace ou Full Access (chapitre 10), puis enregistrez |
-| Échec de vérification de mise à jour / « Download failed » | Aucun réseau, GitHub injoignable, ou Total Privacy Mode le bloque | Vérifiez votre connexion ; désactivez Total Privacy Mode pour une vérification manuelle ; réessayez plus tard (chapitre 14) |
+| Échec de vérification de mise à jour / « Download failed » | Aucun réseau, dl.gestu.ca injoignable, ou Total Privacy Mode le bloque | Vérifiez votre connexion ; désactivez Total Privacy Mode pour une vérification manuelle ; réessayez plus tard (chapitre 14) |
 | « Couldn't verify this download. » | La release n'a donné aucune somme de contrôle, ou le téléchargement n'y correspond pas | Gestu a refusé exprès. Réessayez plus tard ; n'installez pas ce fichier à la main depuis ailleurs |
 | Create PR échoue | `gh` (GitHub CLI) manquant/non connecté, ou travail pas encore poussé | Poussez d'abord (chapitre 7), installez `gh`, lancez `gh auth login`, réessayez |
 | Les approbations s'empilent sans réponse | Chaque demande expire après 2 minutes en « No » | Répondez dans les bannières de Chat ou l'Approve Center ; le suffixe de profondeur (« +N more waiting ») montre la profondeur de file — traitez la file promptement |

@@ -1967,7 +1967,12 @@ impl Render for GestuShell {
         let today_drawer_open = self.ctrl.today_drawer_open.load(Ordering::SeqCst);
 
         let inspecting=super::workspace::panel(active_route);
-        let panel_width=if inspecting {
+        let files_open=active_route==AppRoute::Harness && ctrl.harness.active_tab()==super::harness::HarnessTab::Files;
+        if !files_open { ctrl.harness.exit_file_focus(window); }
+        let file_focus=files_open && ctrl.harness.file_focus();
+        let panel_width=if files_open {
+            ctrl.harness.file_panel_width(win_width_px, self.workspace.expanded.load(Ordering::SeqCst))
+        } else if inspecting {
             super::workspace::width(win_width_px, self.workspace.expanded.load(Ordering::SeqCst))
         } else { 0. };
         let chat_visible=super::workspace::chat(active_route) && panel_width<win_width_px;
@@ -2201,10 +2206,15 @@ impl Render for GestuShell {
                 row=row.child(div().flex().flex_col().flex_1().h_full().min_w_0().overflow_hidden().child(chat));
             }
             if inspecting{
-                row=row.child(div().flex().flex_col().h_full().min_h_0().min_w_0().flex_shrink_0()
-                    .w(px(panel_width)).border_l_1().border_color(hairline(&palette)).overflow_hidden().child(main_el));
+                let panel=div().flex().flex_col().h_full().min_h_0().min_w_0().flex_shrink_0()
+                    .w(px(panel_width)).border_l_1().border_color(hairline(&palette)).overflow_hidden().child(main_el);
+                if files_open {
+                    use gpui_kit::{Animation,AnimationExt};
+                    row=row.child(panel.with_animation("files-slide", Animation::new(std::time::Duration::from_millis(190)),
+                        move |panel,t| panel.relative().left(px(panel_width*(1.-t).powi(3)))));
+                } else { row=row.child(panel); }
             }
-            div().flex().flex_col().min_h_0().min_w_0().flex_1().w_full().child(bar).child(row).into_any_element()
+            div().flex().flex_col().min_h_0().min_w_0().flex_1().w_full().when(!file_focus, |el| el.child(bar)).child(row).into_any_element()
         }else{main_el};
 
         // Side Chat drawer requires >= 960px; Today right-side drawer requires >= 1180px
@@ -2829,6 +2839,12 @@ impl Render for GestuShell {
                 }
 
                 if key == "escape" {
+                    if ctrl_kb.harness.file_focus() {
+                        ctrl_kb.harness.exit_file_focus(window);
+                        app.refresh_windows();
+                        app.stop_propagation();
+                        return;
+                    }
                     // Esc must never dismiss a queued consent request: it
                     // resolves only via Approve/Deny or gate timeout
                     // (deny-by-timeout). Swallow Esc while the Approve

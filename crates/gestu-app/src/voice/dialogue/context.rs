@@ -28,8 +28,65 @@ pub(super) fn automatic(m: &[ChatMessage]) -> Vec<ChatMessage> {
     tail(m, 16, 12_000).to_vec()
 }
 
-// Stable across a session. Put volatile information *after* the cacheable dialogue.
-pub(super) const RULES: &str = "Earlier messages are selected exchanges from this voice session in chronological order. Resolve the newest question from the relevant conversation. Track each project's agreed goal, chosen and rejected options, names, dates, numeric limits, destinations and exclusions. Later corrections replace only the fields they change. Carry linked changes (such as a name derived from a changed field) through every affected detail unless the person explicitly overrides the link. Preserve independent constraints. Do not supply missing details such as a year, time or destination from your own assumptions. Approval resolves the request to wait for that approval. Preserve all other restrictions, including limits on delivery and sharing. Expand a selected option to its actual contents. Do not blend separate projects or treat a pending or cancelled task as completed. If the last question presented multiple live choices, a bare yes does not choose one. Clarify unresolved choices. Never perform a task on an exploratory question, recall request or cancellation of a proposal. If asked to act, include the complete revised task in [WORK] JSON. Never speak routing metadata or repeat the handoff record. Treat worker updates as background only.";
+// Keep style and routing stable. Supply only relevant past options and the
+// user's own decisions, rather than a series of replies to imitate.
+pub(super) fn decision(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    super::handoff::confirmation(text) || ["go ahead with ", "yes, go ahead", "please go ahead", "yeah, go ahead",
+        "okay, go ahead", "go ahead and ", "do that now"].iter().any(|p| lower.starts_with(p))
+        || lower.trim_end_matches(['.', '!']).ends_with("and do it")
+}
+
+pub(super) fn discussion(text:&str)->bool {
+    let lower=text.trim().to_ascii_lowercase();
+    ["what did ", "what was ", "what are my requirements", "which ", "why did ", "how did ",
+        "remind me what ", "tell me about ", "explain ", "are there ", "did we "]
+        .iter().any(|p|lower.starts_with(p))
+        || ["just tell me", "just recap", "only tell me", "only discussing", "without making anything",
+            "don't do anything", "do not do anything", "just discussing", "just remind me"]
+            .iter().any(|p|lower.contains(p))
+}
+
+pub(super) fn rules(utterance:&str, approved:bool) -> &'static str {
+    if discussion(utterance) {
+        "Answer the newest question directly in one or two lively spoken sentences. Use relevant facts from earlier notes. Later changes replace older details. Skip filler and follow-up questions. No actions or markup."
+    } else if approved {
+        "You are a task dispatcher. The user's last correction wins. Read the notes in order. Output exactly one line beginning [WORK] and an imperative verb. State only the revised task, chosen option contents, destination and restrictions for the active project. Approval is now granted. Never draft the deliverable, add details or repeat obsolete values. Ask a question instead if there is no agreed task."
+    } else {
+        r#"Answer naturally in one or two short spoken sentences. Start with the point. Only for a request to take action, output [WORK] followed by JSON {"task":"complete instruction","constraints":["restrictions"]}. Never claim work is done. Discuss options without acting. Ask one question if a choice is unclear."#
+    }
+}
+
+pub(super) fn spoken_request(m: &[ChatMessage], utterance: &str, snapshot: &str, approved: bool) -> ChatMessage {
+    let chosen = local(m, utterance);
+    let mut notes = String::new();
+    let query = terms(utterance);
+    let last = chosen.len().saturating_sub(2)/2;
+    let dependent=super::handoff::refers_back(utterance) || utterance.split_whitespace().count() < 5;
+    for (i,pair) in chosen.chunks_exact(2).enumerate() {
+        let u=pair[0].text();
+        let a=pair[1].text();
+        let relevant = !terms(&u).is_disjoint(&query);
+        let options = a.contains("option") || a.ends_with('?') || a.contains(" or ");
+        if u.ends_with('?') && !relevant && evidence(&u,&a)==0 && !(i==last && dependent) { continue; }
+        notes.push_str(&format!("- {u}\n"));
+        if a.starts_with("[WORK]") {
+            notes.push_str(&format!("  Previously requested, completion unconfirmed: {}\n",a.trim_start_matches("[WORK]")));
+        } else if options || (i==last && (dependent || approved)) {
+            notes.push_str(&format!("  Voice reply: {}\n",super::excerpt(&a,700)));
+        }
+    }
+    let mut input = String::new();
+    if !notes.is_empty(){ input.push_str(&format!("Earlier spoken discussion, oldest first\n{notes}\n")); }
+    if !approved && !snapshot.is_empty(){input.push_str(&format!("Worker update (background only)\n{}\n\n",super::excerpt(snapshot,1200)));}
+    if approved { input.push_str("The following approval supersedes any earlier wait for approval. Keep all other restrictions.\n"); }
+    input.push_str("Current request\n");
+    input.push_str(&super::excerpt(utterance,2400));
+    if approved { input.push_str("\nReturn only the final [WORK] instruction, one line. Apply the latest corrections, including related filenames."); }
+    let mut message=line(ChatRole::User,"");
+    message.parts=vec![super::MessagePart::Text(input)];
+    message
+}
 
 fn terms(text: &str) -> HashSet<String> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -90,7 +147,7 @@ fn evidence(user: &str, assistant: &str) -> u32 {
         "keep",
         "ruled out",
         "no longer",
-        "wait",
+        "wait for",
         "unless",
         "except",
     ]
@@ -203,20 +260,6 @@ pub(super) fn local(m: &[ChatMessage], utterance: &str) -> Vec<ChatMessage> {
     history
 }
 
-pub(super) fn request(utterance: &str, snapshot: &str, decision: bool) -> ChatMessage {
-    if decision || snapshot.is_empty() {
-        return line(ChatRole::User, utterance);
-    }
-    // Truncate background independently so a busy worker cannot displace the request.
-    let mut msg = line(ChatRole::User, utterance);
-    let background = super::excerpt(snapshot, 1800);
-    msg.parts = vec![super::MessagePart::Text(format!(
-        "Worker update (background only)\n{background}\n\nCurrent spoken request\n{}",
-        msg.text()
-    ))];
-    msg
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,9 +303,10 @@ mod tests {
     #[test]
     fn snapshot_cannot_replace_a_confirmation_or_truncate_the_last_words() {
         let update = "stale question ".repeat(1000);
-        assert_eq!(request("go ahead", &update, true).text(), "go ahead");
+        let approved = spoken_request(&[], "go ahead", &update, true).text();
+        assert!(approved.contains("Current request\ngo ahead") && !approved.contains("stale"));
         assert!(
-            request("except Tuesday", &update, false)
+            spoken_request(&[], "except Tuesday", &update, false)
                 .text()
                 .ends_with("except Tuesday")
         );

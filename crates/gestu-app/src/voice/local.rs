@@ -18,14 +18,16 @@ pub(crate) fn config(main: LlamaLaunchConfig) -> LlamaLaunchConfig {
         extra_model_dirs: main.extra_model_dirs,
         context_tokens: 32_768,
         auto_context: false,
-        max_output_tokens: 512,
+        max_output_tokens: 320,
+        threads: std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(1, 6) as u32).unwrap_or(4),
         idle_unload_minutes: 0,
         kv_cache_quant: KvCacheQuant::Q8_0,
         flash_attention: true,
         vision_projector_enabled: false,
         ram_cache_mb: 512,
         cache_reuse_tokens: 0,
-        vram_headroom_mb: 0,
+        vram_headroom_mb: 1536,
         reuse_existing_server: false,
         extra_args: vec!["--reasoning".into(), "off".into()],
         ..Default::default()
@@ -41,7 +43,7 @@ pub(crate) fn voice_file(path: &std::path::Path) -> bool {
 }
 
 impl AppController {
-    pub(super) fn voice_setup_issue(&self) -> Option<String> {
+    pub(crate) fn voice_setup_issue(&self) -> Option<String> {
         if self.settings.voice_conversational_agent()
             && !self.settings.local_voice_model().is_empty()
         {
@@ -109,34 +111,45 @@ impl AppController {
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
-    pub(crate) fn warm_voice_model(self: &Arc<Self>) {
+    pub(crate) fn warm_voice_model(&self) {
         let path = self.settings.local_voice_model();
         if path.is_empty() || !self.settings.voice_conversational_agent() {
             return;
         }
-        let this = self.clone();
+        let chat = self.local_llama.clone();
+        let voice = self.voice_llama.clone();
+        let settings = self.settings.clone();
+        let ui = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            if this.settings.local_voice_model() != path {
+            let selected = || settings.local_voice_model() == path && settings.voice_conversational_agent();
+            if !selected() {
                 return;
             }
-            let load = this.voice_llama.ensure_started(&path, None);
+            chat.prepare_voice_device(|| {
+                let instances = settings.configured_service_instances();
+                let id = settings.current_service_id();
+                instances.iter().find(|i| i.instance_id == id).or_else(|| instances.first())
+                    .is_some_and(|i| service_by_id(&i.service_id).is_on_device)
+            }).await;
+            if !selected() { return; }
+            let load = voice.ensure_started(&path, None);
             tokio::pin!(load);
             let status = loop {
                 tokio::select! {
                     result = &mut load => break result,
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                        let _ = this.ui_tx.send(UiNotification::Refresh);
+                        let _ = ui.send(UiNotification::Refresh);
                     }
                 }
             };
             if let Err(error) = status
-                && this.settings.local_voice_model() == path
+                && selected()
             {
-                let _ = this.ui_tx.send(UiNotification::StatusMessage(format!(
+                let _ = ui.send(UiNotification::StatusMessage(format!(
                     "Local voice model unavailable. {error}"
                 )));
             }
-            let _ = this.ui_tx.send(UiNotification::Refresh);
+            let _ = ui.send(UiNotification::Refresh);
         });
     }
 }

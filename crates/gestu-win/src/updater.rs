@@ -1,11 +1,10 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Default GitHub Releases API endpoint for Gestu Windows desktop releases.
-pub const DEFAULT_GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/hawtmale-oss/Gestu-Windows/releases/latest";
+/// The same public Cloudflare R2 manifest used by gestu.ca.
+pub const WINDOWS_MANIFEST: &str = "https://dl.gestu.ca/windows-latest.json";
 
-/// Result of checking GitHub Releases for a newer desktop version (ports Android `AppUpdateContract.kt`).
+/// Result of checking for a newer desktop version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCheckResult {
@@ -14,8 +13,7 @@ pub struct UpdateCheckResult {
     pub release_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msi_asset_url: Option<String>,
-    /// S15: SHA-256 (hex, lowercase) of the MSI asset from the GitHub
-    /// API `digest` field (`sha256:<hex>`), when the release provides one.
+    /// SHA-256 of the MSI. Mandatory on the public Windows channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msi_sha256: Option<String>,
     pub release_notes: String,
@@ -211,8 +209,45 @@ pub fn parse_github_release_json(
     })
 }
 
-/// Checks GitHub Releases for a newer desktop build (intended for explicit user-initiated checks
-/// when Total Privacy Mode is disabled).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowsManifest {
+    version_name: String,
+    versioned_msi_url: String,
+    sha256: String,
+    size_bytes: u64,
+    notes_url: String,
+    #[serde(default)]
+    release_notes: String,
+}
+
+/// Pin the installer to the checked version, even when the stable alias rolls
+/// forward between checking for an update and clicking Download.
+pub fn parse_windows_manifest(body: &str, current: &str) -> Result<UpdateCheckResult, UpdateCheckError> {
+    let m: WindowsManifest = serde_json::from_str(body)
+        .map_err(|e| UpdateCheckError::InvalidMetadata(e.to_string()))?;
+    let v = &m.version_name;
+    if v.split('.').count() != 3 || !v.split('.').all(|part| part.parse::<u32>()
+        .is_ok_and(|n| n.to_string() == part))
+        || m.versioned_msi_url != format!("https://dl.gestu.ca/Gestu-{v}.msi")
+        || m.notes_url != format!("https://gestu.ca/changelog/#v{v}-win")
+        || m.size_bytes == 0 || m.sha256.len() != 64
+        || !m.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(UpdateCheckError::InvalidMetadata("Invalid Windows release or installer metadata".into()));
+    }
+    Ok(UpdateCheckResult {
+        current: current.to_owned(),
+        latest: v.clone(),
+        release_url: m.notes_url,
+        msi_asset_url: Some(m.versioned_msi_url),
+        msi_sha256: Some(m.sha256.to_ascii_lowercase()),
+        release_notes: m.release_notes,
+        update_available: is_newer_version(current, v),
+    })
+}
+
+/// Both startup and user-initiated checks use the Windows website channel.
 pub async fn check_for_update(current_version: &str) -> Result<UpdateCheckResult, UpdateCheckError> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -220,7 +255,7 @@ pub async fn check_for_update(current_version: &str) -> Result<UpdateCheckResult
         .map_err(|e| UpdateCheckError::Network(e.to_string()))?;
     check_for_update_with_options(
         &client,
-        DEFAULT_GITHUB_RELEASES_API_URL,
+        WINDOWS_MANIFEST,
         current_version,
         false,
         true,
@@ -246,7 +281,8 @@ pub async fn check_for_update_with_options(
     let resp = client
         .get(api_url)
         .header(reqwest::header::USER_AGENT, "Gestu-Windows-Updater/1.0")
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .send()
         .await
         .map_err(|e| UpdateCheckError::Network(e.to_string()))?;
@@ -254,7 +290,7 @@ pub async fn check_for_update_with_options(
     let status = resp.status();
     if !status.is_success() {
         return Err(UpdateCheckError::Network(format!(
-            "GitHub Releases API returned HTTP {status}"
+            "Windows update manifest returned HTTP {status}"
         )));
     }
 
@@ -263,7 +299,52 @@ pub async fn check_for_update_with_options(
         .await
         .map_err(|e| UpdateCheckError::Network(e.to_string()))?;
 
-    parse_github_release_json(&body, current_version)
+    if api_url == WINDOWS_MANIFEST || body.contains("\"versionName\"") {
+        parse_windows_manifest(&body, current_version)
+    } else {
+        // Explicit legacy endpoints only. Never fall back on a failed R2 check.
+        parse_github_release_json(&body, current_version)
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+    #[test]
+    fn stable_channel_requires_pinned_download_and_valid_digest() {
+        let mut json = serde_json::json!({
+            "versionName":"3.2.1", "sizeBytes":1234, "sha256":"AB".repeat(32),
+            "versionedMsiUrl":"https://dl.gestu.ca/Gestu-3.2.1.msi",
+            "msiUrl":"https://dl.gestu.ca/gestu-windows-latest.msi",
+            "notesUrl":"https://gestu.ca/changelog/#v3.2.1-win"
+        });
+        let check = |j: &serde_json::Value, v| parse_windows_manifest(&j.to_string(), v);
+        let result = check(&json,"3.2.0").unwrap();
+        assert!(result.update_available);
+        assert_eq!(result.msi_sha256, Some("ab".repeat(32)));
+        assert!(result.msi_asset_url.unwrap().ends_with("Gestu-3.2.1.msi"));
+        assert!(!check(&json,"3.2.1").unwrap().update_available);
+        assert!(!check(&json,"3.3.0").unwrap().update_available);
+        for key in ["versionName","versionedMsiUrl","notesUrl","sha256","sizeBytes"] {
+            let mut bad=json.clone();
+            bad[key]=serde_json::json!("https://example.invalid/file.msi");
+            assert!(check(&bad,"3.2.0").is_err());
+        }
+        json["versionName"]=serde_json::json!("3.2.2");
+        assert!(check(&json,"3.2.0").is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "contacts the live website and downloads the published Windows MSI"]
+    async fn live_windows_update() {
+        let out = std::path::PathBuf::from(std::env::var("GESTU_UPDATE_TEST_DIR").unwrap());
+        assert!(out.ends_with("r2-update-test"));
+        let update = check_for_update("3.1.1").await.unwrap();
+        assert!(update.update_available);
+        let dest = out.join(format!("Gestu-{}.msi", update.latest));
+        download_msi(&update.msi_asset_url.unwrap(), &dest, update.msi_sha256.as_deref(), &|_, _| {}).await.unwrap();
+        assert!(dest.metadata().unwrap().len() > 0);
+    }
 }
 
 /// S15: failure modes for [`download_msi`].

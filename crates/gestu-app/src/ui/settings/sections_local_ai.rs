@@ -317,6 +317,7 @@ pub fn render_local_ai(
         .gap(px(16.0))
         .child(page_header(meta.label, meta.page_subtitle, palette))
         .child(voice_model_card(ctrl, palette, inputs, &models))
+        .child(super::hub::card(ctrl, palette, inputs))
         .when(engines_first, |el| {
             el.child(render_local_engines_card(
                 ctrl,
@@ -369,8 +370,10 @@ fn voice_model_card(
     let (label, tone) = match (enabled, selected.is_empty(), status.state) {
         (false, _, _) => ("Voice agent off".to_string(), BadgeTone::Neutral),
         (_, true, _) => ("Shared".into(), BadgeTone::Neutral),
-        (_, _, LocalEngineState::Ready) if status.active_model_id.as_deref() == Some(selected.as_str()) =>
-            (format!("Ready · {}K", status.context_window_tokens / 1024), BadgeTone::Ok),
+        (_, _, LocalEngineState::Ready) if status.active_model_id.as_deref() == Some(selected.as_str()) => {
+            let device = if status.active_backend == Some(gestu_llm::local_llama::HardwareBackend::Gpu) { "GPU" } else { "CPU" };
+            (format!("Ready · {device} · {}K", status.context_window_tokens / 1024), BadgeTone::Ok)
+        }
         (_, _, LocalEngineState::Error) => ("Unavailable".into(), BadgeTone::Error),
         (_, _, LocalEngineState::Uninitialized) => ("Not loaded".into(), BadgeTone::Neutral),
         _ => ("Loading…".into(), BadgeTone::Info),
@@ -381,7 +384,7 @@ fn voice_model_card(
                 if selected.is_empty() {
                     "Automatic uses an available local model or your chat provider. Choose a GGUF to keep voice conversations on this PC."
                 } else {
-                    "This model stays loaded for dialogue and summaries. Approved tasks go to your usual chat agent. A second local model needs extra memory."
+                    "Voice uses the GPU with cloud chat and moves to the CPU when local chat needs the GPU. Switching chat models keeps your voice conversation."
                 }), palette))
             .child(div().flex().items_center().gap(px(8.0)).min_w_0()
                 .child(div().flex_1().min_w_0().truncate().text_size(px(13.0))

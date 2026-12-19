@@ -74,6 +74,12 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
     if super::work::enabled(ctrl) { return super::work::panel(ctrl,p,width); }
     let cid = read_recover(&ctrl.current_conversation_id).clone();
     let rows = SubagentManager::global().panel_rows(&cid);
+    let rt = ctrl.runtime_for(&cid);
+    let automatic = rt.coordinate_agents.load(Ordering::Relaxed);
+    let available = ctrl.settings.is_tool_enabled("subagent_spawn", true)
+        && ctrl.settings.is_tool_enabled("subagent_status", true);
+    let gather = ctrl.clone();
+    let has_workers = !rows.is_empty();
     let running = rows.iter().filter(|r| r["status"] == "running").count();
     let c = ctrl.clone();
     let mut list = div()
@@ -201,7 +207,7 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
                     div()
                         .flex_1()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Subagents"),
+                        .child("Agents"),
                 )
                 .when(running > 0, |el| el.child(format!("{running} running")))
                 .child(icon_button(
@@ -215,6 +221,30 @@ pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElem
                     },
                 )),
         )
+        .child(div().p(px(12.)).flex().flex_col().gap(px(7.)).flex_shrink_0()
+            .border_b_1().border_color(hairline(p))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Main Chat coordinates"))
+            .child(if !available { "Enable agent tools in Settings to delegate work." }
+                else if automatic { "Chat can split complex requests across agents. Each agent uses additional inference." }
+                else { "Ask Chat to delegate work, or allow it to decide for this conversation." })
+            .when(available, |el| el.child(
+                div().id("agent-mode").cursor_pointer().rounded(px(8.)).p(px(8.))
+                    .bg(argb_to_hsla(if automatic {p.secondary_container} else {p.surface_container_high}))
+                    .on_click(move |_,_,cx| {
+                        rt.coordinate_agents.store(!automatic, Ordering::Relaxed);
+                        cx.refresh_windows();
+                    })
+                    .child(if automatic { "Automatic delegation  ·  On" } else { "Automatic delegation  ·  Off" })
+            ))
+            .when(available && has_workers, |el| el.child(
+                div().id("collect-agents").cursor_pointer().text_color(argb_to_hsla(p.primary))
+                    .on_click(move |_,_,cx| {
+                        if *read_recover(&gather.current_conversation_id) == cid {
+                            gather.send_user_message("Collect the latest results from this chat’s agents. Summarize the outcome, changed files and outstanding work here. Do not start new agents.".into());
+                        }
+                        cx.refresh_windows();
+                    }).child("Summarize results in Chat")
+            )))
         .child(list)
         .into_any_element()
 }

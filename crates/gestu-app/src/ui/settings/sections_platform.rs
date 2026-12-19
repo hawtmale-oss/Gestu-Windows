@@ -1,5 +1,5 @@
 //! Settings Sections: Tools & Permissions, Integrations (Email + MCP + Claude Desktop Import),
-//! Skills, and Developer & Diagnostics (Telemetry -> Stats route, GitHub Release Updater, Logs).
+//! Skills, and Developer & Diagnostics (Telemetry -> Stats route, Windows updater, Logs).
 
 use std::collections::{BTreeMap, HashSet};
 use crate::turn_runtime::{read_recover, write_recover};
@@ -80,7 +80,7 @@ fn relay_controls(ctrl: &Arc<AppController>, palette: &GestuPalette, device: Str
         .child(div().text_size(px(12.5)).text_color(argb_to_hsla(palette.on_surface_variant)).child(cadence)))
 }
 
-/// Async state for the GitHub Releases App Updates card.
+/// Async state for the Gestu website App Updates card.
 #[derive(Debug, Clone, Default)]
 pub enum UpdateUiState {
     #[default]
@@ -1854,7 +1854,7 @@ pub fn render_developer(
                     )),
             )
         }))
-        // App Updates Card (GitHub Releases via gestu_win::updater)
+        // App Updates Card (Gestu website via gestu_win::updater)
         .child(settings_card_with(
             palette,
             inputs.is_highlighted(card_ids::DEV_UPDATES),
@@ -1872,7 +1872,7 @@ pub fn render_developer(
                         .child(card_header(
                             IconName::Download,
                             "App Updates",
-                            Some("Check GitHub for new versions"),
+                            Some("Check gestu.ca for new Windows versions"),
                             palette,
                         ))
                         .child(action_pill_icon(
@@ -1959,7 +1959,7 @@ pub fn render_developer(
                                         palette,
                                     ),
                                     UpdateUiState::Checking => status_badge(
-                                        "Checking GitHub Releases...",
+                                        "Checking gestu.ca…",
                                         Some(IconName::LoaderCircle),
                                         BadgeTone::Info,
                                         palette,

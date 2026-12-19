@@ -36,6 +36,7 @@ pub mod card_ids {
     pub const SERVICES_PROVIDERS: &str = "services.providers";
     pub const SERVICES_LOCAL_MODELS: &str = "services.local_models";
     pub const LOCAL_VOICE: &str = "services.local_voice";
+    pub const LOCAL_HUB: &str = "services.local_hub";
     pub const SERVICES_LOCAL_ENGINES: &str = "services.local_engines";
     pub const SERVICES_PRO: &str = "services.free_pro";
 
@@ -203,6 +204,14 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
         ),
         // 4. Local AI
         (
+            "svc-local-hub",
+            card_ids::LOCAL_HUB,
+            SettingsSection::LocalAi,
+            "Download from Hugging Face",
+            "Download verified GGUF models for voice or chat",
+            "huggingface hf gguf voice qwen download import model local ai",
+        ),
+        (
             "svc-local-voice",
             card_ids::LOCAL_VOICE,
             SettingsSection::LocalAi,
@@ -357,8 +366,8 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             card_ids::DEV_UPDATES,
             SettingsSection::Developer,
             "App Updates",
-            "Check GitHub Releases for newer Gestu Windows versions and MSI downloads",
-            "update updates version release github msi upgrade check",
+            "Check gestu.ca for Windows updates and verified MSI downloads",
+            "update updates version release gestu.ca cloudflare r2 msi upgrade check",
         ),
         (
             "dev-sync",

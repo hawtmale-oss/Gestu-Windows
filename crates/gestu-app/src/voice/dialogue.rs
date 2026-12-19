@@ -352,12 +352,11 @@ impl AppController {
         }
         let utterance = text.trim().to_owned();
         let has_voice_context = !read_recover(&self.dialogue.memory).is_empty();
-        let dedicated = !self.settings.local_voice_model().is_empty();
         let needs_context =
             handoff::confirmation(text) || (has_voice_context && handoff::refers_back(text));
         if !needs_context && (!read_recover(&self.pending_attachments).is_empty()
-            || (!dedicated && (direct_work(text)
-                || (self.active_runtime().is_active() && correction(text)))))
+            || direct_work(text)
+            || (self.active_runtime().is_active() && correction(text)))
         {
             self.pass_to_worker(text, utterance, "");
             return true;
@@ -412,7 +411,8 @@ impl AppController {
         let routing = handoff::ROUTING;
         // A short acceptance belongs to the spoken proposal. Do not offer
         // another candidate from an unrelated chat, progress line or queue.
-        let voice_decision = has_voice_context && handoff::confirmation(&utterance);
+        let voice_decision = has_voice_context && (handoff::confirmation(&utterance)
+            || (route.local && context::decision(&utterance)));
         let stable = format!(
             "You're Gestu's conversational voice. {}\nHave a natural back-and-forth. Answer directly, usually in one to three short spoken sentences. Connect follow-ups to what the person just heard and the latest developments. Explain what changed and why it matters when relevant. Ask a brief follow-up when useful. Avoid repeated updates and canned acknowledgements. Distinguish drafts, intentions, pending requests and confirmed results. You have no tools. Never invent results. {routing}",
             self.settings.voice_agent_persona(),
@@ -435,11 +435,19 @@ impl AppController {
         let (prompt, history, open_choice) = {
             let m = read_recover(&self.dialogue.memory);
             if local {
-                let open = voice_decision.then(|| m.last().map(|v| v.text())).flatten()
+                let open = handoff::confirmation(&utterance).then(|| m.last().map(|v| v.text())).flatten()
                     .filter(|s| handoff::asks_for_choice(s));
-                let mut history = context::local(&m, &utterance);
-                history.push(context::request(&utterance, &snapshot, voice_decision));
-                (format!("{stable}\n{}", context::RULES), history, open)
+                let background = if !rt.is_active() && pending.is_empty() && chat.is_empty() {
+                    ""
+                } else { &snapshot };
+                let request = context::spoken_request(&m, &utterance, background, voice_decision);
+                let instructions = context::rules(&utterance, voice_decision);
+                let system = if voice_decision {
+                    instructions.to_owned()
+                } else {
+                    format!("{}\n{instructions}", self.settings.voice_agent_persona())
+                };
+                (system, vec![request], open)
             } else {
                 let mut history = context::automatic(&m);
                 history.push(line(ChatRole::User, &utterance));
@@ -461,6 +469,11 @@ impl AppController {
             }
             let (tx, mut rx) = mpsc::unbounded_channel();
             let turn = async {
+                // A background local run can temporarily claim the GPU even
+                // with cloud chat selected. Reclaim it on the next idle turn.
+                if local && !this.active_is_local() && !this.local_llama.is_busy() {
+                    this.local_llama.prepare_voice_device(|| this.active_is_local()).await;
+                }
                 let res = route.engine
                     .run_turn_with_options(
                         TurnParams {
@@ -561,7 +574,16 @@ impl AppController {
             });
             // Route once, only after completion. The first sentence may
             // already be playing when a trailing marker arrives.
-            let answer = match handoff::resolve(&answer, &utterance, has_voice_context) {
+            let route = if local && context::discussion(&utterance) {
+                if answer.to_ascii_uppercase().contains("[WORK]") || handoff::internal_record(&answer) {
+                    Route::Clarify
+                } else { Route::Speak }
+            } else if local && voice_decision {
+                handoff::approved(&answer, &utterance)
+            } else {
+                handoff::resolve(&answer, &utterance, has_voice_context)
+            };
+            let answer = match route {
                 Route::Forward(task) => {
                     this.pass_to_worker(&utterance, task, &spoken);
                     return;

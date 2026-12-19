@@ -279,11 +279,11 @@ pub fn advise_hardware(hw: Hardware, gpu_reserve: u64) -> HardwareAdvisor {
             } else if ram_gib < 28.0 {
                 vec![
                     "4B–9B Q4_K_M GGUF (Qwen3.5-9B, Gemma 4 E4B/12B, Ministral 3 8B) — best 16 GB CPU fit".into(),
-                    "Ternary-Bonsai-2.5-27B Q2_0 (7.1 GB) runs in CPU mode for heavier coding".into(),
+                    "For coding, check the memory estimate before choosing a larger model".into(),
                 ]
             } else {
                 vec![
-                    "7B–14B dense GGUF or Ternary-Bonsai-2.5-27B Q2_0 (7.1 GB) for responsive CPU chat".into(),
+                    "Try a 7B–14B quantized GGUF model for CPU chat".into(),
                     "20B–35B sparse MoE GGUF (Gemma 4 26B-A4B, Qwen3.5-35B-A3B, gpt-oss-20b) — only 3–4B active/token".into(),
                 ]
             },
@@ -292,7 +292,7 @@ pub fn advise_hardware(hw: Hardware, gpu_reserve: u64) -> HardwareAdvisor {
             format!("Entry GPU ({:.0} GB VRAM)", vram_gib.round()),
             "Keeps compact models fully on GPU and auto-spills larger MoE experts into system RAM via llama.cpp.".to_string(),
             vec![
-                "All-VRAM speed: 4B–9B Q4_K_M GGUF (Qwen3.5-9B, Ministral 3 8B) or Ternary-Bonsai-2.5-27B (7.1 GB on 8 GB cards)".into(),
+                "Try a 4B–9B Q4_K_M GGUF model and check that the model and context fit in GPU memory".into(),
                 if ram_gib >= 24.0 {
                     "Hybrid GPU+RAM MoE: Gemma 4 26B-A4B or Qwen3.5-35B-A3B (IQ3_M / IQ4_XS) with auto -ncmoe offload".into()
                 } else {
@@ -304,7 +304,7 @@ pub fn advise_hardware(hw: Hardware, gpu_reserve: u64) -> HardwareAdvisor {
             format!("Midrange GPU ({:.0} GB VRAM)", vram_gib.round()),
             "Fits 12B–27B ternary models 100% in VRAM at high speed and runs 20B–35B hybrid MoEs cleanly across VRAM + RAM.".to_string(),
             vec![
-                "Fast all-VRAM daily driver: Ternary-Bonsai-2.5-27B Q2_0 (7.1 GB) or Gemma 4 12B Q4".into(),
+                "Start with a 7B–12B Q4 GGUF model for everyday chat".into(),
                 if ram_gib >= 24.0 {
                     "Hybrid MoE (VRAM+RAM): Gemma 4 26B-A4B, Qwen3.5-35B-A3B (UD-Q4_K_XL / IQ4_XS), or Inkling-2-Mini (.basalt on NVIDIA)".into()
                 } else {
@@ -543,7 +543,7 @@ mod tests {
         };
         let adv_mid = advise_hardware(mid_gpu, 1536);
         assert_eq!(adv_mid.tier, HardwareTier::MidrangeGpu);
-        assert!(adv_mid.recommended_models.iter().any(|m| m.contains("Ternary-Bonsai")));
+        assert!(adv_mid.recommended_models.iter().any(|m| m.contains("GGUF")));
         assert!(adv_mid.recommended_models.iter().any(|m| m.contains("Gemma 4 26B-A4B")));
         assert!(adv_mid.capabilities.iter().any(|c| c.contains("MoE")));
     }
