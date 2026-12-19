@@ -3860,6 +3860,9 @@ impl AppController {
             }
             let sys_prompt = candidates.first().map(|c| {
                 let mut prompt = this.resolve_pinned_system_prompt(&conv_id, c, first_user_text.as_deref());
+                if this.voice_mode() && this.settings.voice_conversational_agent() {
+                    prompt.push_str("\nThe user will hear this response. Lead with the requested result in plain spoken language. Preserve dates and times as provided without guessing missing details. For a short draft, return the draft itself in the requested format. Use interactive cards only if requested or necessary. When the user has supplied everything needed, avoid unrelated lookups and extra questions. Voice approval refers to the current step only. Never infer authorization to publish or send a draft.\n");
+                }
                 if !brief_turn && this.registry.is_tool_enabled("subagent_spawn")
                     && this.registry.is_tool_enabled("subagent_status") {
                     let auto = turn_rt.coordinate_agents.load(Ordering::Relaxed);

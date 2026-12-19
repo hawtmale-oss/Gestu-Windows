@@ -2,6 +2,7 @@
 //! labels feed the progress channel. Final responses supersede progress.
 
 mod dialogue;
+mod readback;
 pub(crate) mod local;
 pub(crate) mod overlay;
 pub use dialogue::Dialogue;
@@ -990,11 +991,16 @@ impl AppController {
     /// fast, tool-less, thinking-off narration pass preferring any already-loaded idle local model
     /// (0 MB extra VRAM) with a 7-second timeout and automatic deterministic fallback.
     pub async fn prepare_spoken_narration(&self, raw_text: &str) -> String {
+        // Preserve the visible answer before the generic code-fence cleaner
+        // drops the card or a small model paraphrases its button payload.
+        let visible = readback::visible_reply(raw_text);
+        let raw_text = visible.as_deref().unwrap_or(raw_text);
         let fallback = gestu_win::tts::prepare_conversational_speech(raw_text);
         if fallback.trim().is_empty() {
             return String::new();
         }
-        if !self.settings.voice_conversational_agent() || !needs_voice_agent_rewrite(raw_text) {
+        if readback::speak_directly(raw_text, visible.is_some())
+            || !self.settings.voice_conversational_agent() || !needs_voice_agent_rewrite(raw_text) {
             return fallback;
         }
 
