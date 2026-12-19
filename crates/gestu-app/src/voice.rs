@@ -340,6 +340,7 @@ pub fn should_auto_speak_message(
 /// Ephemeral only. Never arm a microphone from a saved preference at launch.
 #[derive(Default)]
 pub struct VoiceCapture {
+    pub(crate) meter: overlay::Meter,
     pub ready: AtomicBool,
     /// True while the speech worker is running final offline transcription (`SttEvent::Processing`).
     /// Strictly a visual/status flag for `"Transcribing…"` — never blocks dispatching `SttEvent::Final`.
@@ -362,6 +363,7 @@ pub struct VoiceCapture {
 
 impl VoiceCapture {
     pub fn reset(&self) {
+        self.meter.clear();
         self.ready.store(false, Ordering::SeqCst);
         self.processing.store(false, Ordering::SeqCst);
         self.turn_dispatched.store(false, Ordering::SeqCst);
@@ -382,6 +384,7 @@ impl VoiceCapture {
     }
 
     pub fn playback_started(&self) {
+        self.meter.clear();
         self.between_updates.store(false, Ordering::SeqCst);
         self.barge_in.store(false, Ordering::SeqCst);
         self.ready.store(false, Ordering::SeqCst);
@@ -398,6 +401,7 @@ impl VoiceCapture {
 
     /// Updates state when the speech worker emits `READY` or `CONTROL:AWAKE`.
     pub fn mark_ready(&self, awake: bool) {
+        self.meter.clear();
         self.hearing_user.store(false, Ordering::SeqCst);
         if awake {
             self.waiting.store(false, Ordering::SeqCst);
@@ -409,6 +413,7 @@ impl VoiceCapture {
 
     /// Updates state when the speech worker begins offline final transcription (`PROCESSING`).
     pub fn mark_processing(&self) {
+        self.meter.clear();
         self.ready.store(false, Ordering::SeqCst);
         self.processing.store(true, Ordering::SeqCst);
     }

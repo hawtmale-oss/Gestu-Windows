@@ -219,6 +219,18 @@ impl Canvas {
         std::slice::from_raw_parts_mut(self.ptr, (self.w * self.h) as usize)
     }
     unsafe fn label(&self, text: &str, mut r: RECT, size: i32, bold: bool, rgb: u32) {
+        self.text(text, &mut r, size, bold, rgb, None);
+    }
+
+    unsafe fn text(
+        &self,
+        text: &str,
+        r: &mut RECT,
+        size: i32,
+        bold: bool,
+        rgb: u32,
+        wrap: Option<bool>,
+    ) {
         let font = CreateFontW(
             -size,
             0,
@@ -239,12 +251,37 @@ impl Canvas {
         SetBkMode(self.dc, TRANSPARENT);
         SetTextColor(self.dc, COLORREF(rgb.swap_bytes() >> 8));
         let mut s = text.encode_utf16().collect::<Vec<_>>();
-        DrawTextW(
-            self.dc,
-            &mut s,
-            &mut r,
-            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
+        if let Some(follow_tail) = wrap {
+            // Measure with the same typeface and width used to draw. Advance
+            // by whole lines so the latest words stay visible as text grows.
+            let flags = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+            let mut measured = *r;
+            let height = DrawTextW(self.dc, &mut s, &mut measured, flags | DT_CALCRECT);
+            let state = SaveDC(self.dc);
+            if state != 0 {
+                let _ = IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom);
+                if follow_tail && height > r.bottom - r.top {
+                    let mut line = *r;
+                    let line_h = DrawTextW(
+                        self.dc,
+                        &mut [b'M' as u16],
+                        &mut line,
+                        DT_CALCRECT | DT_SINGLELINE,
+                    )
+                    .max(1);
+                    r.top -= (height - line_h * 2).max(0);
+                }
+                DrawTextW(self.dc, &mut s, r, flags);
+                let _ = RestoreDC(self.dc, state);
+            }
+        } else {
+            DrawTextW(
+                self.dc,
+                &mut s,
+                r,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
         SelectObject(self.dc, old);
         let _ = DeleteObject(font.into());
     }
@@ -261,8 +298,31 @@ unsafe fn monitor(pt: POINT) -> MONITORINFO {
 fn fit(v: i32, lo: i32, hi: i32) -> i32 {
     v.clamp(lo, hi.max(lo))
 }
-unsafe fn paint_ticker(layer: &Layer, v: &View) {
-    let dpi = GetDpiForWindow(layer.0).clamp(96, 384) as i32;
+// Keep the text and rounded background cached while the meter animates.
+struct TickerFrame {
+    canvas: Canvas,
+    x: i32,
+    y: i32,
+    opacity: u8,
+    meter_left: i32,
+    meter_y: i32,
+    scale: f32,
+}
+impl TickerFrame {
+    unsafe fn draw(&mut self, pulse: &pulse::Pulse, signal: Signal, time: f32) {
+        let stride = self.canvas.w as usize;
+        pulse.paint(
+            self.canvas.pixels(),
+            stride,
+            self.meter_left,
+            self.meter_y,
+            self.scale,
+            signal,
+            time,
+        );
+    }
+}
+unsafe fn render_ticker(v: &View, dpi: i32) -> Option<TickerFrame> {
     let scale = |n: i32| (n * dpi + 48) / 96;
     let primary = monitor(POINT { x: 0, y: 0 }).rcWork;
     let (x, y) = v
@@ -275,14 +335,14 @@ unsafe fn paint_ticker(layer: &Layer, v: &View) {
     let pad = scale(12);
     let w = scale(if v.compact { v.width.min(240) } else { v.width }).min(area.right - area.left);
     let h = head
-        + if v.items.is_empty() {
+        + if v.card.is_some() {
+            scale(9) + row * 3
+        } else if v.items.is_empty() {
             0
         } else {
             scale(7) + (row * 2 + scale(5)) * v.items.len() as i32
         };
-    let Some(mut buf) = Canvas::new(w, h) else {
-        return;
-    };
+    let mut buf = Canvas::new(w, h)?;
     let tint = match v.activity {
         Some(Activity::Input) => 0xffb361,
         Some(Activity::Reading) => 0x65efba,
@@ -295,13 +355,46 @@ unsafe fn paint_ticker(layer: &Layer, v: &View) {
         right,
         bottom,
     };
-    buf.label("●", rect(pad, 0, pad + size, head), size - 1, true, tint);
+    let label_left = pad + scale(45);
+    let label_right = w - 2 * pad;
+    let room = (label_right - label_left) as f32 / size as f32;
+    let activity = match v.activity {
+        Some(Activity::Input) => Some("Controlling"),
+        Some(Activity::Reading) => Some("Reading screen"),
+        None => None,
+    };
+    let mut status = v.signal.label();
+    let mut extra = activity;
+    if !v.signal.animated()
+        && let Some(action) = activity
+    {
+        status = action;
+        extra = None;
+    } else if extra.is_none()
+        && v.working
+        && matches!(v.signal, Signal::Listening | Signal::Hearing)
+    {
+        extra = Some("Working");
+    }
+    let mut title = if room >= 11. {
+        format!("Gestu  ·  {status}")
+    } else {
+        status.to_owned()
+    };
+    if let Some(detail) = extra {
+        if room >= (title.len() + detail.len() + 4) as f32 * 0.54 {
+            title.push_str("  ·  ");
+            title.push_str(detail);
+        } else if room >= (status.len() + detail.len() + 4) as f32 * 0.54 {
+            title = format!("{status}  ·  {detail}");
+        }
+    }
     buf.label(
-        &format!("Gestu  ·  {}", v.status),
-        rect(pad + size + scale(5), 0, w - 2 * pad, head),
+        &title,
+        rect(label_left, 0, label_right, head),
         size,
         true,
-        0xf0f6ff,
+        if activity.is_some() { tint } else { 0xf0f6ff },
     );
     buf.label(
         if v.compact { "+" } else { "−" },
@@ -310,6 +403,26 @@ unsafe fn paint_ticker(layer: &Layer, v: &View) {
         true,
         0x98adc6,
     );
+    if let Some(card) = &v.card {
+        let top = head + scale(3);
+        buf.label(
+            &card.title,
+            rect(pad, top, w - pad, top + row),
+            size - 1,
+            true,
+            tint,
+        );
+        if !card.text.is_empty() {
+            buf.text(
+                &card.text,
+                &mut rect(pad, top + row + scale(1), w - pad, h - scale(3)),
+                size,
+                false,
+                0xe9eff8,
+                Some(card.follow_tail),
+            );
+        }
+    }
     for (i, (q, a)) in v.items.iter().enumerate() {
         let top = head + scale(3) + i as i32 * (row * 2 + scale(5));
         for (offset, who, words, color) in [(0, "You", q, 0xa7b6ce), (row, "Gestu", a, tint)] {
@@ -346,12 +459,15 @@ unsafe fn paint_ticker(layer: &Layer, v: &View) {
         }
         *p |= 0xff000000;
     }
-    layer.present(
-        &buf,
-        fit(x, area.left, area.right - w),
-        fit(y, area.top, area.bottom - h),
-        (v.opacity * 255 / 100) as u8,
-    );
+    Some(TickerFrame {
+        canvas: buf,
+        x: fit(x, area.left, area.right - w),
+        y: fit(y, area.top, area.bottom - h),
+        opacity: (v.opacity * 255 / 100) as u8,
+        meter_left: pad,
+        meter_y: head / 2,
+        scale: dpi as f32 / 96.,
+    })
 }
 
 fn aura_pixel(depth: i32, thickness: i32, warm: f32) -> u32 {
@@ -499,6 +615,11 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
         };
         let _ = WTSRegisterSessionNotification(ticker.0, 0);
         let mut last = None;
+        let mut frame = None;
+        let mut pulse = pulse::Pulse::default();
+        let start = Instant::now();
+        let mut painted = start;
+        let mut shown = false;
         let mut aura = Aura::new();
         let mut awake = false;
         let mut next = Instant::now();
@@ -521,13 +642,38 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
             } else {
                 None
             });
-            if Instant::now() >= next
+            let now = Instant::now();
+            let level = c.capture.meter.level(now);
+            let phase = if c.tts.is_speaking() {
+                VoicePhase::Speaking
+            } else {
+                c.voice_phase()
+            };
+            let signal = if matches!(phase, VoicePhase::Off | VoicePhase::Thinking)
+                && !c.dialogue.busy()
+                && c.is_streaming.load(Ordering::Relaxed)
+            {
+                let rt = c.active_runtime();
+                if !rt.has_active_tools() && !read_recover(&rt.stream_text).is_empty() {
+                    Signal::Responding
+                } else {
+                    Signal::Thinking
+                }
+            } else {
+                Signal::from_phase(phase, level)
+            };
+            let mut dirty = false;
+            if now >= next
+                || (shown
+                    && last
+                        .as_ref()
+                        .is_some_and(|v: &View| v.signal != signal || v.activity != activity))
                 || FOLD.get()
                 || MOVED.get()
                 || WHEEL.get() != 0
                 || DISPLAY.get()
             {
-                next = Instant::now() + Duration::from_millis(170);
+                next = now + Duration::from_millis(170);
                 let prefs = c.settings.raw();
                 show_glow = prefs.get_bool(GLOW).unwrap_or(true);
                 let desired = c.voice_mode() && prefs.get_bool(AWAKE).unwrap_or(true);
@@ -561,21 +707,47 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
                 if DISPLAY.take() {
                     last = None;
                 }
-                if !LOCKED.get() && prefs.get_bool(SHOW).unwrap_or(true) {
-                    let view = snapshot(&c, activity);
+                shown = !LOCKED.get() && prefs.get_bool(SHOW).unwrap_or(true);
+                if shown {
+                    let view = snapshot(&c, activity, signal);
                     if last.as_ref() != Some(&view) && DRAG.get().is_none() {
-                        paint_ticker(&ticker, &view);
+                        let dpi = GetDpiForWindow(ticker.0).clamp(96, 384) as i32;
+                        frame = render_ticker(&view, dpi);
+                        dirty = true;
                         last = Some(view);
                     }
                 } else {
                     ticker.hide();
                     last = None;
+                    frame = None;
                 }
+            }
+            let visible = shown && !LOCKED.get() && DRAG.get().is_none();
+            let animated = visible && signal.animated();
+            let elapsed = now.duration_since(painted);
+            if visible
+                && (dirty || animated && elapsed >= Duration::from_millis(30))
+                && let Some(frame) = frame.as_mut()
+            {
+                pulse.step(signal, level, elapsed.as_secs_f32());
+                frame.draw(
+                    &pulse,
+                    signal,
+                    now.duration_since(start).as_secs_f32() % 3600.,
+                );
+                ticker.present(&frame.canvas, frame.x, frame.y, frame.opacity);
+                painted = now;
             }
             drop(c);
             let _ = MsgWaitForMultipleObjectsEx(
                 None,
-                if changing { 16 } else { 75 },
+                if changing {
+                    16
+                } else if animated {
+                    32
+                } else {
+                    75
+                },
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             );
@@ -589,6 +761,53 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(signal: Signal) -> View {
+        View {
+            pos: None,
+            width: 320,
+            size: 12,
+            opacity: 90,
+            compact: false,
+            signal,
+            working: true,
+            card: Some(feed::Card {
+                title: "Task · responding".into(),
+                text: "The latest line should stay visible.".into(),
+                follow_tail: true,
+            }),
+            items: vec![],
+            activity: None,
+        }
+    }
+
+    #[test]
+    fn animated_header_preserves_text_and_tracks_the_latest_lines() {
+        unsafe {
+            for dpi in [96, 144, 192] {
+                let mut v = fixture(Signal::Listening);
+                v.width = 230;
+                v.size = 20;
+                v.card.as_mut().unwrap().text = "Earlier words. ".repeat(12);
+                let mut frame = render_ticker(&v, dpi).unwrap();
+                let pulse = pulse::Pulse::default();
+                frame.draw(&pulse, v.signal, 0.);
+                let before = frame.canvas.pixels().to_vec();
+                frame.draw(&pulse, v.signal, 0.8);
+                let split = (frame.meter_y * 2 * frame.canvas.w) as usize;
+                assert_ne!(&before[..split], &frame.canvas.pixels()[..split]);
+                assert_eq!(&before[split..], &frame.canvas.pixels()[split..]);
+                v.card
+                    .as_mut()
+                    .unwrap()
+                    .text
+                    .push_str("A brand new response.");
+                let mut next = render_ticker(&v, dpi).unwrap();
+                assert_ne!(&before[split..], &next.canvas.pixels()[split..]);
+            }
+        }
+    }
+
     #[test]
     fn two_palettes_are_premultiplied_and_fade_to_zero() {
         for warmth in [0., 0.5, 1.] {

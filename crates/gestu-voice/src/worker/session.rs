@@ -25,6 +25,48 @@ enum Mode {
     Commands,
 }
 
+/// Coalesce packets for the ticker. The recognizer alone owns the audio.
+/// Silence, wake-word standby and speaker echo produce no meter traffic.
+#[derive(Default)]
+struct InputMeter {
+    peak: f32,
+    last: Option<Instant>,
+}
+
+impl InputMeter {
+    fn sample(&mut self, mode: Mode, now: Instant, rms: f32, threshold: f32) -> Option<u8> {
+        if !mode.accepts_turn() {
+            *self = Self::default();
+            return None;
+        }
+        if rms > threshold && rms.is_finite() {
+            self.peak = self.peak.max(rms - threshold);
+        }
+        if self.peak == 0.0 || self.last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(40)) {
+            return None;
+        }
+        self.last = Some(now);
+        let peak = std::mem::take(&mut self.peak);
+        Some(((peak / 0.19).sqrt() * 100.).round().clamp(1., 100.) as u8)
+    }
+}
+
+#[test]
+fn input_meter_tracks_sound_only_in_open_turns() {
+    let mut meter = InputMeter::default();
+    let t = Instant::now();
+    let mut put = |mode, ms, level| meter.sample(mode, t + Duration::from_millis(ms), level, 0.006);
+    assert_eq!(put(Mode::Waiting, 0, 0.5), None);
+    assert_eq!(put(Mode::Listening, 1, 0.003), None);
+    let quiet = put(Mode::Listening, 2, 0.016).unwrap();
+    assert_eq!(put(Mode::Listening, 16, 0.14), None);
+    assert!(put(Mode::Listening, 42, 0.).unwrap() > quiet);
+    assert_eq!(put(Mode::Listening, 44, 0.5), None);
+    assert_eq!(put(Mode::Commands, 100, 0.5), None);
+    assert_eq!(put(Mode::Listening, 130, 0.), None);
+    assert_eq!(put(Mode::Listening, 160, 1.), Some(100));
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Control {
     Wake,
@@ -328,6 +370,7 @@ fn run_session(
     let mut speech_active_ms: u32 = 0;
     let mut trailing_quiet_ms: u32 = 0;
     let mut noise_floor: f32 = 0.003;
+    let mut meter = InputMeter::default();
     let mut speech_peak_rms: f32 = 0.0;
     let mut last_partial_change: Option<Instant> = None;
     let mut quiet = 0;
@@ -416,6 +459,9 @@ fn run_session(
         };
         let pkt_rms = preprocess::rms(samples);
         let onset_thresh = (noise_floor * 2.4).max(0.006);
+        if let Some(level) = meter.sample(mode, captured, pkt_rms, onset_thresh) {
+            emit(&format!("LEVEL:{level}"));
+        }
         if changed && !engine.partial.is_empty() {
             last_partial_change = Some(captured);
         }
@@ -767,6 +813,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&events[..2], ["READY", "CONTROL:AWAKE"]);
+        let levels: Vec<_> = events.iter()
+            .filter_map(|e| e.strip_prefix("LEVEL:")?.parse::<u8>().ok())
+            .collect();
+        assert!(levels.len() >= 4 && levels.iter().min() < levels.iter().max());
+        assert!(levels.iter().all(|v| (1..=100).contains(v)));
         assert!(events.iter().any(|e| e.to_lowercase().starts_with("final:first words")));
         assert!(events.contains(&"CONTROL:INTERRUPT".to_string()));
         assert!(events.contains(&"CONTROL:SLEEP".to_string()));

@@ -1891,8 +1891,8 @@ pub fn render_voice(
             let mut card=card.child(card_header(IconName::AudioLines, "Desktop ticker & control glow",
                 Some("Drag to move. Double-click to fold. Scroll over the ticker to adjust opacity."), palette));
             for (key,title,hint,default) in [
-                (SHOW,"Always-on-top ticker","Show the last two voice exchanges, even when Gestu is minimized.",true),
-                (PRIVATE,"Status only","Hide conversation text on the desktop.",false),
+                (SHOW,"Always-on-top ticker","Follow the active task and switch to voice automatically when you talk. Shows the last two exchanges between tasks.",true),
+                (PRIVATE,"Status only","Hide conversation text and live task summaries on the desktop.",false),
                 (AWAKE,"Hands-free with display off","Prevent automatic sleep while voice chat or wake-word standby is on. The display can still turn off. Uses more battery.",true),
                 (GLOW,"Screen edge glow","Green for screen reading. Red and gold for mouse or keyboard control.",true),
             ] {

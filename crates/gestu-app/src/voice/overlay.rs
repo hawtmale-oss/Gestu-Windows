@@ -1,8 +1,12 @@
 //! Desktop feedback is independent of the main window and the model runtime.
+mod feed;
 mod native;
+mod pulse;
 use super::*;
 use gestu_storage::settings::AppSettings;
 use gestu_tools::activity::{self, Activity};
+pub(crate) use pulse::Meter;
+use pulse::Signal;
 use std::sync::Weak;
 
 pub const SHOW: &str = "voice_ticker_visible";
@@ -22,7 +26,9 @@ struct View {
     size: i32,
     opacity: i32,
     compact: bool,
-    status: String,
+    signal: Signal,
+    working: bool,
+    card: Option<feed::Card>,
     items: Vec<(String, String)>,
     activity: Option<Activity>,
 }
@@ -44,28 +50,21 @@ fn position(settings: &AppSettings) -> Option<(i32, i32)> {
     let (x, y) = raw.split_once(',')?;
     Some((x.parse().ok()?, y.parse().ok()?))
 }
-fn snapshot(c: &AppController, active: Option<Activity>) -> View {
+fn snapshot(c: &AppController, active: Option<Activity>, signal: Signal) -> View {
     let s = c.settings.raw();
     let compact = s.get_bool(COMPACT).unwrap_or(false) || s.get_bool(PRIVATE).unwrap_or(false);
-    let status = match active {
-        Some(Activity::Input) => "Controlling",
-        Some(Activity::Reading) => "Reading screen",
-        None => match c.voice_phase() {
-            VoicePhase::Off => "Voice off",
-            VoicePhase::Starting => "Starting",
-            VoicePhase::Waiting => "Standby",
-            VoicePhase::Processing => "Transcribing",
-            VoicePhase::Listening if c.is_streaming.load(Ordering::SeqCst) => "Listening · Working",
-            VoicePhase::Listening => "Listening",
-            VoicePhase::Thinking => "Thinking",
-            VoicePhase::Speaking => "Speaking",
-        },
+    let rt = c.active_runtime();
+    let card = if compact {
+        None
+    } else {
+        feed::current(c, &rt, signal)
     };
     let mut items = Vec::new();
-    if !compact && c.voice_mode() {
+    if !compact && card.is_none() && c.voice_mode() {
         items = c.dialogue.ticker_items();
         if !c.dialogue_enabled() {
-            let chat = read_recover(&c.chat_messages).clone();
+            let chat = read_recover(&c.chat_messages);
+            items.clear();
             for m in chat
                 .iter()
                 .rev()
@@ -102,7 +101,9 @@ fn snapshot(c: &AppController, active: Option<Activity>) -> View {
         size: s.get_int(SIZE).unwrap_or(12).clamp(10, 20),
         opacity: s.get_int(OPACITY).unwrap_or(90).clamp(25, 100),
         compact,
-        status: status.into(),
+        signal,
+        working: rt.is_active(),
+        card,
         items,
         activity: active,
     }

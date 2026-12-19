@@ -249,6 +249,9 @@ pub struct TurnRuntime {
     pub stream_text: RwLock<String>,
     pub stream_reasoning: RwLock<String>,
     pub stream_status: RwLock<String>,
+    // Holds the last public assistant excerpt across the gap between text
+    // deltas and tool execution. Scoped to the originating chat and turn.
+    pub latest_public: RwLock<Option<PublicExcerpt>>,
     pub active_tools: RwLock<Vec<LiveToolCall>>,
     pub stream_started_at: Mutex<Option<Instant>>,
     pub stream_first_token_at: Mutex<Option<Instant>>,
@@ -258,6 +261,13 @@ pub struct TurnRuntime {
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
 }
 
+#[derive(Clone)]
+pub struct PublicExcerpt {
+    pub text: String,
+    pub at: Instant,
+    pub final_reply: bool,
+}
+
 impl TurnRuntime {
     pub fn new(_conversation_id: &str) -> Self {
         Self {
@@ -265,6 +275,7 @@ impl TurnRuntime {
             stream_text: RwLock::new(String::new()),
             stream_reasoning: RwLock::new(String::new()),
             stream_status: RwLock::new(String::new()),
+            latest_public: RwLock::new(None),
             active_tools: RwLock::new(Vec::new()),
             stream_started_at: Mutex::new(None),
             stream_first_token_at: Mutex::new(None),
@@ -328,6 +339,7 @@ impl TurnRuntime {
     /// clear stream buffers, mark `Thinking...`, stamp start time,
     /// drop queued steering and reset its counter.
     pub fn reset_for_turn(&self) {
+        *write_recover(&self.latest_public) = None;
         *write_recover(&self.stream_text) = String::new();
         *write_recover(&self.stream_reasoning) = String::new();
         *write_recover(&self.stream_status) = "Thinking...".into();
@@ -409,6 +421,30 @@ impl TurnRuntime {
     pub fn append_text(&self, delta: &str) {
         self.note_stream_chars(delta);
         write_recover(&self.stream_text).push_str(delta);
+    }
+
+    pub fn note_public_message(&self, msg: &gestu_storage::models::ChatMessage) {
+        if msg.role != gestu_storage::models::ChatRole::Assistant || msg.status_note {
+            return;
+        }
+        let text = msg.text();
+        if text.trim().is_empty() {
+            return;
+        }
+        let final_reply = msg.tool_calls().is_empty();
+        let excerpt = if final_reply {
+            text.chars().take(650).collect()
+        } else {
+            Self::public_tail(&text).to_owned()
+        };
+        *write_recover(&self.latest_public) = Some(PublicExcerpt {
+            text: excerpt, at: Instant::now(), final_reply,
+        });
+    }
+
+    pub fn public_tail(text: &str) -> &str {
+        let start = text.char_indices().rev().nth(649).map_or(0, |(i, _)| i);
+        &text[start..]
     }
 
     pub fn append_reasoning(&self, delta: &str) {

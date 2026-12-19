@@ -34,6 +34,7 @@ pub struct SherpaListenConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SttEvent {
     Ready,
+    Level(u8),
     Processing,
     Awake,
     Sleep,
@@ -364,6 +365,9 @@ pub(crate) fn parse_stt_stdout_line(line: &str) -> Option<SttEvent> {
         return (!text.trim().is_empty()).then(|| SttEvent::FollowUp(text.trim().to_owned()));
     }
     let trimmed = line.trim();
+    if let Some(raw) = trimmed.strip_prefix("LEVEL:") {
+        return raw.parse::<u8>().ok().filter(|v| (1..=100).contains(v)).map(SttEvent::Level);
+    }
     match trimmed {
         "READY" => return Some(SttEvent::Ready),
         "PROCESSING" => return Some(SttEvent::Processing),
@@ -459,6 +463,7 @@ public static class GestuSttBridge {
             };
             rec.AudioLevelUpdated += (s, e) => {
                 if (Interlocked.Exchange(ref ready, 1) == 0) Emit("READY");
+                if (e.AudioLevel > 2) Emit("LEVEL:" + e.AudioLevel);
             };
             rec.SpeechHypothesized += (s, e) => {
                 if (e.Result != null && !string.IsNullOrEmpty(e.Result.Text)) {

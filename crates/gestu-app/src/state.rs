@@ -2534,6 +2534,11 @@ impl AppController {
         let res = self.stt.start_session_with_config(Arc::new(move |ev| {
             if this.dictation_generation.load(Ordering::SeqCst) != generation { return; }
             match ev {
+            SttEvent::Level(level) => {
+                if this.capture.ready.load(Ordering::Relaxed) && !this.capture.waiting.load(Ordering::Relaxed) {
+                    this.capture.meter.update(level);
+                }
+            }
             SttEvent::Ready | SttEvent::Awake => {
                 // A delayed RESUME acknowledgement can arrive after a newer reply
                 // already entered command mode. Preserve its pending handoff.
@@ -3976,6 +3981,7 @@ impl AppController {
                                         this_ev.save_compaction_checkpoint(&conv_id, *cp);
                                     }
                                     TurnEvent::MessageAppended(mut msg) => {
+                                        rt_ev.note_public_message(&msg);
                                         coalesced_text.clear();
                                         coalesced_reasoning.clear();
                                         rt_ev.clear_stream_deltas();
@@ -6762,6 +6768,7 @@ Fix these in your next widget, and do not repeat them.",
                         rt_ev.set_status(format!("Running {name}..."));
                     }
                     TurnEvent::MessageAppended(msg) => {
+                        rt_ev.note_public_message(&msg);
                         rt_ev.clear_stream_deltas();
                         // S1b origin-scoped indices: always persist to the
                         // ORIGIN conversation at its own index. The visible

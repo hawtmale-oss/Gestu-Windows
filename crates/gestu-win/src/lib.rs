@@ -427,6 +427,10 @@ See https://example.com/raw-url for details.";
             Some(SttEvent::Error("mic lost".into()))
         );
         assert_eq!(parse_stt_stdout_line("STOPPED"), Some(SttEvent::Stopped));
+        assert_eq!(parse_stt_stdout_line("LEVEL:64"), Some(SttEvent::Level(64)));
+        assert_eq!(parse_stt_stdout_line("LEVEL:0"), None);
+        assert_eq!(parse_stt_stdout_line("LEVEL:101"), None);
+        assert_eq!(parse_stt_stdout_line("LEVEL:oops"), None);
         assert_eq!(parse_stt_stdout_line("   "), None);
 
         // Verify generated PS script does NOT starve Register-ObjectEvent under synchronous PS ReadLine
