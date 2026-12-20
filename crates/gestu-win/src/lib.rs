@@ -627,7 +627,21 @@ See https://example.com/raw-url for details.";
             assert!(!policy.is_tool_allowed(tool));
         }
         assert!(policy.is_tool_allowed("send_email"));
-        for name in ["create_commitment", "complete_commitment"] {
+        for name in [
+            "create_commitment",
+            "complete_commitment",
+            "move_email",
+            "reply_email",
+            "mark_email_read",
+            "delete_email",
+            "search_contacts",
+            "create_contact",
+            "delete_contact",
+            "search_calendar_events",
+            "create_calendar_event",
+            "delete_calendar_event",
+            "fs_copy",
+        ] {
             assert!(!policy.is_tool_allowed(name));
             assert!(!policy.tool_schemas().iter().any(|s| s.name == name));
         }

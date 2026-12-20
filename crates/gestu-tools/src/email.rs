@@ -16,6 +16,11 @@ use tokio::net::TcpStream;
 use crate::gates::DestructiveActionType;
 use crate::registry::{Tool, ToolContext, ToolEffect};
 
+#[cfg(test)]
+mod action_tests;
+mod actions;
+pub use actions::{MarkEmailReadTool, MoveEmailTool, ReplyEmailTool};
+
 const NET_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_EMAIL_BODY_CHARS: usize = 16_000;
 const MAX_LIST_EMAILS: usize = 50;
@@ -37,6 +42,14 @@ pub struct EmailMessageSummary {
 #[serde(rename_all = "camelCase")]
 pub struct EmailMessageDetail {
     pub uid: u32,
+    #[serde(
+        rename = "message_id",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<String>,
     pub subject: String,
     pub from: String,
     pub to: String,
@@ -388,14 +401,26 @@ impl ImapClient {
         &mut self,
         mailbox: &str,
         uid: u32,
+        allowed: impl Fn() -> bool + Send,
     ) -> Result<EmailMessageDetail, String> {
         self.select(mailbox).await?;
+        if !allowed() {
+            return Err("Email access changed during read.".into());
+        }
         let hdr_lines = self
             .command(&format!(
-                "UID FETCH {uid} (BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE)])"
+                "UID FETCH {uid} (BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE MESSAGE-ID REFERENCES)])"
             ))
             .await?;
         let (subject, from, to, date) = parse_email_headers(&hdr_lines.join("\n"));
+        let message_id =
+            thread_header(&hdr_lines, "Message-ID").and_then(|id| actions::message_id(&id));
+        let references = thread_header(&hdr_lines, "References")
+            .and_then(|chain| actions::thread_references(&chain, None).ok())
+            .filter(|value| !value.is_empty());
+        if !allowed() {
+            return Err("Email access changed during read.".into());
+        }
         let body_lines = self
             .command(&format!("UID FETCH {uid} (BODY.PEEK[TEXT])"))
             .await?;
@@ -407,6 +432,8 @@ impl ImapClient {
         let capped_body: String = raw_body.chars().take(MAX_EMAIL_BODY_CHARS).collect();
         Ok(EmailMessageDetail {
             uid,
+            message_id,
+            references,
             subject,
             from,
             to,
@@ -447,55 +474,34 @@ impl ImapClient {
         validity.ok_or_else(|| "Missing mailbox UIDVALIDITY.".into())
     }
 
-    async fn trash_target(
-        &mut self,
-        mailbox: &str,
-        uid: u32,
-        writable: bool,
-    ) -> Result<TrashTarget, String> {
-        let supported = self.command("CAPABILITY").await?.iter().any(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            fields.next() == Some("*")
-                && fields
-                    .next()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("CAPABILITY"))
-                && fields
-                    .any(|s| s.eq_ignore_ascii_case("MOVE") || s.eq_ignore_ascii_case("IMAP4rev2"))
-        });
-        if !supported {
-            return Err("Moving to Trash requires IMAP MOVE or IMAP4rev2.".into());
-        }
-        let listing = self.list_mailboxes().await?;
-        let trash = listing
-            .trash
-            .ok_or("The server must list one unambiguous Trash mailbox.")?;
-        if mailbox.eq_ignore_ascii_case(&trash) {
-            return Err("Message is already in Trash.".into());
-        }
-        // Examine the destination first so the source stays selected for UID MOVE.
-        let trash_validity = self.mailbox_validity(&trash, false).await?;
-        let source_validity = self.mailbox_validity(mailbox, writable).await?;
-        let found = self.command(&format!("UID SEARCH UID {uid}")).await?;
-        if parse_imap_search_uids(&found) != [uid] {
-            return Err("Message UID not found.".into());
-        }
-        Ok(TrashTarget {
-            trash,
-            trash_validity,
-            source_validity,
-        })
-    }
-
     async fn logout(mut self) {
         let _ = self.command("LOGOUT").await;
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct TrashTarget {
-    trash: String,
-    trash_validity: u32,
-    source_validity: u32,
+// Accept folded RFC header lines, but never pick a winner among conflicting headers.
+fn thread_header(lines: &[String], name: &str) -> Option<String> {
+    let mut value: Option<String> = None;
+    let mut reading = false;
+    for line in lines.iter().flat_map(|s| s.lines()) {
+        if reading && line.starts_with([' ', '\t']) {
+            let v = value.as_mut()?;
+            v.push(' ');
+            v.push_str(line.trim());
+            continue;
+        }
+        reading = false;
+        if let Some((key, raw)) = line.split_once(':')
+            && key.eq_ignore_ascii_case(name)
+        {
+            if value.is_some() {
+                return None;
+            }
+            value = Some(raw.trim().to_owned());
+            reading = true;
+        }
+    }
+    value
 }
 
 struct MailboxListing {
@@ -628,6 +634,17 @@ async fn send_via_smtp(
     body: &str,
 ) -> Result<(), String> {
     let mime = format_smtp_message(&account.email, to, cc, subject, body)?;
+    deliver_smtp(account, to, cc, &mime, || Ok(())).await
+}
+
+async fn deliver_smtp(
+    account: &EmailAccountConfig,
+    to: &[String],
+    cc: &[String],
+    mime: &str,
+    check_access: impl Fn() -> Result<(), String> + Send,
+) -> Result<(), String> {
+    check_access()?;
 
     let mut stream = if account.smtp_port == 465 && !account.smtp_use_starttls {
         MailStream::connect_tls(&account.smtp_host, account.smtp_port).await?
@@ -645,6 +662,7 @@ async fn send_via_smtp(
     }
 
     if !account.username.is_empty() && !account.password.is_empty() {
+        check_access()?;
         let _ = smtp_expect(&mut stream, Some("AUTH LOGIN"), 3).await?;
         let user_b64 = BASE64.encode(account.username.as_bytes());
         let pass_b64 = BASE64.encode(account.password.as_bytes());
@@ -657,19 +675,22 @@ async fn send_via_smtp(
     }
 
     let from_clean = validate_email_address(&account.email)?;
+    check_access()?;
     let _ = smtp_expect(&mut stream, Some(&format!("MAIL FROM:<{from_clean}>")), 2).await?;
     for rcpt in to.iter().chain(cc.iter()) {
+        check_access()?;
         let r = validate_email_address(rcpt)?;
         let _ = smtp_expect(&mut stream, Some(&format!("RCPT TO:<{r}>")), 2).await?;
     }
     let _ = smtp_expect(&mut stream, Some("DATA"), 3).await?;
+    check_access()?;
     stream.write_all(mime.as_bytes()).await?;
     let _ = smtp_expect(&mut stream, None, 2).await?;
     let _ = smtp_expect(&mut stream, Some("QUIT"), 2).await;
     Ok(())
 }
 
-// --- 7 Core Email Tools ---
+// --- Core Email Tools ---
 
 /// Keep legacy defaults only for the native keys. A malformed or conflicting
 /// selector must never silently route a request to a different account or folder.
@@ -1186,10 +1207,24 @@ impl Tool for ReadEmailTool {
                 Ok(c) => c,
                 Err(e) => return json!({ "success": false, "error": e }),
             };
-            let res = client.read_message(mailbox, uid).await;
+            let allowed =
+                || ctx.still_allowed(self) && resolve_account(ctx, &args).as_ref() == Ok(&account);
+            let res = client.read_message(mailbox, uid, allowed).await;
             client.logout().await;
+            if !allowed() {
+                return json!({"success":false,"error":"Email access changed during read."});
+            }
             match res {
-                Ok(detail) => json!({ "success": true, "message": detail }),
+                Ok(detail) => {
+                    let mut output = json!({ "success": true, "message": detail });
+                    if let Some(id) = detail.message_id {
+                        output["message_id"] = json!(id);
+                    }
+                    if let Some(chain) = detail.references {
+                        output["references"] = json!(chain);
+                    }
+                    output
+                }
                 Err(e) => json!({ "success": false, "error": e }),
             }
         })
@@ -1352,6 +1387,7 @@ impl Tool for SendEmailTool {
                             ("To".into(), to_list.join(", ")),
                             ("Cc".into(), cc_list.join(", ")),
                             ("Subject".into(), subject.to_string()),
+                            ("Body".into(), body.to_string()),
                         ],
                         to_list.join(", "),
                         ctx.conversation_id.clone(),
@@ -1409,152 +1445,7 @@ impl Tool for DeleteEmailTool {
         args: Value,
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
-        Box::pin(async move {
-            if ctx.settings.total_privacy_mode() {
-                return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
-            }
-            if args.as_object().is_some_and(|items| {
-                items.keys().any(|k| {
-                    !matches!(
-                        k.as_str(),
-                        "uid" | "mailbox" | "folder" | "account" | "account_id"
-                    )
-                })
-            }) {
-                return json!({"success":false,"error":"Unsupported deletion options. Only a single move to Trash is supported."});
-            }
-            let Some(uid) = args
-                .get("uid")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|n| *n > 0)
-            else {
-                return json!({ "success": false, "error": "uid must be a positive 32-bit integer" });
-            };
-            let account = match resolve_account(ctx, &args) {
-                Ok(a) => a,
-                Err(e) => return json!({ "success": false, "error": e }),
-            };
-            let mailbox = match selector(&args, "mailbox", "folder", "INBOX") {
-                Ok(value) => value,
-                Err(e) => return json!({"success":false,"error":e}),
-            };
-
-            // The general selector trims inputs. Never silently retarget a move.
-            if mailbox.chars().any(char::is_control)
-                || args
-                    .get("mailbox")
-                    .or_else(|| args.get("folder"))
-                    .is_some_and(|v| v.as_str() != Some(mailbox))
-            {
-                return json!({"success":false,"error":"Use an exact, nonblank mailbox name without padding or controls."});
-            }
-            let Some(gates) = &ctx.gates else {
-                return json!({"success":false,"error":"Moving email to Trash requires interactive confirmation."});
-            };
-            let allowed =
-                || ctx.still_allowed(self) && resolve_account(ctx, &args).as_ref() == Ok(&account);
-            let changed =
-                || json!({"success":false,"error":"Email access changed during approval."});
-            if !allowed() {
-                return changed();
-            }
-            let mut preview = match ImapClient::connect(&account).await {
-                Ok(c) => c,
-                Err(e) => return json!({"success":false,"error":e}),
-            };
-            let target = preview.trash_target(mailbox, uid, false).await;
-            preview.logout().await;
-            let target = match target {
-                Ok(t) => t,
-                Err(e) => return json!({"success":false,"error":e}),
-            };
-            if !allowed() {
-                return changed();
-            }
-            if !gates
-                .action
-                .confirm_action_mandatory(
-                    DestructiveActionType::EmailDelete,
-                    "Move email to Trash",
-                    format!(
-                        "{}: UID {uid} in {mailbox} to {}",
-                        account.email, target.trash
-                    ),
-                    vec![
-                        ("Account".into(), account.email.clone()),
-                        ("Mailbox".into(), mailbox.to_string()),
-                        ("UID".into(), uid.to_string()),
-                        (
-                            "Source UIDVALIDITY".into(),
-                            target.source_validity.to_string(),
-                        ),
-                        ("Trash".into(), target.trash.clone()),
-                        (
-                            "Trash UIDVALIDITY".into(),
-                            target.trash_validity.to_string(),
-                        ),
-                    ],
-                    target.trash.clone(),
-                    ctx.conversation_id.clone(),
-                )
-                .await
-            {
-                return json!({ "success": false, "error": "User declined delete_email." });
-            }
-            if !allowed() {
-                return changed();
-            }
-            let mut client = match ImapClient::connect(&account).await {
-                Ok(c) => c,
-                Err(e) => return json!({"success":false,"error":e}),
-            };
-            let result = async {
-                if client.trash_target(mailbox, uid, true).await? != target {
-                    return Err(
-                        "Mailbox changed during approval. Review the message again.".to_string()
-                    );
-                }
-                let trash = imap_quote(&target.trash)?;
-                if !allowed() {
-                    return Err("Email access changed during approval.".to_string());
-                }
-                // Never fall back to STORE, COPY or EXPUNGE, even on a lost response.
-                // A vanished UID may get tagged OK without moving any message.
-                // This session has not enabled QRESYNC, so expect an EXPUNGE
-                // notification from the server for an actual move.
-                let uncertain = "Could not confirm the move. Check Trash before retrying.";
-                let response = client
-                    .command(&format!("UID MOVE {uid} {trash}"))
-                    .await
-                    .map_err(|_| uncertain.to_string())?;
-                if response.iter().any(|line| {
-                    let mut parts = line.split_ascii_whitespace();
-                    parts.next() == Some("*")
-                        && parts
-                            .next()
-                            .and_then(|n| n.parse::<u32>().ok())
-                            .is_some_and(|n| n > 0)
-                        && parts
-                            .next()
-                            .is_some_and(|op| op.eq_ignore_ascii_case("EXPUNGE"))
-                        && parts.next().is_none()
-                }) {
-                    Ok(())
-                } else {
-                    Err(uncertain.to_string())
-                }
-            }
-            .await;
-            client.logout().await;
-            match result {
-                Ok(()) => json!({
-                    "success":true, "account":account.email, "mailbox":mailbox,
-                    "moved_uid":uid, "destination_folder":target.trash, "trash_folder":target.trash,
-                }),
-                Err(e) => json!({"success":false,"error":e}),
-            }
-        })
+        Box::pin(actions::execute(self, args, ctx))
     }
 }
 
@@ -1585,6 +1476,9 @@ pub fn email_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(ReadEmailTool),
         Arc::new(SearchEmailsTool),
         Arc::new(SendEmailTool),
+        Arc::new(ReplyEmailTool),
+        Arc::new(MoveEmailTool),
+        Arc::new(MarkEmailReadTool),
         Arc::new(DeleteEmailTool),
     ]
 }

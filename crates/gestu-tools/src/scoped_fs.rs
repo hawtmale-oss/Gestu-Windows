@@ -457,7 +457,248 @@ impl FsResolverSlot {
     }
 }
 
-// --- 8 Scoped FS Tools ---
+// --- Scoped FS Tools ---
+
+// Single-file transfers do not follow links, open device names or overwrite files.
+// Resolve each component inside the granted root, including after approval.
+fn transfer_path(
+    resolver: &ScopedHostFileResolver,
+    raw: &str,
+    write: bool,
+) -> Result<PathBuf, &'static str> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.chars().any(char::is_control)
+        || Path::new(raw).components().any(|c| match c {
+            Component::ParentDir => true,
+            Component::Normal(p) => {
+                let name = p.to_string_lossy();
+                let stem = name
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .to_ascii_uppercase();
+                name.contains(':')
+                    || name.ends_with([' ', '.'])
+                    || matches!(
+                        stem.as_str(),
+                        "NUL" | "AUX" | "PRN" | "CON" | "CONIN$" | "CONOUT$"
+                    )
+                    || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4)
+            }
+            Component::Prefix(_) => !Path::new(raw).is_absolute(),
+            _ => false,
+        })
+    {
+        return Err("Use a regular path within a shared folder.");
+    }
+    let resolved = resolver
+        .resolve(Some(raw), write)
+        .map_err(|_| "Path is outside the permitted folders.")?;
+    let lexical = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        resolver
+            .resolve(Some("."), false)
+            .map_err(|_| "No shared folder.")?
+            .path
+            .join(raw)
+    };
+    if !same_path(&lexical, &resolved.path) {
+        return Err("Links are not supported.");
+    }
+    for (index, component) in lexical.ancestors().enumerate() {
+        if component.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(component) {
+            Ok(m) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if m.file_attributes() & 0x400 != 0 {
+                        return Err("Reparse points are not supported.");
+                    }
+                }
+                if m.file_type().is_symlink() {
+                    return Err("Links are not supported.");
+                }
+                if index == 0 && write {
+                    return Err("Destination already exists.");
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && write && index == 0 => {}
+            Err(_) => return Err("Check that the source and destination folder exist."),
+        }
+        if same_path(component, &resolved.root_path) {
+            break;
+        }
+    }
+    Ok(resolved.path)
+}
+
+#[derive(Default)]
+pub struct FsStatTool {
+    slot: FsResolverSlot,
+}
+impl Tool for FsStatTool {
+    fn id(&self) -> &'static str {
+        "fs_stat"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description:
+                "Get the type and size of a permitted file or folder without reading its contents."
+                    .into(),
+            parameters: json!({"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"}},"required":["path"]}),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if !ctx.still_allowed(self) || !args.as_object().is_some_and(|o| o.len() == 1) {
+                return json!({"success":false,"error":"Check the path and listing permission."});
+            }
+            let path = match transfer_path(
+                &self.slot.resolver(ctx),
+                args["path"].as_str().unwrap_or_default(),
+                false,
+            ) {
+                Ok(path) => path,
+                Err(e) => return json!({"success":false,"error":e}),
+            };
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() => json!({"success":true,"name":name,"type":"directory"}),
+                Ok(m) if m.is_file() => {
+                    json!({"success":true,"name":name,"type":"file","bytes":m.len()})
+                }
+                _ => json!({"success":false,"error":"Expected an existing file or folder."}),
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct FsCopyTool {
+    slot: FsResolverSlot,
+}
+impl FsCopyTool {
+    fn read_source(path: &Path) -> Result<Vec<u8>, &'static str> {
+        const MAX: u64 = 4 * 1024 * 1024;
+        let file = fs::File::open(path).map_err(|_| "Cannot open source.")?;
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX) {
+            return Err("Expected a file up to 4 MiB.");
+        }
+        let mut data = vec![];
+        file.take(MAX + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| "Cannot read source.")?;
+        if data.len() as u64 > MAX {
+            return Err("Source exceeds 4 MiB.");
+        }
+        Ok(data)
+    }
+    async fn copy(&self, args: &Value, ctx: &ToolContext) -> Result<Value, &'static str> {
+        if !ctx.still_allowed(self) {
+            return Err("File copying is disabled.");
+        }
+        if !args.as_object().is_some_and(|o| {
+            o.keys()
+                .all(|s| matches!(s.as_str(), "path" | "destination" | "overwrite"))
+        }) || args.get("overwrite").is_some_and(|v| v != false)
+        {
+            return Err("Only create-only copies are supported.");
+        }
+        let resolver = self.slot.resolver(ctx);
+        let paths = || -> Result<_, &'static str> {
+            Ok((
+                transfer_path(
+                    &resolver,
+                    args["path"].as_str().ok_or("Supply the source path.")?,
+                    false,
+                )?,
+                transfer_path(
+                    &resolver,
+                    args["destination"]
+                        .as_str()
+                        .ok_or("Supply a new destination path.")?,
+                    true,
+                )?,
+            ))
+        };
+        let (source, target) = paths()?;
+        let data = Self::read_source(&source)?;
+        let gate = ctx.gates.as_ref().ok_or("Interactive approval required.")?;
+        if !gate
+            .action
+            .confirm_action_mandatory(
+                DestructiveActionType::FileCopy,
+                "Copy file",
+                format!(
+                    "{} → {} ({} bytes)",
+                    source.display(),
+                    target.display(),
+                    data.len()
+                ),
+                vec![
+                    ("Source".into(), source.display().to_string()),
+                    ("Destination".into(), target.display().to_string()),
+                ],
+                target.display().to_string(),
+                ctx.conversation_id.clone(),
+            )
+            .await
+        {
+            return Err("Copy declined.");
+        }
+        let (s, t) = paths()?;
+        if s != source
+            || t != target
+            || !ctx.still_allowed(self)
+            || Self::read_source(&s)? != data
+            || paths()? != (s, t)
+            || !ctx.still_allowed(self)
+        {
+            return Err("The file or permissions changed. Review again.");
+        }
+        let mut file =
+            fs::File::create_new(&target).map_err(|_| "Could not create a new destination.")?;
+        file.write_all(&data)
+            .map_err(|_| "Copy failed. The new file may be incomplete.")?;
+        Ok(json!({"success":true,"bytes":data.len(),"destination":args["destination"]}))
+    }
+}
+impl Tool for FsCopyTool {
+    fn id(&self) -> &'static str {
+        "fs_copy"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema{name:self.id().into(),description:"Copy one permitted file up to 4 MiB into an existing writable folder. Requires approval. Never overwrites.".into(),parameters:json!({"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","enum":[false]}},"required":["path","destination"]})}
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            self.copy(&args, ctx)
+                .await
+                .unwrap_or_else(|e| json!({"success":false,"error":e}))
+        })
+    }
+}
 
 #[derive(Default)]
 pub struct FsListTool {
@@ -1671,6 +1912,8 @@ pub fn scoped_fs_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(FsListTool::default()),
         Arc::new(FsReadTool::default()),
+        Arc::new(FsStatTool::default()),
+        Arc::new(FsCopyTool::default()),
         Arc::new(FsSearchTool::default()),
         Arc::new(FsWriteTool::default()),
         Arc::new(FsEditTool::default()),
@@ -1680,8 +1923,8 @@ pub fn scoped_fs_tools() -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-/// Builds the 8 fs tools bound to explicit `roots` (see [`ScopedHostFileResolver::new_with_roots`]).
-/// All eight share clones of one resolver (settings-less, so later settings edits do not
+/// Builds the scoped fs tools bound to explicit `roots` (see [`ScopedHostFileResolver::new_with_roots`]).
+/// All tools share clones of one resolver (settings-less, so later settings edits do not
 /// silently re-root an already-built per-dispatch registry).
 pub fn scoped_fs_tools_with_roots(roots: Vec<PathBuf>) -> Vec<Arc<dyn Tool>> {
     let resolver = ScopedHostFileResolver::new_with_roots(roots);
@@ -1691,6 +1934,8 @@ pub fn scoped_fs_tools_with_roots(roots: Vec<PathBuf>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(FsListTool { slot: slot() }) as Arc<dyn Tool>,
         Arc::new(FsReadTool { slot: slot() }),
+        Arc::new(FsStatTool { slot: slot() }),
+        Arc::new(FsCopyTool { slot: slot() }),
         Arc::new(FsSearchTool { slot: slot() }),
         Arc::new(FsWriteTool { slot: slot() }),
         Arc::new(FsEditTool { slot: slot() }),
@@ -1715,6 +1960,8 @@ pub fn reroot_scoped_fs_tools(tools: &[Arc<dyn Tool>], root: &Path) -> Vec<Arc<d
             match tool.id() {
                 "fs_list" => Arc::new(FsListTool { slot: slot.clone() }),
                 "fs_read" => Arc::new(FsReadTool { slot: slot.clone() }),
+                "fs_stat" => Arc::new(FsStatTool { slot: slot.clone() }),
+                "fs_copy" => Arc::new(FsCopyTool { slot: slot.clone() }),
                 "fs_search" => Arc::new(FsSearchTool { slot: slot.clone() }),
                 "fs_write" => Arc::new(FsWriteTool { slot: slot.clone() }),
                 "fs_edit" => Arc::new(FsEditTool { slot: slot.clone() }),
@@ -1821,7 +2068,7 @@ mod tests {
         ));
     }
 
-    /// Regression: `scoped_fs_tools_with_roots` yields the same 8 tool ids as the
+    /// Regression: `scoped_fs_tools_with_roots` yields the same 10 tool ids as the
     /// settings-backed default set.
     #[test]
     fn scoped_fs_tools_with_roots_matches_default_ids() {
@@ -1832,7 +2079,7 @@ mod tests {
             .collect();
         let defaults: Vec<&str> = scoped_fs_tools().iter().map(|t| t.id()).collect();
         assert_eq!(with_roots, defaults);
-        assert_eq!(with_roots.len(), 8);
+        assert_eq!(with_roots.len(), 10);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

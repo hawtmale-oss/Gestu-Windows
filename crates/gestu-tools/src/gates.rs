@@ -46,6 +46,9 @@ pub enum DestructiveActionType {
     McpWrite,
     EmailSend,
     EmailDelete,
+    EmailOrganize,
+    PersonalDataChange,
+    FileCopy,
     DeviceToggle,
     Other,
 }
@@ -58,6 +61,9 @@ impl DestructiveActionType {
             Self::HostFileDelete
                 | Self::EmailSend
                 | Self::EmailDelete
+                | Self::EmailOrganize
+                | Self::PersonalDataChange
+                | Self::FileCopy
                 | Self::CommitmentChange
                 | Self::TaskCancel
         )
@@ -77,6 +83,21 @@ pub struct DestructiveActionRequest {
     pub details: Vec<(String, String)>,
     pub destination: String,
     pub conversation_id: Option<String>,
+}
+
+impl DestructiveActionRequest {
+    /// Both approval surfaces must show the same recipients, thread and draft.
+    pub fn review_text(&self) -> String {
+        let mut text = self.target_name.clone();
+        if self.action_type == DestructiveActionType::EmailSend {
+            for (key, value) in &self.details {
+                if !value.is_empty() {
+                    text.push_str(&format!("\n{key}: {value}"));
+                }
+            }
+        }
+        text
+    }
 }
 
 /// One queued entry in the Approve Center. Returned oldest-first by
@@ -366,7 +387,8 @@ impl ActionConfirmationGate {
                 kind: "action",
                 summary: format!(
                     "Approval needed: {} — {}",
-                    s.request.title, s.request.target_name
+                    s.request.title,
+                    s.request.review_text()
                 ),
             })
             .collect()
@@ -1089,10 +1111,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agenda_review_shows_whole_reply_in_both_approval_surfaces() {
+        let gate = ActionConfirmationGate::new(test_settings(), None);
+        let body = "first line\n".repeat(16) + "last line";
+        let call = gate.confirm_action_mandatory(
+            DestructiveActionType::EmailSend,
+            "Reply",
+            "recipient",
+            vec![
+                ("Cc".into(), "cc@example.test".into()),
+                ("Subject".into(), "Follow up".into()),
+                ("In-Reply-To".into(), "<original@example.test>".into()),
+                ("Body".into(), body.clone()),
+            ],
+            "recipient",
+            None,
+        );
+        tokio::pin!(call);
+        tokio::select! {biased;_= &mut call=>panic!("automatic approval"),_=tokio::task::yield_now()=>{}}
+        let review = gate.pending_queue().pop().unwrap();
+        for value in [
+            "cc@example.test",
+            "Follow up",
+            "<original@example.test>",
+            body.as_str(),
+        ] {
+            assert!(review.summary.contains(value));
+        }
+        assert!(gate.respond(review.id, false));
+        assert!(!call.await);
+    }
+
+    #[tokio::test]
     async fn consent_parity_never_remembers_one_shot_approval() {
         let gate = ActionConfirmationGate::new(test_settings(), None);
         for kind in [
             DestructiveActionType::EmailDelete,
+            DestructiveActionType::EmailOrganize,
+            DestructiveActionType::PersonalDataChange,
+            DestructiveActionType::FileCopy,
             DestructiveActionType::CommitmentChange,
             DestructiveActionType::TaskCancel,
             DestructiveActionType::EmailSend,

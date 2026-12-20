@@ -233,6 +233,15 @@ fn tool_scope(effect: Option<gestu_tools::registry::ToolEffect>, id: &str) -> &'
     match id {
         "execute_shell_command" | "bg_start" => "Can change this PC",
         "send_email" => "Sends to recipients",
+        "reply_email" => "Sends an approved reply · needs Send email",
+        "move_email" => "Move one message · needs Delete email",
+        "mark_email_read" => "Change read status · needs Read email",
+        "fs_copy" => "Copy a file · needs file read and write access",
+        "fs_stat" => "Inspect file details · needs file listing",
+        "search_contacts" | "search_calendar_events" => "Gestu on this PC only · enable first",
+        "create_contact" | "delete_contact" | "create_calendar_event" | "delete_calendar_event" => {
+            "Requires local search and approval each time"
+        }
         "fs_delete" => "Can permanently delete data",
         "delete_email" => "Moves one approved message to Trash",
         "desktop_screenshot" => "Can see private content",
@@ -442,7 +451,7 @@ pub fn render_tools(
                                 .flex_wrap()
                                 .gap(px(8.0))
                                 .children(ids.into_iter().map(|tool_id| {
-                                    let enabled = ctrl.settings.is_tool_enabled(tool_id, true);
+                                    let enabled = ctrl.registry.is_tool_enabled(tool_id);
                                     let c_t = ctrl.clone();
                                     toggle_row_compact(
                                         format!("tool-sw-{tool_id}"),

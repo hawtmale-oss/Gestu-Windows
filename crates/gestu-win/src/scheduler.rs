@@ -139,7 +139,9 @@ impl<E: ToolExecutor + ?Sized> UnattendedToolPolicy<E> {
     pub fn is_tool_allowed(&self, tool_name: &str) -> bool {
         let normalized = tool_name.trim().to_ascii_lowercase();
         let canonical = resolve_tool_alias(&normalized);
-        if gestu_tools::registry::ToolPolicy::is_commitment_write(canonical) {
+        if gestu_tools::registry::ToolPolicy::is_commitment_write(canonical)
+            || gestu_tools::registry::ToolPolicy::attended_only(canonical)
+        {
             return false;
         }
         if gestu_tools::registry::ToolPolicy::is_shell(canonical) {

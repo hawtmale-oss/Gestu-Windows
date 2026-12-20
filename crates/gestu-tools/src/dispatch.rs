@@ -240,7 +240,15 @@ fn category_label(canonical: &str, effect: ToolEffect) -> &'static str {
         "use the internet"
     } else if is_file_edit_tool(canonical) || canonical == "fs_delete" {
         "change files"
-    } else if matches!(canonical, "send_email" | "delete_email" | "setup_email") {
+    } else if matches!(
+        canonical,
+        "send_email"
+            | "delete_email"
+            | "setup_email"
+            | "reply_email"
+            | "move_email"
+            | "mark_email_read"
+    ) {
         "handle email"
     } else if effect == ToolEffect::World {
         "make changes outside the workspace"
@@ -277,6 +285,16 @@ pub fn enforce_tool(
     let preset = scope.preset;
 
     let reminder_write = crate::registry::ToolPolicy::is_commitment_write(canonical);
+    if (scope.unattended || scope.depth >= 1)
+        && crate::registry::ToolPolicy::attended_only(canonical)
+    {
+        return Err(deny(
+            scope,
+            canonical,
+            effect,
+            "Only the user can request this directly.",
+        ));
+    }
     if scope.unattended && reminder_write {
         return Err("Reminder changes require interactive confirmation.".into());
     }
@@ -405,7 +423,13 @@ pub fn enforce_tool(
         || is_network_tool(canonical)
         || matches!(
             canonical,
-            "send_email" | "delete_email" | "setup_email" | "open_url"
+            "send_email"
+                | "delete_email"
+                | "setup_email"
+                | "reply_email"
+                | "move_email"
+                | "mark_email_read"
+                | "open_url"
         )
     {
         return Err(deny(
@@ -1065,14 +1089,20 @@ mod tests {
         // silently inherit an allow. UI Automation input is a desktop mutation.)
         assert_eq!(
             builtins.len(),
-            95,
+            106,
             "builtin count changed — reclassify f4 matrix: {builtins:?}"
         );
         let effect_of: std::collections::HashMap<&str, ToolEffect> =
             builtins.iter().map(|(id, e)| (id.as_str(), *e)).collect();
 
         assert_eq!(effect_of.get("desktop_ui_action"), Some(&ToolEffect::World));
-        for read in ["get_battery_status", "list_email_folders"] {
+        for read in [
+            "get_battery_status",
+            "list_email_folders",
+            "search_contacts",
+            "search_calendar_events",
+            "fs_stat",
+        ] {
             assert_eq!(effect_of.get(read), Some(&ToolEffect::ReadOnly));
         }
         let is_benign = |id: &str| {
@@ -1097,7 +1127,17 @@ mod tests {
         let is_desktop = |id: &str| id.starts_with("desktop_");
         let is_web =
             |id: &str| matches!(id, "web_fetch" | "web_search") || id.starts_with("browser_");
-        let is_email_mut = |id: &str| matches!(id, "send_email" | "delete_email" | "setup_email");
+        let is_email_mut = |id: &str| {
+            matches!(
+                id,
+                "send_email"
+                    | "delete_email"
+                    | "setup_email"
+                    | "reply_email"
+                    | "move_email"
+                    | "mark_email_read"
+            )
+        };
 
         // Expected verdicts restated from the intended matrix (task text),
         // independent of dispatch.rs internals.
@@ -1108,8 +1148,12 @@ mod tests {
                 e != ToolEffect::World && !is_desktop(id) && !is_web(id)
             }
         };
-        let expected_safe_unattended =
-            |id: &str, e: ToolEffect| e == ToolEffect::ReadOnly && !is_desktop(id) && !is_web(id);
+        let expected_safe_unattended = |id: &str, e: ToolEffect| {
+            e == ToolEffect::ReadOnly
+                && !is_desktop(id)
+                && !is_web(id)
+                && !matches!(id, "search_calendar_events" | "search_contacts")
+        };
         let expected_std_unattended = |id: &str, e: ToolEffect| {
             if matches!(
                 id,
@@ -1117,6 +1161,7 @@ mod tests {
             ) || is_desktop(id)
                 || is_web(id)
                 || is_email_mut(id)
+                || matches!(id, "search_calendar_events" | "search_contacts")
                 || matches!(id, "open_url" | "create_commitment" | "complete_commitment")
             {
                 return false;
@@ -1207,7 +1252,19 @@ mod tests {
         // (DOCUMENTED RESIDUAL: reads are IMAP network ops with ReadOnly
         // effect — allowed here consistent with scheduler precedent, but
         // in tension with allows_network()==false; coordinator to accept).
-        for id in ["send_email", "delete_email", "setup_email"] {
+        for id in [
+            "send_email",
+            "delete_email",
+            "setup_email",
+            "reply_email",
+            "move_email",
+            "mark_email_read",
+            "create_contact",
+            "delete_contact",
+            "create_calendar_event",
+            "delete_calendar_event",
+            "fs_copy",
+        ] {
             deny(&safe_att, id);
             deny(&std_una, id);
         }

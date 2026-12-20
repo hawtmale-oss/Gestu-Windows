@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod agenda;
 pub mod browser;
 pub mod common;
 pub mod control;
@@ -47,6 +48,7 @@ pub fn all_builtin_tools() -> Vec<Arc<dyn Tool>> {
     tools.extend(browser::browser_tools());
     tools.extend(skills::skill_tools());
     tools.extend(email::email_tools());
+    tools.extend(agenda::agenda_tools());
     tools
 }
 

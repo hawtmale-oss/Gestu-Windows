@@ -308,8 +308,8 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             card_ids::TOOLS_SWITCHES,
             SettingsSection::Tools,
             "Per-Tool Enable / Disable",
-            "Toggle individual built-in files, shell, desktop, web, email, and memory tools",
-            "tool switches enable disable builtin fs shell powershell desktop web memory",
+            "Manage files, email replies, local calendar, contacts, shell, desktop, web and memory tools",
+            "tool switches enable disable builtin fs shell powershell desktop web memory copy files local calendar contacts address book email replies move mark read",
         ),
         (
             "tools-audit",
@@ -690,6 +690,19 @@ mod navigation_tests {
         assert_eq!(result_summary(7, 3), "7 matches in 3 categories");
         assert_eq!(result_summary(1, 1), "1 match in 1 category");
         assert_eq!(result_summary(0, 0), "No matches");
+    }
+
+    #[test]
+    fn agenda_search_finds_personal_permissions_and_mail_controls() {
+        for query in ["local calendar", "contacts", "email replies", "copy files"] {
+            let hits = search_settings(&static_search_entries(), query);
+            assert!(
+                hits.iter()
+                    .flat_map(|g| &g.hits)
+                    .any(|h| h.card_id == card_ids::TOOLS_SWITCHES),
+                "{query}"
+            );
+        }
     }
 
     #[test]

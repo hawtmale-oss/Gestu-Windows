@@ -57,6 +57,25 @@ pub fn is_memory_write_tool(canonical: &str) -> bool {
 }
 
 impl ToolPolicy {
+    /// Personal stores are independent of device accounts and opt in per tool.
+    pub fn personal_source(id: &str) -> Option<&'static str> {
+        match id {
+            "search_calendar_events" | "create_calendar_event" | "delete_calendar_event" => {
+                Some("search_calendar_events")
+            }
+            "search_contacts" | "create_contact" | "delete_contact" => Some("search_contacts"),
+            _ => None,
+        }
+    }
+
+    pub fn attended_only(id: &str) -> bool {
+        Self::personal_source(id).is_some()
+            || matches!(
+                id,
+                "delete_email" | "reply_email" | "move_email" | "mark_email_read" | "fs_copy"
+            )
+    }
+
     pub fn is_commitment_write(canonical: &str) -> bool {
         matches!(
             canonical,
@@ -114,6 +133,9 @@ impl ToolPolicy {
                 | "search_emails"
                 | "send_email"
                 | "delete_email"
+                | "move_email"
+                | "mark_email_read"
+                | "reply_email"
         ) && ctx.settings.total_privacy_mode()
         {
             return ToolPolicyDecision::Deny("Blocked by Total Privacy Mode.".into());
@@ -121,16 +143,37 @@ impl ToolPolicy {
         // A narrower read cannot revive a disabled data source, even in a child scope.
         let source = match canonical {
             "list_email_folders" => Some("list_emails"),
+            "reply_email" => Some("send_email"),
+            "move_email" => Some("delete_email"),
+            "mark_email_read" => Some("read_email"),
+            "fs_stat" => Some("fs_list"),
+            "fs_copy" => Some("fs_write"),
             "get_battery_status" => Some("get_device_state"),
             _ => None,
         };
         if source.is_some_and(|id| !ctx.settings.is_tool_enabled(id, true)) {
             return ToolPolicyDecision::Deny("This data source is disabled in Settings.".into());
         }
-        if canonical == "delete_email" && (ctx.unattended || ctx.gates.is_none()) {
-            return ToolPolicyDecision::Deny(
-                "Moving mail to Trash requires interactive approval.".into(),
-            );
+        if canonical == "fs_copy" && !ctx.settings.is_tool_enabled("fs_read", true) {
+            return ToolPolicyDecision::Deny("Reading files is disabled.".into());
+        }
+        if Self::attended_only(canonical) {
+            if ctx.unattended
+                || ctx.subagent_mode.is_some()
+                || (effect == ToolEffect::World && ctx.gates.is_none())
+            {
+                return ToolPolicyDecision::Deny(
+                    "This tool requires a direct, interactive request.".into(),
+                );
+            }
+            if let Some(parent) = Self::personal_source(canonical)
+                && (!ctx.settings.is_tool_enabled(parent, false)
+                    || !ctx.settings.is_tool_enabled(canonical, false))
+            {
+                return ToolPolicyDecision::Deny(
+                    "Enable the local collection and tool in Settings → Tools.".into(),
+                );
+            }
         }
         if Self::commitment_control(canonical).is_some() {
             if Self::is_commitment_write(canonical) && ctx.gates.is_none() {
@@ -198,10 +241,8 @@ impl ToolPolicy {
             ));
         }
 
-        if canonical == "delete_email" {
-            return ToolPolicyDecision::Deny(
-                "Moving mail to Trash requires interactive approval.".into(),
-            );
+        if Self::attended_only(canonical) {
+            return ToolPolicyDecision::Deny("This tool needs an attended request.".into());
         }
         // External email send / account mutation require explicit full_access_mode when unattended.
         if matches!(canonical, "send_email" | "setup_email") {
@@ -375,7 +416,7 @@ impl ToolRegistry {
     /// Reuse the registered tools and MCP servers. Resolve spills against the
     /// replacement context so a new chat never inherits the parent's handles.
     ///
-    /// One deliberate exception: the 8 scoped-fs tools are re-instantiated as thin
+    /// One deliberate exception: the scoped-fs tools are re-instantiated as thin
     /// root-bound wrappers confined to `ctx.workspace_dir` (see
     /// `crate::scoped_fs::reroot_scoped_fs_tools`). They are stateless apart from that
     /// resolver slot, so this is a cheap rewrap of 8 Arcs — every other builtin `Arc`
@@ -436,7 +477,9 @@ impl ToolRegistry {
     }
 
     pub fn is_tool_enabled(&self, id: &str) -> bool {
-        self.context.settings.is_tool_enabled(id, true)
+        self.context
+            .settings
+            .is_tool_enabled(id, ToolPolicy::personal_source(id).is_none())
     }
 
     fn can_page(&self) -> bool {
@@ -1238,6 +1281,288 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn agenda_copy_and_stat_bound_to_original_grants_and_bytes() {
+        use gestu_storage::models::SharedFolderConfig;
+        let tmp = tempfile_dir("agenda_copy");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        ctx.gates = Some(gates.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let folder = |read_only| SharedFolderConfig {
+            path: tmp.display().to_string(),
+            read_only,
+        };
+        let src = tmp.join("a.bin");
+        let dst = tmp.join("b.bin");
+        let args = json!({"path":"a.bin","destination":"b.bin","overwrite":false});
+        std::fs::write(&src, [0, 255, 9]).unwrap();
+        let stat = json!({"path":"a.bin"});
+        assert!(!reg.invoke_by_name("fs_stat", stat.clone()).await.succeeded);
+        settings.set_shared_folders(&[folder(true)]);
+        std::fs::create_dir(tmp.join("nested")).unwrap();
+        std::fs::write(tmp.join("nested").join("a.bin"), [9]).unwrap();
+        assert!(
+            reg.invoke_by_name("fs_stat", json!({"path":"nested/a.bin"}))
+                .await
+                .succeeded
+        );
+        let info = reg.invoke_by_name("fs_stat", stat.clone()).await;
+        assert!(info.succeeded, "{}", info.content);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&info.content).unwrap()["bytes"],
+            3
+        );
+        settings.set_tool_enabled("fs_list", false);
+        assert!(!reg.invoke_by_name("fs_stat", stat).await.succeeded);
+        settings.set_tool_enabled("fs_list", true);
+        assert!(!reg.invoke_by_name("fs_copy", args.clone()).await.succeeded);
+        settings.set_shared_folders(&[folder(false)]);
+        for patch in [
+            json!({"destination":"../outside"}),
+            json!({"destination":"b.bin:stream"}),
+            json!({"path":"."}),
+            json!({"overwrite":true}),
+            json!({"destination":"a.bin"}),
+            json!({"destination":"missing/no"}),
+        ] {
+            let mut invalid = args.clone();
+            invalid
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            assert!(!reg.invoke_by_name("fs_copy", invalid).await.succeeded);
+        }
+        for case in ["deny", "revoke", "pause", "changed", "appeared", "approve"] {
+            let mut notices = gates.action.subscribe();
+            notices.borrow_and_update();
+            let call = reg.invoke_by_name("fs_copy", args.clone());
+            tokio::pin!(call);
+            tokio::select! {
+                out=&mut call=>panic!("copy without approval: {}",out.content),
+                msg=notices.changed()=>msg.unwrap(),
+            }
+            let req = gates.action.current_pending().unwrap();
+            assert!(req.target_name.contains("a.bin") && req.target_name.contains("b.bin"));
+            match case {
+                "revoke" => settings.set_shared_folders(&[folder(true)]),
+                "pause" => settings.set_tool_enabled("fs_read", false),
+                "changed" => std::fs::write(&src, [9, 255, 0]).unwrap(),
+                "appeared" => std::fs::write(&dst, "keep").unwrap(),
+                _ => {}
+            }
+            assert!(gates.action.respond(req.id, case != "deny"));
+            assert_eq!(call.await.succeeded, case == "approve");
+            settings.set_tool_enabled("fs_read", true);
+            settings.set_shared_folders(&[folder(false)]);
+            std::fs::write(&src, [0, 255, 9]).unwrap();
+            if case == "appeared" {
+                assert_eq!(std::fs::read_to_string(&dst).unwrap(), "keep");
+                std::fs::remove_file(&dst).unwrap();
+            } else if case != "approve" {
+                assert!(!dst.exists());
+            }
+        }
+        assert_eq!(std::fs::read(&dst).unwrap(), [0, 255, 9]);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agenda_policy_guards_private_and_mail_operations() {
+        let tmp = tempfile_dir("agenda_policy");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.set_full_access_mode(true);
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        let make = |gate, unattended, worker| {
+            let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+            if gate {
+                ctx.gates = Some(Arc::new(ConsentGates::new(settings.clone(), None)));
+            }
+            ctx.unattended = unattended;
+            if worker {
+                ctx.subagent_mode = Some("worktree".into());
+            }
+            ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools())
+        };
+        let tools = make(true, false, false);
+        for (id, parent) in [
+            ("reply_email", "send_email"),
+            ("move_email", "delete_email"),
+            ("mark_email_read", "read_email"),
+            ("search_contacts", "search_contacts"),
+            ("create_contact", "search_contacts"),
+            ("delete_contact", "search_contacts"),
+            ("search_calendar_events", "search_calendar_events"),
+            ("create_calendar_event", "search_calendar_events"),
+            ("delete_calendar_event", "search_calendar_events"),
+        ] {
+            let read = id.starts_with("search_");
+            let effect = if read {
+                ToolEffect::ReadOnly
+            } else {
+                ToolEffect::World
+            };
+            let visible = |reg: &ToolRegistry| {
+                ToolPolicy::evaluate_builtin_for_context(id, effect, &reg.context).is_allowed()
+            };
+            assert!(!visible(&make(true, true, false)), "background {id}");
+            assert!(!visible(&make(true, false, true)), "worker {id}");
+            if !read {
+                assert!(!visible(&make(false, false, false)), "no host {id}");
+            }
+            if !id.contains("email") {
+                assert!(!tools.is_tool_enabled(id), "defaults {id}");
+                settings.set_tool_enabled(id, true);
+                settings.set_tool_enabled(parent, true);
+            }
+            assert!(visible(&tools), "enabled {id}");
+            settings.set_tool_enabled(parent, false);
+            assert!(!visible(&tools), "parent {id}");
+            settings.set_tool_enabled(parent, true);
+            if id.contains("email") {
+                settings.set_total_privacy_mode(true);
+                assert!(!visible(&tools), "privacy {id}");
+                settings.set_total_privacy_mode(false);
+            }
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agenda_rejects_corruption_and_stale_contact_deletion() {
+        let tmp = tempfile_dir("agenda_stale");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        ctx.gates = Some(gates.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        for name in ["search_contacts", "create_contact", "delete_contact"] {
+            settings.set_tool_enabled(name, true);
+        }
+        let key = crate::agenda::CONTACTS;
+        let row = json!({"contact_id":7,"name":"Cedar"});
+        for corrupt in ["invalid".to_string(), json!([row, row]).to_string()] {
+            settings.raw().put_string(key, &corrupt);
+            assert!(
+                !reg.invoke_by_name("create_contact", json!({"name":"Example"}))
+                    .await
+                    .succeeded
+            );
+            assert_eq!(settings.get_string(key), Some(corrupt));
+        }
+        settings.raw().put_string(key, &json!([row]).to_string());
+        let mut notices = gates.action.subscribe();
+        notices.borrow_and_update();
+        let call = reg.invoke_by_name("delete_contact", json!({"contact_id":7}));
+        tokio::pin!(call);
+        tokio::select! {
+            out=&mut call=>panic!("no approval: {}",out.content),
+            msg=notices.changed()=>msg.unwrap(),
+        }
+        let req = gates.action.current_pending().unwrap();
+        assert!(req.target_name.contains("Cedar"));
+        let updated = json!([{"contact_id":7,"name":"Replaced"}]).to_string();
+        settings.raw().put_string(key, &updated);
+        assert!(gates.action.respond(req.id, true));
+        assert!(!call.await.succeeded);
+        assert_eq!(settings.get_string(key), Some(updated));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agenda_roundtrip_checked_approval_and_revocation() {
+        let tmp = tempfile_dir("agenda_store");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        ctx.gates = Some(gates.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        for (create, search, delete, key, args) in [
+            (
+                "create_contact",
+                "search_contacts",
+                "delete_contact",
+                "contact_id",
+                json!({"name":"Cedar Test","email":"cedar@example.test","phone_number":"+1 555 0101"}),
+            ),
+            (
+                "create_calendar_event",
+                "search_calendar_events",
+                "delete_calendar_event",
+                "event_id",
+                json!({"title":"Cedar Test","start_time":"2031-04-03T14:00:00+02:00","end_time":"2031-04-03T15:00:00+02:00"}),
+            ),
+        ] {
+            for tool in [search, create, delete] {
+                assert!(!reg.invoke_by_name(tool, args.clone()).await.succeeded);
+                settings.set_tool_enabled(tool, true);
+            }
+            for attempt in ["deny", "revoke", "accept"] {
+                let mut notices = gates.action.subscribe();
+                notices.borrow_and_update();
+                let call = reg.invoke_by_name(create, args.clone());
+                tokio::pin!(call);
+                tokio::select! {
+                    out=&mut call=>panic!("no approval for {create}: {}",out.content),
+                    msg=notices.changed()=>msg.unwrap(),
+                }
+                let req = gates.action.current_pending().unwrap();
+                assert!(req.target_name.contains("Cedar Test"));
+                if attempt == "revoke" {
+                    settings.set_tool_enabled(search, false);
+                }
+                assert!(gates.action.respond(req.id, attempt != "deny"));
+                let out = call.await;
+                assert_eq!(out.succeeded, attempt == "accept", "{}", out.content);
+                settings.set_tool_enabled(search, true);
+            }
+            let out = reg
+                .invoke_by_name(search, json!({"query":"cedar","limit":1}))
+                .await;
+            assert!(out.succeeded, "{}", out.content);
+            let found: serde_json::Value = serde_json::from_str(&out.content).unwrap();
+            let rows = found[if key == "contact_id" {
+                "contacts"
+            } else {
+                "events"
+            }]
+            .as_array()
+            .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(found["next_offset"].is_null());
+            let id = rows[0][key].as_i64().unwrap();
+            assert!(id > 0);
+            assert!(
+                !reg.invoke_by_name(delete, json!({(key):-1}))
+                    .await
+                    .succeeded
+            );
+            let mut notices = gates.action.subscribe();
+            notices.borrow_and_update();
+            let call = reg.invoke_by_name(delete, json!({(key):id}));
+            tokio::pin!(call);
+            tokio::select! {
+                out=&mut call=>panic!("no approval for {delete}: {}",out.content),
+                msg=notices.changed()=>msg.unwrap(),
+            }
+            let req = gates.action.current_pending().unwrap();
+            assert!(req.target_name.contains("Cedar Test"));
+            assert!(gates.action.respond(req.id, true));
+            assert!(call.await.succeeded);
+            assert!(
+                !reg.invoke_by_name(delete, json!({(key):id}))
+                    .await
+                    .succeeded
+            );
+            let out = reg.invoke_by_name(search, json!({"query":"cedar"})).await;
+            assert!(out.succeeded && !out.content.contains("Cedar Test"));
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[tokio::test]

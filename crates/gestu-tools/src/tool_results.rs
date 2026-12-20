@@ -20,7 +20,18 @@ const MAX_SHELL_CHARS: usize = 8 * 1024 * 1024 + 512;
 const BLOCK_CHARS: usize = 16_384;
 const MAX_HEADER_BYTES: u64 = 8_192;
 const TTL: Duration = Duration::from_secs(3600);
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
+// File modification times can coincide on Windows. Store a strictly increasing
+// insertion stamp under the same lock that serializes writers across conversations.
+static WRITE_LOCK: Mutex<u64> = Mutex::new(0);
+
+fn insertion_stamp(path: &Path) -> Option<u64> {
+    let mut first = String::new();
+    BufReader::new(File::open(path).ok()?)
+        .take(MAX_HEADER_BYTES)
+        .read_line(&mut first)
+        .ok()?;
+    serde_json::from_str::<Value>(&first).ok()?["insertion"].as_u64()
+}
 
 /// Budget before model-side compaction. Reserve enough room for the JSON envelope.
 pub(crate) fn model_limit(tool: &str) -> usize {
@@ -191,6 +202,15 @@ impl ToolResultStore {
         }
         files.sort_unstable();
         let excess = files.len().saturating_sub(MAX_STORED_RESULTS - 1);
+        // Only open headers when the eviction boundary falls inside a tie.
+        // Legacy entries lack a stamp and sort before newer ones.
+        if excess > 0 && files[excess - 1].0 == files[excess].0 {
+            let stamp = files[excess].0;
+            let first = files.partition_point(|(time, _)| *time < stamp);
+            let end = files.partition_point(|(time, _)| *time <= stamp);
+            files[first..end]
+                .sort_by_cached_key(|(_, path)| insertion_stamp(path).unwrap_or_default());
+        }
         for (_, path) in files.into_iter().take(excess) {
             fs::remove_file(path).ok()?;
         }
@@ -227,10 +247,15 @@ impl ToolResultStore {
             .map(|(at, _)| at)
             .collect();
         offsets.push(content.len());
-        let _lock = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stamp = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fs::create_dir_all(&self.dir).ok()?;
         self.prune()?;
-        let header = json!({"origin":origin,"source":source,"original_chars":original_chars,"stored_chars":stored_chars,"offsets":offsets});
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        *stamp = stamp.saturating_add(1).max(u64::try_from(now).ok()?);
+        let header = json!({"insertion":*stamp,"origin":origin,"source":source,"original_chars":original_chars,"stored_chars":stored_chars,"offsets":offsets});
         let header = header.to_string();
         if header.len() + 1 > MAX_HEADER_BYTES as usize {
             return None;
@@ -485,6 +510,35 @@ mod tests {
                 .for_model(Origin::Builtin("demo".into()), &value, &raw, false, true)
                 .contains("result_id")
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agenda_results_with_equal_filesystem_timestamps_keep_insertion_order() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = ToolResultStore::new(&dir, Some("tie"));
+        let same = std::time::SystemTime::now() - Duration::from_secs(3);
+        let mut ids = vec![];
+        for _ in 0..MAX_STORED_RESULTS {
+            let id = store
+                .record("x", 1, &Origin::Builtin("demo".into()), json!({}))
+                .unwrap()
+                .id;
+            File::options()
+                .write(true)
+                .open(store.path_for(&id).unwrap())
+                .unwrap()
+                .set_modified(same)
+                .unwrap();
+            ids.push(id);
+        }
+        for i in 0..5 {
+            store
+                .record("y", 1, &Origin::Builtin("demo".into()), json!({}))
+                .unwrap();
+            assert!(store.get(&ids[i]).is_none());
+            assert!(store.get(&ids[i + 1]).is_some());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

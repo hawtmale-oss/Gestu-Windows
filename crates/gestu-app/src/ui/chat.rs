@@ -2131,7 +2131,7 @@ pub fn render_chat(
                     let folder = req.details.iter().find(|(k, _)| k == "Workspace").map(|(_, v)| v.as_str()).unwrap_or("Default workspace");
                     let command = req.details.iter().find(|(k, _)| k == "Command").map(|(_, v)| v.as_str()).unwrap_or(&req.target_name);
                     format!("PowerShell · current process privileges · {folder}\n{command}\nAllow once or choose a session grant. Audit in Settings → Tools.")
-                } else { req.target_name.clone() },
+                } else { req.review_text() },
                 move || {
                     g_allow.respond(req_id, true);
                 },
@@ -3722,6 +3722,11 @@ fn approval_banner_with_edit(
                         )
                         .child(
                             div()
+                                .id(SharedString::from(format!("{id_prefix}-review")))
+                                .w_full()
+                                .max_h(px(200.0))
+                                .overflow_y_scroll()
+                                .whitespace_normal()
                                 .text_size(px(12.5))
                                 .text_color(argb_to_hsla(palette.on_primary_container))
                                 .child(detail.to_string()),

@@ -401,6 +401,8 @@ pub(crate) fn categorize_tool(tool_id: &str) -> &'static str {
         "Shell & Terminal"
     } else if tool_id.starts_with("desktop_") {
         "Desktop Control"
+    } else if gestu_tools::registry::ToolPolicy::personal_source(tool_id).is_some() {
+        "Calendar & Contacts · Gestu only"
     } else if tool_id.contains("email") {
         "Email"
     } else if tool_id.contains("skill") {
