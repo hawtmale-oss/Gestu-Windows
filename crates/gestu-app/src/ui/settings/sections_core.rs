@@ -1337,7 +1337,7 @@ pub fn render_agent(
                 )
             },
         ))
-        .child(super::project_card::render(ctrl, palette, inputs, &memories))
+        .when_some(super::project_card::render(ctrl, palette), |el, cleanup| el.child(cleanup))
         // Memory Card
         .child(settings_card_with(
             palette,
@@ -1724,7 +1724,7 @@ pub fn render_voice(
         .child(page_header(meta.label, meta.page_subtitle, palette))
         .child(settings_card_with(
             palette,
-            inputs.is_highlighted(card_ids::VOICE_STT),
+            inputs.is_highlighted(card_ids::VOICE_CHAT),
             |card| {
                 let c = ctrl.clone();
                 let start = ctrl.clone();
@@ -2358,7 +2358,7 @@ pub fn render_voice(
         // 3. Full On-Device Sherpa-ONNX Neural Voice Catalog (18 models, 1,100+ speakers)
         .child(settings_card_with(
             palette,
-            inputs.is_highlighted(card_ids::VOICE_TTS),
+            inputs.is_highlighted(card_ids::VOICE_CATALOG),
             |card| {
                 let installed_count = installed_sherpa.len();
                 let subtitle = format!(

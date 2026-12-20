@@ -150,6 +150,7 @@ pub enum UiNotification {
     Quit,
     StatusMessage(String),
     OpenLocalModels,
+    OpenPlans,
     AddApiProvider,
     EditApiProvider(String),
     FreeSetupFinished(Result<(), String>),

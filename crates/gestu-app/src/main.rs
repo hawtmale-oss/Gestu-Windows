@@ -15,6 +15,7 @@ mod model_picker;
 mod hugging_face;
 mod pro_checkout;
 mod provider;
+#[cfg(test)]
 mod project_memory;
 mod subscription_auth_flow;
 mod svg_art;

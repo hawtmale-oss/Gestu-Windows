@@ -76,6 +76,14 @@ impl ProviderSlot {
         self.open(ctrl, draft, window, cx);
     }
 
+    pub(super) fn reveal(&self, ctrl: &AppController, id: &str, window: &mut Window, cx: &mut App) {
+        if let Some(i) = ctrl.settings.configured_service_instances().iter()
+            .find(|i| i.instance_id == id && editable(ctrl, i))
+        {
+            self.open(ctrl, Some(ProviderDraft::saved(&ctrl.settings, i)), window, cx);
+        }
+    }
+
     pub(super) fn start(&self, ctrl: &AppController, service: &str, window: &mut Window, cx: &mut App) {
         let draft = ctrl.settings.configured_service_instances().iter()
             .find(|i| i.service_id == service && editable(ctrl, i))
@@ -556,11 +564,11 @@ fn render_free_and_pro_card(
     } else {
         crate::ui::tokens::card_plate(palette)
     };
-    container
+    let card = container
         .w_full()
         .min_w_0()
         .p(px(18.0))
-        .when(hl, |d| d.border_2().border_color(argb_to_hsla(palette.primary)))
+        .when(hl.highlighted, |d| d.border_2().border_color(argb_to_hsla(palette.primary)))
         .flex()
         .flex_col()
         .gap(px(12.0))
@@ -731,7 +739,8 @@ fn render_free_and_pro_card(
                         },
                     ))
                 }),
-        )
+        );
+    hl.wrap(card)
 }
 
 #[cfg(test)]

@@ -529,8 +529,7 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
         .text_size(px(13.)).text_color(argb_to_hsla(p.primary))
         .child("View plans or activate Pro")
         .on_click(move |_, _, cx| {
-            *write_recover(&plans.active_settings_section) = crate::state::SettingsSection::Services;
-            *write_recover(&plans.active_route) = AppRoute::Settings;
+            let _ = plans.ui_tx.send(UiNotification::OpenPlans);
             cx.refresh_windows();
         }))
 }

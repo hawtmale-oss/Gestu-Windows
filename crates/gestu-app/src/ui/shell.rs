@@ -582,15 +582,17 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                 UiNotification::StatusMessage(msg) => {
                                     this.status_banner = Some(msg.clone());
                                 }
-                                UiNotification::OpenLocalModels | UiNotification::AddApiProvider | UiNotification::EditApiProvider(_) => {
+                                UiNotification::OpenLocalModels | UiNotification::OpenPlans
+                                | UiNotification::AddApiProvider | UiNotification::EditApiProvider(_) => {
                                     use crate::ui::settings::search::card_ids;
                                     let local = matches!(notif, UiNotification::OpenLocalModels);
                                     let inputs = &this.settings_inputs;
                                     let target = if local { card_ids::LOCAL_HUB }
+                                        else if matches!(notif, UiNotification::OpenPlans) { card_ids::SERVICES_PRO }
                                         else { card_ids::SERVICES_PROVIDERS };
-                                    *write_recover(&inputs.highlighted_card) = Some((target.into(), std::time::Instant::now()));
+                                    inputs.open_card(target);
                                     *write_recover(&inputs.local_models_open) = true;
-                                    *write_recover(&inputs.provider_add_open) = !local;
+                                    *write_recover(&inputs.provider_add_open) = matches!(notif, UiNotification::AddApiProvider);
                                     *write_recover(&this.ctrl.active_settings_section) = if local {
                                         SettingsSection::LocalAi
                                     } else {
@@ -873,12 +875,14 @@ fn build_palette_entries(ctrl: &AppController) -> Vec<PaletteEntry> {
     const MAX_CONVERSATIONS: usize = 200;
 
     let mut out: Vec<PaletteEntry> = Vec::new();
+    let projects_unlocked = !ctrl.is_feature_locked(gestu_llm::pro::ProFeature::GestuBuild);
     for &(route, label, chip) in &ROUTE_ENTRIES {
+        let label = if route == AppRoute::Projects && !projects_unlocked { "Projects · Pro" } else { label };
         out.push(
             PaletteEntry::new(label, PaletteAction::GotoRoute(route)).with_chip(chip),
         );
     }
-    out.push(PaletteEntry::new("New project", PaletteAction::NewProject));
+    out.push(PaletteEntry::new(if projects_unlocked { "New project" } else { "New project · Pro" }, PaletteAction::NewProject));
     out.push(PaletteEntry::new(
         "New job\u{2026}",
         PaletteAction::NewJob,
@@ -1945,6 +1949,7 @@ impl Render for GestuShell {
         let harness_terminal_kb = self.harness_terminal.clone();
         let new_folder_kb = new_folder_input.clone();
         let settings_search_kb = self.settings_inputs.search.clone();
+        let settings_session = self.settings_inputs.search_session.clone();
 
         let win_width_px = f32::from(bounds.size.width);
         if win_width_px < 760.0 && (self.last_win_width_px == 0.0 || self.last_win_width_px >= 760.0) {
@@ -2521,7 +2526,38 @@ impl Render for GestuShell {
                 let shift_mod = ev.keystroke.modifiers.shift;
                 let alt_mod = ev.keystroke.modifiers.alt;
 
-                // `?` opens help, but never while typing: if any shell-owned
+                if *read_recover(&ctrl_kb.active_route) == AppRoute::Settings
+                    && !lock_recover(&palette_kb).open && !lock_recover(&help_kb).open
+                {
+                    let focus = settings_search_kb.read(app).focus_handle(app);
+                    if ctrl_mod && key == "f" && !alt_mod {
+                        focus.focus(window, app);
+                        app.stop_propagation();
+                        return;
+                    }
+                    if focus.is_focused(window) {
+                        if key == "escape" {
+                            *write_recover(&settings_session) = Default::default();
+                            settings_search_kb.update(app, |s, c| s.set_value("", window, c));
+                            window.blur(app);
+                            app.refresh_windows();
+                            app.stop_propagation();
+                        } else if key == "enter" {
+                            use crate::ui::settings::search;
+                            let query = settings_search_kb.read(app).value().to_string();
+                            let entries = search::build_settings_search_index(&ctrl_kb);
+                            if let Some(hit) = search::search_settings(&entries, &query)
+                                .into_iter().flat_map(|group| group.hits).next()
+                            {
+                                search::choose(&ctrl_kb, &settings_session, &settings_search_kb, &hit, window, app);
+                            }
+                            app.stop_propagation();
+                        }
+                        return;
+                    }
+                }
+
+                // Question mark opens help, but never while typing: if any shell-owned
                 // text input is focused (composer, searches, prompts,
                 // terminal, folder rename-style inputs), let "?" type
                 // normally by falling through without stop_propagation.

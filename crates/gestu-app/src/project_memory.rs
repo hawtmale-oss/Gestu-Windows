@@ -16,7 +16,7 @@ use std::{collections::BTreeSet, time::Duration};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub const CACHE: &str = "desktop_project_memory_v1";
+use gestu_storage::settings::KEY_LEGACY_PROJECT_CACHE as CACHE;
 const INVALID: &str = "Could not verify the project. Reconnect with a Windows code.";
 const OFFLINE: &str = "Connection lost. Check the local Project Manager and your Windows code.";
 const CHANGED: &str = "Memory changed during review. Compare the latest versions.";

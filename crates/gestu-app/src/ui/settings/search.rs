@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 use crate::turn_runtime::{write_recover};
-use std::time::Instant;
 
 use gestu_llm::catalog::service_by_id;
 use gpui_kit::{
@@ -41,10 +40,11 @@ pub mod card_ids {
     pub const SERVICES_PRO: &str = "services.free_pro";
 
     pub const AGENT_SOUL: &str = "agent.soul";
-    pub const AGENT_PROJECT_MEMORY: &str = "agent.project_memory";
     pub const AGENT_MEMORY: &str = "agent.memory";
     pub const AGENT_HEARTBEAT: &str = "agent.heartbeat_tasks";
 
+    pub const VOICE_CHAT: &str = "voice.chat";
+    pub const VOICE_CATALOG: &str = "voice.catalog";
     pub const VOICE_TTS: &str = "voice.tts";
     pub const VOICE_STT: &str = "voice.dictation";
 
@@ -245,14 +245,6 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             "soul persona system prompt instructions identity tone",
         ),
         (
-            "agent-project-memory",
-            card_ids::AGENT_PROJECT_MEMORY,
-            SettingsSection::Agent,
-            "Project memory",
-            "Compare and share selected facts with the local Project Manager",
-            "project memory android windows sync compare offer cache code",
-        ),
-        (
             "agent-memory",
             card_ids::AGENT_MEMORY,
             SettingsSection::Agent,
@@ -269,6 +261,22 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             "heartbeat schedule scheduled task cron automation active hours interval check-in",
         ),
         // 5. Voice & Audio
+        (
+            "voice-chat",
+            card_ids::VOICE_CHAT,
+            SettingsSection::Voice,
+            "Hands-free voice chat",
+            "Install the speech pack, preview voice chat or enable the wake word",
+            "speech jenny hotwords wake word hands free F9",
+        ),
+        (
+            "voice-catalog",
+            card_ids::VOICE_CATALOG,
+            SettingsSection::Voice,
+            "Neural voice catalog",
+            "Install Sherpa-ONNX voices for spoken replies",
+            "jenny kokoro piper matcha ryan lessac bryce kristin alba cori vctk libritts arctic speaker",
+        ),
         (
             "voice-tts",
             card_ids::VOICE_TTS,
@@ -439,7 +447,12 @@ pub fn build_settings_search_index(ctrl: &AppController) -> Vec<SettingsSearchEn
         let model = ctrl.settings.instance_effective_model_id(&inst.instance_id);
         entries.push(SettingsSearchEntry {
             id: format!("dyn-svc-{}", inst.instance_id),
-            card_id: card_ids::SERVICES_PROVIDERS.to_string(),
+            card_id: if ctrl.free_cloud.is_managed_instance(&inst.instance_id)
+                || inst.instance_id == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID {
+                card_ids::SERVICES_PRO.to_string()
+            } else {
+                card_ids::SERVICES_PROVIDERS.to_string()
+            },
             section: SettingsSection::Services,
             title: format!("{} ({})", def.display_name, inst.instance_id),
             subtitle: if model.is_empty() {
@@ -510,6 +523,92 @@ pub fn build_settings_search_index(ctrl: &AppController) -> Vec<SettingsSearchEn
     }
 
     entries
+}
+
+#[derive(Default)]
+pub(crate) struct SearchSession {
+    pub previous: Option<String>,
+    pub pending: Option<SettingsSearchEntry>,
+}
+
+impl SearchSession {
+    pub fn select(&mut self, query: String, hit: SettingsSearchEntry) {
+        self.previous = Some(query);
+        self.pending = Some(hit);
+    }
+
+    pub fn resume(&mut self) -> Option<String> {
+        self.pending = None;
+        self.previous.take()
+    }
+}
+
+pub(super) fn search_fields(width: f32, collapsed: bool) -> (bool, bool) {
+    let rail = width >= 720.0 && !collapsed;
+    (rail, !rail)
+}
+
+pub(crate) fn choose(
+    ctrl: &AppController,
+    session: &std::sync::RwLock<SearchSession>,
+    input: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
+    hit: &SettingsSearchEntry,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    let query = input.read(cx).value().to_string();
+    write_recover(session).select(query, hit.clone());
+    *write_recover(&ctrl.active_settings_section) = hit.section;
+    input.update(cx, |s, c| s.set_value("", window, c));
+    cx.refresh_windows();
+}
+
+pub(super) fn expansion(card: &str) -> Option<&str> {
+    use card_ids::*;
+    matches!(card, LOCAL_VOICE | SERVICES_LOCAL_MODELS | SERVICES_LOCAL_ENGINES | SERVICES_PROVIDERS)
+        .then_some(card)
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn one_keyboard_input_survives_the_compact_breakpoint() {
+        for width in [340., 520., 719., 720.] {
+            assert_eq!(search_fields(width, false), (width >= 720., width < 720.));
+            assert_eq!(search_fields(width, true), (false, true));
+        }
+    }
+
+    #[test]
+    fn enter_on_voice_opens_the_model_chooser_before_other_matches() {
+        let hits = search_settings(&static_search_entries(), "Voice");
+        let first = &hits[0].hits[0];
+        let expand = expansion(&first.card_id);
+        assert_eq!(expand, Some(card_ids::LOCAL_VOICE));
+        assert_eq!(expansion(card_ids::SERVICES_LOCAL_MODELS), Some(card_ids::SERVICES_LOCAL_MODELS));
+        assert_eq!(expansion(card_ids::VOICE_STT), None);
+    }
+
+    #[test]
+    fn voice_navigation_retains_the_exact_destination_and_return_query() {
+        let hits = search_settings(&static_search_entries(), "Voice");
+        let target = hits.iter().flat_map(|g| &g.hits).find(|h| h.card_id == card_ids::LOCAL_VOICE).unwrap();
+        let mut session = SearchSession::default();
+        session.select("Voice".into(), target.clone());
+        assert_eq!(session.pending.as_ref().map(|h| h.section), Some(SettingsSection::LocalAi));
+        assert_eq!(session.pending.take().unwrap().card_id, card_ids::LOCAL_VOICE);
+        assert_eq!(session.resume().as_deref(), Some("Voice"));
+        assert!(session.resume().is_none());
+    }
+
+    #[test]
+    fn new_profiles_have_no_legacy_project_host_result() {
+        let entries = static_search_entries();
+        assert!(search_settings(&entries, "Project Manager").is_empty());
+        assert!(!search_settings(&entries, "memory").is_empty());
+    }
 }
 
 /// Scores and filters `entries` against `query`, grouping results in Settings rail order.
@@ -638,6 +737,7 @@ pub fn render_search_results(
                 .flex()
                 .flex_row()
                 .items_end()
+                .flex_wrap()
                 .justify_between()
                 .gap(px(12.0))
                 .child(page_header(
@@ -742,10 +842,9 @@ pub fn render_search_results(
                 )
                 .children(group.hits.into_iter().map(|hit| {
                     let c_nav = ctrl.clone();
-                    let sec = hit.section;
-                    let card_id = hit.card_id.clone();
+                    let destination = hit.clone();
                     let search_in = inputs.search.clone();
-                    let hl_slot = inputs.highlighted_card.clone();
+                    let session = inputs.search_session.clone();
 
                     div()
                         .id(SharedString::from(format!("search-hit-{}", hit.id)))
@@ -768,10 +867,7 @@ pub fn render_search_results(
                         .justify_between()
                         .gap(px(10.0))
                         .on_click(move |_, window, cx| {
-                            *write_recover(&c_nav.active_settings_section) = sec;
-                            search_in.update(cx, |s, c| s.set_value("", window, c));
-                            *write_recover(&hl_slot) = Some((card_id.clone(), Instant::now()));
-                            cx.refresh_windows();
+                            choose(&c_nav, &session, &search_in, &destination, window, cx);
                         })
                         .child(
                             div()
@@ -786,7 +882,7 @@ pub fn render_search_results(
                                         .flex_row()
                                         .items_center()
                                         .gap(px(8.0))
-                                        .child(status_badge(
+                                        .when(hit.is_dynamic, |row| row.child(status_badge(
                                             meta.label,
                                             None,
                                             if hit.is_dynamic {
@@ -795,10 +891,10 @@ pub fn render_search_results(
                                                 BadgeTone::Neutral
                                             },
                                             palette,
-                                        ))
+                                        )))
                                         .child(
                                             div()
-                                                .truncate()
+                                                .min_w_0()
                                                 .text_size(px(13.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(argb_to_hsla(palette.on_background))

@@ -72,6 +72,15 @@ fn button(
         .into_any_element()
 }
 
+pub(crate) fn project_label(available: f32, unlocked: bool) -> &'static str {
+    match (available > 350., unlocked) {
+        (true, false) => "Projects · Pro",
+        (true, true) => "Projects",
+        (false, false) => "Pro",
+        (false, true) => "",
+    }
+}
+
 impl Workspace {
     pub fn bar(
         &self,
@@ -83,7 +92,7 @@ impl Workspace {
         callbacks: &ProjectsCallbacks,
     ) -> AnyElement {
         let editing = panel(route);
-        let labels = available >= if editing { 520. } else { 395. };
+        let labels = available >= if editing { 520. } else { 435. };
         let expanded = self.expanded.load(Ordering::SeqCst);
         let picker_enabled = !ctrl.is_feature_locked(gestu_llm::pro::ProFeature::GestuBuild);
         let picking = picker_enabled && self.picking.load(Ordering::SeqCst);
@@ -99,7 +108,7 @@ impl Workspace {
             .child(button(
                 "chat-projects",
                 IconName::Folder,
-                if available > 350. { "Projects" } else { "" },
+                project_label(available, picker_enabled),
                 route == AppRoute::Projects,
                 p,
                 move |cx| {
@@ -318,6 +327,15 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projects_discloses_its_plan_before_opening_on_narrow_or_wide_windows() {
+        for width in [340., 520., 1040.] {
+            assert!(project_label(width, false).ends_with("Pro"));
+            assert!(!project_label(width, true).ends_with("Pro"));
+        }
+        assert!(project_label(520., false).contains("Projects"));
+    }
+
     #[test]
     fn inspector_respects_available_width() {
         assert_eq!(width(510., false), 510.);

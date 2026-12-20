@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use crate::turn_runtime::{read_recover, write_recover};
 
+use gpui_kit::Focusable;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
@@ -111,7 +112,7 @@ pub fn render_category_rail(
     };
 
     let toggle_slot = inputs.rail_collapsed.clone();
-    let expand_for_search = inputs.rail_collapsed.clone();
+    let focus_search = inputs.search.clone();
 
     div()
         .w(px(width))
@@ -205,8 +206,9 @@ pub fn render_category_rail(
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_click(move |_, _, cx| {
-                    *write_recover(&expand_for_search) = false;
+                .aria_label("Search settings")
+                .on_click(move |_, window, cx| {
+                    focus_search.read(cx).focus_handle(cx).focus(window, cx);
                     cx.refresh_windows();
                 })
                 .child(icon(
@@ -270,6 +272,7 @@ pub fn render_category_rail(
                     let c = ctrl.clone();
                     let search_clear = inputs.search.clone();
                     let hl_clear = inputs.highlighted_card.clone();
+                    let session = inputs.search_session.clone();
 
                     let icon_color = if is_selected {
                         argb_to_hsla(palette.on_secondary_container)
@@ -291,7 +294,8 @@ pub fn render_category_rail(
                             if !search_clear.read(cx).value().is_empty() {
                                 search_clear.update(cx, |s, c| s.set_value("", window, c));
                             }
-                            *write_recover(&hl_clear) = None;
+                            *hl_clear.borrow_mut() = None;
+                            *write_recover(&session) = Default::default();
                             cx.refresh_windows();
                         });
 

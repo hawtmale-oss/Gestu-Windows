@@ -40,6 +40,7 @@ pub const KEY_DAILY_FOCUS_ITEMS: &str = "daily_focus_items";
 pub const KEY_SAVED_INTERACTIVE_APPS: &str = "gestu_saved_interactive_apps_v1";
 pub const KEY_RESPONSE_STATS: &str = "response_stats";
 pub const MAX_RESPONSE_STATS: usize = 200;
+pub const KEY_LEGACY_PROJECT_CACHE: &str = "desktop_project_memory_v1";
 pub const KEY_TOTAL_PRIVACY_MODE: &str = "total_privacy_mode";
 pub const KEY_UPDATE_CHECK_ENABLED: &str = "update_check_enabled";
 pub const KEY_LAST_UPDATE_CHECK_EPOCH_MS: &str = "last_update_check_epoch_ms";

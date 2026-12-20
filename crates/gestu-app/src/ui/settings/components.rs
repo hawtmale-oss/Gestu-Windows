@@ -21,13 +21,59 @@ use crate::ui::tokens::{
     GestuRadius, GestuSemantics, GestuSpacing, card_plate, pill_switch, row_icon_tile,
 };
 
+/// A search result points to one card. Keep its focus handle alive after the ring fades.
+#[derive(Clone)]
+pub struct CardTarget {
+    pub highlighted: bool,
+    anchor: Option<(gpui_kit::ScrollAnchor, gpui_kit::FocusHandle, String)>,
+}
+
+impl From<bool> for CardTarget {
+    fn from(highlighted: bool) -> Self {
+        Self { highlighted, anchor: None }
+    }
+}
+
+impl CardTarget {
+    pub fn jump(
+        scroll: gpui_kit::ScrollHandle,
+        label: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let anchor = gpui_kit::ScrollAnchor::for_handle(scroll);
+        let focus = cx.focus_handle();
+        let (destination, handle) = (anchor.clone(), focus.clone());
+        window.on_next_frame(move |window, cx| {
+            destination.scroll_to(window, cx);
+            handle.focus(window, cx);
+            cx.refresh_windows();
+        });
+        Self { highlighted: true, anchor: Some((anchor, focus, label)) }
+    }
+
+    pub fn wrap(self, card: Div) -> Div {
+        let Some((anchor, focus, label)) = self.anchor else { return card };
+        div().w_full().min_w_0().child(
+            card.id("settings-result-destination")
+                .anchor_scroll(Some(anchor))
+                .track_focus(&focus)
+                .role(gpui_kit::Role::Group)
+                .aria_label(label)
+                .accessibility_id("settings-result-destination")
+        )
+    }
+}
+
 /// Convenience wrapper returning a 16 px Settings card built on [`tokens::card_plate`] with a
 /// subtle top accent sheen and an optional `1.5 px` primary highlight ring when jumped to from search.
 pub fn settings_card_with(
     palette: &GestuPalette,
-    highlighted: bool,
+    target: impl Into<CardTarget>,
     build: impl FnOnce(Div) -> Div,
 ) -> Div {
+    let target = target.into();
+    let highlighted = target.highlighted;
     let mut card = card_plate(palette)
         .w_full()
         .min_w_0()
@@ -55,13 +101,13 @@ pub fn settings_card_with(
             .gap(px(12.0)),
     );
 
-    card.child(
+    target.wrap(card.child(
         div()
             .w_full()
             .h(px(1.0))
             .bg(argb_alpha(palette.primary, if highlighted { 0.55 } else { 0.14 })),
     )
-    .child(body)
+    .child(body))
 }
 
 /// Card header with a 36×36 px [`tokens::row_icon_tile`], SemiBold title, and optional muted subtitle.

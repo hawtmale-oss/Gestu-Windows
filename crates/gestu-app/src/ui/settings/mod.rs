@@ -20,15 +20,18 @@ mod sections_services;
 mod theme_picker;
 
 use std::collections::{BTreeMap, BTreeSet};
-use crate::turn_runtime::{read_recover};
+use crate::turn_runtime::{read_recover, write_recover};
+use std::{cell::RefCell, rc::Rc};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use gestu_storage::import_export::ImportSection;
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::Focusable;
+use gpui_kit::component::input::{Input, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
     App, AppContext as _, Entity, IntoElement, InteractiveElement as _, ParentElement, Styled, Window, div,
+    StatefulInteractiveElement as _,
     prelude::FluentBuilder as _, px,
 };
 
@@ -51,8 +54,9 @@ pub use search::{
 const HIGHLIGHT_RING_DURATION: Duration = Duration::from_secs(4);
 
 pub struct SettingsInputs {
-    project_link: Entity<InputState>,
-    project_panel: Arc<RwLock<project_card::Panel>>,
+    highlighted_card: Rc<RefCell<Option<(String, Instant, components::CardTarget)>>>,
+    pub(crate) search_session: Arc<RwLock<search::SearchSession>>,
+    scrolls: RefCell<BTreeMap<String, gpui_kit::ScrollHandle>>,
     pub search: Entity<InputState>,
     pub shared_folder_path: Entity<InputState>,
     provider: sections_services::ProviderSlot,
@@ -98,7 +102,6 @@ pub struct SettingsInputs {
     pub custom_secondary: Entity<InputState>,
     pub custom_bg: Entity<InputState>,
     pub rail_collapsed: Arc<RwLock<bool>>,
-    pub highlighted_card: Arc<RwLock<Option<(String, Instant)>>>,
     pub update_state: Arc<RwLock<UpdateUiState>>,
     pub pairing_info: Arc<RwLock<Option<String>>>,
     pub local_engine_probe: Arc<RwLock<Option<LocalEngineProbeSnapshot>>>,
@@ -155,8 +158,8 @@ impl SettingsInputs {
         let all_backup: BTreeSet<ImportSection> = ImportSection::ALL.iter().copied().collect();
 
         Self {
-            project_link: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Windows project code")),
-            project_panel: Arc::default(),
+            search_session: Default::default(),
+            scrolls: Default::default(),
             search: cx.new(|cx| InputState::new(window, cx).placeholder("Search all settings...")),
             shared_folder_path: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -262,7 +265,7 @@ impl SettingsInputs {
                     .placeholder("#10131A")
             }),
             rail_collapsed: Arc::new(RwLock::new(false)),
-            highlighted_card: Arc::new(RwLock::new(None)),
+            highlighted_card: Default::default(),
             update_state: Arc::new(RwLock::new(UpdateUiState::Idle)),
             pairing_info: Arc::new(RwLock::new(None)),
             local_engine_probe: Arc::new(RwLock::new(None)),
@@ -279,11 +282,48 @@ impl SettingsInputs {
         self.provider.start(ctrl, service, window, cx);
     }
 
-    pub fn is_highlighted(&self, card_id: &str) -> bool {
-        let guard = read_recover(&self.highlighted_card);
-        match guard.as_ref() {
-            Some((id, at)) => id == card_id && at.elapsed() < HIGHLIGHT_RING_DURATION,
-            None => false,
+    pub fn open_card(&self, id: &str) {
+        *write_recover(&self.search_session) = search::SearchSession {
+            pending: search::static_search_entries().into_iter().find(|hit| hit.card_id == id),
+            previous: None,
+        };
+    }
+
+    fn prepare_destination(
+        &self, ctrl: &AppController, scroll: &gpui_kit::ScrollHandle, window: &mut Window, cx: &mut App,
+    ) {
+        let Some(hit) = write_recover(&self.search_session).pending.take() else { return };
+        use search::card_ids::*;
+        match search::expansion(&hit.card_id) {
+            Some(LOCAL_VOICE) => *write_recover(&self.voice_models_open) = true,
+            Some(SERVICES_LOCAL_MODELS) => *write_recover(&self.local_models_open) = true,
+            Some(SERVICES_LOCAL_ENGINES) => {
+                *write_recover(&self.local_engines_open) = true;
+                *write_recover(&self.local_advanced_open) = true;
+            }
+            Some(SERVICES_PROVIDERS) => {
+                if let Some(id) = hit.id.strip_prefix("dyn-svc-") {
+                    self.provider.reveal(ctrl, id, window, cx);
+                    *write_recover(&self.provider_add_open) = false;
+                } else if read_recover(&self.search_session).previous.is_some() {
+                    *write_recover(&self.provider_add_open) = true;
+                }
+            }
+            _ => {}
+        }
+        let target = components::CardTarget::jump(scroll.clone(), hit.title, window, cx);
+        *self.highlighted_card.borrow_mut() = Some((hit.card_id, Instant::now(), target));
+    }
+
+    pub fn is_highlighted(&self, card_id: &str) -> components::CardTarget {
+        if let Some((id, at, target)) = self.highlighted_card.borrow().as_ref()
+            && id == card_id
+        {
+            let mut target = target.clone();
+            target.highlighted = at.elapsed() < HIGHLIGHT_RING_DURATION;
+            target
+        } else {
+            false.into()
         }
     }
 }
@@ -372,7 +412,13 @@ pub fn render_settings(
     }
     let query = inputs.search.read(cx_app).value().trim().to_string();
     let is_searching = !query.is_empty();
-    let force_compact_rail = win_width_px < 720.0;
+    let (in_rail, in_content) = search::search_fields(win_width_px, *read_recover(&inputs.rail_collapsed));
+    let scroll_id = if is_searching { "settings-search-results".into() } else { format!("settings-{active_section:?}") };
+    let scroll = inputs.scrolls.borrow_mut().entry(scroll_id.clone()).or_default().clone();
+    if !is_searching {
+        inputs.prepare_destination(ctrl, &scroll, window, cx_app);
+    }
+    let has_previous = read_recover(&inputs.search_session).previous.is_some();
 
     div()
         .flex_1()
@@ -388,16 +434,37 @@ pub fn render_settings(
             inputs,
             active_section,
             is_searching,
-            force_compact_rail,
+            !in_rail,
         ))
         // Give every category and search results their own scroll state.
         .child(
-            div().id(gpui_kit::SharedString::from(format!("settings-{active_section:?}-{is_searching}")))
-                .flex_1().min_w_0().h_full().child(div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .overflow_y_scrollbar()
+            div().flex_1().min_w_0().h_full().flex().flex_col()
+                .when(in_content, |el| el.child(
+                    div().w_full().px(px(12.)).py(px(8.)).flex_shrink_0()
+                        .child(components::themed_input_box(palette, Input::new(&inputs.search).cleanable(true)))
+                ))
+                .when(!is_searching && has_previous, |el| {
+                    let search = inputs.search.clone();
+                    let session = inputs.search_session.clone();
+                    let highlight = inputs.highlighted_card.clone();
+                    el.child(div().flex().px(px(12.)).py(px(4.)).flex_shrink_0().child(
+                        components::action_pill("settings-back-results", "Back to results", false, false, palette,
+                            move |window, cx| {
+                                let query = write_recover(&session).resume();
+                                if let Some(query) = query {
+                                    *highlight.borrow_mut() = None;
+                                    search.update(cx, |s, c| s.set_value(query, window, c));
+                                    search.read(cx).focus_handle(cx).focus(window, cx);
+                                    cx.refresh_windows();
+                                }
+                            })
+                    ))
+                })
+                .child(div().relative().flex_1().min_h_0().w_full()
+                    .child(div().id(gpui_kit::SharedString::from(scroll_id))
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
                 .child(
                     div()
                         .w_full()
@@ -408,7 +475,7 @@ pub fn render_settings(
                             div()
                                 .w_full()
                                 .max_w(px(940.0))
-                                .p(px(24.0))
+                                .p(px(if in_content { 12.0 } else { 24.0 }))
                                 .flex()
                                 .flex_col()
                                 .gap(px(16.0))
@@ -470,7 +537,7 @@ pub fn render_settings(
                                     }
                                 }),
                         ),
-                )),
+                )).vertical_scrollbar(&scroll)),
         )
 }
 

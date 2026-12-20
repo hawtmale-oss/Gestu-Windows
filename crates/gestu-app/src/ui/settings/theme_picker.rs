@@ -110,7 +110,7 @@ const REALM_THEMES: &[ThemeTileMeta] = &[
 pub fn render_theme_gallery(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
-    highlighted: bool,
+    highlighted: super::components::CardTarget,
 ) -> Div {
     let cur_theme = ctrl.settings.theme_mode();
     let custom_p = ctrl.settings.custom_theme_primary_hex();
