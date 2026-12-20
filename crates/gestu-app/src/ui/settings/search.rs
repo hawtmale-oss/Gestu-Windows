@@ -47,6 +47,7 @@ pub mod card_ids {
     pub const VOICE_CATALOG: &str = "voice.catalog";
     pub const VOICE_TTS: &str = "voice.tts";
     pub const VOICE_STT: &str = "voice.dictation";
+    pub const VOICE_MIC_TRIGGER: &str = "voice-input-mic-toggle";
 
     pub const TOOLS_ADMIN: &str = "tools.admin_safety";
     pub const TOOLS_SWITCHES: &str = "tools.per_tool";
@@ -575,6 +576,7 @@ pub(super) fn destination_id(hit: &SettingsSearchEntry) -> String {
         "agent-memory" => Some("toggle-memory-enabled"),
         "agent-heartbeat" => Some("toggle-hb-btn"),
         "voice-tts" => Some("voice-read-aloud"),
+        "voice-stt" => Some(card_ids::VOICE_MIC_TRIGGER),
         _ => None,
     };
     if let Some(id) = toggle {
@@ -639,7 +641,7 @@ mod destination_tests {
 pub(super) fn focus_control(card: &str) -> bool {
     matches!(
         card,
-        card_ids::LOCAL_VOICE | card_ids::SERVICES_LOCAL_MODELS
+        card_ids::LOCAL_VOICE | card_ids::SERVICES_LOCAL_MODELS | card_ids::VOICE_STT
     )
 }
 
@@ -669,6 +671,8 @@ mod navigation_tests {
         let hits = search_settings(&static_search_entries(), " Voice ");
         assert_eq!(hits[0].section, SettingsSection::Voice);
         assert_eq!(hits[0].hits[0].card_id, card_ids::VOICE_STT);
+        assert_eq!(destination_id(&hits[0].hits[0]), "voice-input-mic-toggle");
+        assert!(focus_control(&hits[0].hits[0].card_id));
         assert!(hits.iter().flat_map(|group| &group.hits).any(|hit| hit.card_id == card_ids::LOCAL_VOICE));
     }
 

@@ -1046,6 +1046,8 @@ pub fn render_theme(
                 ))
                 .child(settings_dropdown(
                     "ui-scale",
+                    "UI Scale",
+                    None,
                     scale_current_label,
                     scale_dropdown_open,
                     scale_presets
@@ -2026,6 +2028,8 @@ pub fn render_voice(
                     .child(field_label("Active Voice", palette))
                     .child(settings_dropdown(
                         "voice",
+                        "Active Voice",
+                        None,
                         voice_current_label,
                         voice_dropdown_open,
                         voice_entries
@@ -2184,6 +2188,8 @@ pub fn render_voice(
                         )
                         .child(settings_dropdown(
                             "voice-speaker",
+                            "Voice speaker",
+                            None,
                             current_speaker_label,
                             speaker_dropdown_open,
                             speaker_opts,
@@ -2600,7 +2606,7 @@ pub fn render_voice(
         ))
         .child(settings_card_with(
             palette,
-            inputs.is_highlighted(card_ids::VOICE_STT),
+            inputs.is_highlighted(card_ids::VOICE_MIC_TRIGGER),
             |card| {
                 use gestu_win::speech::asr_catalog;
 
@@ -2899,6 +2905,8 @@ pub fn render_voice(
                                 .child(field_label("Input Microphone", palette))
                                 .child(settings_dropdown(
                                     "voice-input-mic",
+                                    "Input Microphone",
+                                    inputs.is_highlighted(card_ids::VOICE_MIC_TRIGGER).control_focus(),
                                     mic_current_label,
                                     mic_dropdown_open,
                                     mic_entries

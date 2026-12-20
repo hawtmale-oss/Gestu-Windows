@@ -845,6 +845,8 @@ pub struct DropdownOption {
 /// `SettingsInputs`), mirroring the other `Arc<RwLock<…>>` UI-state slots.
 pub fn settings_dropdown(
     id: &'static str,
+    label: &'static str,
+    focus: Option<gpui_kit::FocusHandle>,
     current_label: String,
     open: bool,
     options: Vec<DropdownOption>,
@@ -861,6 +863,15 @@ pub fn settings_dropdown(
         .child(
             div()
                 .id(format!("{id}-toggle"))
+                // GPUI dispatches Enter and Space as a click on the focused
+                // trigger. A separate key handler would toggle it twice.
+                .focusable()
+                .when_some(focus, |button, handle| button.track_focus(&handle))
+                .focus_visible(|s| s.border_color(argb_to_hsla(palette.primary)))
+                .role(gpui_kit::Role::Button)
+                .aria_label(format!("{label}, {current_label}"))
+                .aria_expanded(open)
+                .accessibility_id(format!("{id}-toggle"))
                 .cursor_pointer()
                 .w_full()
                 .min_w_0()
