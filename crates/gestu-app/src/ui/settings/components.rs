@@ -49,9 +49,11 @@ impl CardTarget {
     ) -> Self {
         let anchor = gpui_kit::ScrollAnchor::for_handle(scroll);
         let focus = cx.focus_handle();
-        let (destination, handle) = (anchor.clone(), focus.clone());
+        // scroll_to queues its own next-frame callback. Register it first so
+        // the measured offset is applied before focus and the redraw below.
+        anchor.scroll_to(window, cx);
+        let handle = focus.clone();
         window.on_next_frame(move |window, cx| {
-            destination.scroll_to(window, cx);
             handle.focus(window, cx);
             cx.refresh_windows();
         });

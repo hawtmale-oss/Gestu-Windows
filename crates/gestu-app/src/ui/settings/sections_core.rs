@@ -2886,12 +2886,13 @@ pub fn render_voice(
                         .w_full()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_end()
                         .gap(px(8.0))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(168.0))
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.0))
@@ -2988,6 +2989,9 @@ pub fn render_voice(
                         ))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_size(px(12.0))
                                 .text_color(argb_to_hsla(palette.on_surface_variant))
                                 .child(if !live_partial.trim().is_empty() {
@@ -2995,7 +2999,7 @@ pub fn render_voice(
                                 } else if is_dictating {
                                     "Listening — speak naturally and pause when done.".to_string()
                                 } else {
-                                    "Dictation fills your chat composer draft without auto-sending."
+                                    "Dictation adds text to your draft. You choose when to send."
                                         .to_string()
                                 }),
                         ),

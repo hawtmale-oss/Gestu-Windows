@@ -665,8 +665,23 @@ mod navigation_tests {
     }
 
     #[test]
-    fn enter_on_voice_opens_the_model_chooser_before_other_matches() {
-        let hits = search_settings(&static_search_entries(), "Voice");
+    fn generic_voice_search_opens_voice_input_and_keeps_local_model_available() {
+        let hits = search_settings(&static_search_entries(), " Voice ");
+        assert_eq!(hits[0].section, SettingsSection::Voice);
+        assert_eq!(hits[0].hits[0].card_id, card_ids::VOICE_STT);
+        assert!(hits.iter().flat_map(|group| &group.hits).any(|hit| hit.card_id == card_ids::LOCAL_VOICE));
+    }
+
+    #[test]
+    fn counts_fit_the_compact_header_without_repeating_the_search_field() {
+        assert_eq!(result_summary(7, 3), "7 matches in 3 categories");
+        assert_eq!(result_summary(1, 1), "1 match in 1 category");
+        assert_eq!(result_summary(0, 0), "No matches");
+    }
+
+    #[test]
+    fn enter_on_voice_agent_model_opens_the_chooser_without_installed_models() {
+        let hits = search_settings(&static_search_entries(), "Voice agent model");
         let first = &hits[0].hits[0];
         let expand = expansion(&first.card_id);
         assert_eq!(expand, Some(card_ids::LOCAL_VOICE));
@@ -708,7 +723,7 @@ mod navigation_tests {
     }
 }
 
-/// Scores and filters `entries` against `query`, grouping results in Settings rail order.
+/// Keep rail order except when the query names a category directly.
 pub fn search_settings(entries: &[SettingsSearchEntry], query: &str) -> Vec<SettingsSearchGroup> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -744,6 +759,13 @@ pub fn search_settings(entries: &[SettingsSearchEntry], query: &str) -> Vec<Sett
                 hits,
             });
         }
+    }
+    // Enter takes the first visible hit. A category name such as "voice"
+    // should lead to its controls before incidental matches in Local AI.
+    if let Some(index) = groups.iter().position(|group| {
+        group.label.split(" & ").any(|name| name.eq_ignore_ascii_case(&q))
+    }) {
+        groups[..=index].rotate_right(1);
     }
     groups
 }
@@ -809,6 +831,15 @@ pub fn section_matches_query(section: SettingsSection, label: &str, query: &str)
     groups.iter().any(|g| g.section == section)
 }
 
+fn result_summary(total_hits: usize, categories: usize) -> String {
+    if total_hits == 0 {
+        return "No matches".into();
+    }
+    let matches = if total_hits == 1 { "match" } else { "matches" };
+    let group = if categories == 1 { "category" } else { "categories" };
+    format!("{total_hits} {matches} in {categories} {group}")
+}
+
 /// Renders the grouped cross-category search results pane, replacing the active settings section
 /// whenever the search bar is non-empty.
 pub fn render_search_results(
@@ -838,22 +869,10 @@ pub fn render_search_results(
                 .justify_between()
                 .gap(px(12.0))
                 .child(page_header(
-                    "Search Settings",
-                    if total_hits == 0 {
-                        format!(
-                            "No matches for \"{query}\" across all {} categories",
-                            SettingsSection::ALL.len()
-                        )
-                    } else {
-                        format!(
-                            "{total_hits} match{} for \"{query}\" across {} categor{}",
-                            if total_hits == 1 { "" } else { "es" },
-                            groups.len(),
-                            if groups.len() == 1 { "y" } else { "ies" }
-                        )
-                    },
+                    "Results",
+                    result_summary(total_hits, groups.len()),
                     palette,
-                ))
+                ).min_w_0().max_w_full())
                 .child(action_pill_icon(
                     "settings-search-clear-btn",
                     Some(IconName::X),
