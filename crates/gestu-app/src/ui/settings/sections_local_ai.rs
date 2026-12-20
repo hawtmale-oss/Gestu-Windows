@@ -291,7 +291,9 @@ fn local_sections(has_chat: bool, has_session: bool) -> Vec<LocalSection> {
     } else {
         sections.extend([Hub, Models, Engines]);
     }
-    sections.extend([Hardware, Voice]);
+    // The hardware report expands after its probe completes. Keep the
+    // voice chooser above it so a search jump survives that layout change.
+    sections.extend([Voice, Hardware]);
     sections
 }
 
@@ -311,6 +313,19 @@ mod first_use_tests {
         assert!(!fresh.contains(&Session));
         let loaded = local_sections(true, true);
         assert!(loaded.contains(&Voice) && loaded.contains(&Session) && loaded.contains(&Engines));
+    }
+
+    #[test]
+    fn voice_chooser_stays_above_async_hardware_results() {
+        for has_chat in [false, true] {
+            for has_session in [false, true] {
+                let sections = local_sections(has_chat, has_session);
+                let position = |key| sections.iter().position(|&s| s == key).unwrap();
+                assert!(position(Voice) < position(Hardware));
+                assert!(position(Hub) < position(Voice));
+                assert!(position(Models) < position(Voice));
+            }
+        }
     }
 
     #[test]

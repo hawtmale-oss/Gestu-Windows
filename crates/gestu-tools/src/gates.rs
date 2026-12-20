@@ -8,8 +8,17 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 // A delayed phone reply must never target a counter restarted at one.
 // Stay in the exact integer range of all clients, including JavaScript.
 fn fresh_request_id() -> u64 {
-    let (_, bits) = uuid::Uuid::new_v4().as_u64_pair();
-    (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52)
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Randomize the starting point once per process. Each subsequent
+    // request keeps its FIFO ordering, with over 2^52 safe IDs to spare.
+    static NEXT: OnceLock<AtomicU64> = OnceLock::new();
+    NEXT.get_or_init(|| {
+        let (_, bits) = uuid::Uuid::new_v4().as_u64_pair();
+        AtomicU64::new((bits & ((1_u64 << 52) - 1)) + 1)
+    })
+    .fetch_add(1, Ordering::Relaxed)
 }
 
 pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1059,6 +1068,17 @@ mod tests {
 
     fn test_settings() -> AppSettings {
         AppSettings::new(Arc::new(InMemorySettings::new()))
+    }
+
+    #[test]
+    fn request_ids_preserve_order_and_exact_client_representation() {
+        let mut previous = fresh_request_id();
+        for _ in 0..1024 {
+            let id = fresh_request_id();
+            assert!(id > previous);
+            assert!(id < 1_u64 << 53);
+            previous = id;
+        }
     }
 
     #[tokio::test]
