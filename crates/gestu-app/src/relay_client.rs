@@ -287,10 +287,16 @@ fn pm_task_title(title: &str, prompt: &str) -> String {
     }
 }
 
+fn requested_project(payload: &Value) -> Option<&str> {
+    // Preserve presence. An invalid explicit destination must not become the default.
+    payload.get("project_id").map(|id| id.as_str().unwrap_or_default().trim())
+}
+
 /// Only an unspecified destination may default to the first project. A stale
 /// explicit selection must never redirect a reviewed draft to a different project.
 fn pick_pm_project_id(projects: &[Project], requested: Option<&str>) -> Option<String> {
     match requested {
+        Some("") => None,
         Some(id) => projects.iter().find(|p| p.id == id),
         None => projects.first(),
     }.map(|p| p.id.clone())
@@ -412,11 +418,7 @@ fn handle_relay_command(
                 Ok(prompt) => {
                     let projects =
                         ctrl.conversations_db.list_projects(false).unwrap_or_default();
-                    let requested = payload
-                        .get("project_id")
-                        .and_then(|x| x.as_str())
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty());
+                    let requested = requested_project(payload);
                     match pick_pm_project_id(&projects, requested) {
                         None if requested.is_some() => Some(json!({
                             "type": "pm_new_task_result",
@@ -1135,6 +1137,17 @@ mod tests {
         let long = "x".repeat(90);
         assert_eq!(pm_task_title("", &long).chars().count(), 60);
         assert_eq!(pm_task_title(&long, "prompt").chars().count(), 80);
+    }
+
+    #[test]
+    fn malformed_project_is_not_permission_to_dispatch_to_the_first_project() {
+        let projects = vec![pm_project("p1"), pm_project("p2")];
+        for bad in [json!(" "), json!(null), json!(42), json!({})] {
+            let cmd = json!({"project_id": bad});
+            assert_eq!(pick_pm_project_id(&projects, requested_project(&cmd)), None, "{bad}");
+        }
+        assert_eq!(requested_project(&json!({})), None);
+        assert_eq!(requested_project(&json!({"project_id":" p2 "})), Some("p2"));
     }
 
     #[test]

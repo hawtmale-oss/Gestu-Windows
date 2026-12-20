@@ -382,6 +382,26 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_page_is_stable_but_never_sent_after_repair_or_restart() {
+        let mut sync = JobSync::default();
+        sync.bind("phone A");
+        let mut data = small();
+        data["projects"][0]["tasks"][0]["prompt"] = json!("x".repeat(MAX_JSON));
+        let first = sync.open(data);
+        let req = json!({"cursor": first["cursor"], "part": 1});
+        let page = sync.page(&req);
+        assert!(page.get("data").is_some());
+        assert_eq!(sync.page(&req), page);
+        sync.bind("phone B");
+        assert!(sync.page(&req).get("data").is_none());
+        sync.bind("phone A");
+        assert!(sync.page(&req).get("data").is_none());
+        let mut reopened = JobSync::default();
+        reopened.bind("phone A");
+        assert!(reopened.page(&req).get("data").is_none());
+    }
+
+    #[test]
     fn approval_priority_and_rebinding() {
         let mut sync = JobSync::default();
         sync.bind("first");
