@@ -13,4 +13,3 @@ function Assert-RejectedBuild($arguments, $expected) {
 Assert-RejectedBuild @{Version="999.999.999"; BinaryPath=$missing} "does not match Cargo"
 Assert-RejectedBuild @{BinaryPath=$build; CliPath=$build} "Expected Gestu.exe"
 Write-Output "Rejected mismatched version and wrong binary inputs"
-
