@@ -154,11 +154,17 @@ pub(super) fn import_mail(s: &AppSettings, data: &Value) -> Result<(), DbError> 
     Ok(())
 }
 
-fn merge_services(settings: &AppSettings, src: &Value, patch: &mut Value) -> Result<(), DbError> {
+fn merge_services(
+    settings: &AppSettings,
+    roster: &gestu_crypto::SettingsBatch,
+    src: &Value,
+    patch: &mut Value,
+) -> Result<(), DbError> {
     let Some(rows) = src.get(KEY_CONFIGURED_SERVICES) else {
         return Ok(());
     };
-    let current = settings.configured_service_instances();
+    let current = crate::settings::snapshot_instances(roster)
+        .ok_or_else(|| DbError::Migration("Could not read the saved providers.".into()))?;
     let mut services = current.clone();
     let old = export_to_json(settings, None, &[ImportSection::Services].into())?;
     let mut stored = instances(&old["instance_settings"])?;
@@ -242,14 +248,34 @@ pub fn merge_from_json(
     src: &Value,
     sections: &BTreeSet<ImportSection>,
 ) -> Result<usize, DbError> {
+    merge_with_chat_import(settings, src, sections, |incoming| {
+        let Some(store) = db else { return Ok(false) };
+        let mut rows = incoming.clone();
+        convert_chats(&mut rows, false);
+        let chats: Vec<Conversation> = serde_json::from_value(rows)?;
+        if chats.iter().any(|c| c.id.trim().is_empty()) {
+            return Err(invalid("Empty chat ID."));
+        }
+        Ok(store.insert_missing_chats(&chats)? > 0)
+    })
+}
+
+fn merge_with_chat_import(
+    settings: &AppSettings,
+    src: &Value,
+    sections: &BTreeSet<ImportSection>,
+    import_chats: impl FnOnce(&Value) -> Result<bool, DbError>,
+) -> Result<usize, DbError> {
     if !src.is_object() || src["encrypted"] == true || src.get("version").is_some_and(|v| v != 1) {
         return Err(invalid("Open a supported, decrypted settings file."));
     }
     let mut patch = json!({});
     let mut apply = BTreeSet::new();
     let has = |sec| sections.contains(&sec);
-    if has(ImportSection::Services) {
-        merge_services(settings, src, &mut patch)?;
+    let planned_roster = has(ImportSection::Services)
+        .then(|| settings.raw().snapshot(&ROSTER_KEYS.map(str::to_owned)));
+    if let Some(roster) = &planned_roster {
+        merge_services(settings, roster, src, &mut patch)?;
         if patch.get(KEY_CONFIGURED_SERVICES).is_some() {
             apply.insert(ImportSection::Services);
         }
@@ -355,23 +381,74 @@ pub fn merge_from_json(
             email = Some(serde_json::to_string(&rows)?);
         }
     }
-    let mut added_chats = false;
-    if has(ImportSection::Conversations)
-        && let Some(store) = db
+    let added_chats = if has(ImportSection::Conversations)
         && let Some(incoming) = src.get("conversations")
     {
-        let mut rows = incoming.clone();
-        convert_chats(&mut rows, false);
-        let chats: Vec<Conversation> = serde_json::from_value(rows)?;
-        if chats.iter().any(|c| c.id.trim().is_empty()) {
-            return Err(invalid("Empty chat ID."));
-        }
-        added_chats = store.insert_missing_chats(&chats)? > 0;
-    }
-    let count = import_from_json(settings, None, &patch, &apply)?;
+        import_chats(incoming)?
+    } else {
+        false
+    };
+    let count = apply_import(settings, None, &patch, &apply, planned_roster.as_ref())?;
     let added_email = email.is_some();
     if let Some(raw) = email {
         settings.set_email_accounts_json(&raw);
     }
     Ok(count + usize::from(added_chats) + usize::from(added_email))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gestu_crypto::InMemorySettings;
+    use std::sync::Arc;
+
+    fn concurrent_merge(save: impl FnOnce(&AppSettings)) -> AppSettings {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let src = json!({
+            (KEY_CONFIGURED_SERVICES): ["incoming"],
+            (KEY_CURRENT_SERVICE_ID): "incoming",
+            "instance_settings": [{"instanceId":"incoming", "api_key":"backup", "base_url":"https://backup.invalid"}],
+            "conversations": [],
+        });
+        let sections = [ImportSection::Services, ImportSection::Conversations].into();
+        let result = merge_with_chat_import(&settings, &src, &sections, |_| {
+            // Planning has finished. A local change lands during the chat import.
+            save(&settings);
+            Ok(true)
+        });
+        assert!(matches!(result, Err(DbError::Migration(_))));
+        settings
+    }
+
+    fn save_local(settings: &AppSettings, id: &str) {
+        let row = ServiceInstance { instance_id: id.into(), service_id: "openai".into() };
+        let snapshot = settings.instance_snapshot(id);
+        assert!(snapshot.save(settings, &row, true, "local", "model", "https://local.invalid"));
+    }
+
+    #[test]
+    fn concurrent_merge_preserves_a_new_local_provider() {
+        let settings = concurrent_merge(|settings| save_local(settings, "local"));
+        assert_eq!(settings.configured_service_instances()[0].instance_id, "local");
+        assert_eq!(settings.current_service_id(), "local");
+        assert!(settings.instance_api_key("incoming").is_empty());
+    }
+
+    #[test]
+    fn concurrent_merge_preserves_local_credentials_on_id_collision() {
+        let settings = concurrent_merge(|settings| {
+            save_local(settings, "incoming");
+            settings.remove(KEY_CURRENT_SERVICE_ID); // Only the roster changed.
+        });
+        assert_eq!(settings.configured_service_instances()[0].service_id, "openai");
+        assert_eq!(settings.instance_api_key("incoming"), "local");
+        assert_eq!(settings.instance_base_url("incoming"), "https://local.invalid");
+    }
+
+    #[test]
+    fn concurrent_merge_preserves_a_changed_selection() {
+        let settings = concurrent_merge(|settings| settings.set_current_service_id("local"));
+        assert_eq!(settings.current_service_id(), "local");
+        assert!(settings.configured_service_instances().is_empty());
+    }
 }

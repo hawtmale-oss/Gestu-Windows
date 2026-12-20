@@ -200,6 +200,18 @@ pub fn import_from_json(
     payload: &Value,
     sections: &BTreeSet<ImportSection>,
 ) -> Result<usize, DbError> {
+    apply_import(settings, db, payload, sections, None)
+}
+
+const ROSTER_KEYS: [&str; 2] = [KEY_CONFIGURED_SERVICES, KEY_CURRENT_SERVICE_ID];
+
+fn apply_import(
+    settings: &AppSettings,
+    db: Option<&ConversationStore>,
+    payload: &Value,
+    sections: &BTreeSet<ImportSection>,
+    planned_roster: Option<&gestu_crypto::SettingsBatch>,
+) -> Result<usize, DbError> {
     let Some(obj) = payload.as_object() else {
         return Ok(0);
     };
@@ -208,12 +220,19 @@ pub fn import_from_json(
     if sections.contains(&ImportSection::Services) {
         let mut changes = gestu_crypto::SettingsBatch::default();
         let rows = portable::instances(&payload["instance_settings"])?;
-        let mut keys = vec![KEY_CONFIGURED_SERVICES.to_owned(), KEY_CURRENT_SERVICE_ID.to_owned()];
+        let mut keys = ROSTER_KEYS.map(str::to_owned).to_vec();
         for id in rows.keys() {
             keys.push(format!("instance_{id}_api_key"));
             keys.push(format!("instance_{id}_base_url"));
         }
         let previous = settings.raw().snapshot(&keys);
+        // Validate the plan here, then use the same snapshot in the atomic commit
+        // below to catch any further changes while preparing the provider fields.
+        if let Some(planned) = planned_roster
+            && ROSTER_KEYS.iter().any(|key| planned.string(key) != previous.string(key))
+        {
+            return Err(DbError::Migration("Providers changed during import. Try again.".into()));
+        }
         if let Some(id) = obj.get(KEY_CURRENT_SERVICE_ID).and_then(Value::as_str) {
             changes.put_string(KEY_CURRENT_SERVICE_ID, id);
         }

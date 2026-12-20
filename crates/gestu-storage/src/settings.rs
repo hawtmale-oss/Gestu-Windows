@@ -214,10 +214,7 @@ impl InstanceSnapshot {
     }
 
     fn instances(&self) -> Option<Vec<ServiceInstance>> {
-        let raw = self.records.string(KEY_CONFIGURED_SERVICES).unwrap_or_default();
-        if raw.trim().is_empty() { return Some(Vec::new()); }
-        let items = serde_json::from_str::<Vec<Value>>(raw).ok()?;
-        Some(decode_instances(items))
+        snapshot_instances(&self.records)
     }
 
     pub fn matches_instance(&self, instance: &ServiceInstance, staged: bool) -> bool {
@@ -248,6 +245,13 @@ impl InstanceSnapshot {
         }
         settings.store.commit(&self.records, &changes)
     }
+}
+
+pub(crate) fn snapshot_instances(records: &SettingsBatch) -> Option<Vec<ServiceInstance>> {
+    let raw = records.string(KEY_CONFIGURED_SERVICES).unwrap_or_default();
+    if raw.trim().is_empty() { return Some(Vec::new()); }
+    let items = serde_json::from_str::<Vec<Value>>(raw).ok()?;
+    Some(decode_instances(items))
 }
 
 fn decode_instances(items: Vec<Value>) -> Vec<ServiceInstance> {
