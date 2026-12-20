@@ -277,6 +277,50 @@ impl HardwareReportPreview {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalSection { Session, Voice, Hub, Models, Hardware, Engines }
+
+fn local_sections(has_chat: bool, has_session: bool) -> Vec<LocalSection> {
+    use LocalSection::*;
+    let mut sections = Vec::new();
+    if has_session {
+        sections.push(Session);
+    }
+    if has_chat {
+        sections.extend([Models, Engines, Hub]);
+    } else {
+        sections.extend([Hub, Models, Engines]);
+    }
+    sections.extend([Hardware, Voice]);
+    sections
+}
+
+fn can_unload(state: LocalEngineState) -> bool {
+    state == LocalEngineState::Ready
+}
+
+#[cfg(test)]
+mod first_use_tests {
+    use super::*;
+    use LocalSection::*;
+
+    #[test]
+    fn fresh_local_setup_offers_chat_download_and_import_first() {
+        let fresh = local_sections(false, false);
+        assert_eq!(&fresh[..2], [Hub, Models]);
+        assert!(!fresh.contains(&Session));
+        let loaded = local_sections(true, true);
+        assert!(loaded.contains(&Voice) && loaded.contains(&Session) && loaded.contains(&Engines));
+    }
+
+    #[test]
+    fn empty_engines_do_not_offer_to_unload() {
+        assert!(!can_unload(LocalEngineState::Uninitialized));
+        assert!(!can_unload(LocalEngineState::Error));
+        assert!(can_unload(LocalEngineState::Ready));
+    }
+}
+
 pub fn render_local_ai(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
@@ -305,10 +349,10 @@ pub fn render_local_ai(
         });
     let effective_engine = resolve_selected_engine(selected_path.as_deref(), selected_format);
 
-    let first_card = read_recover(&inputs.highlighted_card)
-        .clone()
-        .map(|(id, _)| id);
-    let engines_first = first_card.as_deref() == Some(card_ids::SERVICES_LOCAL_ENGINES);
+    let has_session = selected_path.is_some() || ctrl.local_voice_selected()
+        || ctrl.local_load_issue().is_some() || ctrl.local_load_elapsed().is_some()
+        || can_unload(ctrl.local_llama.status_snapshot().state);
+    let sections = local_sections(selected_path.is_some(), has_session);
 
     div()
         .w_full()
@@ -316,36 +360,18 @@ pub fn render_local_ai(
         .flex_col()
         .gap(px(16.0))
         .child(page_header(meta.label, meta.page_subtitle, palette))
-        .child(local_session(ctrl, palette, selected_path.as_deref()))
-        .child(voice_model_card(ctrl, palette, inputs, &models))
-        .child(super::hub::card(ctrl, palette, inputs))
-        .when(engines_first, |el| {
-            el.child(render_local_engines_card(
-                ctrl,
-                palette,
-                inputs,
-                effective_engine,
-                selected_label.as_deref(),
-            ))
-        })
-        .child(render_local_models_card(
-            ctrl,
-            palette,
-            inputs,
-            models,
-            selected_path.as_deref(),
-            &cfg,
-        ))
-        .child(render_system_capabilities_card(ctrl, palette, inputs))
-        .when(!engines_first, |el| {
-            el.child(render_local_engines_card(
-                ctrl,
-                palette,
-                inputs,
-                effective_engine,
-                selected_label.as_deref(),
-            ))
-        })
+        .children(sections.into_iter().map(|section| match section {
+            LocalSection::Session => local_session(ctrl, palette, selected_path.as_deref()),
+            LocalSection::Voice => voice_model_card(ctrl, palette, inputs, &models),
+            LocalSection::Hub => super::hub::card(ctrl, palette, inputs, selected_path.is_some()),
+            LocalSection::Models => render_local_models_card(
+                ctrl, palette, inputs, &models, selected_path.as_deref(), &cfg,
+            ),
+            LocalSection::Hardware => render_system_capabilities_card(ctrl, palette, inputs),
+            LocalSection::Engines => render_local_engines_card(
+                ctrl, palette, inputs, effective_engine, selected_label.as_deref(),
+            ),
+        }))
 }
 
 fn local_session(ctrl: &Arc<AppController>, p: &GestuPalette, chat_path: Option<&Path>) -> Div {
@@ -382,10 +408,10 @@ fn local_session(ctrl: &Arc<AppController>, p: &GestuPalette, chat_path: Option<
                 cc.select_local_model(&path);
                 cx.refresh_windows();
             })))
-            .child(chip_pill("session-unload","Unload all",false,p,move |_,cx|{
+            .when(can_unload(status.state), |el| el.child(chip_pill("session-unload","Unload all",false,p,move |_,cx|{
                 off.unload_all_local();
                 cx.refresh_windows();
-            }))))
+            })))))
 }
 
 fn voice_model_card(
@@ -635,7 +661,7 @@ fn render_local_models_card(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
     inputs: &SettingsInputs,
-    models: Vec<gestu_llm::local_llama::LocalModelEntry>,
+    models: &[gestu_llm::local_llama::LocalModelEntry],
     selected_path: Option<&Path>,
     cfg: &LocalEngineLaunchConfig,
 ) -> Div {
@@ -785,7 +811,7 @@ fn render_local_models_card(
                                 .child(action_pill_icon(
                                     "import-gguf-btn",
                                     Some(IconName::Upload),
-                                    "Copy .gguf In...",
+                                    "Import GGUF",
                                     false,
                                     false,
                                     palette,
@@ -876,7 +902,7 @@ fn render_local_models_card(
                             .child("No local models found yet. Add a folder such as E:\\Models — GGUF, Basalt (.basalt), and HF SafeTensors folders run directly in place."),
                     )
                 })
-                .children(models.into_iter().map(|m| {
+                .children(models.iter().cloned().map(|m| {
                     let fmt = LocalModelFormat::from_str_lossy(&m.format);
                     let fmt_tone = match fmt {
                         LocalModelFormat::Gguf => BadgeTone::Primary,

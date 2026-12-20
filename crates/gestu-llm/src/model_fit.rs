@@ -323,6 +323,25 @@ pub(crate) async fn check_runner(path: PathBuf, budget: Option<u64>) -> Result<R
 }
 
 impl LocalLlamaEngine {
+    /// Conservative pre-download estimate. The normal GGUF check uses actual
+    /// model metadata and the configured context before launching the runner.
+    pub async fn download_fit(&self, bytes: u64) -> Result<(bool, String), String> {
+        on_worker(move || {
+            let hw = hardware::detect(false)?;
+            let weights = bytes.div_ceil(MIB);
+            let plan = assess(hw, Demand {
+                weights,
+                projector: 0,
+                kv: 1024,
+                kv_in_ram: true,
+                prompt_cache: 0,
+                gpu_reserve: 0,
+                placement: Placement::Cpu,
+            });
+            Ok((plan.permitted, plan.explanation))
+        }).await
+    }
+
     pub async fn memory_snapshot(&self) -> Result<String, String> {
         let reserve = self.effective_launch_config().vram_headroom_mb;
         on_worker(move || Ok(hardware::detect(true)?.summary(reserve.into()))).await

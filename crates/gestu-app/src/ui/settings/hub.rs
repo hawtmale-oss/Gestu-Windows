@@ -18,6 +18,7 @@ struct View {
     busy: bool,
     status: String,
     fraction: Option<f32>,
+    fit: Option<(std::time::Instant, String)>,
 }
 #[derive(Default)]
 pub(super) struct Downloads {
@@ -25,12 +26,39 @@ pub(super) struct Downloads {
     cancel: AtomicBool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UseModel { Chat, Voice, Library }
+
 enum Action {
     Find(String),
-    Download(Model, bool),
+    Download(Model, UseModel),
 }
 
 impl Downloads {
+    fn fit(self: &Arc<Self>, ctrl: &AppController, bytes: u64) -> String {
+        let mut view = write_recover(&self.view);
+        if let Some((at, text)) = &view.fit && at.elapsed() < Duration::from_secs(60) {
+            return text.clone();
+        }
+        let checking = "Checking available memory…".to_string();
+        view.fit = Some((std::time::Instant::now(), checking.clone()));
+        let hub = self.clone();
+        let engine = ctrl.local_llama.clone();
+        let tx = ctrl.ui_tx.clone();
+        ctrl.runtime.spawn(async move {
+            let text = match engine.download_fit(bytes).await {
+                Ok((fits, detail)) => {
+                    let note = if fits { "Estimated to fit in memory." } else { "Memory may be tight. Try a smaller model." };
+                    format!("{note} {}", detail.lines().find(|s| s.starts_with("RAM ")).unwrap_or_default())
+                }
+                Err(_) => "Memory estimate unavailable. Gestu checks the model before loading it.".into(),
+            };
+            write_recover(&hub.view).fit = Some((std::time::Instant::now(), text));
+            let _ = tx.send(UiNotification::Refresh);
+        });
+        checking
+    }
+
     fn begin(self: &Arc<Self>, ctrl: &Arc<AppController>, action: Action) {
         let mut v = write_recover(&self.view);
         if v.busy {
@@ -68,7 +96,7 @@ impl Downloads {
                         write_recover(&ui.view).files = files;
                         Ok::<_, String>(status)
                     }
-                    Action::Download(m, for_voice) => {
+                    Action::Download(m, selection) => {
                         let dir = c.local_llama.config().effective_models_dir();
                         let path = m
                             .download(&client, &dir, !cached, |received| {
@@ -85,14 +113,19 @@ impl Downloads {
                             })
                             .await?;
                         crate::model_picker::invalidate_model_scan();
-                        if for_voice
+                        if selection != UseModel::Library
                             && generation == c.selection_generation()
                             && c.settings.local_voice_model() == old_voice
                             && !ui.cancel.load(Ordering::Acquire)
                             && (cached || !c.settings.total_privacy_mode())
                         {
-                            c.select_voice_model(Some(path));
-                            Ok(format!("Verified {} and selected it for voice.", m.file))
+                            if selection == UseModel::Chat {
+                                c.select_local_model(&path);
+                                Ok(format!("Verified {}. Loading it for chat…", m.file))
+                            } else {
+                                c.select_voice_model(Some(path));
+                                Ok(format!("Verified {} and selected it for voice.", m.file))
+                            }
                         } else {
                             Ok(format!(
                                 "Verified {}. Choose it in Local Models or Voice agent model.",
@@ -125,6 +158,7 @@ pub(super) fn card(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
     inputs: &SettingsInputs,
+    has_chat: bool,
 ) -> Div {
     let hub = &inputs.hub;
     let v = read_recover(&hub.view).clone();
@@ -132,6 +166,10 @@ pub(super) fn card(
     let ready = recommended
         .path(&ctrl.local_llama.config().effective_models_dir())
         .is_file();
+    let fit = hub.fit(ctrl, recommended.size);
+    let voice = ctrl.clone();
+    let for_voice = hub.clone();
+    let c_import = ctrl.clone();
     let c = ctrl.clone();
     let start = hub.clone();
     let c2 = ctrl.clone();
@@ -143,16 +181,31 @@ pub(super) fn card(
         inputs.is_highlighted(card_ids::LOCAL_HUB),
         |card| {
             card.gap(px(10.0))
-            .child(card_header(IconName::Download,"Download from Hugging Face",Some(
-                "For quick voice replies, try Qwen 3.5 2B with 32K context. Your chat model stays the same."),palette))
-            .when(!v.busy,|card|card
+            .child(card_header(IconName::Download, "Choose a local chat model", Some(
+                "Download from Hugging Face or open a GGUF file on this PC. Gestu checks the model before loading it."), palette))
+            .child(field_label(&format!("Qwen 3.5 2B · Unsloth · Q4_K_M · {}", format_bytes(recommended.size)), palette))
+            .child(field_label(&fit, palette))
+            .when(!v.busy, |card| card
                 .child(div().flex().flex_wrap().items_center().gap(px(8.0))
-                  .child(action_pill_icon("hf-quick-voice",Some(IconName::AudioLines),
-                    if ready {"Use Qwen 3.5 2B for voice"}else{"Download and use for voice"},true,false,palette,move |_,cx|{
-                        start.begin(&c,Action::Download(hf::recommended(),true));
-                        cx.refresh_windows();
-                    }))
-                  .child(field_label(&format!("Unsloth · Q4_K_M · {}",format_bytes(recommended.size)),palette)))
+                    .when(ready || !ctrl.settings.total_privacy_mode(), |el| el.child(action_pill_icon(
+                        "hf-quick-chat", Some(IconName::Download),
+                        if ready { "Use for chat" } else { "Download and use for chat" }, true, false, palette, move |_, cx| {
+                            start.begin(&c, Action::Download(hf::recommended(), UseModel::Chat));
+                            cx.refresh_windows();
+                        })))
+                    .child(action_pill_icon("open-chat-gguf", Some(IconName::HardDrive), "Open GGUF",
+                        false, false, palette, move |_, cx| {
+                            let c = c_import.clone();
+                            crate::dialogs::run(cx,
+                                || rfd::FileDialog::new().add_filter("GGUF models", &["gguf"]).pick_file(),
+                                move |path, _| c.select_local_model(&path));
+                        }))
+                    .when(has_chat, |el| el.child(action_pill_icon(
+                        "hf-quick-voice", Some(IconName::AudioLines),
+                        if ready { "Use for voice" } else { "Download for voice" }, false, false, palette, move |_, cx| {
+                            for_voice.begin(&voice, Action::Download(hf::recommended(), UseModel::Voice));
+                            cx.refresh_windows();
+                        }))))
                 .child(div().flex().flex_wrap().items_center().gap(px(8.0))
                   .child(div().flex_1().min_w(px(180.0)).child(themed_input_box(palette,Input::new(&inputs.hub_query))))
                   .child(action_pill_icon("hf-search",None,"Find GGUF files",false,false,palette,move |_,cx|{
@@ -171,7 +224,7 @@ pub(super) fn card(
                 div().flex().items_center().gap(px(8.)).min_w_0()
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(argb_to_hsla(palette.on_background)).child(m.file.clone()))
                     .child(action_pill_icon(format!("hf-model-{i}"),Some(IconName::Download),format_bytes(m.size),false,false,palette,move |_,cx|{
-                        download.begin(&c,Action::Download(m.clone(),false));
+                        download.begin(&c,Action::Download(m.clone(), UseModel::Library));
                         cx.refresh_windows();
                     }))
             })))

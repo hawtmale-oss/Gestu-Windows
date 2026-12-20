@@ -586,7 +586,7 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                     use crate::ui::settings::search::card_ids;
                                     let local = matches!(notif, UiNotification::OpenLocalModels);
                                     let inputs = &this.settings_inputs;
-                                    let target = if local { card_ids::SERVICES_LOCAL_MODELS }
+                                    let target = if local { card_ids::LOCAL_HUB }
                                         else { card_ids::SERVICES_PROVIDERS };
                                     *write_recover(&inputs.highlighted_card) = Some((target.into(), std::time::Instant::now()));
                                     *write_recover(&inputs.local_models_open) = true;

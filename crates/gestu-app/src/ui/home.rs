@@ -504,7 +504,7 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
     };
     let local = ctrl.clone();
     panel = panel.child(choice("setup-local", IconName::Cpu, "Run AI on this PC",
-        "Check memory and choose a local model. No API key needed.".into(), true,
+        "Check memory, then download or import a model. No API key needed.".into(), true,
         Box::new(move || { let _ = local.ui_tx.send(UiNotification::OpenLocalModels); })));
     if private {
         return panel.child(div().text_size(px(13.)).text_color(argb_to_hsla(p.on_surface_variant))
@@ -512,13 +512,13 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
     }
     let api = ctrl.clone();
     panel = panel.child(choice("setup-api", IconName::Key, "Use my API key",
-        "Connect a provider you pay directly. No Gestu subscription needed.".into(), false,
+        "Add a key and choose a model. Your provider receives your messages and chat context and bills you directly.".into(), false,
         Box::new(move || { let _ = api.ui_tx.send(UiNotification::AddApiProvider); })));
     let cloud = ctrl.clone();
     if let Ok(n @ 1..) = ctrl.free_cloud.trial_remaining() {
         let detail = if n == 1 { "1 reply left".into() } else { format!("{n} replies left") };
         panel = panel.child(choice("setup-cloud", IconName::Cloud, "Try Gestu Cloud",
-            format!("One-time trial · {detail} · No monthly reset"), false,
+            format!("One-time trial · {detail} · No monthly reset. Gestu Cloud receives your messages, relevant chat history, attachments and tool results."), false,
             Box::new(move || cloud.select_trial())));
     } else {
         panel = panel.child(div().text_size(px(13.)).text_color(argb_to_hsla(p.on_surface_variant))
