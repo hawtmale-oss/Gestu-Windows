@@ -14,7 +14,9 @@ fn cached_project(settings: &AppSettings) -> Option<String> {
 }
 
 fn clear_snapshot(settings: &AppSettings, snapshot: &str) -> bool {
-    settings.raw().compare_and_set_string(CACHE, Some(snapshot), "")
+    settings
+        .raw()
+        .compare_and_set_string(CACHE, Some(snapshot), "")
 }
 
 pub(super) fn render(ctrl: &Arc<AppController>, palette: &GestuPalette) -> Option<Div> {

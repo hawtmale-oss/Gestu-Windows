@@ -421,15 +421,28 @@ mod tests {
     }
 
     fn save_local(settings: &AppSettings, id: &str) {
-        let row = ServiceInstance { instance_id: id.into(), service_id: "openai".into() };
+        let row = ServiceInstance {
+            instance_id: id.into(),
+            service_id: "openai".into(),
+        };
         let snapshot = settings.instance_snapshot(id);
-        assert!(snapshot.save(settings, &row, true, "local", "model", "https://local.invalid"));
+        assert!(snapshot.save(
+            settings,
+            &row,
+            true,
+            "local",
+            "model",
+            "https://local.invalid"
+        ));
     }
 
     #[test]
     fn concurrent_merge_preserves_a_new_local_provider() {
         let settings = concurrent_merge(|settings| save_local(settings, "local"));
-        assert_eq!(settings.configured_service_instances()[0].instance_id, "local");
+        assert_eq!(
+            settings.configured_service_instances()[0].instance_id,
+            "local"
+        );
         assert_eq!(settings.current_service_id(), "local");
         assert!(settings.instance_api_key("incoming").is_empty());
     }
@@ -440,9 +453,15 @@ mod tests {
             save_local(settings, "incoming");
             settings.remove(KEY_CURRENT_SERVICE_ID); // Only the roster changed.
         });
-        assert_eq!(settings.configured_service_instances()[0].service_id, "openai");
+        assert_eq!(
+            settings.configured_service_instances()[0].service_id,
+            "openai"
+        );
         assert_eq!(settings.instance_api_key("incoming"), "local");
-        assert_eq!(settings.instance_base_url("incoming"), "https://local.invalid");
+        assert_eq!(
+            settings.instance_base_url("incoming"),
+            "https://local.invalid"
+        );
     }
 
     #[test]

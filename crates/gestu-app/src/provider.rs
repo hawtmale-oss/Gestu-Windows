@@ -1,6 +1,12 @@
 //! Provider edits live in one window. Only a validated save publishes them to chat.
-use gestu_llm::{catalog::{ApiProtocol, service_by_id}, stream::ServiceCredentials};
-use gestu_storage::{models::ServiceInstance, settings::{AppSettings, InstanceSnapshot}};
+use gestu_llm::{
+    catalog::{ApiProtocol, service_by_id},
+    stream::ServiceCredentials,
+};
+use gestu_storage::{
+    models::ServiceInstance,
+    settings::{AppSettings, InstanceSnapshot},
+};
 
 #[derive(Clone)]
 pub(crate) struct ProviderDraft {
@@ -30,17 +36,24 @@ impl ProviderDraft {
         let instance_id = settings.generate_instance_id(service);
         Self {
             original: settings.instance_snapshot(&instance_id),
-            instance: ServiceInstance { instance_id, service_id: service.into() },
+            instance: ServiceInstance {
+                instance_id,
+                service_id: service.into(),
+            },
             staged: true,
             fields: ServiceCredentials {
-                model_id: service_by_id(service).default_model.unwrap_or_default().into(),
+                model_id: service_by_id(service)
+                    .default_model
+                    .unwrap_or_default()
+                    .into(),
                 ..Default::default()
             },
         }
     }
 
     fn checked_snapshot(&self, settings: &AppSettings) -> Option<InstanceSnapshot> {
-        self.original.refresh_for_edit(settings, &self.instance, self.staged)
+        self.original
+            .refresh_for_edit(settings, &self.instance, self.staged)
     }
 
     pub fn current(&self, settings: &AppSettings) -> bool {
@@ -66,11 +79,17 @@ impl ProviderDraft {
         if !base.is_empty() {
             let valid = (base.starts_with("http://") || base.starts_with("https://"))
                 && !base.contains(char::is_whitespace)
-                && url::Url::parse(base).is_ok_and(|url| url.has_host()
-                    && url.username().is_empty() && url.password().is_none()
-                    && url.query().is_none() && url.fragment().is_none());
+                && url::Url::parse(base).is_ok_and(|url| {
+                    url.has_host()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                });
             if !valid {
-                return Err("Enter an HTTP or HTTPS base URL without credentials, query or fragment.");
+                return Err(
+                    "Enter an HTTP or HTTPS base URL without credentials, query or fragment.",
+                );
             }
         }
         if settings.total_privacy_mode() {
@@ -85,7 +104,10 @@ impl ProviderDraft {
         Ok(())
     }
 
-    pub fn fetch_credentials(&self, settings: &AppSettings) -> Result<ServiceCredentials, &'static str> {
+    pub fn fetch_credentials(
+        &self,
+        settings: &AppSettings,
+    ) -> Result<ServiceCredentials, &'static str> {
         if !self.current(settings) {
             return Err("The provider changed. Reopen it before fetching models.");
         }
@@ -93,24 +115,35 @@ impl ProviderDraft {
         Ok(self.fields.clone())
     }
 
-    pub async fn discover(&self, settings: &AppSettings) -> Result<Vec<gestu_llm::catalog::RemoteModelInfo>, &'static str> {
+    pub async fn discover(
+        &self,
+        settings: &AppSettings,
+    ) -> Result<Vec<gestu_llm::catalog::RemoteModelInfo>, &'static str> {
         let creds = self.fetch_credentials(settings)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30))
-            .build().map_err(|_| "Could not start model discovery.")?;
+            .build()
+            .map_err(|_| "Could not start model discovery.")?;
         let svc = service_by_id(&self.instance.service_id);
-        gestu_llm::catalog::fetch_models(&client, &svc, &creds).await
+        gestu_llm::catalog::fetch_models(&client, &svc, &creds)
+            .await
             .map_err(|_| "Could not fetch models. Check the provider URL and API key.")
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<(), &'static str> {
-        let snapshot = self.checked_snapshot(settings)
+        let snapshot = self
+            .checked_snapshot(settings)
             .ok_or("The provider changed. Reopen it before saving.")?;
         self.validate(settings, false)?;
-        if !snapshot.save(settings, &self.instance, self.staged, self.fields.api_key.trim(),
-            self.fields.model_id.trim(), self.fields.base_url.trim())
-        {
+        if !snapshot.save(
+            settings,
+            &self.instance,
+            self.staged,
+            self.fields.api_key.trim(),
+            self.fields.model_id.trim(),
+            self.fields.base_url.trim(),
+        ) {
             return Err("Could not save this provider. Check your settings and try again.");
         }
         Ok(())
@@ -118,7 +151,9 @@ impl ProviderDraft {
 }
 
 pub(crate) fn personal_ready(settings: &AppSettings, instance: &ServiceInstance) -> bool {
-    ProviderDraft::saved(settings, instance).validate(settings, false).is_ok()
+    ProviderDraft::saved(settings, instance)
+        .validate(settings, false)
+        .is_ok()
 }
 
 pub(crate) fn ordered_instances(
@@ -155,12 +190,17 @@ mod tests {
 
     #[tokio::test]
     async fn gemini_discovery_obeys_the_custom_endpoint_and_keeps_keys_out_of_urls() {
-        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         // Every request, including a wrongly addressed one, terminates in this test.
-        let client = reqwest::Client::builder().no_proxy()
+        let client = reqwest::Client::builder()
+            .no_proxy()
             .proxy(reqwest::Proxy::all(format!("http://{}", proxy.local_addr().unwrap())).unwrap())
-            .build().unwrap();
+            .build()
+            .unwrap();
         let fields = ServiceCredentials {
             api_key: "dummy".into(),
             base_url: "http://localhost:8888/v1beta".into(),
@@ -177,16 +217,27 @@ mod tests {
         };
         let svc = service_by_id("gemini");
         let (response, request) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(gestu_llm::catalog::fetch_models(&client, &svc, &fields), receive)
-        }).await.unwrap();
-        assert!(request.starts_with("GET http://localhost:8888/v1beta/models HTTP"), "{request}");
+            tokio::join!(
+                gestu_llm::catalog::fetch_models(&client, &svc, &fields),
+                receive
+            )
+        })
+        .await
+        .unwrap();
+        assert!(
+            request.starts_with("GET http://localhost:8888/v1beta/models HTTP"),
+            "{request}"
+        );
         assert!(request.to_lowercase().contains("x-goog-api-key: dummy"));
         assert_eq!(response.unwrap()[0].id, "local");
     }
 
     #[tokio::test]
     async fn requests_reach_only_the_current_loopback_endpoint_with_its_own_key() {
-        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
         let settings = settings();
         let servers = [
             TcpListener::bind("127.0.0.1:0").await.unwrap(),
@@ -194,8 +245,10 @@ mod tests {
         ];
         let rows = settings.configured_service_instances();
         for (i, listener) in servers.iter().enumerate() {
-            settings.set_instance_base_url(&rows[i].instance_id,
-                &format!("http://{}/v1", listener.local_addr().unwrap()));
+            settings.set_instance_base_url(
+                &rows[i].instance_id,
+                &format!("http://{}/v1", listener.local_addr().unwrap()),
+            );
         }
         let a = ProviderDraft::saved(&settings, &rows[0]);
         settings.set_current_service_id("b");
@@ -213,7 +266,9 @@ mod tests {
         };
         let (result, raw) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(b.discover(&settings), receive)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(raw.starts_with("GET /v1/models "));
         assert!(raw.contains("Bearer unsaved-b"));
         assert!(!raw.contains("fake-a"));
@@ -255,8 +310,11 @@ mod tests {
         let mut change = ProviderDraft::saved(&settings, &initial.instance);
         change.fields.api_key = "fake-new".into();
         change.fields.base_url = "http://localhost:8022".into();
-        let held = std::fs::OpenOptions::new().read(true).share_mode(0)
-            .open(dir.join("secure.bin")).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join("secure.bin"))
+            .unwrap();
         let save = change.save(&settings);
         let mut staged = ProviderDraft::stage(&settings, "openai");
         staged.fields = change.fields.clone();
@@ -282,7 +340,9 @@ mod tests {
         let patch = serde_json::json!({
             "instance_settings": [{"instanceId":"a", "base_url":"http://localhost:9999"}]
         });
-        assert!(import_from_json(&settings, None, &patch, &[ImportSection::Services].into()).is_err());
+        assert!(
+            import_from_json(&settings, None, &patch, &[ImportSection::Services].into()).is_err()
+        );
         assert_eq!(settings.instance_api_key("a"), "fake-a");
         assert_eq!(settings.instance_base_url("a"), "http://127.0.0.1:8111/v1");
     }
@@ -313,7 +373,9 @@ mod tests {
                     assert_eq!(fields.model_id, format!("model-{n}"));
                 }
                 reads += 1;
-                if writer.is_finished() && reads >= 500 { break; }
+                if writer.is_finished() && reads >= 500 {
+                    break;
+                }
             }
         });
     }
@@ -327,7 +389,10 @@ mod tests {
         rows.reverse();
         settings.set_configured_service_instances(&rows);
         assert!(draft.current(&settings));
-        assert_eq!(draft.fetch_credentials(&settings).unwrap().api_key, "edited-a");
+        assert_eq!(
+            draft.fetch_credentials(&settings).unwrap().api_key,
+            "edited-a"
+        );
         draft.save(&settings).unwrap();
         assert_eq!(settings.configured_service_instances(), rows);
         assert_eq!(settings.instance_api_key("a"), "edited-a");
@@ -347,7 +412,11 @@ mod tests {
         settings.set_configured_service_instances(&rows);
         assert!(!draft.current(&settings));
         assert!(draft.save(&settings).is_err());
-        assert!(settings.instance_api_key(&draft.instance.instance_id).is_empty());
+        assert!(
+            settings
+                .instance_api_key(&draft.instance.instance_id)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -375,7 +444,13 @@ mod tests {
         assert!(draft.save(&settings).is_err());
         assert!(draft.fetch_credentials(&settings).is_err());
         draft.fields.api_key = " fake-c ".into();
-        for bad in ["invalid", "file:///tmp", "https://user@host", "https://", "http://bad host"] {
+        for bad in [
+            "invalid",
+            "file:///tmp",
+            "https://user@host",
+            "https://",
+            "http://bad host",
+        ] {
             draft.fields.base_url = bad.into();
             assert!(draft.save(&settings).is_err());
             assert!(draft.fetch_credentials(&settings).is_err());
@@ -416,7 +491,13 @@ mod tests {
         let settings = settings();
         let queue = || ordered_instances(&settings, |i| personal_ready(&settings, i));
         settings.set_service_instance_enabled("a", false);
-        assert_eq!(queue().iter().map(|i| i.instance_id.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(
+            queue()
+                .iter()
+                .map(|i| i.instance_id.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
         settings.set_instance_api_key("b", " ");
         assert!(queue().is_empty());
         settings.set_service_instance_enabled("a", true);

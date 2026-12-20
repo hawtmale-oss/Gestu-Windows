@@ -372,7 +372,10 @@ fn verify_installer(
     path: &std::path::Path,
 ) -> Result<std::fs::File, UpdateDownloadError> {
     use sha2::{Digest, Sha256};
-    let expected = info.msi_sha256.as_deref().ok_or(UpdateDownloadError::UnverifiedDownload)?;
+    let expected = info
+        .msi_sha256
+        .as_deref()
+        .ok_or(UpdateDownloadError::UnverifiedDownload)?;
     let name = format!("Gestu-{}.msi", info.latest);
     if !info.update_available
         || !is_newer_version(&info.current, &info.latest)
@@ -389,25 +392,34 @@ fn verify_installer(
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(1); // FILE_SHARE_READ
     }
-    let mut file = options.open(path).map_err(|e| UpdateDownloadError::Io(e.to_string()))?;
+    let mut file = options
+        .open(path)
+        .map_err(|e| UpdateDownloadError::Io(e.to_string()))?;
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher).map_err(|e| UpdateDownloadError::Io(e.to_string()))?;
     let actual = hex::encode(hasher.finalize());
     if !actual.eq_ignore_ascii_case(expected) {
-        return Err(UpdateDownloadError::ChecksumMismatch { expected: expected.into(), actual });
+        return Err(UpdateDownloadError::ChecksumMismatch {
+            expected: expected.into(),
+            actual,
+        });
     }
     Ok(file)
 }
 
 /// Call from a blocking worker only after the user clicks Install.
-pub fn install_verified_msi(info: &UpdateCheckResult, path: &std::path::Path) -> Result<(), String> {
+pub fn install_verified_msi(
+    info: &UpdateCheckResult,
+    path: &std::path::Path,
+) -> Result<(), String> {
     let _lock = verify_installer(info, path).map_err(|e| e.to_string())?;
     let root = std::env::var_os("SystemRoot").ok_or("Windows system directory unavailable")?;
-    let status = std::process::Command::new(std::path::Path::new(&root).join("System32/msiexec.exe"))
-        .arg("/i")
-        .arg(path)
-        .status()
-        .map_err(|e| format!("Could not start Windows Installer: {e}"))?;
+    let status =
+        std::process::Command::new(std::path::Path::new(&root).join("System32/msiexec.exe"))
+            .arg("/i")
+            .arg(path)
+            .status()
+            .map_err(|e| format!("Could not start Windows Installer: {e}"))?;
     match status.code() {
         Some(0 | 1641 | 3010) => Ok(()),
         Some(1602) => Err("Installation cancelled.".into()),
@@ -633,7 +645,10 @@ mod tests {
         drop(verified);
         assert!(verify_installer(&check("3.2.3"), &file).is_err());
         std::fs::write(&file, b"bad").unwrap();
-        assert!(matches!(verify_installer(&update, &file), Err(UpdateDownloadError::ChecksumMismatch { .. })));
+        assert!(matches!(
+            verify_installer(&update, &file),
+            Err(UpdateDownloadError::ChecksumMismatch { .. })
+        ));
         std::fs::remove_file(&file).unwrap();
         assert!(verify_installer(&update, &file).is_err());
         std::fs::remove_dir(dir).unwrap();
@@ -641,12 +656,18 @@ mod tests {
     #[tokio::test]
     async fn cancelled_download_leaves_no_partial_installer_and_retry_works() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let port = serve_once(|mut stream| Box::pin(async move {
-            let mut req = [0u8; 1024];
-            let _ = stream.read(&mut req).await;
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc").await.unwrap();
-            std::future::pending::<()>().await;
-        })).await;
+        let port = serve_once(|mut stream| {
+            Box::pin(async move {
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc")
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
+            })
+        })
+        .await;
         let dir = std::env::temp_dir().join(format!("gestu-cancel-{}", uuid::Uuid::new_v4()));
         let dest = dir.join("Gestu-test.msi");
         let received = tokio::sync::Notify::new();
@@ -659,14 +680,22 @@ mod tests {
             _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no data"),
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        let retry_port = serve_once(|mut stream| Box::pin(async move {
-            let mut req = [0u8; 1024];
-            let _ = stream.read(&mut req).await;
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc").await.unwrap();
-        })).await;
+        let retry_port = serve_once(|mut stream| {
+            Box::pin(async move {
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+                    .await
+                    .unwrap();
+            })
+        })
+        .await;
         let url = format!("http://127.0.0.1:{retry_port}/test.msi");
         let expected = hex::encode(sha2::Sha256::digest(b"abc"));
-        download_msi(&url, &dest, Some(&expected), &|_, _| {}).await.unwrap();
+        download_msi(&url, &dest, Some(&expected), &|_, _| {})
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
         std::fs::remove_file(dest).unwrap();
         std::fs::remove_dir(dir).unwrap();

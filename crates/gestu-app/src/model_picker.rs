@@ -503,7 +503,10 @@ impl AppController {
 
     /// Makes a cloud instance current.
     pub fn select_service_instance(&self, instance_id: &str) {
-        if !self.settings.configured_service_instances().iter()
+        if !self
+            .settings
+            .configured_service_instances()
+            .iter()
             .any(|i| i.instance_id == instance_id && self.can_select_provider(i))
         {
             let _ = self.ui_tx.send(UiNotification::StatusMessage(

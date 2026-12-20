@@ -1,10 +1,14 @@
 //! Settings Section 3: Services (Cloud Providers, API Keys, Free Managed Cloud & Pro Licence).
 
-use std::{cell::RefCell, rc::Rc, sync::{Arc, RwLock}};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, RwLock},
+};
 
 use crate::provider::ProviderDraft;
-use gestu_storage::models::ServiceInstance;
 use gestu_llm::catalog::{ApiProtocol, RemoteModelInfo};
+use gestu_storage::models::ServiceInstance;
 use gpui_kit::{App, AppContext as _, Entity, Window, component::input::InputState};
 
 use chrono::Utc;
@@ -46,7 +50,9 @@ impl ModelResults {
     }
 
     fn publish(&mut self, request: u64, models: Vec<RemoteModelInfo>) -> bool {
-        if request != self.generation { return false; }
+        if request != self.generation {
+            return false;
+        }
         self.models = models;
         true
     }
@@ -56,7 +62,10 @@ impl ModelResults {
 mod model_result_tests {
     use super::*;
     fn list(id: &str) -> Vec<RemoteModelInfo> {
-        vec![RemoteModelInfo { id: id.into(), subtitle: String::new() }]
+        vec![RemoteModelInfo {
+            id: id.into(),
+            subtitle: String::new(),
+        }]
     }
 
     #[test]
@@ -114,65 +123,125 @@ impl ProviderSlot {
         let selected = ctrl.settings.current_service_id();
         let state = self.0.borrow();
         if state.selected.as_ref() == Some(&selected)
-            && state.editor.as_ref().is_none_or(|e| e.draft.current(&ctrl.settings))
+            && state
+                .editor
+                .as_ref()
+                .is_none_or(|e| e.draft.current(&ctrl.settings))
         {
             return;
         }
         drop(state);
-        let draft = ctrl.settings.configured_service_instances().iter()
+        let draft = ctrl
+            .settings
+            .configured_service_instances()
+            .iter()
             .find(|i| i.instance_id == selected && editable(ctrl, i))
             .map(|i| ProviderDraft::saved(&ctrl.settings, i));
         self.open(ctrl, draft, window, cx);
     }
 
     pub(super) fn reveal(&self, ctrl: &AppController, id: &str, window: &mut Window, cx: &mut App) {
-        if let Some(i) = ctrl.settings.configured_service_instances().iter()
+        if let Some(i) = ctrl
+            .settings
+            .configured_service_instances()
+            .iter()
             .find(|i| i.instance_id == id && editable(ctrl, i))
         {
-            self.open(ctrl, Some(ProviderDraft::saved(&ctrl.settings, i)), window, cx);
+            self.open(
+                ctrl,
+                Some(ProviderDraft::saved(&ctrl.settings, i)),
+                window,
+                cx,
+            );
         }
     }
 
-    pub(super) fn start(&self, ctrl: &AppController, service: &str, window: &mut Window, cx: &mut App) {
-        let draft = ctrl.settings.configured_service_instances().iter()
+    pub(super) fn start(
+        &self,
+        ctrl: &AppController,
+        service: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let draft = ctrl
+            .settings
+            .configured_service_instances()
+            .iter()
             .find(|i| i.service_id == service && editable(ctrl, i))
             .map(|i| ProviderDraft::saved(&ctrl.settings, i))
             .unwrap_or_else(|| ProviderDraft::stage(&ctrl.settings, service));
         self.open(ctrl, Some(draft), window, cx);
     }
 
-    fn open(&self, ctrl: &AppController, draft: Option<ProviderDraft>, window: &mut Window, cx: &mut App) {
+    fn open(
+        &self,
+        ctrl: &AppController,
+        draft: Option<ProviderDraft>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let editor = draft.map(|draft| {
             let svc = service_by_id(&draft.instance.service_id);
             let cli = svc.protocol == ApiProtocol::CliAgent;
-            let key = cx.new(|cx| InputState::new(window, cx)
-                .default_value(draft.fields.api_key.clone()).masked(true)
-                .placeholder(if svc.requires_api_key { "API key" } else { "API key (optional)" }));
-            let model = cx.new(|cx| InputState::new(window, cx)
-                .default_value(draft.fields.model_id.clone()).placeholder("Model ID"));
-            let base = cx.new(|cx| InputState::new(window, cx)
-                .default_value(draft.fields.base_url.clone())
-                .placeholder(if cli { "CLI command" } else { "Custom base URL (optional)" }));
+            let key = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(draft.fields.api_key.clone())
+                    .masked(true)
+                    .placeholder(if svc.requires_api_key {
+                        "API key"
+                    } else {
+                        "API key (optional)"
+                    })
+            });
+            let model = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(draft.fields.model_id.clone())
+                    .placeholder("Model ID")
+            });
+            let base = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(draft.fields.base_url.clone())
+                    .placeholder(if cli {
+                        "CLI command"
+                    } else {
+                        "Custom base URL (optional)"
+                    })
+            });
             let models = Arc::new(RwLock::new(ModelResults::default()));
-            let changes = [&key, &model, &base].into_iter().map(|input| {
-                use gpui_kit::component::input::InputEvent;
-                let results = models.clone();
-                cx.subscribe(input, move |_, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        write_recover(&results).invalidate();
-                        cx.refresh_windows();
-                    }
+            let changes = [&key, &model, &base]
+                .into_iter()
+                .map(|input| {
+                    use gpui_kit::component::input::InputEvent;
+                    let results = models.clone();
+                    cx.subscribe(input, move |_, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            write_recover(&results).invalidate();
+                            cx.refresh_windows();
+                        }
+                    })
                 })
-            }).collect();
+                .collect();
             Rc::new(Editor {
-                key, model, base, draft, models, _changes: changes,
+                key,
+                model,
+                base,
+                draft,
+                models,
+                _changes: changes,
             })
         });
-        *self.0.borrow_mut() = Selection { selected: Some(ctrl.settings.current_service_id()), editor };
+        *self.0.borrow_mut() = Selection {
+            selected: Some(ctrl.settings.current_service_id()),
+            editor,
+        };
     }
 
     fn owns(&self, editor: &Rc<Editor>) -> bool {
-        self.0.borrow().editor.as_ref().is_some_and(|open| Rc::ptr_eq(open, editor))
+        self.0
+            .borrow()
+            .editor
+            .as_ref()
+            .is_some_and(|open| Rc::ptr_eq(open, editor))
     }
 }
 
@@ -180,7 +249,8 @@ fn editable(ctrl: &AppController, i: &ServiceInstance) -> bool {
     !ctrl.free_cloud.is_managed_instance(&i.instance_id)
         && i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
         && !service_by_id(&i.service_id).is_on_device
-        && gestu_llm::subscription_auth::subscription_instance_display_name(&i.instance_id).is_none()
+        && gestu_llm::subscription_auth::subscription_instance_display_name(&i.instance_id)
+            .is_none()
 }
 
 fn render_editor(
@@ -193,85 +263,168 @@ fn render_editor(
     let cli = svc.protocol == ApiProtocol::CliAgent;
     let (save, fetch, cancel, delete) = (ctrl.clone(), ctrl.clone(), ctrl.clone(), ctrl.clone());
     let (s, f, c, d) = (slot.clone(), slot.clone(), slot.clone(), slot.clone());
-    let (saving, fetching, cancelling, deleting) = (editor.clone(), editor.clone(), editor.clone(), editor.clone());
+    let (saving, fetching, cancelling, deleting) = (
+        editor.clone(),
+        editor.clone(),
+        editor.clone(),
+        editor.clone(),
+    );
     let models = read_recover(&editor.models).models.clone();
-    div().w_full().min_w_0().flex().flex_col().gap(px(10.0))
-        .when(editor.draft.staged, |el| el.child(format!("Set up {}", svc.display_name)))
-        .when(!cli, |el| el.child(themed_input_box(palette, Input::new(&editor.key).mask_toggle())))
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .when(editor.draft.staged, |el| {
+            el.child(format!("Set up {}", svc.display_name))
+        })
+        .when(!cli, |el| {
+            el.child(themed_input_box(
+                palette,
+                Input::new(&editor.key).mask_toggle(),
+            ))
+        })
         .child(themed_input_box(palette, Input::new(&editor.model)))
         .child(themed_input_box(palette, Input::new(&editor.base)))
-        .child(div().flex().flex_wrap().gap(px(8.0))
-            .child(action_pill_icon("save-provider-btn", Some(IconName::Save),
-                if editor.draft.staged { "Save and use" } else { "Save changes" },
-                true, false, palette, move |window, cx| {
-                    if !s.owns(&saving) { return; }
-                    let draft = saving.snapshot(cx);
-                    let message = match draft.save(&save.settings) {
-                        Ok(()) => {
-                            s.open(&save, None, window, cx);
-                            if draft.instance.instance_id == save.settings.current_service_id() {
-                                save.chat_model_changed();
-                            }
-                            "Provider saved."
-                        }
-                        Err(reason) => reason,
-                    };
-                    let _ = save.ui_tx.send(UiNotification::StatusMessage(message.into()));
-                    cx.refresh_windows();
-                }))
-            .when(!cli, |el| el.child(action_pill_icon("fetch-models-btn", Some(IconName::RefreshCw),
-                "Fetch models", false, false, palette, move |_, cx| {
-                    if !f.owns(&fetching) { return; }
-                    let draft = fetching.snapshot(cx);
-                    let request = write_recover(&fetching.models).invalidate();
-                    cx.refresh_windows();
-                    let models = Arc::downgrade(&fetching.models);
-                    let tx = fetch.ui_tx.clone();
-                    let settings = fetch.settings.clone();
-                    fetch.runtime.spawn(async move {
-                        if !models.upgrade().is_some_and(|state| read_recover(&state).generation == request) {
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(action_pill_icon(
+                    "save-provider-btn",
+                    Some(IconName::Save),
+                    if editor.draft.staged {
+                        "Save and use"
+                    } else {
+                        "Save changes"
+                    },
+                    true,
+                    false,
+                    palette,
+                    move |window, cx| {
+                        if !s.owns(&saving) {
                             return;
                         }
-                        let result = draft.discover(&settings).await;
-                        let Some(models) = models.upgrade() else { return; };
-                        if !draft.current(&settings) { return; }
-                        let mut results = write_recover(&models);
-                        let message = match result {
-                            Ok(list) => {
-                                if !results.publish(request, list) { return; }
-                                "Choose a model, then save your changes."
+                        let draft = saving.snapshot(cx);
+                        let message = match draft.save(&save.settings) {
+                            Ok(()) => {
+                                s.open(&save, None, window, cx);
+                                if draft.instance.instance_id == save.settings.current_service_id()
+                                {
+                                    save.chat_model_changed();
+                                }
+                                "Provider saved."
                             }
-                            Err(reason) if results.generation == request => reason,
-                            Err(_) => return,
+                            Err(reason) => reason,
                         };
-                        drop(results);
-                        let _ = tx.send(UiNotification::StatusMessage(message.into()));
-                        let _ = tx.send(UiNotification::Refresh);
-                    });
-                })))
-            .child(action_pill("cancel-provider-btn", "Cancel", false, false, palette, move |window, cx| {
-                if c.owns(&cancelling) {
-                    c.open(&cancel, None, window, cx);
-                    cx.refresh_windows();
-                }
-            }))
-            .when(!editor.draft.staged, |el| el.child(action_pill_icon("remove-provider-btn",
-                Some(IconName::Trash), "Remove", false, true, palette, move |window, cx| {
-                    if d.owns(&deleting) && deleting.draft.current(&delete.settings) {
-                        delete.remove_service_instance(&deleting.draft.instance.instance_id);
-                        d.open(&delete, None, window, cx);
+                        let _ = save
+                            .ui_tx
+                            .send(UiNotification::StatusMessage(message.into()));
                         cx.refresh_windows();
-                    }
-                }))))
-        .when(!models.is_empty(), |el| el.child(div().flex().flex_wrap().gap(px(5.0))
-            .children(models.into_iter().take(18).map(|model| {
-                let input = editor.model.clone();
-                let id = model.id;
-                chip_pill(format!("mdl-{id}"), id.clone(), false, palette, move |window, cx| {
-                    input.update(cx, |s, c| s.set_value(id.clone(), window, c));
-                    cx.refresh_windows();
+                    },
+                ))
+                .when(!cli, |el| {
+                    el.child(action_pill_icon(
+                        "fetch-models-btn",
+                        Some(IconName::RefreshCw),
+                        "Fetch models",
+                        false,
+                        false,
+                        palette,
+                        move |_, cx| {
+                            if !f.owns(&fetching) {
+                                return;
+                            }
+                            let draft = fetching.snapshot(cx);
+                            let request = write_recover(&fetching.models).invalidate();
+                            cx.refresh_windows();
+                            let models = Arc::downgrade(&fetching.models);
+                            let tx = fetch.ui_tx.clone();
+                            let settings = fetch.settings.clone();
+                            fetch.runtime.spawn(async move {
+                                if !models
+                                    .upgrade()
+                                    .is_some_and(|state| read_recover(&state).generation == request)
+                                {
+                                    return;
+                                }
+                                let result = draft.discover(&settings).await;
+                                let Some(models) = models.upgrade() else {
+                                    return;
+                                };
+                                if !draft.current(&settings) {
+                                    return;
+                                }
+                                let mut results = write_recover(&models);
+                                let message = match result {
+                                    Ok(list) => {
+                                        if !results.publish(request, list) {
+                                            return;
+                                        }
+                                        "Choose a model, then save your changes."
+                                    }
+                                    Err(reason) if results.generation == request => reason,
+                                    Err(_) => return,
+                                };
+                                drop(results);
+                                let _ = tx.send(UiNotification::StatusMessage(message.into()));
+                                let _ = tx.send(UiNotification::Refresh);
+                            });
+                        },
+                    ))
                 })
-            }))))
+                .child(action_pill(
+                    "cancel-provider-btn",
+                    "Cancel",
+                    false,
+                    false,
+                    palette,
+                    move |window, cx| {
+                        if c.owns(&cancelling) {
+                            c.open(&cancel, None, window, cx);
+                            cx.refresh_windows();
+                        }
+                    },
+                ))
+                .when(!editor.draft.staged, |el| {
+                    el.child(action_pill_icon(
+                        "remove-provider-btn",
+                        Some(IconName::Trash),
+                        "Remove",
+                        false,
+                        true,
+                        palette,
+                        move |window, cx| {
+                            if d.owns(&deleting) && deleting.draft.current(&delete.settings) {
+                                delete
+                                    .remove_service_instance(&deleting.draft.instance.instance_id);
+                                d.open(&delete, None, window, cx);
+                                cx.refresh_windows();
+                            }
+                        },
+                    ))
+                }),
+        )
+        .when(!models.is_empty(), |el| {
+            el.child(div().flex().flex_wrap().gap(px(5.0)).children(
+                models.into_iter().take(18).map(|model| {
+                    let input = editor.model.clone();
+                    let id = model.id;
+                    chip_pill(
+                        format!("mdl-{id}"),
+                        id.clone(),
+                        false,
+                        palette,
+                        move |window, cx| {
+                            input.update(cx, |s, c| s.set_value(id.clone(), window, c));
+                            cx.refresh_windows();
+                        },
+                    )
+                }),
+            ))
+        })
 }
 
 pub fn render_services(
@@ -298,8 +451,13 @@ fn render_providers_card(
     let instances: Vec<_> = ctrl.settings.configured_service_instances().into_iter()
         .filter(|i| editable(ctrl, i))
         .collect();
-    let cur_id = ctrl.active_service_instance().map(|i| i.instance_id).unwrap_or_default();
-    let all_defs: Vec<_> = ctrl.all_provider_defs().into_iter()
+    let cur_id = ctrl
+        .active_service_instance()
+        .map(|i| i.instance_id)
+        .unwrap_or_default();
+    let all_defs: Vec<_> = ctrl
+        .all_provider_defs()
+        .into_iter()
         .filter(|d| !d.is_on_device)
         .collect();
     let total_instances = instances.len();

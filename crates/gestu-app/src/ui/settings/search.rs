@@ -448,7 +448,8 @@ pub fn build_settings_search_index(ctrl: &AppController) -> Vec<SettingsSearchEn
         entries.push(SettingsSearchEntry {
             id: format!("dyn-svc-{}", inst.instance_id),
             card_id: if ctrl.free_cloud.is_managed_instance(&inst.instance_id)
-                || inst.instance_id == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID {
+                || inst.instance_id == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
+            {
                 card_ids::SERVICES_PRO.to_string()
             } else {
                 card_ids::SERVICES_PROVIDERS.to_string()
@@ -576,7 +577,9 @@ pub(super) fn destination_id(hit: &SettingsSearchEntry) -> String {
         "voice-tts" => Some("voice-read-aloud"),
         _ => None,
     };
-    if let Some(id) = toggle { return id.to_owned(); }
+    if let Some(id) = toggle {
+        return id.to_owned();
+    }
     for (prefix, control) in [
         ("dyn-tool-", "tool-sw-"),
         ("dyn-mcp-", "mcp-en-"),
@@ -584,7 +587,9 @@ pub(super) fn destination_id(hit: &SettingsSearchEntry) -> String {
         ("dyn-local-", "local-sel-"),
         ("dyn-svc-", "inst-exp-"),
     ] {
-        if hit.card_id != card_ids::SERVICES_PRO && let Some(id) = hit.id.strip_prefix(prefix) {
+        if hit.card_id != card_ids::SERVICES_PRO
+            && let Some(id) = hit.id.strip_prefix(prefix)
+        {
             return format!("{control}{id}");
         }
     }
@@ -597,9 +602,20 @@ mod destination_tests {
     #[test]
     fn shared_privacy_group_sends_each_hit_to_its_own_toggle() {
         let entries = static_search_entries();
-        let destinations: Vec<_> = entries.iter().filter(|hit| hit.card_id == card_ids::GENERAL_PRIVACY)
-            .map(destination_id).collect();
-        assert_eq!(destinations, ["gen-total-privacy", "gen-show-thinking", "gen-show-tools", "gen-dry-run"]);
+        let destinations: Vec<_> = entries
+            .iter()
+            .filter(|hit| hit.card_id == card_ids::GENERAL_PRIVACY)
+            .map(destination_id)
+            .collect();
+        assert_eq!(
+            destinations,
+            [
+                "gen-total-privacy",
+                "gen-show-thinking",
+                "gen-show-tools",
+                "gen-dry-run"
+            ]
+        );
     }
 
     #[test]
@@ -621,13 +637,19 @@ mod destination_tests {
 }
 
 pub(super) fn focus_control(card: &str) -> bool {
-    matches!(card, card_ids::LOCAL_VOICE | card_ids::SERVICES_LOCAL_MODELS)
+    matches!(
+        card,
+        card_ids::LOCAL_VOICE | card_ids::SERVICES_LOCAL_MODELS
+    )
 }
 
 pub(super) fn expansion(card: &str) -> Option<&str> {
     use card_ids::*;
-    matches!(card, LOCAL_VOICE | SERVICES_LOCAL_MODELS | SERVICES_LOCAL_ENGINES | SERVICES_PROVIDERS)
-        .then_some(card)
+    matches!(
+        card,
+        LOCAL_VOICE | SERVICES_LOCAL_MODELS | SERVICES_LOCAL_ENGINES | SERVICES_PROVIDERS
+    )
+    .then_some(card)
 }
 
 #[cfg(test)]
@@ -649,18 +671,31 @@ mod navigation_tests {
         let expand = expansion(&first.card_id);
         assert_eq!(expand, Some(card_ids::LOCAL_VOICE));
         assert!(focus_control(&first.card_id));
-        assert_eq!(expansion(card_ids::SERVICES_LOCAL_MODELS), Some(card_ids::SERVICES_LOCAL_MODELS));
+        assert_eq!(
+            expansion(card_ids::SERVICES_LOCAL_MODELS),
+            Some(card_ids::SERVICES_LOCAL_MODELS)
+        );
         assert_eq!(expansion(card_ids::VOICE_STT), None);
     }
 
     #[test]
     fn voice_navigation_retains_the_exact_destination_and_return_query() {
         let hits = search_settings(&static_search_entries(), "Voice");
-        let target = hits.iter().flat_map(|g| &g.hits).find(|h| h.card_id == card_ids::LOCAL_VOICE).unwrap();
+        let target = hits
+            .iter()
+            .flat_map(|g| &g.hits)
+            .find(|h| h.card_id == card_ids::LOCAL_VOICE)
+            .unwrap();
         let mut session = SearchSession::default();
         session.select("Voice".into(), target.clone());
-        assert_eq!(session.pending.as_ref().map(|h| h.section), Some(SettingsSection::LocalAi));
-        assert_eq!(session.pending.take().unwrap().card_id, card_ids::LOCAL_VOICE);
+        assert_eq!(
+            session.pending.as_ref().map(|h| h.section),
+            Some(SettingsSection::LocalAi)
+        );
+        assert_eq!(
+            session.pending.take().unwrap().card_id,
+            card_ids::LOCAL_VOICE
+        );
         assert_eq!(session.resume().as_deref(), Some("Voice"));
         assert!(session.resume().is_none());
     }

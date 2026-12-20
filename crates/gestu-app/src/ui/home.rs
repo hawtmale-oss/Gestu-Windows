@@ -503,9 +503,16 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
             .on_click(move |_, _, cx| { action(); cx.refresh_windows(); })
     };
     let local = ctrl.clone();
-    panel = panel.child(choice("setup-local", IconName::Cpu, "Run AI on this PC",
-        "Check memory, then download or import a model. No API key needed.".into(), true,
-        Box::new(move || { let _ = local.ui_tx.send(UiNotification::OpenLocalModels); })));
+    panel = panel.child(choice(
+        "setup-local",
+        IconName::Cpu,
+        "Run AI on this PC",
+        "Check memory, then download or import a model. No API key needed.".into(),
+        true,
+        Box::new(move || {
+            let _ = local.ui_tx.send(UiNotification::OpenLocalModels);
+        }),
+    ));
     if private {
         return panel.child(div().text_size(px(13.)).text_color(argb_to_hsla(p.on_surface_variant))
             .child("Total Privacy is on. Remote providers and the cloud trial are off."));
@@ -525,13 +532,21 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
             .child(format!("{} · Continue with local AI, your API key or monthly Pro.", ctrl.free_cloud.trial_label())));
     }
     let plans = ctrl.clone();
-    panel.child(div().id("setup-plans").cursor_pointer().flex().justify_center().py(px(8.))
-        .text_size(px(13.)).text_color(argb_to_hsla(p.primary))
-        .child("View plans or activate Pro")
-        .on_click(move |_, _, cx| {
-            let _ = plans.ui_tx.send(UiNotification::OpenPlans);
-            cx.refresh_windows();
-        }))
+    panel.child(
+        div()
+            .id("setup-plans")
+            .cursor_pointer()
+            .flex()
+            .justify_center()
+            .py(px(8.))
+            .text_size(px(13.))
+            .text_color(argb_to_hsla(p.primary))
+            .child("View plans or activate Pro")
+            .on_click(move |_, _, cx| {
+                let _ = plans.ui_tx.send(UiNotification::OpenPlans);
+                cx.refresh_windows();
+            }),
+    )
 }
 
 pub fn content(

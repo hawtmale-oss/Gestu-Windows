@@ -75,22 +75,15 @@ pub fn export_to_json(
         for inst in &instances {
             let snapshot = settings.instance_snapshot(&inst.instance_id);
             if !snapshot.matches_instance(inst, false) {
-                return Err(DbError::Migration("Providers changed during export. Try again.".into()));
+                return Err(DbError::Migration(
+                    "Providers changed during export. Try again.".into(),
+                ));
             }
             let mut obj = Map::new();
             obj.insert("instanceId".into(), json!(inst.instance_id));
-            obj.insert(
-                "api_key".into(),
-                Value::String(snapshot.api_key().into()),
-            );
-            obj.insert(
-                "model_id".into(),
-                Value::String(snapshot.model_id().into()),
-            );
-            obj.insert(
-                "base_url".into(),
-                Value::String(snapshot.base_url().into()),
-            );
+            obj.insert("api_key".into(), Value::String(snapshot.api_key().into()));
+            obj.insert("model_id".into(), Value::String(snapshot.model_id().into()));
+            obj.insert("base_url".into(), Value::String(snapshot.base_url().into()));
             obj.insert(
                 "use_custom_model".into(),
                 Value::Bool(snapshot.use_custom_model()),
@@ -103,10 +96,7 @@ pub fn export_to_json(
                 "thinking_mode".into(),
                 Value::String(snapshot.thinking_mode().into()),
             );
-            obj.insert(
-                "enabled".into(),
-                Value::Bool(snapshot.enabled()),
-            );
+            obj.insert("enabled".into(), Value::Bool(snapshot.enabled()));
             per_instance.push(Value::Object(obj));
         }
         root.insert("instance_settings".into(), Value::Array(per_instance));
@@ -229,9 +219,13 @@ fn apply_import(
         // Validate the plan here, then use the same snapshot in the atomic commit
         // below to catch any further changes while preparing the provider fields.
         if let Some(planned) = planned_roster
-            && ROSTER_KEYS.iter().any(|key| planned.string(key) != previous.string(key))
+            && ROSTER_KEYS
+                .iter()
+                .any(|key| planned.string(key) != previous.string(key))
         {
-            return Err(DbError::Migration("Providers changed during import. Try again.".into()));
+            return Err(DbError::Migration(
+                "Providers changed during import. Try again.".into(),
+            ));
         }
         if let Some(id) = obj.get(KEY_CURRENT_SERVICE_ID).and_then(Value::as_str) {
             changes.put_string(KEY_CURRENT_SERVICE_ID, id);
@@ -241,17 +235,31 @@ fn apply_import(
         }
         if !rows.is_empty() {
             for (id, val) in rows {
-                let Some(fields) = val.as_object() else { continue };
-                let old_key = previous.string(&format!("instance_{id}_api_key")).unwrap_or_default();
-                let old_base = previous.string(&format!("instance_{id}_base_url")).unwrap_or_default();
+                let Some(fields) = val.as_object() else {
+                    continue;
+                };
+                let old_key = previous
+                    .string(&format!("instance_{id}_api_key"))
+                    .unwrap_or_default();
+                let old_base = previous
+                    .string(&format!("instance_{id}_base_url"))
+                    .unwrap_or_default();
                 let key = fields.get("api_key").and_then(Value::as_str);
                 let base = fields.get("base_url").and_then(Value::as_str);
                 if (key.is_none() && !old_key.is_empty() && base.is_some_and(|v| v != old_base))
                     || (base.is_none() && !old_base.is_empty() && key.is_some_and(|v| v != old_key))
                 {
-                    return Err(DbError::Migration("The provider backup is missing its key or endpoint.".into()));
+                    return Err(DbError::Migration(
+                        "The provider backup is missing its key or endpoint.".into(),
+                    ));
                 }
-                for field in ["api_key", "model_id", "base_url", "custom_model_id", "thinking_mode"] {
+                for field in [
+                    "api_key",
+                    "model_id",
+                    "base_url",
+                    "custom_model_id",
+                    "thinking_mode",
+                ] {
                     if let Some(v) = fields.get(field).and_then(Value::as_str) {
                         changes.put_string(&format!("instance_{id}_{field}"), v);
                     }
@@ -265,7 +273,9 @@ fn apply_import(
             }
         }
         if !settings.raw().commit(&previous, &changes) {
-            return Err(DbError::Migration("Could not save imported providers.".into()));
+            return Err(DbError::Migration(
+                "Could not save imported providers.".into(),
+            ));
         }
         applied += 1;
     }

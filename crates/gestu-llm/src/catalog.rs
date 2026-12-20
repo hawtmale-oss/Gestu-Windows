@@ -1155,9 +1155,11 @@ pub async fn fetch_models(
             } else {
                 format!("{base}/models")
             };
-            let resp = client.get(url)
+            let resp = client
+                .get(url)
                 .header("x-goog-api-key", credentials.api_key.trim())
-                .send().await?;
+                .send()
+                .await?;
             if !resp.status().is_success() {
                 return Err(LlmError::from_status(
                     resp.status().as_u16(),

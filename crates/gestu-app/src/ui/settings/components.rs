@@ -31,7 +31,11 @@ pub struct CardTarget {
 
 impl From<bool> for CardTarget {
     fn from(highlighted: bool) -> Self {
-        Self { highlighted, focus_control: false, anchor: None }
+        Self {
+            highlighted,
+            focus_control: false,
+            anchor: None,
+        }
     }
 }
 
@@ -51,37 +55,51 @@ impl CardTarget {
             handle.focus(window, cx);
             cx.refresh_windows();
         });
-        Self { highlighted: true, focus_control, anchor: Some((anchor, focus, label)) }
+        Self {
+            highlighted: true,
+            focus_control,
+            anchor: Some((anchor, focus, label)),
+        }
     }
 
     pub fn control_focus(&self) -> Option<gpui_kit::FocusHandle> {
-        self.anchor.as_ref().filter(|_| self.focus_control).map(|(_, handle, _)| handle.clone())
+        self.anchor
+            .as_ref()
+            .filter(|_| self.focus_control)
+            .map(|(_, handle, _)| handle.clone())
     }
 
     /// Dynamic hits attach directly to the named row control, never to the
     /// enclosing group whose header may be several screens away.
     pub fn control<E: StatefulInteractiveElement>(self, element: E, checked: Option<bool>) -> E {
-        let Some((anchor, focus, label)) = self.anchor else { return element };
-        let element = element.anchor_scroll(Some(anchor))
+        let Some((anchor, focus, label)) = self.anchor else {
+            return element;
+        };
+        let element = element
+            .anchor_scroll(Some(anchor))
             .track_focus(&focus)
             .aria_label(label)
             .accessibility_id("settings-result-destination");
         if let Some(enabled) = checked {
-            element.role(gpui_kit::Role::Switch).aria_toggled(enabled.into())
+            element
+                .role(gpui_kit::Role::Switch)
+                .aria_toggled(enabled.into())
         } else {
             element.role(gpui_kit::Role::Button)
         }
     }
 
     pub fn wrap(self, card: Div) -> Div {
-        let Some((anchor, focus, label)) = self.anchor else { return card };
+        let Some((anchor, focus, label)) = self.anchor else {
+            return card;
+        };
         div().w_full().min_w_0().child(
             card.id("settings-result-destination")
                 .anchor_scroll(Some(anchor))
                 .when(!self.focus_control, |el| el.track_focus(&focus))
                 .role(gpui_kit::Role::Group)
                 .aria_label(label)
-                .accessibility_id("settings-result-destination")
+                .accessibility_id("settings-result-destination"),
         )
     }
 }
@@ -122,13 +140,13 @@ pub fn settings_card_with(
             .gap(px(12.0)),
     );
 
-    target.wrap(card.child(
-        div()
-            .w_full()
-            .h(px(1.0))
-            .bg(argb_alpha(palette.primary, if highlighted { 0.55 } else { 0.14 })),
+    target.wrap(
+        card.child(div().w_full().h(px(1.0)).bg(argb_alpha(
+            palette.primary,
+            if highlighted { 0.55 } else { 0.14 },
+        )))
+        .child(body),
     )
-    .child(body))
 }
 
 /// Card header with a 36×36 px [`tokens::row_icon_tile`], SemiBold title, and optional muted subtitle.
@@ -183,7 +201,16 @@ pub fn toggle_row(
     palette: &GestuPalette,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Div {
-    targeted_toggle_row(false.into(), id, icon_name, title, description, checked, palette, on_toggle)
+    targeted_toggle_row(
+        false.into(),
+        id,
+        icon_name,
+        title,
+        description,
+        checked,
+        palette,
+        on_toggle,
+    )
 }
 
 pub fn targeted_toggle_row(
@@ -251,7 +278,10 @@ pub fn targeted_toggle_row(
                         }),
                 ),
         )
-        .child(target.control(pill_switch(id.into(), checked, palette, on_toggle), Some(checked)))
+        .child(target.control(
+            pill_switch(id.into(), checked, palette, on_toggle),
+            Some(checked),
+        ))
 }
 
 /// Compact toggle row for dense lists (per-tool switches, etc.) using a real [`tokens::pill_switch`].
@@ -308,7 +338,10 @@ pub fn toggle_row_compact(
                     )
                 }),
         )
-        .child(target.control(pill_switch(id.into(), checked, palette, on_toggle), Some(checked)))
+        .child(target.control(
+            pill_switch(id.into(), checked, palette, on_toggle),
+            Some(checked),
+        ))
 }
 
 /// Selection chip (for multi-choice options like UI scale, context window, KV quant, voice presets).

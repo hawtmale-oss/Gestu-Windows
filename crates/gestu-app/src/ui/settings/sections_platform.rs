@@ -106,13 +106,18 @@ enum UpdateAction {
 
 impl UpdateUiState {
     fn busy(&self) -> bool {
-        matches!(self, Self::Checking | Self::Downloading(..) | Self::Installing)
+        matches!(
+            self,
+            Self::Checking | Self::Downloading(..) | Self::Installing
+        )
     }
 
     fn action(&self) -> Option<UpdateAction> {
         match self {
             Self::Checked(info) | Self::DownloadFailed(info, _)
-                if info.update_available && info.msi_asset_url.is_some() && info.msi_sha256.is_some() =>
+                if info.update_available
+                    && info.msi_asset_url.is_some()
+                    && info.msi_sha256.is_some() =>
             {
                 Some(if matches!(self, Self::Checked(_)) {
                     UpdateAction::Download
@@ -158,8 +163,13 @@ fn run_update_action(
                 *state = UpdateUiState::Error(UpdateCheckError::PrivacyModeBlocked.to_string());
                 return;
             }
-            let Some(url) = info.msi_asset_url.clone() else { return };
-            let dest = ctrl.data_dir.join("updates").join(format!("Gestu-{}.msi", info.latest));
+            let Some(url) = info.msi_asset_url.clone() else {
+                return;
+            };
+            let dest = ctrl
+                .data_dir
+                .join("updates")
+                .join(format!("Gestu-{}.msi", info.latest));
             let cancel = Arc::new(tokio::sync::Notify::new());
             *state = UpdateUiState::Downloading(0, cancel.clone());
             ctrl.runtime.spawn(async move {
@@ -2587,7 +2597,10 @@ mod update_actions {
             assert!(UpdateUiState::Checked(info(current)).action().is_none());
         }
         let newer = info("3.2.2");
-        assert!(matches!(UpdateUiState::Checked(newer.clone()).action(), Some(UpdateAction::Download)));
+        assert!(matches!(
+            UpdateUiState::Checked(newer.clone()).action(),
+            Some(UpdateAction::Download)
+        ));
         let busy = UpdateUiState::Downloading(50, Arc::default());
         assert!(matches!(busy.action(), Some(UpdateAction::Cancel)));
         assert!(busy.busy());

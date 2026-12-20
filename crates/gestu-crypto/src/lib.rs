@@ -31,7 +31,11 @@ pub struct SettingsBatch(IndexMap<String, Option<String>>);
 
 impl SettingsBatch {
     fn read(values: &IndexMap<String, String>, keys: &[String]) -> Self {
-        Self(keys.iter().map(|k| (k.clone(), values.get(k).cloned())).collect())
+        Self(
+            keys.iter()
+                .map(|k| (k.clone(), values.get(k).cloned()))
+                .collect(),
+        )
     }
 
     fn matches(&self, values: &IndexMap<String, String>) -> bool {
@@ -65,7 +69,8 @@ impl SettingsBatch {
     }
 
     pub fn put_bool(&mut self, key: &str, value: bool) {
-        self.0.insert(key.to_owned(), Some(format!("b:{}", u8::from(value))));
+        self.0
+            .insert(key.to_owned(), Some(format!("b:{}", u8::from(value))));
     }
 
     pub fn remove(&mut self, key: &str) {
@@ -140,7 +145,9 @@ impl SettingsStore for InMemorySettings {
 
     fn commit(&self, expected: &SettingsBatch, changes: &SettingsBatch) -> bool {
         let mut values = write_recover(&self.values);
-        if !expected.matches(&values) { return false; }
+        if !expected.matches(&values) {
+            return false;
+        }
         changes.apply(&mut values);
         true
     }

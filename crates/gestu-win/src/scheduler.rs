@@ -1135,8 +1135,9 @@ pub fn build_unattended_candidates_from_settings(
         } else {
             pro.managed_base_url_for_snapshot(&inst, &snapshot)
         };
-        if inst.instance_id == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID &&
-            (managed_url.is_none() || !snapshot.is_current()) {
+        if inst.instance_id == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
+            && (managed_url.is_none() || !snapshot.is_current())
+        {
             continue;
         }
         if inst.instance_id == gestu_llm::pro::FREE_MANAGED_INSTANCE_ID
@@ -1151,9 +1152,16 @@ pub fn build_unattended_candidates_from_settings(
         } else {
             snapshot.api_key().to_owned()
         };
-        let model_id = if svc.is_on_device && snapshot.is_current()
-            && !settings.local_engine_launch_config().selected_local_model_id.is_empty() {
-            settings.local_engine_launch_config().selected_local_model_id
+        let model_id = if svc.is_on_device
+            && snapshot.is_current()
+            && !settings
+                .local_engine_launch_config()
+                .selected_local_model_id
+                .is_empty()
+        {
+            settings
+                .local_engine_launch_config()
+                .selected_local_model_id
         } else if managed_url.is_some() {
             pro.managed_prompt_alias_for_snapshot(&inst, &snapshot)
                 .unwrap_or_else(|| snapshot.effective_model_id().to_owned())

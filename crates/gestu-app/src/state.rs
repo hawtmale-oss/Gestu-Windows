@@ -2071,7 +2071,9 @@ impl AppController {
         }
         if gestu_llm::subscription_auth::subscription_instance_display_name(id).is_some() {
             return !self.settings.total_privacy_mode()
-                && gestu_llm::subscription_auth::experimental_subscription_auth_enabled(&self.settings)
+                && gestu_llm::subscription_auth::experimental_subscription_auth_enabled(
+                    &self.settings,
+                )
                 && (id != gestu_llm::subscription_auth::OPENAI_SIWC_INSTANCE_ID
                     || gestu_llm::subscription_auth::load_openai_siwc_session(&self.settings)
                         .is_some_and(|s| !s.access_token.is_empty()));
@@ -2079,7 +2081,11 @@ impl AppController {
         if service_by_id(&i.service_id).is_on_device {
             // Preserve a paused local selection instead of silently routing it to the cloud.
             return id == &self.settings.current_service_id()
-                || !self.settings.local_engine_launch_config().selected_local_model_id.is_empty()
+                || !self
+                    .settings
+                    .local_engine_launch_config()
+                    .selected_local_model_id
+                    .is_empty()
                 || !self.settings.instance_effective_model_id(id).is_empty();
         }
         crate::provider::personal_ready(&self.settings, i)
@@ -2094,7 +2100,8 @@ impl AppController {
                 || id == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
                 || gestu_llm::subscription_auth::subscription_instance_display_name(id).is_some();
             if explicit {
-                return *id == current && (!self.settings.total_privacy_mode())
+                return *id == current
+                    && (!self.settings.total_privacy_mode())
                     && (self.free_cloud.is_managed_instance(id) || self.can_select_provider(i));
             }
             self.can_select_provider(i)
@@ -4557,11 +4564,16 @@ impl AppController {
         let exp_sub_enabled =
             gestu_llm::subscription_auth::experimental_subscription_auth_enabled(&self.settings);
         let mut ordered = self.ready_instances();
-        let has_local = self.settings.configured_service_instances().iter()
+        let has_local = self
+            .settings
+            .configured_service_instances()
+            .iter()
             .any(|i| service_by_id(&i.service_id).is_on_device);
         let local_selected = self.selected_local_model();
 
-        if total_privacy && !has_local && !local_selected.is_empty()
+        if total_privacy
+            && !has_local
+            && !local_selected.is_empty()
             && self.settings.service_instance_enabled("litert")
         {
             ordered.insert(
@@ -4580,8 +4592,9 @@ impl AppController {
             .filter_map(|inst| {
                 let svc = service_by_id(&inst.service_id);
                 let snapshot = self.settings.instance_snapshot(&inst.instance_id);
-                if !snapshot.enabled() || (!snapshot.matches_instance(&inst, false)
-                    && !(total_privacy && !has_local && inst.instance_id == "litert"))
+                if !snapshot.enabled()
+                    || (!snapshot.matches_instance(&inst, false)
+                        && !(total_privacy && !has_local && inst.instance_id == "litert"))
                 {
                     return None;
                 }
@@ -4698,7 +4711,9 @@ impl AppController {
                     };
                 }
 
-                let managed_url = self.pro_manager.managed_base_url_for_snapshot(&inst, &snapshot);
+                let managed_url = self
+                    .pro_manager
+                    .managed_base_url_for_snapshot(&inst, &snapshot);
                 let api_key = if managed_url.is_some() {
                     self.pro_manager.virtual_key()
                 } else {
@@ -5230,7 +5245,9 @@ Fix these in your next widget, and do not repeat them.",
             && let Some(provider_id) = draft.api_key_provider.as_deref()
             && provider_id != "gestu-pro"
         {
-            let _ = self.ui_tx.send(UiNotification::EditApiProvider(provider_id.into()));
+            let _ = self
+                .ui_tx
+                .send(UiNotification::EditApiProvider(provider_id.into()));
             *write_recover(&self.active_settings_section) = SettingsSection::Services;
             *write_recover(&self.active_route) = AppRoute::Settings;
         } else if !draft.total_privacy
@@ -7601,12 +7618,17 @@ pub fn start_pm_task(
     task.model_instance_id = pm_local_instance_id(ctrl);
     let task_id = task.id.clone();
     let previous = match delivery {
-        Some((device, message)) => ctrl.conversations_db.create_relay_task(device, message, &task),
+        Some((device, message)) => ctrl
+            .conversations_db
+            .create_relay_task(device, message, &task),
         None => ctrl.conversations_db.create_work_task(&task).map(|_| None),
     }
     .map_err(|e| format!("Couldn't save this job. Please try again. ({e})"))?;
     if let Some(existing) = previous {
-        let prior = ctrl.conversations_db.get_work_task(&existing).map_err(|e| e.to_string())?;
+        let prior = ctrl
+            .conversations_db
+            .get_work_task(&existing)
+            .map_err(|e| e.to_string())?;
         if prior.is_none_or(|job| job.project_id != project_id) {
             return Err("This request was already handled. Refresh your projects.".into());
         }
@@ -7633,7 +7655,14 @@ pub fn pm_retry_task(
         .map_err(|e| format!("Couldn't load that job. Please try again. ({e})"))?
         .ok_or_else(|| "That job couldn't be found.".to_string())?;
     let preset = preset.or_else(|| task.safety_preset.as_deref().map(SafetyPreset::from_name));
-    start_pm_task(ctrl, &task.project_id, &task.title, &task.prompt, preset, delivery)
+    start_pm_task(
+        ctrl,
+        &task.project_id,
+        &task.title,
+        &task.prompt,
+        preset,
+        delivery,
+    )
 }
 
 /// Phone PM job actions: cancel a running job, keep its worktree

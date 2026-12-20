@@ -329,17 +329,21 @@ impl LocalLlamaEngine {
         on_worker(move || {
             let hw = hardware::detect(false)?;
             let weights = bytes.div_ceil(MIB);
-            let plan = assess(hw, Demand {
-                weights,
-                projector: 0,
-                kv: 1024,
-                kv_in_ram: true,
-                prompt_cache: 0,
-                gpu_reserve: 0,
-                placement: Placement::Cpu,
-            });
+            let plan = assess(
+                hw,
+                Demand {
+                    weights,
+                    projector: 0,
+                    kv: 1024,
+                    kv_in_ram: true,
+                    prompt_cache: 0,
+                    gpu_reserve: 0,
+                    placement: Placement::Cpu,
+                },
+            );
             Ok((plan.permitted, plan.explanation))
-        }).await
+        })
+        .await
     }
 
     pub async fn memory_snapshot(&self) -> Result<String, String> {

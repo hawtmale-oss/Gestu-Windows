@@ -27,7 +27,11 @@ pub(super) struct Downloads {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum UseModel { Chat, Voice, Library }
+enum UseModel {
+    Chat,
+    Voice,
+    Library,
+}
 
 enum Action {
     Find(String),
@@ -37,7 +41,9 @@ enum Action {
 impl Downloads {
     fn fit(self: &Arc<Self>, ctrl: &AppController, bytes: u64) -> String {
         let mut view = write_recover(&self.view);
-        if let Some((at, text)) = &view.fit && at.elapsed() < Duration::from_secs(60) {
+        if let Some((at, text)) = &view.fit
+            && at.elapsed() < Duration::from_secs(60)
+        {
             return text.clone();
         }
         let checking = "Checking available memory…".to_string();
@@ -48,10 +54,22 @@ impl Downloads {
         ctrl.runtime.spawn(async move {
             let text = match engine.download_fit(bytes).await {
                 Ok((fits, detail)) => {
-                    let note = if fits { "Estimated to fit in memory." } else { "Memory may be tight. Try a smaller model." };
-                    format!("{note} {}", detail.lines().find(|s| s.starts_with("RAM ")).unwrap_or_default())
+                    let note = if fits {
+                        "Estimated to fit in memory."
+                    } else {
+                        "Memory may be tight. Try a smaller model."
+                    };
+                    format!(
+                        "{note} {}",
+                        detail
+                            .lines()
+                            .find(|s| s.starts_with("RAM "))
+                            .unwrap_or_default()
+                    )
                 }
-                Err(_) => "Memory estimate unavailable. Gestu checks the model before loading it.".into(),
+                Err(_) => {
+                    "Memory estimate unavailable. Gestu checks the model before loading it.".into()
+                }
             };
             write_recover(&hub.view).fit = Some((std::time::Instant::now(), text));
             let _ = tx.send(UiNotification::Refresh);

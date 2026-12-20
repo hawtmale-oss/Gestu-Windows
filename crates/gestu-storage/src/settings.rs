@@ -187,30 +187,53 @@ pub struct InstanceSnapshot {
 
 impl InstanceSnapshot {
     fn field(&self, field: &str) -> &str {
-        self.records.string(&format!("instance_{}_{field}", self.id)).unwrap_or_default()
+        self.records
+            .string(&format!("instance_{}_{field}", self.id))
+            .unwrap_or_default()
     }
 
-    pub fn api_key(&self) -> &str { self.field("api_key") }
-    pub fn base_url(&self) -> &str { self.field("base_url") }
-    pub fn model_id(&self) -> &str { self.field("model_id") }
-    pub fn custom_model_id(&self) -> &str { self.field("custom_model_id") }
-    pub fn thinking_mode(&self) -> &str { self.field("thinking_mode") }
+    pub fn api_key(&self) -> &str {
+        self.field("api_key")
+    }
+    pub fn base_url(&self) -> &str {
+        self.field("base_url")
+    }
+    pub fn model_id(&self) -> &str {
+        self.field("model_id")
+    }
+    pub fn custom_model_id(&self) -> &str {
+        self.field("custom_model_id")
+    }
+    pub fn thinking_mode(&self) -> &str {
+        self.field("thinking_mode")
+    }
 
     pub fn use_custom_model(&self) -> bool {
-        self.records.boolean(&format!("instance_{}_use_custom_model", self.id)).unwrap_or(false)
+        self.records
+            .boolean(&format!("instance_{}_use_custom_model", self.id))
+            .unwrap_or(false)
     }
 
     pub fn effective_model_id(&self) -> &str {
-        if self.use_custom_model() { self.custom_model_id() } else { self.model_id() }
+        if self.use_custom_model() {
+            self.custom_model_id()
+        } else {
+            self.model_id()
+        }
     }
 
     pub fn enabled(&self) -> bool {
-        self.records.boolean(&format!("service_instance_enabled_{}", self.id)).unwrap_or(true)
+        self.records
+            .boolean(&format!("service_instance_enabled_{}", self.id))
+            .unwrap_or(true)
     }
 
     pub fn is_current(&self) -> bool {
-        self.records.string(KEY_CURRENT_SERVICE_ID)
-            .filter(|s| !s.trim().is_empty()).unwrap_or("openai-compatible") == self.id
+        self.records
+            .string(KEY_CURRENT_SERVICE_ID)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("openai-compatible")
+            == self.id
     }
 
     fn instances(&self) -> Option<Vec<ServiceInstance>> {
@@ -218,10 +241,15 @@ impl InstanceSnapshot {
     }
 
     pub fn matches_instance(&self, instance: &ServiceInstance, staged: bool) -> bool {
-        self.id == instance.instance_id && self.instances().is_some_and(|rows| {
-            let found = rows.iter().find(|row| row.instance_id == self.id);
-            if staged { found.is_none() } else { found == Some(instance) }
-        })
+        self.id == instance.instance_id
+            && self.instances().is_some_and(|rows| {
+                let found = rows.iter().find(|row| row.instance_id == self.id);
+                if staged {
+                    found.is_none()
+                } else {
+                    found == Some(instance)
+                }
+            })
     }
 
     /// Keep a draft across unrelated roster changes. The returned snapshot
@@ -253,10 +281,17 @@ impl InstanceSnapshot {
     }
 
     pub fn save(
-        &self, settings: &AppSettings, instance: &ServiceInstance, staged: bool,
-        api_key: &str, model_id: &str, base_url: &str,
+        &self,
+        settings: &AppSettings,
+        instance: &ServiceInstance,
+        staged: bool,
+        api_key: &str,
+        model_id: &str,
+        base_url: &str,
     ) -> bool {
-        if !self.matches_instance(instance, staged) { return false; }
+        if !self.matches_instance(instance, staged) {
+            return false;
+        }
         let mut changes = SettingsBatch::default();
         let id = &self.id;
         changes.put_string(&format!("instance_{id}_api_key"), api_key);
@@ -264,9 +299,13 @@ impl InstanceSnapshot {
         changes.put_string(&format!("instance_{id}_base_url"), base_url);
         changes.put_bool(&format!("instance_{id}_use_custom_model"), false);
         if staged {
-            let Some(mut rows) = self.instances() else { return false };
+            let Some(mut rows) = self.instances() else {
+                return false;
+            };
             rows.push(instance.clone());
-            let Ok(encoded) = serde_json::to_string(&rows) else { return false };
+            let Ok(encoded) = serde_json::to_string(&rows) else {
+                return false;
+            };
             changes.put_string(KEY_CONFIGURED_SERVICES, &encoded);
             changes.put_string(KEY_CURRENT_SERVICE_ID, id);
             changes.put_bool(&format!("service_instance_enabled_{id}"), true);
@@ -277,7 +316,9 @@ impl InstanceSnapshot {
 
 pub(crate) fn snapshot_instances(records: &SettingsBatch) -> Option<Vec<ServiceInstance>> {
     let raw = records.string(KEY_CONFIGURED_SERVICES).unwrap_or_default();
-    if raw.trim().is_empty() { return Some(Vec::new()); }
+    if raw.trim().is_empty() {
+        return Some(Vec::new());
+    }
     let items = serde_json::from_str::<Vec<Value>>(raw).ok()?;
     Some(decode_instances(items))
 }
@@ -386,13 +427,20 @@ impl AppSettings {
 
     pub fn instance_snapshot(&self, id: &str) -> InstanceSnapshot {
         let keys = [
-            KEY_CONFIGURED_SERVICES.to_owned(), KEY_CURRENT_SERVICE_ID.to_owned(),
-            format!("instance_{id}_api_key"), format!("instance_{id}_base_url"),
-            format!("instance_{id}_model_id"), format!("instance_{id}_use_custom_model"),
-            format!("instance_{id}_custom_model_id"), format!("instance_{id}_thinking_mode"),
+            KEY_CONFIGURED_SERVICES.to_owned(),
+            KEY_CURRENT_SERVICE_ID.to_owned(),
+            format!("instance_{id}_api_key"),
+            format!("instance_{id}_base_url"),
+            format!("instance_{id}_model_id"),
+            format!("instance_{id}_use_custom_model"),
+            format!("instance_{id}_custom_model_id"),
+            format!("instance_{id}_thinking_mode"),
             format!("service_instance_enabled_{id}"),
         ];
-        InstanceSnapshot { id: id.to_owned(), records: self.store.snapshot(&keys) }
+        InstanceSnapshot {
+            id: id.to_owned(),
+            records: self.store.snapshot(&keys),
+        }
     }
 
     pub fn instance_api_key(&self, instance_id: &str) -> String {
@@ -475,13 +523,22 @@ impl AppSettings {
 
     pub fn remove_instance_settings(&self, instance_id: &str) -> bool {
         let snapshot = self.instance_snapshot(instance_id);
-        let Some(mut instances) = snapshot.instances() else { return false };
+        let Some(mut instances) = snapshot.instances() else {
+            return false;
+        };
         instances.retain(|i| i.instance_id != instance_id);
-        let Ok(encoded) = serde_json::to_string(&instances) else { return false };
+        let Ok(encoded) = serde_json::to_string(&instances) else {
+            return false;
+        };
         let mut changes = SettingsBatch::default();
         changes.put_string(KEY_CONFIGURED_SERVICES, &encoded);
         for suffix in [
-            "api_key", "model_id", "base_url", "use_custom_model", "custom_model_id", "thinking_mode",
+            "api_key",
+            "model_id",
+            "base_url",
+            "use_custom_model",
+            "custom_model_id",
+            "thinking_mode",
         ] {
             changes.remove(&format!("instance_{instance_id}_{suffix}"));
         }

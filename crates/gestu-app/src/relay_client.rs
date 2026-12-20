@@ -289,7 +289,9 @@ fn pm_task_title(title: &str, prompt: &str) -> String {
 
 fn requested_project(payload: &Value) -> Option<&str> {
     // Preserve presence. An invalid explicit destination must not become the default.
-    payload.get("project_id").map(|id| id.as_str().unwrap_or_default().trim())
+    payload
+        .get("project_id")
+        .map(|id| id.as_str().unwrap_or_default().trim())
 }
 
 /// Only an unspecified destination may default to the first project. A stale
@@ -437,7 +439,11 @@ fn handle_relay_command(
                                 .filter(|s| !s.trim().is_empty())
                                 .map(SafetyPreset::from_name);
                             match start_pm_task(
-                                ctrl, &project_id, &title, prompt, preset,
+                                ctrl,
+                                &project_id,
+                                &title,
+                                prompt,
+                                preset,
                                 Some((&pairing.device_id, message_id)),
                             ) {
                                 Ok((task_id, created)) => {
@@ -479,7 +485,12 @@ fn handle_relay_command(
                 .and_then(|x| x.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(SafetyPreset::from_name);
-            match pm_retry_task(ctrl, task_id, preset, Some((&pairing.device_id, message_id))) {
+            match pm_retry_task(
+                ctrl,
+                task_id,
+                preset,
+                Some((&pairing.device_id, message_id)),
+            ) {
                 Ok((new_id, created)) => {
                     if created {
                         let orig_title = ctrl
@@ -1152,7 +1163,11 @@ mod tests {
         let projects = vec![pm_project("p1"), pm_project("p2")];
         for bad in [json!(" "), json!(null), json!(42), json!({})] {
             let cmd = json!({"project_id": bad});
-            assert_eq!(pick_pm_project_id(&projects, requested_project(&cmd)), None, "{bad}");
+            assert_eq!(
+                pick_pm_project_id(&projects, requested_project(&cmd)),
+                None,
+                "{bad}"
+            );
         }
         assert_eq!(requested_project(&json!({})), None);
         assert_eq!(requested_project(&json!({"project_id":" p2 "})), Some("p2"));

@@ -222,11 +222,14 @@ impl ConversationStore {
                 PRIMARY KEY(device, message)
             ) WITHOUT ROWID;",
         )?;
-        if let Some(previous) = tx.query_row(
-            "SELECT taskId FROM relayTaskReceipt WHERE device=?1 AND message=?2",
-            params![device, message],
-            |row| row.get::<_, String>(0),
-        ).optional()? {
+        if let Some(previous) = tx
+            .query_row(
+                "SELECT taskId FROM relayTaskReceipt WHERE device=?1 AND message=?2",
+                params![device, message],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
             return Ok(Some(previous));
         }
         // Mailbox messages expire after seven days. Keep a day of margin.
@@ -713,16 +716,37 @@ mod tests {
         db.create_project(&sample_project("p1", 10)).unwrap();
         let task = sample_task("first", "p1", 11);
         let retry = sample_task("repeat", "p1", 12);
-        assert_eq!(db.create_relay_task("phone-a", "msg1", &task).unwrap(), None);
-        assert_eq!(db.create_relay_task("phone-a", "msg1", &retry).unwrap().as_deref(), Some("first"));
+        assert_eq!(
+            db.create_relay_task("phone-a", "msg1", &task).unwrap(),
+            None
+        );
+        assert_eq!(
+            db.create_relay_task("phone-a", "msg1", &retry)
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
         drop(db);
         let db = ConversationStore::open(&dir.join("conversations.db"), HEX_KEY).unwrap();
-        assert_eq!(db.create_relay_task("phone-a", "msg1", &retry).unwrap().as_deref(), Some("first"));
+        assert_eq!(
+            db.create_relay_task("phone-a", "msg1", &retry)
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
         assert!(db.get_work_task("repeat").unwrap().is_none());
         assert!(db.create_relay_task("phone-b", "msg1", &task).is_err());
-        assert_eq!(db.create_relay_task("phone-b", "msg1", &retry).unwrap(), None);
+        assert_eq!(
+            db.create_relay_task("phone-b", "msg1", &retry).unwrap(),
+            None
+        );
         db.delete_work_task("first").unwrap();
-        assert_eq!(db.create_relay_task("phone-a", "msg1", &task).unwrap().as_deref(), Some("first"));
+        assert_eq!(
+            db.create_relay_task("phone-a", "msg1", &task)
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
         assert!(db.get_work_task("first").unwrap().is_none());
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
