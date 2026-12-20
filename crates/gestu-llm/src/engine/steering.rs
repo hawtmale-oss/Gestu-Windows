@@ -474,7 +474,7 @@ async fn send_now_interrupts_a_stalled_stream_before_any_dispatch() {
     let server = tokio::spawn(async move {
         let (mut stalled, _) = listener.accept().await.unwrap();
         let mut buf = [0u8; 8192];
-        stalled.read(&mut buf).await.unwrap();
+        assert!(stalled.read(&mut buf).await.unwrap() > 0, "missing initial request");
         q.enqueue("Updated priority");
         assert!(q.send_now(q.entries()[0].0));
         let (mut retry, _) = listener.accept().await.unwrap();
