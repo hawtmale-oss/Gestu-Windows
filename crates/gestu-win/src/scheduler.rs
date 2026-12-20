@@ -114,28 +114,26 @@ pub struct SchedulerDeps {
 /// Safe unattended `ToolExecutor` policy wrapper for scheduled tasks and heartbeats.
 /// Blocks destructive/world tools (shell, desktop control, file delete/write/move/edit,
 /// email send/delete, URL launching, task cancellation, soul mutation, and confirmation-gated MCP
-/// tools) unless `full_access_mode` or (`root_access_enabled` && `unattended_root_allowed`) is on.
+/// tools) unless Full Access is on. Shell commands always need their own opt-in.
 pub struct UnattendedToolPolicy<E: ToolExecutor + ?Sized> {
     inner: Arc<E>,
     settings: AppSettings,
+    calls: std::sync::atomic::AtomicI32,
 }
 
 impl<E: ToolExecutor + ?Sized> UnattendedToolPolicy<E> {
     pub fn new(inner: Arc<E>, settings: AppSettings) -> Self {
-        Self { inner, settings }
-    }
-
-    pub fn is_elevated_unattended_allowed(&self) -> bool {
-        self.settings.is_full_access_mode()
-            || (self.settings.is_root_access_enabled()
-                && self.settings.is_unattended_root_allowed())
+        Self { inner, settings, calls: Default::default() }
     }
 
     pub fn is_tool_allowed(&self, tool_name: &str) -> bool {
-        if self.is_elevated_unattended_allowed() {
+        let canonical = resolve_tool_alias(tool_name);
+        if gestu_tools::registry::ToolPolicy::is_shell(canonical) {
+            return self.settings.unattended_shell_enabled();
+        }
+        if gestu_tools::gates::is_effective_full_access(&self.settings) {
             return true;
         }
-        let canonical = resolve_tool_alias(tool_name);
         if is_unattended_safe_world_tool(canonical) {
             return true;
         }
@@ -207,7 +205,7 @@ impl<E: ToolExecutor + ?Sized> ToolExecutor for UnattendedToolPolicy<E> {
                     content: json!({
                         "success": false,
                         "error": format!(
-                            "Blocked by unattended ToolPolicy: '{}' is a destructive/world tool and requires full_access_mode or unattended root allowance.",
+                            "Blocked by unattended ToolPolicy: '{}' is not allowed in this job. Review unattended permissions in Settings → Tools.",
                             call.name
                         )
                     })
@@ -216,6 +214,7 @@ impl<E: ToolExecutor + ?Sized> ToolExecutor for UnattendedToolPolicy<E> {
                     duration_ms: 0,
                 };
             }
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner.execute_tool(call).await
         })
     }
@@ -286,7 +285,19 @@ pub fn spawn_scheduler_with_callbacks(
                 c.service.is_on_device && deps.engine.local_llama()
                     .is_some_and(|engine| !engine.permits(&c.credentials.model_id))
             });
-            let due_tasks = deps.task_store.claim_runnable_tasks(now_ms, !paused);
+            let reason = "Interrupted before completion. Prior actions are unknown. Review before retrying.";
+            for task in deps.task_store.recover_interrupted(now_ms, reason) {
+                deps.run_ledger.append(RunRecord {
+                    id: Uuid::new_v4().to_string(), task_id: Some(task.id),
+                    task_description: task.description, kind: RunKind::Scheduled,
+                    started_at_epoch_ms: task.running_since_epoch_ms, ended_at_epoch_ms: now_ms,
+                    status: RunStatus::Failed, summary: reason.into(), tool_call_count: 0,
+                    input_tokens: None, output_tokens: None, error_kind: Some("interrupted".into()),
+                    notification_delivered: false,
+                });
+            }
+            // Claim only the job about to run. A pause or exit must leave the rest untouched.
+            let due_tasks = deps.task_store.claim_batch(now_ms, !paused, 1);
             for task in due_tasks {
                 execute_scheduled_task(&deps, &task).await;
             }
@@ -471,7 +482,7 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
         let success = status == RunStatus::Ok;
         let end_ms = Utc::now().timestamp_millis();
         deps.task_store
-            .complete_task_run(&task.id, end_ms, success, &summary);
+            .finish_attempt(&task.id, end_ms, success, &summary, false);
         deps.run_ledger.append(RunRecord {
             id: Uuid::new_v4().to_string(),
             task_id: Some(task.id.clone()),
@@ -498,7 +509,14 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
             "No configured service"
         };
         deps.task_store
-            .complete_task_run(&task.id, Utc::now().timestamp_millis(), false, reason);
+            .complete_task_run(&task.id, start_ms, false, reason);
+        deps.run_ledger.append(RunRecord {
+            id: Uuid::new_v4().to_string(), task_id: Some(task.id.clone()),
+            task_description: task.description.clone(), kind: RunKind::Scheduled,
+            started_at_epoch_ms: start_ms, ended_at_epoch_ms: start_ms, status: RunStatus::Failed,
+            summary: reason.into(), tool_call_count: 0, input_tokens: None, output_tokens: None,
+            error_kind: Some("no_service".into()), notification_delivered: false,
+        });
         return;
     }
 
@@ -561,7 +579,7 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
                 ended_at_epoch_ms: end_ms,
                 status: RunStatus::Ok,
                 summary: preview.clone(),
-                tool_call_count: 0,
+                tool_call_count: policy.calls.load(std::sync::atomic::Ordering::Relaxed),
                 input_tokens: None,
                 output_tokens: None,
                 error_kind: None,
@@ -572,8 +590,11 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
         Err(err) => {
             let msg = err.to_string();
             warn!(task_id = %task.id, error = %msg, "scheduled task failed");
-            deps.task_store
-                .complete_task_run(&task.id, end_ms, false, &msg);
+            let calls = policy.calls.load(std::sync::atomic::Ordering::Relaxed);
+            // Only transient failures before any tool invocation can be replayed safely.
+            use gestu_llm::stream::LlmError;
+            let transient = matches!(err, LlmError::Connection(_) | LlmError::TransientServer { .. } | LlmError::RateLimited(_));
+            deps.task_store.finish_attempt(&task.id, end_ms, false, &msg, calls == 0 && transient);
             deps.run_ledger.append(RunRecord {
                 id: Uuid::new_v4().to_string(),
                 task_id: Some(task.id.clone()),
@@ -583,7 +604,7 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
                 ended_at_epoch_ms: end_ms,
                 status: RunStatus::Failed,
                 summary: msg,
-                tool_call_count: 0,
+                tool_call_count: calls,
                 input_tokens: None,
                 output_tokens: None,
                 error_kind: Some("turn_error".into()),
@@ -601,6 +622,7 @@ async fn execute_heartbeat(deps: &SchedulerDeps, conversations_db: Option<&Conve
 
     let candidates = build_unattended_candidates(deps);
     if candidates.is_empty() {
+        heartbeat_failure(deps, start_ms, "No service available for heartbeat".into(), 0);
         return;
     }
 
@@ -679,7 +701,7 @@ async fn execute_heartbeat(deps: &SchedulerDeps, conversations_db: Option<&Conve
                 ended_at_epoch_ms: end_ms,
                 status: RunStatus::Ok,
                 summary: reply.chars().take(240).collect(),
-                tool_call_count: 0,
+                tool_call_count: policy.calls.load(std::sync::atomic::Ordering::Relaxed),
                 input_tokens: None,
                 output_tokens: None,
                 error_kind: None,
@@ -687,15 +709,25 @@ async fn execute_heartbeat(deps: &SchedulerDeps, conversations_db: Option<&Conve
             });
         }
         Err(err) => {
-            cfg.consecutive_failures += 1;
-            deps.heartbeat_store.set_config(&cfg);
-            deps.heartbeat_store.append_log(HeartbeatLogEntry {
-                timestamp_epoch_ms: end_ms,
-                success: false,
-                error: Some(err.to_string()),
-            });
+            heartbeat_failure(deps, start_ms, err.to_string(), policy.calls.load(std::sync::atomic::Ordering::Relaxed));
         }
     }
+}
+
+fn heartbeat_failure(deps: &SchedulerDeps, start: i64, reason: String, calls: i32) {
+    let end = Utc::now().timestamp_millis();
+    let mut cfg = deps.heartbeat_store.config();
+    cfg.consecutive_failures = cfg.consecutive_failures.saturating_add(1);
+    deps.heartbeat_store.set_config(&cfg);
+    deps.heartbeat_store.append_log(HeartbeatLogEntry {
+        timestamp_epoch_ms: end, success: false, error: Some(reason.clone()),
+    });
+    deps.run_ledger.append(RunRecord {
+        id: Uuid::new_v4().to_string(), task_id: None, task_description: "Heartbeat check".into(),
+        kind: RunKind::Heartbeat, started_at_epoch_ms: start, ended_at_epoch_ms: end,
+        status: RunStatus::Failed, summary: reason, tool_call_count: calls, input_tokens: None,
+        output_tokens: None, error_kind: Some("heartbeat_error".into()), notification_delivered: false,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1363,7 +1395,7 @@ mod tests {
         assert!(!records[0].summary.contains("No configured service"));
         let stored = &task_store.list_tasks()[0];
         assert!(!stored.recent_executions[0].success);
-        assert_eq!(stored.status, TaskStatus::Pending, "one-time failure backs off");
+        assert_eq!(stored.status, TaskStatus::Completed, "failed dispatch needs review before repeating");
     }
 
     #[tokio::test]
@@ -1393,9 +1425,10 @@ mod tests {
         execute_scheduled_task(&deps, &task).await;
 
         assert!(calls.lock().unwrap().is_empty(), "legacy path must not dispatch");
-        // No configured service in this fixture: legacy path fails the
-        // task early ("No configured service") and writes no ledger row.
-        assert!(ledger.records().is_empty());
+        let rows = ledger.records();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].error_kind.as_deref(), Some("no_service"));
+        assert_eq!(rows[0].status, RunStatus::Failed);
         let stored = &task_store.list_tasks()[0];
         assert_eq!(stored.last_result.as_deref(), Some("No configured service"));
     }

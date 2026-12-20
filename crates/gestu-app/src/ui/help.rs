@@ -111,7 +111,7 @@ pub fn glossary() -> &'static [Entry] {
         },
         Entry {
             term: "Voice conversation",
-            body: "Press F9 (or the voice button) and just talk: Gestu listens, answers out loud, then listens again. Press F9 again to stop.",
+            body: "Press F9 (or the voice button) and just talk: Gestu listens, answers out loud, then listens again. Choose End to switch off the mic. With always-on wake words enabled, F9 returns to standby.",
             keywords: "voice talk speak hands-free f9 microphone listen aloud",
         },
     ]

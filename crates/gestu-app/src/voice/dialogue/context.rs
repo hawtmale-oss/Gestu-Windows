@@ -39,7 +39,10 @@ pub(super) fn decision(text: &str) -> bool {
 
 pub(super) fn discussion(text:&str)->bool {
     let lower=text.trim().to_ascii_lowercase();
-    ["what did ", "what was ", "what are my requirements", "which ", "why did ", "how did ",
+    let recap = ["recap ", "can you recap ", "could you recap ", "please recap ", "what did we settle on", "what have we agreed"]
+        .iter().any(|p| lower.starts_with(p))
+        && !lower.contains(" and ") && !lower.contains(" then ");
+    recap || ["what did ", "what was ", "what are my requirements", "which ", "why did ", "how did ",
         "remind me what ", "tell me about ", "explain ", "are there ", "did we "]
         .iter().any(|p|lower.starts_with(p))
         || ["just tell me", "just recap", "only tell me", "only discussing", "without making anything",
@@ -49,12 +52,33 @@ pub(super) fn discussion(text:&str)->bool {
 
 pub(super) fn rules(utterance:&str, approved:bool) -> &'static str {
     if discussion(utterance) {
-        "Answer the newest question directly in one or two lively spoken sentences. Use relevant facts from earlier notes. Later changes replace older details. Skip filler and follow-up questions. No actions or markup."
+        "Answer the newest question directly in one or two lively spoken sentences. Use relevant facts from earlier notes. Apply each correction in order, including relative time changes. Keep the unchanged details. Skip filler and follow-up questions. No actions or markup."
     } else if approved {
         "Pass the agreed work to the larger model in main Chat. Read the voice notes in order. The last correction wins. For a clear plan output exactly one line beginning [WORK] and an imperative verb. Include the deliverable, exact format and length, selected option, destination and restrictions. Use only user-specified details. For writing tasks default to a draft only. Never invent a recipient, distribution step, date or time qualifier. Omit approval language and superseded values. Do not draft the deliverable yourself. Ask one short question instead if there is no agreed task."
     } else {
         r#"Answer naturally in one or two short spoken sentences. Start with the point. If Chat already replied, answer the follow-up from that result without offering to redo the work. Only for a request to take action, output [WORK] followed by JSON {"task":"complete instruction","constraints":["restrictions"]}. Never claim work is done. Discuss options without acting. Ask one question if a choice is unclear."#
     }
+}
+
+pub(super) const CONVERSATION: &str = "Keep track of who said what. Resolve references like 'the second one' against your earlier replies. A suggestion is not a decision. Apply the user's latest corrections and keep every other constraint. If a reference is ambiguous, ask one specific question. Answer in one to three short spoken sentences. Skip greetings, offers and sign-offs. Use 'you' for the speaker.";
+
+/// Retain both speakers. Do not present a pending action as an example to repeat.
+pub(super) fn conversation(m: &[ChatMessage], utterance: &str, background: &str) -> Vec<ChatMessage> {
+    let mut history = local(m, utterance);
+    for reply in history.iter_mut().skip(1).step_by(2) {
+        if let Some(body) = reply.text().strip_prefix("[WORK]") {
+            reply.parts = vec![super::MessagePart::Text(format!(
+                "Previously requested, completion unconfirmed: {}", super::excerpt(body, 900)
+            ))];
+        }
+    }
+    let current = if background.is_empty() {
+        line(ChatRole::User, utterance)
+    } else {
+        spoken_request(&[], utterance, background, false)
+    };
+    history.push(current);
+    history
 }
 
 pub(super) fn spoken_request(m: &[ChatMessage], utterance: &str, snapshot: &str, approved: bool) -> ChatMessage {
@@ -68,13 +92,14 @@ pub(super) fn spoken_request(m: &[ChatMessage], utterance: &str, snapshot: &str,
         let a=pair[1].text();
         let relevant = !terms(&u).is_disjoint(&query);
         let options = a.contains("option") || a.ends_with('?') || a.contains(" or ");
-        if u.ends_with('?') && !relevant && evidence(&u,&a)==0 && !(i==last && dependent) { continue; }
+        let recent_plan = approved && i + 4 >= last;
+        if !recent_plan && u.ends_with('?') && !relevant && evidence(&u,&a)==0 && !(i==last && dependent) { continue; }
         notes.push_str(&format!("- {u}\n"));
         if a.starts_with("Main Chat replied: ") {
             notes.push_str(&format!("  {}\n", super::excerpt(&a, 900)));
         } else if a.starts_with("[WORK]") {
             notes.push_str(&format!("  Previously requested, completion unconfirmed: {}\n",a.trim_start_matches("[WORK]")));
-        } else if options || (i==last && (dependent || approved)) {
+        } else if recent_plan || options || (i==last && dependent) {
             notes.push_str(&format!("  Voice reply: {}\n",super::excerpt(&a,700)));
         }
     }
@@ -369,6 +394,30 @@ pub(super) fn local(m: &[ChatMessage], utterance: &str) -> Vec<ChatMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordinary_recap_is_not_an_action() {
+        assert!(discussion("Can you recap the trip in one line?"));
+        assert!(!discussion("Recap the trip and save it to my folder."));
+    }
+
+    #[test]
+    fn followups_and_approvals_retain_the_options_before_a_correction() {
+        let d = super::super::Dialogue::default();
+        d.remember("What are two indoor ideas?", "First, chess. Second, sketching.");
+        d.remember("I like the second one.", "We can do that on Sunday.");
+        d.remember("Make it Saturday instead.", "Saturday works.");
+        let m = super::super::read_recover(&d.memory);
+        let h = conversation(&m, "Which activity?", "");
+        assert_eq!(h.len(), 7);
+        assert_eq!(h[1].role, ChatRole::Assistant);
+        assert!(h[1].text().contains("sketching"));
+        assert_eq!(h[4].text(), "Make it Saturday instead.");
+        assert_eq!(h[6].text(), "Which activity?");
+        let brief = spoken_request(&m, "Go ahead", "unrelated worker question", true).text();
+        assert!(brief.contains("sketching") && brief.contains("Saturday"));
+        assert!(!brief.contains("unrelated worker"));
+    }
+
     #[test]
     fn approval_cannot_turn_drafting_into_delivery_or_guess_a_time_of_day() {
         let d = super::super::Dialogue::default();

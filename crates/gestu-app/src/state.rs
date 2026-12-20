@@ -1818,6 +1818,8 @@ impl AppController {
                 ctrl.run_scheduled_dispatch(&project_id, &title, &prompt, preset_id.as_deref())
             })
         });
+        let mut background = tool_context_for_root(&arc_ctrl.registry.context, arc_ctrl.registry.context.workspace_dir.clone(), None);
+        background.unattended = true;
         let sched_deps = Arc::new(SchedulerDeps {
             settings: arc_ctrl.settings.clone(),
             task_store: arc_ctrl.task_store.clone(),
@@ -1826,7 +1828,7 @@ impl AppController {
             heartbeat_store: arc_ctrl.heartbeat_store.clone(),
             memory_store: arc_ctrl.memory_store.clone(),
             engine: arc_ctrl.engine.clone(),
-            registry: arc_ctrl.registry.clone(),
+            registry: Arc::new(arc_ctrl.registry.with_context_keeping_shared_folders(background)),
             pro: arc_ctrl.pro_manager.clone(),
             dispatch_callback: Some(sched_dispatch),
             webhook_port_file: Some(data_dir.join(WEBHOOK_PORT_FILENAME)),
@@ -6744,7 +6746,9 @@ Fix these in your next widget, and do not repeat them.",
         history.push(user_msg);
 
         // --- Registry + preset scope -------------------------------------------
-        let registry = self.build_tool_registry_for_root(worktree_path.clone(), Some(conv_id.clone()));
+        let mut ctx = tool_context_for_root(&self.registry.context, worktree_path.clone(), Some(conv_id.clone()));
+        ctx.unattended = unattended;
+        let registry = self.registry.with_context(ctx);
         let scope = DispatchScope {
             preset,
             root: worktree_path.clone(),
@@ -8288,7 +8292,14 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                 &candidates[0].credentials,
             );
             let (child_cat, child_loaded) = child_registry.catalog_sections_for(is_local_target);
-            let scoped = ScopedExecutor::new(child_registry, scope);
+            let scoped = Arc::new(ScopedExecutor::new(child_registry, scope));
+            // An approved interactive worker also runs without prompts. Only jobs
+            // delegated by the scheduler inherit the background permission switches.
+            let worker: Arc<dyn gestu_llm::engine::ToolExecutor> = if req.background_parent {
+                Arc::new(gestu_win::scheduler::UnattendedToolPolicy::new(scoped, ctrl.settings.clone()))
+            } else {
+                scoped
+            };
 
             let rt = ChatPromptRuntimeContext {
                 platform: "Windows Subagent".into(),
@@ -8503,7 +8514,7 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                         request_timeout: Some(Duration::from_secs(budget_secs.min(180))),
                         allow_tools: true,
                     },
-                    Some(&scoped),
+                    Some(worker.as_ref()),
                     Some(&sub_ev_tx),
                     Some(&cancel_rx),
                     TurnOptions {

@@ -1271,8 +1271,7 @@ pub fn render_harness(
     let active_tab = state.active_tab();
     let sandbox = state.sandbox_mode();
     let plan_mode = state.plan_mode();
-    let inspector_open = state.inspector_open() && win_width_px >= 860.0;
-    let show_explorer = win_width_px >= 720.0 || active_tab == HarnessTab::Files;
+    let (show_explorer, inspector_open) = workspace_panes(win_width_px, state.inspector_open());
     let explorer_width = (win_width_px * 0.34).clamp(128., 252.);
     let center_width = win_width_px
         - if show_explorer { explorer_width } else { 0. }
@@ -2123,7 +2122,7 @@ fn render_center_pane(
                 let agent_el =
                     render_agent_tab(state, palette, line, prompt_input, prompt_has_text)
                         .into_any_element();
-                if state.center_split() && center_width >= 620. {
+                if state.center_split() && center_width >= 740. {
                     // S14/S15: split center — Agent left, Files preview right.
                     // The preview width is state-held (`split_preview_width`,
                     // clamped 220..=640) and resized by dragging the divider.
@@ -2438,6 +2437,7 @@ fn render_agent_tab(
                                         .w_full()
                                         .flex()
                                         .flex_row()
+                                        .flex_wrap()
                                         .gap(px(10.0))
                                         .child(harness_starter_card(
                                             "harness-start-goal",
@@ -2473,6 +2473,7 @@ fn render_agent_tab(
                                         .w_full()
                                         .flex()
                                         .flex_row()
+                                        .flex_wrap()
                                         .gap(px(10.0))
                                         .child(harness_starter_card(
                                             "harness-start-ps",
@@ -2702,7 +2703,7 @@ fn harness_starter_card(
         .id(id)
         .cursor_pointer()
         .flex_1()
-        .min_w_0()
+        .min_w(px(176.0))
         .p(px(14.0))
         .hover(|s| s.border_color(argb_alpha(palette.primary, 0.45)))
         .flex()
@@ -3579,6 +3580,21 @@ fn render_right_inspector_pane(
                         )
                 })),
         )
+}
+
+// The file tab has its own tree. Keep the agent readable beside the inspector.
+fn workspace_panes(width: f32, inspector_requested: bool) -> (bool, bool) {
+    let inspector = inspector_requested && width >= 820.;
+    (width >= if inspector { 1060. } else { 720. }, inspector)
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_panes_keep_room_for_the_agent() {
+    assert_eq!(workspace_panes(510., true), (false, false));
+    assert_eq!(workspace_panes(800., false), (true, false));
+    assert_eq!(workspace_panes(900., true), (false, true));
+    assert_eq!(workspace_panes(1120., true), (true, true));
 }
 
 #[cfg(test)]

@@ -143,6 +143,7 @@ impl UpcomingTiming {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpcomingSource {
     Automation,
+    Reminder,
     Commitment,
 }
 
@@ -154,6 +155,7 @@ pub struct UpcomingItem {
     pub timing: UpcomingTiming,
     pub is_recurring: bool,
     pub source: UpcomingSource,
+    pub status: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +232,10 @@ pub fn project_upcoming(
             timing,
             is_recurring: task.trigger == TaskTrigger::Cron || task.cron.is_some(),
             source: UpcomingSource::Automation,
+            status: if task.running_since_epoch_ms > 0 { "Run claimed" }
+                else if !scheduling_enabled { "Paused" }
+                else if task.consecutive_failures > 0 && task.trigger != TaskTrigger::Cron { "Retry" }
+                else { "Next run" },
         });
     }
 
@@ -251,7 +257,11 @@ pub fn project_upcoming(
             due_at_ms,
             timing,
             is_recurring: false,
-            source: UpcomingSource::Commitment,
+            source: match commitment.basis {
+                gestu_storage::models::CommitmentBasis::UserRequest => UpcomingSource::Reminder,
+                gestu_storage::models::CommitmentBasis::Promise => UpcomingSource::Commitment,
+            },
+            status: if commitment.notified_at_epoch_ms.is_some() { "Notified" } else { "Due" },
         });
     }
 
@@ -1484,9 +1494,18 @@ fn render_upcoming_section(
                         .map(format_local_ts)
                         .unwrap_or_else(|| "Unscheduled".to_string());
                     let badge_text = match (item.source, item.is_recurring) {
+                        (UpcomingSource::Reminder, _) => "Reminder",
                         (UpcomingSource::Commitment, _) => "Commitment",
-                        (UpcomingSource::Automation, true) => "Recurring",
-                        (UpcomingSource::Automation, false) => "Scheduled",
+                        (UpcomingSource::Automation, true) => "Recurring job",
+                        (UpcomingSource::Automation, false) => "One-time job",
+                    };
+                    let permission = if item.source != UpcomingSource::Automation {
+                        if ctrl.settings.is_commitments_enabled() { "Notification only".to_string() }
+                        else { "Notifications paused".to_string() }
+                    } else {
+                        let shell = if ctrl.settings.unattended_shell_enabled() { "PowerShell permitted by policy" } else { "PowerShell blocked" };
+                        let scope = if ctrl.is_full_access_effective() { "Full Access" } else { "Restricted tools" };
+                        format!("Autonomous · {scope} · {shell} · See Tools for limits")
                     };
                     group_col = group_col.child(
                         div()
@@ -1523,7 +1542,7 @@ fn render_upcoming_section(
                                             .py(px(2.0))
                                             .rounded(px(GestuRadius::SNUG))
                                             .bg(argb_to_hsla(palette.surface_container_high))
-                                            .text_size(px(10.5))
+                                            .text_size(px(12.0))
                                             .text_color(argb_to_hsla(palette.on_surface_variant))
                                             .child(badge_text),
                                     ),
@@ -1542,8 +1561,10 @@ fn render_upcoming_section(
                                         px(11.5),
                                         argb_to_hsla(palette.on_surface_variant),
                                     ))
-                                    .child(ts_str),
-                            ),
+                                    .child(format!("{} · {ts_str}", item.status)),
+                            )
+                            .child(div().text_size(px(12.)).text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child(permission)),
                     );
                 }
                 list = list.child(group_col);
@@ -1948,6 +1969,7 @@ mod tests {
             status: TaskStatus::Pending,
             last_result: None,
             consecutive_failures: 0,
+            reviewed_retry: false,
             running_since_epoch_ms: 0,
             recent_executions: Vec::new(),
             is_hidden: false,
@@ -2055,6 +2077,15 @@ mod tests {
 
         let proj = project_upcoming(&tasks, &commitments, false, now_ms, TODAY_UPCOMING_LIMIT);
         assert!(!proj.scheduling_enabled);
+        assert_eq!(proj.buckets[0].items[0].status, "Paused");
+        let mut promise = commitments[0].clone();
+        promise.basis = gestu_storage::models::CommitmentBasis::Promise;
+        promise.id = "promise".into();
+        promise.notified_at_epoch_ms = Some(now_ms);
+        let reminders = project_upcoming(&[], &[commitments[0].clone(), promise], false, now_ms, 3);
+        let items = &reminders.buckets[0].items;
+        assert!(items.iter().any(|i| i.source == UpcomingSource::Reminder && i.status == "Due"));
+        assert!(items.iter().any(|i| i.source == UpcomingSource::Commitment && i.status == "Notified"));
         assert_eq!(proj.pending_tasks, 4);
         assert_eq!(proj.open_commitments, 1);
         assert_eq!(proj.overdue_count, 1);

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gestu_storage::settings::AppSettings;
@@ -10,18 +10,13 @@ pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Returns true only when Full-Access / Turbo mode is both turned on in settings AND permitted
 /// by the user's current plan (`ProFeature::FullAccessMode` requires Gestu Pro).
-fn is_effective_full_access(settings: &AppSettings) -> bool {
+pub fn is_effective_full_access(settings: &AppSettings) -> bool {
     settings.is_full_access_mode()
         && !gestu_llm::pro::is_feature_locked_now(
             gestu_llm::pro::ProFeature::FullAccessMode,
             settings,
         )
 }
-
-/// Session allowance granted by one approved root request. Preserved from the
-/// single-slot implementation: a single approval stores this value (it does
-/// not add to any remainder) and later root calls reserve from it via CAS.
-pub const ROOT_SESSION_ALLOWANCE: i64 = 3;
 
 pub type ApprovalWakeupFn = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -494,12 +489,11 @@ impl ActionConfirmationGate {
     }
 }
 
-/// Gate 2: Root/Admin elevation confirmation & session allowance gate.
+/// Gate 2: One administrator approval per command.
 pub struct RootAccessGate {
     settings: AppSettings,
     turn_lock: AsyncMutex<()>,
     next_id: AtomicU64,
-    remaining_session: AtomicI64,
     pending: Arc<std::sync::Mutex<VecDeque<PendingSlot<RootAccessRequest, bool>>>>,
     notify_tx: Arc<watch::Sender<u64>>,
     notify_rx: watch::Receiver<u64>,
@@ -520,7 +514,6 @@ impl RootAccessGate {
             settings,
             turn_lock: AsyncMutex::new(()),
             next_id: AtomicU64::new(1),
-            remaining_session: AtomicI64::new(0),
             pending: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             notify_tx: Arc::new(tx),
             notify_rx: rx,
@@ -532,12 +525,6 @@ impl RootAccessGate {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
-    }
-
-    /// Remaining session allowance (never negative by construction: the CAS
-    /// reserve loop only decrements a strictly positive value).
-    pub fn remaining_session_allowance(&self) -> i64 {
-        self.remaining_session.load(Ordering::SeqCst)
     }
 
     /// Oldest queued request (head). Back-compat for existing single-banner UI.
@@ -574,22 +561,10 @@ impl RootAccessGate {
     }
 
     pub fn respond(&self, request_id: u64, allow: bool) -> bool {
-        // Take the slot AND reset the allowance while holding the queue lock,
-        // so a concurrent `authorize` CAS-reserve cannot be lost between the
-        // take and the store (which would over-draw the budget).
+        // A click may authorize only this request, including when others are queued.
         let slot = {
             let mut guard = lock_queue(&self.pending);
-            match guard.iter().position(|s| s.request.id == request_id) {
-                Some(pos) => {
-                    let slot = guard.remove(pos);
-                    if allow {
-                        self.remaining_session
-                            .store(ROOT_SESSION_ALLOWANCE, Ordering::SeqCst);
-                    }
-                    slot
-                }
-                None => None,
-            }
+            guard.iter().position(|s| s.request.id == request_id).and_then(|pos| guard.remove(pos))
         };
         match slot {
             Some(slot) => {
@@ -606,34 +581,15 @@ impl RootAccessGate {
         self.respond(request_id, approved)
     }
 
-    /// Atomically reserve one session-allowance unit via CAS loop.
-    /// Callers hold the queue lock, so the check-and-reserve is atomic with
-    /// respect to queue insertion below and to `respond`'s allowance reset.
-    fn try_reserve_session_allowance(&self) -> bool {
-        loop {
-            let cur = self.remaining_session.load(Ordering::SeqCst);
-            if cur <= 0 {
-                return false;
-            }
-            if self
-                .remaining_session
-                .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                return true;
-            }
-        }
-    }
-
     pub async fn authorize(&self, command: &str, unattended: bool, now_epoch_ms: i64) -> bool {
         if !self.settings.is_root_access_enabled() {
             return false;
         }
+        if unattended {
+            return self.settings.unattended_shell_enabled();
+        }
         if self.settings.root_always_allowed_until() > now_epoch_ms {
             return true;
-        }
-        if unattended {
-            return self.settings.is_unattended_root_allowed();
         }
         if is_effective_full_access(&self.settings) {
             return true;
@@ -645,16 +601,7 @@ impl RootAccessGate {
             command: command.to_string(),
         };
         let (tx, rx) = oneshot::channel();
-        {
-            // Check-and-reserve (CAS) and queue insertion happen under the
-            // same queue-lock hold: no window where a concurrent grant or
-            // reserve can be lost or double-spent.
-            let mut guard = lock_queue(&self.pending);
-            if self.try_reserve_session_allowance() {
-                return true;
-            }
-            guard.push_back(PendingSlot { request: req, tx });
-        }
+        lock_queue(&self.pending).push_back(PendingSlot { request: req, tx });
         bump_notify(&self.notify_tx);
         if let Some(cb) = &self.wakeup {
             cb("Administrator/Root command approval needed");
@@ -667,17 +614,6 @@ impl RootAccessGate {
         };
 
         let _turn = self.turn_lock.lock().await;
-        // A preceding approval may have granted allowance while this caller
-        // was queued behind the turn lock: re-reserve atomically (still
-        // under the queue lock) before prompting.
-        {
-            let mut guard = lock_queue(&self.pending);
-            let still_queued = guard.iter().any(|s| s.request.id == id);
-            if still_queued && self.try_reserve_session_allowance() {
-                guard.retain(|s| s.request.id != id);
-                return true;
-            }
-        }
         tokio::time::timeout(self.timeout, rx)
             .await
             .ok()
@@ -1135,6 +1071,21 @@ mod tests {
         settings
     }
 
+    #[tokio::test]
+    async fn unattended_is_separate_from_full_access_and_interactive_grants() {
+        let settings = root_settings();
+        settings.set_full_access_mode(true);
+        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings.set_root_always_allowed_until(5000);
+        let gate = RootAccessGate::new(settings.clone(), None);
+        assert!(gate.authorize("pwd", false, 1000).await);
+        assert!(!gate.authorize("pwd", true, 1000).await);
+        settings.set_unattended_root_allowed(true);
+        assert!(gate.authorize("pwd", true, 1000).await);
+        settings.set_root_access_enabled(false);
+        assert!(!gate.authorize("pwd", true, 1000).await);
+    }
+
     /// Poll queue observation until `count` reaches `expected` (5ms steps,
     /// 2s deadline) instead of sleeping a guessed duration.
     async fn wait_for_count<F: Fn() -> usize>(count: F, expected: usize, what: &str) {
@@ -1366,76 +1317,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn root_allowance_concurrent_reserve_never_overdraws() {
-        let gate = Arc::new(
-            RootAccessGate::new(root_settings(), None).with_timeout(Duration::from_secs(10)),
-        );
-        gate.remaining_session.store(3, Ordering::SeqCst);
-
+    async fn root_allowance_is_limited_to_the_selected_command() {
+        let gate = Arc::new(RootAccessGate::new(root_settings(), None).with_timeout(Duration::from_secs(10)));
         let mut handles = Vec::new();
-        for i in 0..6 {
+        for i in 0..3 {
             let g = gate.clone();
-            handles.push(tokio::spawn(async move {
-                g.authorize(&format!("cmd-{i}"), false, 1_000).await
-            }));
+            handles.push(tokio::spawn(async move { g.authorize(&format!("cmd-{i}"), false, 1_000).await }));
         }
-        // Exactly the 3 allowance units are reserved; the rest queue. The
-        // queue only reaches 3 once the counter has hit 0.
-        wait_for_count(
-            || gate.pending_count(),
-            3,
-            "3 root requests queued over budget",
-        )
-        .await;
-        assert_eq!(gate.remaining_session_allowance(), 0);
-
-        for entry in gate.pending_queue() {
-            assert!(gate.respond(entry.id, false));
+        wait_for_count(|| gate.pending_count(), 3, "root prompts").await;
+        for (index, entry) in gate.pending_queue().iter().enumerate() {
+            assert!(gate.respond(entry.id, index == 0));
+            assert!(!gate.respond(entry.id, true));
         }
-        let mut granted = 0;
-        for handle in handles.iter_mut() {
-            if await_within(handle, "root authorize").await {
-                granted += 1;
-            }
+        let mut approved = 0;
+        for h in &mut handles {
+            approved += usize::from(await_within(h, "root").await);
         }
-        assert_eq!(granted, 3, "at most the 3-grant budget may be granted");
-        assert_eq!(gate.pending_count(), 0);
-        assert!(
-            gate.remaining_session_allowance() >= 0,
-            "counter must never go negative"
-        );
-        assert_eq!(gate.remaining_session_allowance(), 0);
-    }
-
-    #[tokio::test]
-    async fn root_single_approval_grants_three_then_exhausts() {
-        let gate = Arc::new(
-            RootAccessGate::new(root_settings(), None).with_timeout(Duration::from_secs(10)),
-        );
-
+        assert_eq!(approved, 1);
         let g = gate.clone();
-        let mut h = tokio::spawn(async move { g.authorize("deploy", false, 1_000).await });
-        wait_for_count(|| gate.pending_count(), 1, "root prompt queued").await;
-        let id = gate.pending_queue()[0].id;
-        assert!(gate.respond(id, true));
-        assert!(await_within(&mut h, "approved root").await);
-        // Existing semantics preserved: one approval stores a 3-unit allowance
-        // (the approving call itself does not consume one).
-        assert_eq!(gate.remaining_session_allowance(), ROOT_SESSION_ALLOWANCE);
-
-        for _ in 0..3 {
-            assert!(gate.authorize("next", false, 1_000).await);
-        }
-        assert_eq!(gate.remaining_session_allowance(), 0);
-
-        // Budget exhausted: next call queues for approval again (fail-closed
-        // while pending), and a denial does not replenish anything.
-        let g = gate.clone();
-        let mut h = tokio::spawn(async move { g.authorize("overflow", false, 1_000).await });
-        wait_for_count(|| gate.pending_count(), 1, "overflow root queued").await;
-        assert!(gate.respond(gate.pending_queue()[0].id, false));
-        assert!(!await_within(&mut h, "overflow root").await);
-        assert_eq!(gate.remaining_session_allowance(), 0);
+        let mut next = tokio::spawn(async move { g.authorize("next", false, 1001).await });
+        wait_for_count(|| gate.pending_count(), 1, "next command needs approval").await;
+        assert!(gate.resolve(gate.pending_queue()[0].id, false));
+        assert!(!await_within(&mut next, "next root").await);
     }
 
     #[tokio::test]

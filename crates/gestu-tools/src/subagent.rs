@@ -158,6 +158,7 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
 
 #[derive(Debug, Clone)]
 pub struct SubagentRequest {
+    pub background_parent: bool,
     /// Stable identifier of this subagent worker (`sub-<8hex>`).
     pub agent_id: String,
     pub role: String,
@@ -676,6 +677,7 @@ impl SubagentManager {
         mode: String,
         workspace_dir: PathBuf,
         parent_conversation_id: Option<String>,
+        background_parent: bool,
         browser_profile_choice: BrowserProfileChoice,
         data_dir: PathBuf,
     ) -> Value {
@@ -727,6 +729,7 @@ impl SubagentManager {
 
         let start = Instant::now();
         let outcome = match AssertUnwindSafe(runner.run(SubagentRequest {
+            background_parent,
             agent_id: agent_id.clone(),
             role,
             prompt,
@@ -791,6 +794,7 @@ impl SubagentManager {
         mode: String,
         workspace_dir: PathBuf,
         parent_conversation_id: Option<String>,
+        background_parent: bool,
         browser_profile_choice: BrowserProfileChoice,
         data_dir: PathBuf,
     ) -> Value {
@@ -849,6 +853,7 @@ impl SubagentManager {
         tokio::spawn(async move {
             let start = Instant::now();
             let outcome = match AssertUnwindSafe(runner.run(SubagentRequest {
+                background_parent,
                 agent_id: aid_bg.clone(),
                 role: role_bg,
                 prompt,
@@ -976,6 +981,7 @@ impl SubagentManager {
         message: String,
         wait: bool,
         data_dir: PathBuf,
+        background_parent: bool,
     ) -> Value {
         let now = Utc::now().timestamp_millis();
         // Load from disk outside the workers lock if not already tracked in memory.
@@ -1045,6 +1051,7 @@ impl SubagentManager {
         self.fire_on_change();
 
         let req = SubagentRequest {
+            background_parent,
             agent_id: rec_snapshot.agent_id.clone(),
             role: rec_snapshot.role.clone(),
             prompt: message,
@@ -1432,6 +1439,7 @@ impl Tool for SubagentTool {
                 mode,
                 workspace_dir,
                 ctx.conversation_id.clone(),
+                ctx.unattended,
                 browser_profile_choice,
                 ctx.data_dir.clone(),
             )
@@ -1543,6 +1551,7 @@ impl Tool for SubagentSpawnTool {
                 mode,
                 workspace_dir,
                 ctx.conversation_id.clone(),
+                ctx.unattended,
                 browser_profile_choice,
                 ctx.data_dir.clone(),
             )
@@ -1681,7 +1690,7 @@ impl Tool for SubagentMessageTool {
                 .manager
                 .clone()
                 .unwrap_or_else(|| Arc::clone(SubagentManager::global()));
-            mgr.send_message(runner, agent_id, message, wait, ctx.data_dir.clone())
+            mgr.send_message(runner, agent_id, message, wait, ctx.data_dir.clone(), ctx.unattended)
                 .await
         })
     }
@@ -2078,7 +2087,7 @@ mod tests {
         let after_rec = mgr.status(orphan_id, 0, &dir).await;
         assert_eq!(after_rec["status"], "failed");
         let resumed = mgr
-            .send_message(runner.clone(), orphan_id, "resume now".into(), true, dir.clone())
+            .send_message(runner.clone(), orphan_id, "resume now".into(), true, dir.clone(), false)
             .await;
         assert_eq!(resumed["success"], true);
         assert_eq!(resumed["status"], "completed");

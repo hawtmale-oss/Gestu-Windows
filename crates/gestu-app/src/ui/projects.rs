@@ -4633,6 +4633,7 @@ index 666..000
             status: TaskStatus::Pending,
             last_result: None,
             consecutive_failures: 0,
+            reviewed_retry: false,
             running_since_epoch_ms: 0,
             recent_executions: Vec::new(),
             is_hidden: false,

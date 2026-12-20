@@ -1792,7 +1792,7 @@ mod tests {
         let mcp_read = reg.invoke_by_name("mcp_demo_read", json!({})).await;
         assert!(mcp_read.succeeded);
 
-        // Root elevation allows shell/fs ops unattended, while desktop GUI & email send still require full_access_mode
+        // A shell grant does not enable other unattended writes.
         settings.set_root_access_enabled(true);
         settings.set_unattended_root_allowed(true);
         assert!(
@@ -1808,6 +1808,8 @@ mod tests {
                 .is_allowed()
         );
 
+        assert!(!ToolPolicy::evaluate_builtin("fs_delete", ToolEffect::World, &settings, true).is_allowed());
+
         // Disabling unattended_root_allowed blocks shell again
         settings.set_unattended_root_allowed(false);
         assert!(
@@ -1817,6 +1819,8 @@ mod tests {
 
         // Full access mode unlocks desktop GUI, email send, and confirmation-gated MCP writes
         settings.set_full_access_mode(true);
+        assert!(!ToolPolicy::evaluate_builtin("send_email", ToolEffect::World, &settings, true).is_allowed());
+        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         assert!(
             ToolPolicy::evaluate_builtin("desktop_click", ToolEffect::World, &settings, true)
                 .is_allowed()

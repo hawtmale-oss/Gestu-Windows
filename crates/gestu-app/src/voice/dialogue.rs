@@ -495,14 +495,15 @@ impl AppController {
                 let background = if !rt.is_active() && pending.is_empty() && chat.is_empty() {
                     ""
                 } else { &snapshot };
-                let request = context::spoken_request(&m, &utterance, background, voice_decision);
                 let instructions = context::rules(&utterance, voice_decision);
-                let system = if voice_decision {
-                    instructions.to_owned()
+                if voice_decision {
+                    let brief = context::spoken_request(&m, &utterance, "", true);
+                    (instructions.to_owned(), vec![brief], open)
                 } else {
-                    format!("Voice assistant persona (describes you):\n{persona}\n\n{instructions}\nAddress the speaker as 'you'. Never call the speaker by your own name. Respond to the newest request directly. Skip stock greetings, reassurances and sign-offs. Only report completion when main Chat confirms it.")
-                };
-                (system, vec![request], open)
+                    let history = context::conversation(&m, &utterance, background);
+                    let system = format!("Voice assistant persona (describes you):\n{persona}\n\n{instructions}\n{}", context::CONVERSATION);
+                    (system, history, open)
+                }
             } else {
                 let mut history = context::automatic(&m);
                 history.push(line(ChatRole::User, &utterance));

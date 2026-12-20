@@ -28,7 +28,7 @@ use gestu_storage::import_export::ImportSection;
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    App, AppContext as _, Entity, IntoElement, ParentElement, Styled, Window, div,
+    App, AppContext as _, Entity, IntoElement, InteractiveElement as _, ParentElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -361,7 +361,9 @@ pub fn parse_stdio_args(raw: &str) -> Vec<String> {
 pub(crate) fn categorize_tool(tool_id: &str) -> &'static str {
     if tool_id.starts_with("fs_") || tool_id.contains("file") || tool_id.contains("patch") {
         "Files & Workspace"
-    } else if tool_id.contains("shell") || tool_id.contains("powershell") {
+    } else if tool_id.starts_with("browser_") {
+        "Browser Control"
+    } else if tool_id.starts_with("bg_") || tool_id.contains("shell") || tool_id.contains("powershell") {
         "Shell & Terminal"
     } else if tool_id.starts_with("desktop_") {
         "Desktop Control"
@@ -414,9 +416,10 @@ pub fn render_settings(
             is_searching,
             force_compact_rail,
         ))
-        // Centered max-w: 940px Scrollable Settings Canvas
+        // Give every category and search results their own scroll state.
         .child(
-            div()
+            div().id(gpui_kit::SharedString::from(format!("settings-{active_section:?}-{is_searching}")))
+                .flex_1().min_w_0().h_full().child(div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
@@ -493,7 +496,7 @@ pub fn render_settings(
                                     }
                                 }),
                         ),
-                ),
+                )),
         )
 }
 

@@ -365,8 +365,48 @@ impl AppController {
             .and_then(|m| m.file_path)
     }
 
-    /// Every model the picker offers: cloud instances first, then local files/directories
-    /// across GGUF, Basalt, and HuggingFace SafeTensors.
+    pub(crate) fn voice_route_summary(&self) -> String {
+        let chat = match self.active_service_instance() {
+            None => "No chat model".to_string(),
+            Some(_) if self.active_is_local() => {
+                if !self.local_chat_selected() { "Local chat paused".into() }
+                else { format!("Local chat · {}", self.chat_readiness()) }
+            }
+            Some(i) => format!("{} · {}", self.text_route(&i), self.instance_titles(&i).0),
+        };
+        let voice = if !self.dialogue_enabled() { "Direct to chat".to_string() }
+            else if self.settings.local_voice_model().is_empty() {
+                "Automatic voice model (local or chat service)".into()
+            } else if self.local_voice_selected() {
+                let state = self.voice_llama.status_snapshot().state;
+                let status = match state {
+                    LocalEngineState::Ready => "ready",
+                    LocalEngineState::Initializing => "loading",
+                    LocalEngineState::Error => "load failed",
+                    LocalEngineState::Uninitialized => "idle",
+                };
+                format!("Local voice {status} · local chat paused")
+            } else { "Local voice paused".into() };
+        format!("Local speech recognition and playback · {voice} · Chat text → {chat}")
+    }
+
+    fn text_route(&self, i: &ServiceInstance) -> &'static str {
+        let base = self.settings.instance_base_url(&i.instance_id);
+        let base = if base.trim().is_empty() { service_by_id(&i.service_id).default_base_url() } else { base };
+        if gestu_llm::engine::is_loopback_url(&base) && !self.free_cloud.is_managed_instance(&i.instance_id)
+            && i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID { "Loopback" }
+        else { "External service" }
+    }
+
+    fn chat_readiness(&self) -> &'static str {
+        match self.local_engine_badge() {
+            LocalEngineBadge::Idle => "Idle",
+            LocalEngineBadge::Loading(_) => "Loading",
+            LocalEngineBadge::Ready(_) => "Ready",
+            LocalEngineBadge::Error(_) => "Load failed",
+        }
+    }
+
     pub fn model_choices(&self) -> (Vec<ModelChoice>, Vec<ModelChoice>) {
         let active = self.active_service_instance();
         let active_id = active.as_ref().map(|i| i.instance_id.clone()).unwrap_or_default();
@@ -402,7 +442,23 @@ impl AppController {
             .filter(|i| i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
                 || self.pro_manager.managed_base_url_for_instance(i).is_some())
             .map(|inst| {
-                let (title, subtitle) = self.instance_titles(&inst);
+                let (title, provider) = self.instance_titles(&inst);
+                let service = service_by_id(&inst.service_id);
+                let iid = &inst.instance_id;
+                let managed = self.free_cloud.is_managed_instance(iid) || iid == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID;
+                let subscription = gestu_llm::subscription_auth::subscription_instance_display_name(iid).is_some();
+                let readiness = if service.requires_api_key && !managed && !subscription
+                    && self.settings.instance_api_key(iid).trim().is_empty() { "Needs key" }
+                    else { "Configured" };
+                let model = self.settings.instance_effective_model_id(iid);
+                let rate = if managed || subscription { "Plan limits apply".into() }
+                    else if let Some(p) = gestu_llm::pricing::price_for(&inst.service_id, &model) {
+                        format!("Est. ${} in / ${} out per 1M tokens", p.input_per_million, p.output_per_million)
+                    } else { "Rate unknown".into() };
+                let mut capabilities = vec!["text"];
+                if service.supports_images { capabilities.push("images"); }
+                if service.supports_pdf { capabilities.push("PDF"); }
+                let subtitle = format!("{provider} · {} · {readiness}\nService supports {} · {rate}", self.text_route(&inst), capabilities.join(", "));
                 ModelChoice {
                     active: inst.instance_id == active_id,
                     kind: ModelChoiceKind::Instance(inst.instance_id),
@@ -419,7 +475,10 @@ impl AppController {
             .filter_map(|m: LocalModelEntry| {
                 let path = m.file_path.clone()?;
                 let is_sel = selected_path.as_deref().is_some_and(|p| same_file(p, &path));
-                let subtitle = format_local_model_subtitle(&m);
+                let state = if self.local_voice_selected() { "Loading pauses local voice" }
+                    else if local_active && is_sel && self.local_chat_selected() { self.chat_readiness() }
+                    else { "On disk" };
+                let subtitle = format!("On device · {state} · No API charge\n{}", format_local_model_subtitle(&m));
                 Some(ModelChoice {
                     active: local_active && is_sel,
                     kind: ModelChoiceKind::LocalFile(path),

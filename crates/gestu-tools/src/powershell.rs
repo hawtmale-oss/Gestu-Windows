@@ -313,7 +313,7 @@ impl Tool for WindowsShellCommandTool {
                 let allowed = match &ctx.gates {
                     Some(g) => {
                         g.root
-                            .authorize(cmd_str, ctx.unattended, Utc::now().timestamp_millis())
+                            .authorize(&format!("Administrator · once · {}\n{cmd_str}\nAudit in Settings → Tools", run_cwd.display()), ctx.unattended, Utc::now().timestamp_millis())
                             .await
                     }
                     None => false,

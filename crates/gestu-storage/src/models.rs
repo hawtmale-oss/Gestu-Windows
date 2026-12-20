@@ -1165,6 +1165,9 @@ pub struct ScheduledTask {
     pub last_result: Option<String>,
     #[serde(default)]
     pub consecutive_failures: i32,
+    /// A manual retry is one attempt, even if the next failure is transient.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewed_retry: bool,
     #[serde(default)]
     pub running_since_epoch_ms: i64,
     #[serde(default)]
@@ -1544,6 +1547,7 @@ mod tests {
             status: TaskStatus::Pending,
             last_result: None,
             consecutive_failures: 0,
+            reviewed_retry: false,
             running_since_epoch_ms: 0,
             recent_executions: Vec::new(),
             is_hidden: false,

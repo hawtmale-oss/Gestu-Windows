@@ -709,7 +709,11 @@ impl AppSettings {
     pub fn is_unattended_root_allowed(&self) -> bool {
         self.store
             .get_bool(KEY_UNATTENDED_ROOT_ALLOWED)
-            .unwrap_or(true)
+            .unwrap_or(false)
+    }
+
+    pub fn unattended_shell_enabled(&self) -> bool {
+        self.is_root_access_enabled() && self.is_unattended_root_allowed()
     }
     pub fn set_unattended_root_allowed(&self, allowed: bool) {
         self.store.put_bool(KEY_UNATTENDED_ROOT_ALLOWED, allowed);

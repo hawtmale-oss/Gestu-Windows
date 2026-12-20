@@ -48,6 +48,31 @@ impl ActivityFilter {
     }
 }
 
+// Historical records predate structured error kinds. Keep the original detail
+// available, and never infer a driver reset from a disconnected model server.
+fn incident(summary: &str, kind: Option<&str>, status: RunStatus) -> (&'static str, &'static str) {
+    let text = summary.to_ascii_lowercase();
+    if kind == Some("interrupted") {
+        ("Interrupted", "Check for partial changes before starting over.")
+    } else if kind == Some("no_service") {
+        ("No eligible model", "Review the selected model and privacy settings.")
+    } else if text.contains("cuda") || text.contains("gpu driver") {
+        ("Local engine interruption", "Check Local AI logs. Safe Mode alone cannot identify the cause.")
+    } else if text.contains("context") && (text.contains("exceed") || text.contains("too long")) {
+        ("Context limit", "Shorten the input or choose a model with more context.")
+    } else if text.contains("402") && (text.contains("credit") || text.contains("billing")) {
+        ("Provider credit", "Check the provider balance or select another service.")
+    } else if text.contains("llama") && text.contains("server") {
+        ("Local server error", "Check model readiness and the Local AI log.")
+    } else if status == RunStatus::Timeout || text.contains("timed out") {
+        ("Timed out", "Check whether any actions completed.")
+    } else if text.contains("connection") || text.contains("offline") {
+        ("Connection issue", "Check the service connection before retrying.")
+    } else {
+        ("Run failed", "Review the error and action history.")
+    }
+}
+
 static ACTIVITY_FILTER: Mutex<ActivityFilter> = Mutex::new(ActivityFilter::All);
 static REVERTED_RECEIPTS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
@@ -110,6 +135,17 @@ pub fn render_activity(
 ) -> impl IntoElement {
     let filter = current_filter();
     let runs = ctrl.run_ledger.records();
+    let tasks = ctrl.task_store.list_tasks();
+    let now = Utc::now().timestamp_millis();
+    let overdue = tasks.iter().filter(|t| t.status == gestu_storage::models::TaskStatus::Pending
+        && t.trigger != gestu_storage::models::TaskTrigger::Heartbeat && !t.is_hidden
+        && t.scheduled_at_epoch_ms > 0 && t.scheduled_at_epoch_ms < now - 60_000
+        && t.running_since_epoch_ms == 0).count();
+    let mut incidents = std::collections::BTreeMap::new();
+    for r in runs.iter().filter(|r| matches!(r.status, RunStatus::Failed | RunStatus::Timeout)) {
+        let (category, _) = incident(&r.summary, r.error_kind.as_deref(), r.status);
+        *incidents.entry(category).or_insert(0usize) += 1;
+    }
     let commitments = ctrl.commitment_store.list();
     let trust_entries = ctrl.trust_ledger.entries();
     let hb_cfg = ctrl.heartbeat_store.config();
@@ -199,6 +235,15 @@ pub fn render_activity(
                             "Background runs, heartbeat checks, open commitments & world action receipts",
                             palette,
                         ))
+                        .when(overdue > 0, |el| el.child(div().text_color(argb_to_hsla(palette.error))
+                            .child(format!("{overdue} overdue • Review upcoming jobs in Today"))))
+                        .when(!incidents.is_empty(), |el| {
+                            let counts = incidents.iter().map(|(category, n)| format!("{category} ×{n}"))
+                                .collect::<Vec<_>>().join("   ·   ");
+                            el.child(div().text_size(px(13.)).line_height(px(19.))
+                                .text_color(argb_to_hsla(palette.on_background))
+                                .child(format!("Recorded failures   {counts}")))
+                        })
                         // Filter Chips Row
                         .child(
                             div()
@@ -472,6 +517,12 @@ pub fn render_activity(
                                 })
                                 .children(filtered_runs.into_iter().take(30).map(|r| {
                                     let is_expanded = expanded_runs.contains(&r.id);
+                                    let review = tasks.iter().find(|t| is_expanded
+                                        && r.status == RunStatus::Failed && r.task_id.as_ref() == Some(&t.id)
+                                        && t.trigger == gestu_storage::models::TaskTrigger::Time
+                                        && t.status == gestu_storage::models::TaskStatus::Completed
+                                        && !t.is_hidden && t.running_since_epoch_ms == 0
+                                        && t.recent_executions.first().is_some_and(|e| !e.success && e.timestamp_epoch_ms == r.ended_at_epoch_ms)).cloned();
                                     let rid = r.id.clone();
                                     let toggle_cb = on_toggle_run.clone();
                                     let dur_ms = (r.ended_at_epoch_ms - r.started_at_epoch_ms).max(0);
@@ -592,6 +643,23 @@ pub fn render_activity(
                                                         )),
                                                 ),
                                         )
+                                        .when(is_expanded && matches!(r.status, RunStatus::Failed | RunStatus::Timeout), |el| {
+                                            let (category, hint) = incident(&r.summary, r.error_kind.as_deref(), r.status);
+                                            el.child(div().text_size(px(13.)).text_color(argb_to_hsla(palette.on_background))
+                                                .child(format!("{category} · {hint}")))
+                                        })
+                                        .when_some(review, |el, task| {
+                                            let controller = ctrl.clone();
+                                            el.child(div().text_size(px(13.)).child(format!("Review current instructions before restarting. Prior actions may already have run. {}", task.prompt)))
+                                                .child(div().id(SharedString::from(format!("retry-{}", r.id)))
+                                                .text_color(argb_to_hsla(palette.primary)).py(px(8.)).cursor_pointer()
+                                                .child(if ctrl.settings.is_scheduling_enabled() { "Retry once from the beginning" } else { "Queue one retry for when scheduling resumes" })
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    controller.task_store.retry_reviewed(&task, Utc::now().timestamp_millis());
+                                                    cx.refresh_windows();
+                                                }))
+                                        })
                                         .when(!preview_text.is_empty(), |el| {
                                             el.child(
                                                 div()
@@ -610,9 +678,9 @@ pub fn render_activity(
                                                 "Started: {} · Ended: {} · Tools: {} · Tokens: {} in / {} out",
                                                 format_epoch_ms(r.started_at_epoch_ms),
                                                 format_epoch_ms(r.ended_at_epoch_ms),
-                                                r.tool_call_count,
-                                                r.input_tokens.unwrap_or(0),
-                                                r.output_tokens.unwrap_or(0),
+                                                if r.status == RunStatus::Failed && r.tool_call_count == 0 && r.error_kind.as_deref() != Some("no_service") { "unknown".into() } else { r.tool_call_count.to_string() },
+                                                r.input_tokens.map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
+                                                r.output_tokens.map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
                                             );
                                             el.child(
                                                 div()
@@ -1261,6 +1329,16 @@ fn stat_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_legacy_scheduled_errors_without_claiming_a_cause() {
+        let category = |text| incident(text, Some("turn_error"), RunStatus::Failed).0;
+        assert_eq!(category("Connection failed, CUDA Safe Mode"), "Local engine interruption");
+        assert_eq!(category("Provider error, llama-server"), "Local server error");
+        assert_eq!(category("Bad request 400, exceeded context"), "Context limit");
+        assert_eq!(category("HTTP 402 provider credit exhausted"), "Provider credit");
+        assert_eq!(category("unknown"), "Run failed");
+    }
 
     #[test]
     fn formats_activity_durations_cleanly() {

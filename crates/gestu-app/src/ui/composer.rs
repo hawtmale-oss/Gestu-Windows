@@ -273,8 +273,9 @@ fn menu_row(
                 .when_some(caption, |el, cap| {
                     el.child(
                         div()
-                            .truncate()
-                            .text_size(px(11.0))
+                            .w_full()
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
                             .text_color(argb_to_hsla(if selected {
                                 palette.on_secondary_container
                             } else {

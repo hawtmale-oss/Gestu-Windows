@@ -3060,7 +3060,7 @@ impl LocalLlamaEngine {
                         self.set_cuda_safe_mode(true);
                         self.record_log(
                             LocalEngineLogSource::Lifecycle,
-                            "managed llama-server exited abnormally (likely CUDA / WDDM GPU reset); engaging CUDA Safe Mode (GGML_CUDA_DISABLE_GRAPHS=1, headroom >= 2048 MiB, -ub 128)",
+                            "managed llama-server exited unexpectedly (cause unknown); engaging CUDA Safe Mode (GGML_CUDA_DISABLE_GRAPHS=1, headroom >= 2048 MiB, -ub 128)",
                         );
                     }
                     if attempt == 0
@@ -3082,7 +3082,7 @@ impl LocalLlamaEngine {
                     if child_died {
                         self.shutdown().await;
                         return Err(LlmError::Connection(format!(
-                            "Local GPU engine interrupted by a driver/CUDA reset ({msg}). Switched to CUDA Safe Mode automatically — click Retry to continue."
+                            "Local model server stopped ({msg}). CUDA Safe Mode is active. Check for prior actions before retrying."
                         )));
                     }
                     return Err(LlmError::Connection(msg));

@@ -98,6 +98,41 @@ pub enum UpdateUiState {
 // 6. TOOLS & PERMISSIONS (Windows Admin Elevation, Safety Gates, Per-Tool Switches, Audit)
 // ============================================================================
 
+pub(super) fn tool_title(id: &str) -> String {
+    match id {
+        "execute_shell_command" => "Run a PowerShell command".into(),
+        "bg_start" => "Start a background command".into(),
+        "bg_stop" => "Stop a background command".into(),
+        "subagent" => "Delegate work to an agent".into(),
+        "fs_mkdir" => "Create a folder".into(),
+        "fs_delete" => "Delete a file or folder".into(),
+        "desktop_screenshot" => "Capture the screen".into(),
+        "open_url" => "Open a link".into(),
+        _ => {
+            let mut title = id.trim_start_matches("fs_").replace('_', " ");
+            if id.starts_with("fs_") { title.push_str(" · Files"); }
+            if let Some(first) = title.get_mut(..1) { first.make_ascii_uppercase(); }
+            title
+        }
+    }
+}
+
+fn tool_scope(effect: Option<gestu_tools::registry::ToolEffect>, id: &str) -> &'static str {
+    use gestu_tools::registry::ToolEffect;
+    match id {
+        "execute_shell_command" | "bg_start" => "Can change this PC",
+        "send_email" => "Sends to recipients",
+        "fs_delete" | "delete_email" => "Can permanently delete data",
+        "desktop_screenshot" => "Can see private content",
+        _ => match effect {
+            Some(ToolEffect::ReadOnly) => "Read access",
+            Some(ToolEffect::LocalState) => "Changes local data",
+            Some(ToolEffect::World) => "Can take actions",
+            None => "Check permissions",
+        }
+    }
+}
+
 pub fn render_tools(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
@@ -107,6 +142,13 @@ pub fn render_tools(
     let confirm_dest = ctrl.settings.confirm_destructive_actions();
     let root_enabled = ctrl.settings.is_root_access_enabled();
     let unattended_root = ctrl.settings.is_unattended_root_allowed();
+    let shell_state = if ctrl.settings.unattended_shell_enabled() { "Allowed until disabled" } else { "Blocked" };
+    let workspace = ctrl.registry.context.workspace_dir.display().to_string();
+    let expiry = ctrl.settings.root_always_allowed_until();
+    let elevation = chrono::DateTime::from_timestamp_millis(expiry)
+        .filter(|t| *t > chrono::Utc::now())
+        .map(|t| format!("Interactive grant expires {}", t.with_timezone(&chrono::Local).format("%b %d %H:%M")))
+        .unwrap_or_else(|| "No active timed grant".to_string());
     let is_admin = gestu_win::elevation::is_user_admin();
     let trust = ctrl.trust_ledger.entries();
     let tool_ids = ctrl.registry.builtin_ids();
@@ -214,7 +256,9 @@ pub fn render_tools(
                     "tools-confirm-dest",
                     Some(IconName::ShieldCheck),
                     "Confirm Destructive Actions",
-                    "Prompt for approval before deleting files, running risky shell commands, or sending email.",
+                    if ctrl.is_full_access_effective() {
+                        "Full Access can bypass confirmation. Mandatory checks and separate tool permissions still apply."
+                    } else { "Ask before destructive actions. Separate shell and automation permissions also apply." },
                     confirm_dest,
                     palette,
                     move |_, cx| {
@@ -225,8 +269,8 @@ pub fn render_tools(
                 .child(toggle_row(
                     "tools-root-access",
                     Some(IconName::Terminal),
-                    "Root / Host Shell Access",
-                    "Allow Gestu to execute local PowerShell and host terminal commands inside your workspace.",
+                    "Allow administrator requests",
+                    format!("Allows requests to run PowerShell as administrator. Standard commands have separate controls. {elevation}."),
                     root_enabled,
                     palette,
                     move |_, cx| {
@@ -237,8 +281,8 @@ pub fn render_tools(
                 .child(toggle_row(
                     "tools-unattended-root",
                     Some(IconName::TriangleAlert),
-                    "Unattended Root (Scheduler & Heartbeat)",
-                    "CAUTION: Permits scheduled background tasks to execute host shell tools without interactive confirmation.",
+                    "Allow background PowerShell",
+                    format!("{shell_state}. Requires Allow administrator requests. Schedules, heartbeats and workspace hooks can run commands without a prompt. Jobs can request administrator access. Default folder • {workspace}. See Recent Tool Audit below."),
                     unattended_root,
                     palette,
                     move |_, cx| {
@@ -281,8 +325,8 @@ pub fn render_tools(
                                     let c_t = ctrl.clone();
                                     toggle_row_compact(
                                         format!("tool-sw-{tool_id}"),
-                                        tool_id,
-                                        None,
+                                        tool_title(tool_id),
+                                        Some(&format!("{} · {tool_id}", tool_scope(ctrl.registry.builtin_effect(tool_id), tool_id))),
                                         enabled,
                                         palette,
                                         move |_, cx| {

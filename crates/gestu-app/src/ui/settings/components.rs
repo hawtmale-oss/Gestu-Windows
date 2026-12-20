@@ -208,9 +208,7 @@ pub fn toggle_row_compact(
                 .gap(px(1.5))
                 .child(
                     div()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_family("JetBrains Mono")
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(argb_to_hsla(palette.on_background))
                         .child(title.into()),
@@ -218,8 +216,7 @@ pub fn toggle_row_compact(
                 .when_some(subtitle.map(str::to_string), |el, sub| {
                     el.child(
                         div()
-                            .truncate()
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .text_color(argb_to_hsla(palette.on_surface_variant))
                             .child(sub),
                     )

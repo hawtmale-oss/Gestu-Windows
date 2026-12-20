@@ -390,7 +390,7 @@ pub fn render_general(
                         "Autonomous Execution Without Confirmation"
                     },
                     if full_access {
-                        "CAUTION: Full Access Mode is ACTIVE. Destructive file, shell, and desktop tools execute without asking."
+                        "Full Access can skip prompts for file changes, desktop actions and email. Background PowerShell still requires separate permission in Tools."
                     } else if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode) {
                         "Full-Access Mode (Turbo) requires Gestu Pro. Activate a licence or upgrade in Settings → Account."
                     } else {
@@ -1872,7 +1872,7 @@ pub fn render_voice(
                     div()
                         .text_size(px(12.5))
                         .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child("Pause to send your words to the selected chat model. Press F9 to start or end a voice chat."),
+                        .child("Speech recognition and playback run locally. Transcripts and requests can go to your selected service. F9 toggles voice. End turns off listening."),
                 )
                 .child(
                     div()

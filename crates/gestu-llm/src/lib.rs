@@ -476,6 +476,77 @@ mod tests {
         assert!(res2.unwrap_err().to_string().contains("mid-stream disconnect"));
     }
 
+    /// Check the actual provider payload, not just the in-memory message list.
+    /// This is a transport test with a scripted response, not a reasoning score.
+    #[tokio::test]
+    async fn harness_correction_survives_long_chat_on_wire() {
+        use std::time::Duration;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0; 4096];
+            let body = loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0 && bytes.len() < 512 * 1024);
+                bytes.extend_from_slice(&chunk[..n]);
+                let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&bytes[..i]).to_ascii_lowercase();
+                let len: usize = head.lines().find_map(|s| s.strip_prefix("content-length:"))
+                    .unwrap().trim().parse().unwrap();
+                if bytes.len() >= i + 4 + len {
+                    break serde_json::from_slice::<serde_json::Value>(&bytes[i+4..i+4+len]).unwrap();
+                }
+            };
+            let reply = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Red by $1\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            body
+        });
+        let mut history = Vec::new();
+        let mut push = |role, text: String| {
+            history.push(ChatMessage {
+                id: history.len().to_string(), role, parts: vec![MessagePart::Text(text)],
+                attachments: vec![], ui_submission: None, pending: false,
+                fallback_service_name: None, status_note: false, responses_id: None,
+                timestamp_epoch_ms: 1_700_000_000_000, stat: None, created_files: vec![],
+            });
+        };
+        push(ChatRole::User, "List blue $12 and red $8 in two bullets.".into());
+        push(ChatRole::Assistant, "- Blue $12\n- Red $8".into());
+        for i in 0..40 {
+            push(ChatRole::User, format!("Record note {i}: {}", "sample ".repeat(30)));
+            push(ChatRole::Assistant, format!("Recorded note {i}."));
+        }
+        push(ChatRole::User, "Correction: red $11. Which is cheaper and by how much?".into());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let engine = ChatTurnEngine::new(client, None);
+        let result = engine.run_turn(TurnParams {
+            candidates: vec![ProviderCandidate {
+                instance_id: "fixture".into(), service: service_by_id("openai-compatible"),
+                credentials: ServiceCredentials {
+                    base_url: url, model_id: "scripted-v1".into(), ..Default::default()
+                },
+                fallback_display_name: None,
+            }],
+            history, system_prompt: None, request_timeout: Some(Duration::from_secs(5)),
+            allow_tools: false,
+        }, None, None, None).await.unwrap();
+        let body = server.await.unwrap();
+        let users: Vec<_> = body["messages"].as_array().unwrap().iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| m["content"].to_string()).collect();
+        assert_eq!(users.len(), 42);
+        assert!(users[0].contains("blue $12 and red $8"));
+        assert!(users[41].contains("red $11"));
+        assert!(body["tools"].as_array().is_none_or(Vec::is_empty));
+        assert_eq!(result.last().unwrap().text(), "Red by $1");
+    }
+
     struct CountingWriteExecutor(AtomicUsize);
 
     impl ToolExecutor for CountingWriteExecutor {

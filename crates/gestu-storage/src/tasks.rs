@@ -191,6 +191,7 @@ impl TaskStore {
             status: TaskStatus::Pending,
             last_result: None,
             consecutive_failures: 0,
+            reviewed_retry: false,
             running_since_epoch_ms: 0,
             recent_executions: Vec::new(),
             is_hidden: false,
@@ -249,19 +250,25 @@ impl TaskStore {
     }
 
     pub fn claim_runnable_tasks(&self, now_epoch_ms: i64, allow_unbound: bool) -> Vec<ScheduledTask> {
+        self.claim_batch(now_epoch_ms, allow_unbound, usize::MAX)
+    }
+
+    pub fn claim_batch(&self, now_epoch_ms: i64, allow_unbound: bool, limit: usize) -> Vec<ScheduledTask> {
         let _g = lock_recover(&self.lock);
         let mut current = self.read_tasks();
         let mut claimed = Vec::new();
+        if !self.settings.is_scheduling_enabled() {
+            return claimed;
+        }
         for task in &mut current {
+            if claimed.len() == limit { break; }
             if !allow_unbound && task.project_id.is_none() {
                 continue;
             }
             if task.status != TaskStatus::Pending || task.trigger == TaskTrigger::Heartbeat {
                 continue;
             }
-            let claim_expired = task.running_since_epoch_ms == 0
-                || now_epoch_ms - task.running_since_epoch_ms >= STALE_RUN_CLAIM_MS;
-            if claim_expired && task.scheduled_at_epoch_ms <= now_epoch_ms {
+            if task.running_since_epoch_ms == 0 && task.scheduled_at_epoch_ms <= now_epoch_ms {
                 task.running_since_epoch_ms = now_epoch_ms;
                 claimed.push(task.clone());
             }
@@ -272,6 +279,43 @@ impl TaskStore {
         claimed
     }
 
+    // Only the scheduler calls this, between turns. A crash may have occurred
+    // after an external action but before completion was persisted.
+    pub fn recover_interrupted(&self, now: i64, reason: &str) -> Vec<ScheduledTask> {
+        let _guard = lock_recover(&self.lock);
+        let mut tasks = self.read_tasks();
+        let mut interrupted = Vec::new();
+        for task in &mut tasks {
+            if task.status == TaskStatus::Pending && task.trigger != TaskTrigger::Heartbeat
+                && task.running_since_epoch_ms > 0
+                && now.saturating_sub(task.running_since_epoch_ms) >= STALE_RUN_CLAIM_MS {
+                interrupted.push(task.clone());
+                Self::finish_row(task, now, false, reason, false);
+            }
+        }
+        if !interrupted.is_empty() {
+            self.write_tasks(&tasks);
+        }
+        interrupted
+    }
+
+    /// Compare with the exact reviewed row to reject stale or duplicate clicks.
+    pub fn retry_reviewed(&self, reviewed: &ScheduledTask, now_ms: i64) -> bool {
+        let _guard = lock_recover(&self.lock);
+        let mut tasks = self.read_tasks();
+        let Some(task) = tasks.iter_mut().find(|t| t.id == reviewed.id) else { return false };
+        if task != reviewed || task.trigger != TaskTrigger::Time || task.is_hidden
+            || task.status != TaskStatus::Completed || task.running_since_epoch_ms != 0
+            || !task.recent_executions.first().is_some_and(|e| !e.success) {
+            return false;
+        }
+        task.status = TaskStatus::Pending;
+        task.scheduled_at_epoch_ms = now_ms;
+        task.reviewed_retry = true;
+        self.write_tasks(&tasks);
+        true
+    }
+
     pub fn complete_task_run(
         &self,
         task_id: &str,
@@ -279,17 +323,29 @@ impl TaskStore {
         success: bool,
         result_summary: &str,
     ) {
+        self.finish_attempt(task_id, now_epoch_ms, success, result_summary, true);
+    }
+
+    pub fn finish_attempt(&self, task_id: &str, now_epoch_ms: i64, success: bool,
+                          result_summary: &str, retry_safe: bool) {
         let _g = lock_recover(&self.lock);
         let mut current = self.read_tasks();
         let Some(task) = current.iter_mut().find(|t| t.id == task_id) else {
             return;
         };
+        Self::finish_row(task, now_epoch_ms, success, result_summary, retry_safe);
+        self.write_tasks(&current);
+    }
+
+    fn finish_row(task: &mut ScheduledTask, now_epoch_ms: i64, success: bool,
+                  result_summary: &str, retry_safe: bool) {
+        let reviewed_retry = std::mem::take(&mut task.reviewed_retry);
         task.running_since_epoch_ms = 0;
         task.last_result = Some(result_summary.to_string());
         if success {
             task.consecutive_failures = 0;
         } else {
-            task.consecutive_failures += 1;
+            task.consecutive_failures = task.consecutive_failures.saturating_add(1);
         }
         task.recent_executions.insert(
             0,
@@ -314,18 +370,19 @@ impl TaskStore {
             } else {
                 task.status = TaskStatus::Completed;
             }
-        } else if success || task.consecutive_failures >= 3 {
+        } else if success || reviewed_retry || !retry_safe || task.consecutive_failures >= 3 {
             task.status = TaskStatus::Completed;
         } else {
             // Back off one-time failed task (1 min * 2^(failures-1))
             let backoff_ms = 60_000i64 << (task.consecutive_failures - 1).min(4);
             task.scheduled_at_epoch_ms = now_epoch_ms + backoff_ms;
         }
-
-        self.write_tasks(&current);
     }
 
     pub fn next_wake_epoch_ms(&self) -> Option<i64> {
+        if !self.settings.is_scheduling_enabled() {
+            return None;
+        }
         let current = self.list_tasks();
         current
             .into_iter()
@@ -408,6 +465,57 @@ mod tests {
             settings.get_string(backup).as_deref(),
             Some("corrupt-tasks!!")
         );
+    }
+
+    #[test]
+    fn interrupted_claim_is_never_replayed_after_restart() {
+        let s = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = TaskStore::new(s.clone());
+        let task = store.create_scheduled_task("QA", "test", None, TaskTrigger::Time, None, None);
+        let now = task.scheduled_at_epoch_ms.max(1000);
+        assert_eq!(store.claim_due_tasks(now).len(), 1);
+        let reopened = TaskStore::new(s);
+        let wake = now + STALE_RUN_CLAIM_MS;
+        assert!(reopened.recover_interrupted(wake - 1, "unknown").is_empty());
+        assert!(reopened.claim_due_tasks(wake).is_empty());
+        assert_eq!(reopened.recover_interrupted(wake, "unknown").len(), 1);
+        assert!(reopened.recover_interrupted(wake, "unknown").is_empty());
+        assert!(reopened.claim_due_tasks(wake).is_empty());
+        assert!(reopened.retry_reviewed(&reopened.list_tasks()[0], wake));
+        let retry = reopened.claim_due_tasks(wake);
+        assert_eq!(retry[0].consecutive_failures, 1);
+        assert!(retry[0].reviewed_retry);
+        reopened.complete_task_run(&task.id, wake, false, "offline");
+        assert!(reopened.claim_due_tasks(wake + 3600000).is_empty());
+        assert_eq!(reopened.list_tasks()[0].consecutive_failures, 2);
+    }
+
+    #[test]
+    fn offline_restart_sleep_and_reviewed_retry() {
+        let s = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = TaskStore::new(s.clone());
+        let task = store.create_scheduled_task("QA", "test", None, TaskTrigger::Time, None, None);
+        let now = task.scheduled_at_epoch_ms.max(1000);
+        s.set_scheduling_enabled(false);
+        assert!(store.claim_due_tasks(now).is_empty());
+        assert!(store.next_wake_epoch_ms().is_none());
+        s.set_scheduling_enabled(true);
+        assert!(store.claim_runnable_tasks(now, false).is_empty());
+        assert_eq!(store.claim_due_tasks(now).len(), 1);
+        store.complete_task_run(&task.id, now, false, "offline");
+        let reopened = TaskStore::new(s);
+        assert!(reopened.claim_due_tasks(now + 59000).is_empty());
+        let wake = now + 3600000;
+        assert_eq!(reopened.claim_due_tasks(wake).len(), 1);
+        assert!(reopened.claim_due_tasks(wake).is_empty());
+        reopened.finish_attempt(&task.id, wake, false, "connection lost after tool", false);
+        assert!(reopened.claim_due_tasks(wake + 3600000).is_empty());
+        let review = reopened.list_tasks().remove(0);
+        assert!(reopened.retry_reviewed(&review, wake));
+        assert!(!reopened.retry_reviewed(&review, wake));
+        assert_eq!(reopened.claim_due_tasks(wake).len(), 1);
+        reopened.complete_task_run(&task.id, wake, false, "offline");
+        assert!(reopened.claim_due_tasks(wake + 3600000).is_empty());
     }
 
     #[test]

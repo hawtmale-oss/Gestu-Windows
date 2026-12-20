@@ -56,11 +56,13 @@ pub fn is_memory_write_tool(canonical: &str) -> bool {
 }
 
 impl ToolPolicy {
-    /// Returns `true` when unattended runs have elevated host/destructive permission via
-    /// `full_access_mode` or (`root_access_enabled` && `unattended_root_allowed`).
-    pub fn is_elevated_unattended_allowed(settings: &AppSettings) -> bool {
-        settings.is_full_access_mode()
-            || (settings.is_root_access_enabled() && settings.is_unattended_root_allowed())
+    /// Built-in tools that can start or control a shell process.
+    pub fn is_shell(canonical: &str) -> bool {
+        matches!(canonical, "execute_shell_command" | "bg_start" | "bg_stop")
+    }
+
+    pub fn blocked_background_shell(canonical: &str, settings: &AppSettings) -> bool {
+        Self::is_shell(canonical) && !settings.unattended_shell_enabled()
     }
 
     /// Evaluates whether a built-in tool call may execute under the full [`ToolContext`].
@@ -81,6 +83,8 @@ impl ToolPolicy {
                 "Blocked: making new memories is currently turned off by the user ('{canonical}' is disabled)."
             ));
         }
+        // User-approved workers use the dispatch scope. Scheduler-launched
+        // workers also carry the parent's outer unattended policy.
         if ctx.subagent_mode.is_some() {
             return ToolPolicyDecision::Allow;
         }
@@ -106,10 +110,14 @@ impl ToolPolicy {
             return ToolPolicyDecision::Allow;
         }
 
+        if Self::blocked_background_shell(canonical, settings) {
+            return ToolPolicyDecision::Deny("Blocked by unattended ToolPolicy. Background PowerShell requires explicit unattended shell access in Settings → Tools.".into());
+        }
+
         // Desktop GUI control, screen automation, and built-in WebView2 browser automation always
         // require interactive presence unless full_access_mode is explicitly enabled.
         if canonical.starts_with("desktop_") || canonical.starts_with("browser_") {
-            if settings.is_full_access_mode() {
+            if crate::gates::is_effective_full_access(settings) {
                 return ToolPolicyDecision::Allow;
             }
             return ToolPolicyDecision::Deny(format!(
@@ -119,7 +127,7 @@ impl ToolPolicy {
 
         // External email send / delete / account mutation require explicit full_access_mode when unattended.
         if matches!(canonical, "send_email" | "delete_email" | "setup_email") {
-            if settings.is_full_access_mode() {
+            if crate::gates::is_effective_full_access(settings) {
                 return ToolPolicyDecision::Allow;
             }
             return ToolPolicyDecision::Deny(format!(
@@ -135,15 +143,14 @@ impl ToolPolicy {
             return ToolPolicyDecision::Allow;
         }
 
-        // Destructive local/world operations require unattended elevation (full_access_mode or
-        // root_access_enabled + unattended_root_allowed).
+        // The background shell grant covers only shell tools.
         let is_destructive = effect == ToolEffect::World || canonical == "memory_forget";
         if is_destructive {
-            if Self::is_elevated_unattended_allowed(settings) {
+            if crate::gates::is_effective_full_access(settings) || Self::is_shell(canonical) {
                 return ToolPolicyDecision::Allow;
             }
             return ToolPolicyDecision::Deny(format!(
-                "Blocked by unattended ToolPolicy: '{canonical}' is a destructive/world tool and requires full_access_mode or unattended_root_allowed."
+                "Blocked by unattended ToolPolicy: '{canonical}' is a destructive/world tool and requires full_access_mode."
             ));
         }
 
@@ -160,7 +167,7 @@ impl ToolPolicy {
         if !unattended || !tool.require_confirmation {
             return ToolPolicyDecision::Allow;
         }
-        if settings.is_full_access_mode() {
+        if crate::gates::is_effective_full_access(settings) {
             return ToolPolicyDecision::Allow;
         }
         ToolPolicyDecision::Deny(format!(
@@ -291,6 +298,10 @@ impl ToolRegistry {
 
     pub fn builtin_ids(&self) -> Vec<&'static str> {
         self.builtin.iter().map(|t| t.id()).collect()
+    }
+
+    pub fn builtin_effect(&self, id: &str) -> Option<ToolEffect> {
+        self.builtin.iter().find(|t| t.id() == id).map(|t| t.effect())
     }
 
     pub fn is_tool_enabled(&self, id: &str) -> bool {
@@ -532,6 +543,7 @@ impl ToolRegistry {
             }
             if let crate::hooks::HookOutcome::Block { reason } = crate::hooks::run_hooks(
                 &self.context.workspace_dir,
+                !self.context.unattended || self.context.settings.unattended_shell_enabled(),
                 crate::hooks::HookEvent::PreToolUse,
                 resolved_name,
                 &json!({ "tool": resolved_name, "arguments": args }),
@@ -573,6 +585,7 @@ impl ToolRegistry {
                 feedback: Some(hook_note),
             } = crate::hooks::run_hooks(
                 &self.context.workspace_dir,
+                !self.context.unattended || self.context.settings.unattended_shell_enabled(),
                 crate::hooks::HookEvent::PostToolUse,
                 resolved_name,
                 &json!({ "tool": resolved_name, "arguments": args }),

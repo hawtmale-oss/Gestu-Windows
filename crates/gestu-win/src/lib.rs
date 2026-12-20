@@ -577,7 +577,11 @@ See https://example.com/raw-url for details.";
 
         // Elevation via full_access_mode
         settings.set_full_access_mode(true);
-        assert!(policy.is_tool_allowed("execute_shell_command"));
+        assert!(!policy.is_tool_allowed("send_email"));
+        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        for tool in ["execute_shell_command", "bg_start", "bg_stop"] {
+            assert!(!policy.is_tool_allowed(tool));
+        }
         assert!(policy.is_tool_allowed("send_email"));
         settings.set_full_access_mode(false);
 

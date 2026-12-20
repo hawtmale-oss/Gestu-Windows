@@ -291,8 +291,8 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             card_ids::TOOLS_ADMIN,
             SettingsSection::Tools,
             "Windows Administrator & Safety Gates",
-            "UAC elevation status, confirm destructive actions, root/host shell & unattended root",
-            "admin administrator uac elevation confirm destructive root host shell unattended scheduler safety permission",
+            "UAC elevation status, confirm destructive actions, administrator requests and background PowerShell",
+            "admin administrator uac elevation confirm destructive root host shell unattended scheduler safety permission powershell background",
         ),
         (
             "tools-switches",
@@ -502,8 +502,8 @@ pub fn build_settings_search_index(ctrl: &AppController) -> Vec<SettingsSearchEn
             id: format!("dyn-tool-{tool_id}"),
             card_id: card_ids::TOOLS_SWITCHES.to_string(),
             section: SettingsSection::Tools,
-            title: tool_id.to_string(),
-            subtitle: format!("Built-in tool ({})", super::categorize_tool(tool_id)),
+            title: super::sections_platform::tool_title(tool_id),
+            subtitle: format!("{} · {tool_id}", super::categorize_tool(tool_id)),
             keywords: format!("tool {} {}", tool_id, tool_id.replace('_', " ")),
             is_dynamic: true,
         });

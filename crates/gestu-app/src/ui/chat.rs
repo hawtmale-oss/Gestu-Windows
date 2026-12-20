@@ -722,18 +722,19 @@ pub fn render_chat(
             }
             row
         })
-        // Sleek bottom-right scroll-follow pill above the composer (no lonely padlock!).
+        // Reserve the full control height outside the message viewport.
         .when(show_jump || show_following_pill, |el| {
             el.child(
                 div()
                     .relative()
                     .w_full()
-                    .h(px(0.0))
+                    .h(px(40.0))
+                    .flex_shrink_0()
                     .child(
                         div()
                             .absolute()
-                            .bottom(px(8.0))
-                            .right(px(28.0))
+                            .bottom(px(4.0))
+                            .right(px(12.0))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -2007,7 +2008,11 @@ pub fn render_chat(
                     req.title,
                     approval_depth_suffix(ctrl.gates.action.pending_count())
                 ),
-                &req.target_name,
+                &if req.action_type == gestu_tools::gates::DestructiveActionType::ShellCommand {
+                    let folder = req.details.iter().find(|(k, _)| k == "Workspace").map(|(_, v)| v.as_str()).unwrap_or("Default workspace");
+                    let command = req.details.iter().find(|(k, _)| k == "Command").map(|(_, v)| v.as_str()).unwrap_or(&req.target_name);
+                    format!("PowerShell · current process privileges · {folder}\n{command}\nAllow once or choose a session grant. Audit in Settings → Tools.")
+                } else { req.target_name.clone() },
                 move || {
                     g_allow.respond(req_id, true);
                 },
@@ -2025,7 +2030,7 @@ pub fn render_chat(
                 "gate-root",
                 palette,
                 &format!(
-                    "Administrator shell approval{}",
+                    "Allow this administrator command once?{}",
                     approval_depth_suffix(ctrl.gates.root.pending_count())
                 ),
                 &req.command,
@@ -3008,13 +3013,21 @@ fn render_voice_card(
     let c_toggle_hdr = ctrl.clone();
     let c_toggle_btn = ctrl.clone();
     let line = hairline(palette);
-    let engine_label = if hands_free {
-        "Hey Gestu · Mic on · F9 to end".to_string()
-    } else if let Some(sel) = ctrl.active_sherpa_selection() {
-        format!("{} · F9 to end", sel.full_label())
-    } else {
-        "Windows voice · F9 to end".to_string()
-    };
+    let mic = if voice_phase == crate::voice::VoicePhase::Waiting {
+        "Listening for wake word"
+    } else if is_dictating || persistent_mic {
+        if is_barge_in { "Listening for interruptions" } else { "Mic active" }
+    } else if voice_phase == crate::voice::VoicePhase::Starting {
+        "Starting mic"
+    } else if voice_phase == crate::voice::VoicePhase::Off {
+        "Mic off"
+    } else { "Mic paused" };
+    let hotkey = if voice_phase == crate::voice::VoicePhase::Waiting {
+        "F9 wakes"
+    } else if ctrl.settings.wake_word_always_on() && ctrl.speech_pack.ready.load(Ordering::Acquire) {
+        "F9 returns to standby"
+    } else { "F9 ends voice" };
+    let engine_label = format!("{mic} · {hotkey}");
     let single_line_preview = heard
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -3234,11 +3247,11 @@ fn render_voice_card(
                             cx.refresh_windows();
                         })
                         .child(icon(
-                            IconName::MicOff,
+                            IconName::Square,
                             px(13.0),
                             argb_to_hsla(palette.on_error_container),
                         ))
-                        .when(!compact, |b| b.child("End")),
+                        .child("End"),
                 )
                 // Collapse / Expand toggle so the user can shrink the voice response box
                 // and read along with the full chat output above.
@@ -3282,6 +3295,16 @@ fn render_voice_card(
                         .when(!compact, |b| b.child(if collapsed { "Show" } else { "Hide" })),
                 ),
         )
+        .when(!collapsed, |card| {
+            let wake = if hands_free { "“Hey Gestu” to wake · " } else { "" };
+            let interrupt = if persistent_mic { "“Hold on” to interrupt · " } else { "" };
+            card.child(div().w_full().text_size(px(12.)).line_height(px(17.))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child(ctrl.voice_route_summary()))
+                .child(div().w_full().text_size(px(12.)).line_height(px(17.))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child(format!("{wake}{interrupt}“Stop listening” ends voice · “Stop control” halts PC control")))
+        })
         // Expanded spoken transcript (capped at 136px scrollable so it never obscures the chat)
         .when(!collapsed, |card| {
             card.child(
