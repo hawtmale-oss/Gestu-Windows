@@ -51,6 +51,18 @@ pub enum DestructiveActionType {
 }
 
 impl DestructiveActionType {
+    /// Only offer session consent for actions that can actually remember it.
+    pub fn allows_session_consent(self) -> bool {
+        !matches!(
+            self,
+            Self::HostFileDelete
+                | Self::EmailSend
+                | Self::EmailDelete
+                | Self::CommitmentChange
+                | Self::TaskCancel
+        )
+    }
+
     pub fn is_mandatory(self) -> bool {
         !matches!(self, Self::DeviceToggle | Self::Other)
     }
@@ -305,7 +317,7 @@ impl ActionConfirmationGate {
                         .insert(prefix);
                 }
             }
-            DestructiveActionType::HostFileDelete | DestructiveActionType::EmailSend => {
+            kind if !kind.allows_session_consent() => {
                 // High-impact irreversible actions never auto-allow for the entire session.
             }
             other => {
@@ -704,9 +716,9 @@ impl MemoryConsentGate {
                 id: s.request.id,
                 kind: "memory",
                 summary: if s.request.is_forget {
-                    format!("Forget memory: {}", s.request.key)
+                    format!("Forget {}: {}", s.request.key, s.request.content)
                 } else {
-                    format!("Remember memory: {}: {}", s.request.key, s.request.content)
+                    format!("{}: {}", s.request.key, s.request.content)
                 },
             })
             .collect()
@@ -740,13 +752,6 @@ impl MemoryConsentGate {
         if !self.settings.is_memory_writes_enabled() {
             return MemoryConsentOutcome::Dismiss;
         }
-        if is_effective_full_access(&self.settings) {
-            return if is_forget {
-                MemoryConsentOutcome::Forget
-            } else {
-                MemoryConsentOutcome::Keep
-            };
-        }
         let id = fresh_request_id();
         let req = MemoryConsentRequest {
             id,
@@ -767,6 +772,7 @@ impl MemoryConsentGate {
             .await
             .ok()
             .and_then(|r| r.ok())
+            .filter(|_| self.settings.is_memory_writes_enabled())
             .unwrap_or(MemoryConsentOutcome::Dismiss)
     }
 }
@@ -996,8 +1002,8 @@ impl SoulPromotionGate {
     }
 
     pub async fn request_promotion(&self, addition: &str, reason: &str) -> bool {
-        if is_effective_full_access(&self.settings) {
-            return true;
+        if !self.settings.is_memory_writes_enabled() {
+            return false;
         }
         let id = fresh_request_id();
         let req = SoulPromotionRequest {
@@ -1020,6 +1026,7 @@ impl SoulPromotionGate {
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or(false)
+            && self.settings.is_memory_writes_enabled()
     }
 }
 
@@ -1079,6 +1086,80 @@ mod tests {
 
     fn test_settings() -> AppSettings {
         AppSettings::new(Arc::new(InMemorySettings::new()))
+    }
+
+    #[tokio::test]
+    async fn consent_parity_never_remembers_one_shot_approval() {
+        let gate = ActionConfirmationGate::new(test_settings(), None);
+        for kind in [
+            DestructiveActionType::EmailDelete,
+            DestructiveActionType::CommitmentChange,
+            DestructiveActionType::TaskCancel,
+            DestructiveActionType::EmailSend,
+            DestructiveActionType::HostFileDelete,
+        ] {
+            let pending = gate.confirm_action_mandatory(kind, "Test", "first", vec![], "", None);
+            tokio::pin!(pending);
+            tokio::select! { biased; _ = &mut pending => panic!("unexpected approval"), _ = tokio::task::yield_now() => {} }
+            assert!(gate.respond_allow_session(gate.current_pending().unwrap().id));
+            assert!(pending.await);
+            assert!(
+                !gate.is_session_allowed(kind, None),
+                "{kind:?} leaked session consent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn consent_parity_full_access_does_not_decide_personal_memory() {
+        let settings = test_settings();
+        settings.set_memory_enabled(true);
+        settings.set_memory_writes_enabled(true);
+        settings.set_full_access_mode(true);
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        let memory = MemoryConsentGate::new(settings.clone());
+        let soul = SoulPromotionGate::new(settings.clone());
+        let proposal = memory.request("units", "Use metric units", false);
+        let promotion = soul.request_promotion("Use metric units", "test");
+        tokio::pin!(proposal, promotion);
+        tokio::select! { biased;
+            _ = &mut proposal => panic!("unexpected memory decision"),
+            _ = &mut promotion => panic!("unexpected promotion decision"),
+            _ = tokio::task::yield_now() => {}
+        }
+        settings.set_memory_writes_enabled(false);
+        assert!(memory.respond(
+            memory.current_pending().unwrap().id,
+            MemoryConsentOutcome::Keep
+        ));
+        assert!(soul.respond(soul.current_pending().unwrap().id, true));
+        assert_eq!(proposal.await, MemoryConsentOutcome::Dismiss);
+        assert!(!promotion.await);
+    }
+
+    #[tokio::test]
+    async fn approval_preserves_review_details_for_forgetting() {
+        let settings = test_settings();
+        settings.set_memory_enabled(true);
+        settings.set_memory_writes_enabled(true);
+        let gate = MemoryConsentGate::new(settings);
+        let request = gate.request(
+            "units",
+            "Use metric units\nAlso remove matching pending proposals.",
+            true,
+        );
+        tokio::pin!(request);
+        tokio::select! { biased;
+            _ = &mut request => panic!("forgot without review"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let row = gate.pending_queue().pop().unwrap();
+        assert!(row.summary.contains("Use metric units"));
+        assert!(row.summary.contains("remove matching pending proposals"));
+        assert!(gate.respond(row.id, MemoryConsentOutcome::Dismiss));
+        assert_eq!(request.await, MemoryConsentOutcome::Dismiss);
     }
 
     #[test]

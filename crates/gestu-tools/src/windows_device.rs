@@ -24,6 +24,84 @@ use crate::gates::DestructiveActionType;
 use crate::registry::{Tool, ToolContext, ToolEffect};
 use crate::scoped_fs::ScopedHostFileResolver;
 
+/// A battery-only answer must not include the other device-state fields.
+pub struct BatteryStatusTool;
+
+fn battery_snapshot(power: SYSTEM_POWER_STATUS) -> Value {
+    let mut result = json!({"success": true});
+    if power.ACLineStatus <= 1 {
+        result["ac_online"] = json!(power.ACLineStatus == 1);
+    }
+    // Windows reports 255 for an unknown flag byte and 128 when no battery is installed.
+    if power.BatteryFlag != 255 {
+        let present = power.BatteryFlag & 128 == 0;
+        result["battery_present"] = json!(present);
+        if !present {
+            return result;
+        }
+        result["is_charging"] = json!(power.BatteryFlag & 8 != 0);
+    }
+    if power.BatteryLifePercent <= 100 {
+        result["battery_percent"] = json!(power.BatteryLifePercent);
+    }
+    result
+}
+
+impl Tool for BatteryStatusTool {
+    fn id(&self) -> &'static str {
+        "get_battery_status"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "Check PC power, battery presence, charge and percentage when available."
+                .into(),
+            parameters: json!({"type":"object","properties":{}}),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        _args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if !ctx.still_allowed(self) {
+                return json!({"success": false, "error": "Power status is disabled."});
+            }
+            let mut status = SYSTEM_POWER_STATUS::default();
+            if unsafe { GetSystemPowerStatus(&mut status) }.is_err() {
+                return json!({"success": false, "error": "Windows power status is unavailable."});
+            }
+            battery_snapshot(status)
+        })
+    }
+}
+
+#[test]
+fn battery_snapshot_omits_unknown_values_and_other_device_details() {
+    let snapshot = |flags, percent| {
+        battery_snapshot(SYSTEM_POWER_STATUS {
+            ACLineStatus: 1,
+            BatteryFlag: flags,
+            BatteryLifePercent: percent,
+            ..Default::default()
+        })
+    };
+    assert_eq!(snapshot(255, 255), json!({"success":true,"ac_online":true}));
+    assert_eq!(
+        snapshot(128, 0),
+        json!({"success":true,"ac_online":true,"battery_present":false})
+    );
+    assert_eq!(
+        snapshot(8, 77),
+        json!({"success":true,"ac_online":true,"battery_present":true,
+        "battery_percent":77,"is_charging":true})
+    );
+}
+
 pub struct DeviceStateTool;
 impl Tool for DeviceStateTool {
     fn id(&self) -> &'static str {
@@ -388,6 +466,7 @@ fn resolve_open_target(raw: &str, ctx: &ToolContext) -> Option<std::path::PathBu
 pub fn windows_device_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(DeviceStateTool),
+        Arc::new(BatteryStatusTool),
         Arc::new(SetVolumeTool),
         Arc::new(MediaControlTool),
         Arc::new(OpenFileTool),

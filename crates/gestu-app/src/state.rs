@@ -3711,7 +3711,13 @@ impl AppController {
             self.refresh_saved_conversation(&conv_id);
         }
 
-        self.spawn_turn_from_history(conv_id, history_snapshot, None, None);
+        let evidence = (from_composer
+            && user_msg.attachments.is_empty()
+            && trimmed == raw_text.trim()
+            && expanded_text == trimmed
+            && !trimmed.starts_with('/'))
+        .then_some(trimmed);
+        self.spawn_turn_from_history(conv_id, history_snapshot, None, None, evidence);
     }
 
     pub fn edit_and_resend_message(self: &Arc<Self>, msg_index: usize, new_text: String) {
@@ -3754,7 +3760,12 @@ impl AppController {
 
         write_recover(&self.message_versions).truncate_from(&conv_id, msg_index);
         self.rewrite_persisted_messages(&conv_id, &history_snapshot);
-        self.spawn_turn_from_history(conv_id, history_snapshot, None, None);
+        let evidence = history_snapshot
+            .last()
+            .filter(|m| m.attachments.is_empty() && m.ui_submission.is_none())
+            .map(|m| m.text())
+            .filter(|s| !s.starts_with('/'));
+        self.spawn_turn_from_history(conv_id, history_snapshot, None, None, evidence);
     }
 
     pub fn regenerate_assistant_message(self: &Arc<Self>, msg_index: usize) {
@@ -3788,7 +3799,7 @@ impl AppController {
             }
         }
         self.rewrite_persisted_messages(&conv_id, &history_snapshot);
-        self.spawn_turn_from_history(conv_id, history_snapshot, Some(msg_index), None);
+        self.spawn_turn_from_history(conv_id, history_snapshot, Some(msg_index), None, None);
     }
 
     pub fn retry_failed_message(self: &Arc<Self>, msg_index: usize) {
@@ -3812,7 +3823,7 @@ impl AppController {
             list.clone()
         };
         self.rewrite_persisted_messages(&conv_id, &history_snapshot);
-        self.spawn_turn_from_history(conv_id, history_snapshot, None, None);
+        self.spawn_turn_from_history(conv_id, history_snapshot, None, None, None);
     }
 
     pub fn switch_message_version(&self, msg_index: usize, delta: isize) {
@@ -3935,6 +3946,7 @@ impl AppController {
         history_snapshot: Vec<ChatMessage>,
         version_slot: Option<usize>,
         preferred_instance_id: Option<String>,
+        commitment_evidence: Option<String>,
     ) {
         // S1b: stream buffers / status / start stamp / steering /
         // cancel all live on the ORIGINATING conversation's runtime.
@@ -4586,9 +4598,7 @@ impl AppController {
             );
             let turn_registry = this.registry.with_context_keeping_shared_folders(turn_ctx);
 
-            let turn_res = this
-                .engine
-                .run_turn_with_options(
+            let turn = this.engine.run_turn_with_options(
                     TurnParams {
                         candidates,
                         history: request_history_seed,
@@ -4600,8 +4610,8 @@ impl AppController {
                     Some(&ev_tx),
                     Some(&cancel_rx),
                     turn_opts,
-                )
-                .await;
+                );
+            let turn_res = gestu_tools::turn::with_user_text(commitment_evidence, turn).await;
 
             if let Err(LlmError::QuotaExceeded {
                 is_free_tier,
@@ -8027,6 +8037,7 @@ pub fn send_pm_chat_message(
         } else {
             None
         },
+        None,
     );
     Ok(())
 }

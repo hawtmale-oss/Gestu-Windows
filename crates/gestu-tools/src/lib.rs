@@ -23,6 +23,7 @@ pub mod skills;
 pub mod subagent;
 pub mod tool_results;
 pub mod tracking;
+pub mod turn;
 pub mod win_sandbox;
 pub mod windows_device;
 
@@ -933,6 +934,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    pub(crate) async fn approve_memory(
+        settings: &AppSettings,
+        workspace: &std::path::Path,
+        name: &str,
+        args: Value,
+    ) -> gestu_llm::engine::ToolExecutionOutput {
+        use crate::gates::{ConsentGates, MemoryConsentOutcome};
+        let mut ctx = test_context(settings.clone(), workspace.to_path_buf());
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        Arc::get_mut(&mut ctx).unwrap().gates = Some(gates.clone());
+        let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
+        let soul = matches!(name, "promote_learning" | "update_soul");
+        let mut notices = if soul {
+            gates.soul.subscribe()
+        } else {
+            gates.memory.subscribe()
+        };
+        notices.borrow_and_update();
+        let call = reg.invoke_by_name(name, args);
+        tokio::pin!(call);
+        tokio::select! {
+            _ = &mut call => panic!("{name} bypassed approval"),
+            note = notices.changed() => note.unwrap(),
+        }
+        if soul {
+            assert!(
+                gates
+                    .soul
+                    .respond(gates.soul.current_pending().unwrap().id, true)
+            );
+        } else {
+            let request = gates.memory.current_pending().unwrap();
+            let choice = if request.is_forget {
+                MemoryConsentOutcome::Forget
+            } else {
+                MemoryConsentOutcome::Keep
+            };
+            assert!(gates.memory.respond(request.id, choice));
+        }
+        call.await
+    }
+
     #[tokio::test]
     async fn desktop_p0_tools_open_url_memory_log_promote_notification_and_fs_metadata() {
         // open_url validation
@@ -962,12 +1005,13 @@ mod tests {
         let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
 
         // memory_log & memory_search
-        let logged = reg
-            .invoke_by_name(
-                "memory_log",
-                json!({ "content": "Finished Wave 2a backend tools", "tags": ["wave2a", "tools"] }),
-            )
-            .await;
+        let logged = approve_memory(
+            &settings,
+            &tmp,
+            "memory_log",
+            json!({ "content": "Finished Wave 2a backend tools", "tags": ["wave2a", "tools"] }),
+        )
+        .await;
         assert!(logged.succeeded, "memory_log failed: {}", logged.content);
 
         let searched = reg
@@ -980,18 +1024,21 @@ mod tests {
         settings
             .raw()
             .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
-        let _ = reg
-            .invoke_by_name(
-                "memory_store",
-                json!({ "key": "coding_style", "content": "Prefer explicit Rust error types" }),
-            )
-            .await;
-        let promoted = reg
-            .invoke_by_name(
-                "promote_learning",
-                json!({ "key": "coding_style", "reason": "Consistent user preference" }),
-            )
-            .await;
+        let saved = approve_memory(
+            &settings,
+            &tmp,
+            "memory_store",
+            json!({ "key": "coding_style", "content": "Prefer explicit Rust error types" }),
+        )
+        .await;
+        assert!(saved.succeeded);
+        let promoted = approve_memory(
+            &settings,
+            &tmp,
+            "promote_learning",
+            json!({ "key": "coding_style", "reason": "Consistent user preference" }),
+        )
+        .await;
         assert!(
             promoted.succeeded,
             "promote_learning failed: {}",
@@ -1619,7 +1666,7 @@ mod tests {
         let ctx = test_context(settings.clone(), tmp.clone());
         let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
 
-        // Total Privacy Mode hard-blocks ALL 7 email tools
+        // Total Privacy Mode hard-blocks all email tools
         settings.set_total_privacy_mode(true);
         for (tool_name, args) in [
             (
@@ -1627,6 +1674,7 @@ mod tests {
                 json!({ "email": "u@gmail.com", "password": "pw" }),
             ),
             ("list_email_accounts", json!({})),
+            ("list_email_folders", json!({})),
             ("list_emails", json!({})),
             ("read_email", json!({ "uid": 1 })),
             ("search_emails", json!({ "query": "invoice" })),
@@ -1673,8 +1721,13 @@ mod tests {
         let imap_port = imap_listener.local_addr().unwrap().port();
         let commands = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let observed = commands.clone();
+        let scenario = Arc::new(std::sync::Mutex::new("normal"));
+        let state = scenario.clone();
+        let live = settings.clone();
         let imap_task = tokio::spawn(async move {
-            for connection in 0..6 {
+            loop {
+                let state = state.clone();
+                let live = live.clone();
                 let observed = observed.clone();
                 let Ok((mut sock, _)) = imap_listener.accept().await else {
                     break;
@@ -1692,29 +1745,91 @@ mod tests {
                             let mut parts = line.splitn(2, ' ');
                             let tag = parts.next().unwrap_or("A0");
                             let rest = parts.next().unwrap_or("").trim();
-                            if rest.starts_with("SELECT ")
-                                || rest.starts_with("UID SEARCH")
-                                || rest.starts_with("UID STORE")
-                                || rest.contains("EXPUNGE")
-                            {
+                            if !rest.starts_with("LOGIN ") {
                                 observed.lock().unwrap().push(rest.to_owned());
                             }
-                            if rest == "CAPABILITY" {
-                                let extension = if connection == 4 { "" } else { " UIDPLUS" };
+                            let case = *state.lock().unwrap();
+                            let data = match rest {
+                                "CAPABILITY" if case == "uidplus" => {
+                                    "* CAPABILITY IMAP4rev1 UIDPLUS\r\n"
+                                }
+                                "CAPABILITY" => "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n",
+                                "LIST \"\" \"*\"" => match case {
+                                    "many folders" => {
+                                        let rows = (0..52)
+                                            .map(|n| format!("* LIST () \"/\" Box{n:02}\r\n"))
+                                            .collect::<String>();
+                                        let _ = sock
+                                            .write_all(
+                                                format!("{rows}{tag} OK done\r\n").as_bytes(),
+                                            )
+                                            .await;
+                                        continue;
+                                    }
+                                    "hidden trash" => {
+                                        "* LIST (\\Trash \\NoSelect) \"/\" Bin\r\n* LIST () \"/\" \"Deleted Items\"\r\n"
+                                    }
+                                    "list private" => {
+                                        live.set_total_privacy_mode(true);
+                                        "* LIST () \"/\" Secret\r\n"
+                                    }
+                                    "parent disabled" => {
+                                        live.set_tool_enabled("list_emails", false);
+                                        "* LIST () \"/\" Secret\r\n"
+                                    }
+                                    "list revoked" => {
+                                        live.set_tool_enabled("list_email_folders", false);
+                                        "* LIST () \"/\" Secret\r\n"
+                                    }
+                                    "malformed" => "* LIST () \"/\" \"broken\r\n",
+                                    "quoted" => {
+                                        "* LIST (\\Noselect) \"/\" Root\r\n* LIST () \"/\" \"Box \\\"X\\\"\"\r\n"
+                                    }
+                                    "missing" => "* LIST () \"/\" Archive\r\n",
+                                    "noselect" => "* LIST (\\Trash \\NoSelect) \"/\" Bin\r\n",
+                                    "ambiguous" => {
+                                        "* LIST (\\Trash) \"/\" A\r\n* LIST (\\Trash) \"/\" B\r\n"
+                                    }
+                                    "aliases" => "* LIST () \"/\" Trash\r\n* LIST () \"/\" Bin\r\n",
+                                    "renamed" => "* LIST (\\Trash) \"/\" Other\r\n",
+                                    "conventional" => "* LIST () \"/\" \"Deleted Items\"\r\n",
+                                    _ => {
+                                        "* LIST () \"/\" Trash\r\n* LIST (\\HasNoChildren \\Trash) \"/\" \"[Mail]/Bin\"\r\n"
+                                    }
+                                },
+                                "EXAMINE \"[Mail]/Bin\"" if case == "replaced bin" => {
+                                    "* OK [UIDVALIDITY 91] changed\r\n"
+                                }
+                                "EXAMINE \"[Mail]/Bin\""
+                                | "EXAMINE \"Other\""
+                                | "EXAMINE \"Deleted Items\"" => "* OK [UIDVALIDITY 90] trash\r\n",
+                                "EXAMINE \"Receipts\""
+                                | "SELECT \"Receipts\""
+                                | "EXAMINE \"INBOX\"" => match case {
+                                    "no validity" => "* 1 EXISTS\r\n",
+                                    "replaced source" => "* OK [UIDVALIDITY 22] changed\r\n",
+                                    _ => "* OK [UIDVALIDITY 21] source\r\n",
+                                },
+                                "UID SEARCH UID 42" if case == "gone" => "* SEARCH\r\n",
+                                _ if rest.starts_with("UID SEARCH") => {
+                                    if case == "late disable" {
+                                        live.set_tool_enabled("delete_email", false);
+                                    }
+                                    "* SEARCH 42\r\n"
+                                }
+                                _ if rest.starts_with("UID MOVE ") && case == "move refused" => {
+                                    let _ = sock
+                                        .write_all(format!("{tag} NO denied\r\n").as_bytes())
+                                        .await;
+                                    continue;
+                                }
+                                _ if rest.starts_with("UID MOVE ") && case == "no-op" => "",
+                                _ if rest.starts_with("UID MOVE ") => "* 1 EXPUNGE\r\n",
+                                _ => "",
+                            };
+                            if !data.is_empty() {
                                 let _ = sock
-                                    .write_all(
-                                        format!(
-                                            "* CAPABILITY IMAP4rev1{extension}\r\n{tag} OK\r\n"
-                                        )
-                                        .as_bytes(),
-                                    )
-                                    .await;
-                            } else if rest.starts_with("UID SEARCH") {
-                                let _ = sock
-                                    .write_all(
-                                        format!("* SEARCH 42\r\n{tag} OK SEARCH done\r\n")
-                                            .as_bytes(),
-                                    )
+                                    .write_all(format!("{data}{tag} OK done\r\n").as_bytes())
                                     .await;
                             } else if rest.contains("HEADER.FIELDS") {
                                 let hdr = "Subject: Mock Mail\r\nFrom: sender@example.com\r\nTo: me@local.test\r\nDate: Tue, 2 Jan 2026\r\n";
@@ -1818,6 +1933,92 @@ mod tests {
             setup_local.content
         );
 
+        for invalid in [
+            json!({"account_id":"not-configured"}),
+            json!({"account_id":"me@local.test","account":"other"}),
+            json!({"offset":-1}),
+            json!({"limit":0}),
+            json!({"limit":"5"}),
+            json!({"folder":"Trash"}),
+        ] {
+            assert!(
+                !reg.invoke_by_name("list_email_folders", invalid)
+                    .await
+                    .succeeded
+            );
+        }
+        assert!(commands.lock().unwrap().is_empty());
+        for (case, args, expected) in [
+            (
+                "normal",
+                json!({"account_id":"me@local.test"}),
+                json!([
+                  {"name":"Trash","is_trash":false},{"name":"[Mail]/Bin","is_trash":true}
+                ]),
+            ),
+            (
+                "conventional",
+                json!({"account":"me@local.test"}),
+                json!([{"name":"Deleted Items","is_trash":true}]),
+            ),
+            (
+                "ambiguous",
+                json!({}),
+                json!([{"name":"A","is_trash":false},{"name":"B","is_trash":false}]),
+            ),
+            (
+                "hidden trash",
+                json!({}),
+                json!([{"name":"Deleted Items","is_trash":false}]),
+            ),
+            (
+                "quoted",
+                json!({}),
+                json!([{"name":"Box \"X\"","is_trash":false}]),
+            ),
+            (
+                "many folders",
+                json!({"offset":50,"limit":2}),
+                json!([{"name":"Box50","is_trash":false},{"name":"Box51","is_trash":false}]),
+            ),
+        ] {
+            *scenario.lock().unwrap() = case;
+            let response = reg.invoke_by_name("list_email_folders", args).await;
+            assert!(response.succeeded, "{case}: {}", response.content);
+            let payload: Value = serde_json::from_str(&response.content).unwrap();
+            assert_eq!(payload["account"], "me@local.test");
+            assert_eq!(payload["folders"], expected);
+            assert!(payload["next_offset"].is_null());
+        }
+        let first = reg
+            .invoke_by_name("list_email_folders", json!({"limit":200}))
+            .await;
+        let page: Value = serde_json::from_str(&first.content).unwrap();
+        assert_eq!(page["folders"].as_array().unwrap().len(), 50);
+        assert_eq!(page["next_offset"], 50);
+        for case in [
+            "malformed",
+            "list revoked",
+            "list private",
+            "parent disabled",
+        ] {
+            *scenario.lock().unwrap() = case;
+            let response = reg.invoke_by_name("list_email_folders", json!({})).await;
+            assert!(!response.succeeded && !response.content.contains("Secret"));
+            settings.set_tool_enabled("list_email_folders", true);
+            settings.set_tool_enabled("list_emails", true);
+            settings.set_total_privacy_mode(false);
+        }
+        *scenario.lock().unwrap() = "normal";
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| matches!(c.as_str(), r#"LIST "" "*""# | "LOGOUT"))
+        );
+        commands.lock().unwrap().clear();
+
         let listed = reg.invoke_by_name("list_emails", json!({})).await;
         assert!(listed.succeeded, "list_emails failed: {}", listed.content);
         assert!(listed.content.contains("Mock Mail"));
@@ -1882,22 +2083,14 @@ mod tests {
         ] {
             assert!(!reg.invoke_by_name(tool, args).await.succeeded);
         }
-        // A mailbox-wide EXPUNGE would erase unrelated messages flagged by other clients.
-        let target = json!({"uid":42,"folder":"Receipts","account_id":"me@local.test"});
-        let unsupported = reg.invoke_by_name("delete_email", target.clone()).await;
-        assert!(!unsupported.succeeded && unsupported.content.contains("UIDPLUS"));
-        assert!(
-            !commands
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|s| s.starts_with("UID STORE"))
+        let unconfirmed = reg.invoke_by_name("delete_email", json!({"uid":42})).await;
+        assert!(!unconfirmed.succeeded, "{}", unconfirmed.content);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&unconfirmed.content).unwrap()["policy_denied"],
+            true
         );
-        let deleted = reg.invoke_by_name("delete_email", target).await;
-        assert!(deleted.succeeded, "{}", deleted.content);
-        let observed = commands.lock().unwrap().clone();
-        assert!(observed.contains(&"UID EXPUNGE 42".to_string()));
-        assert!(!observed.contains(&"EXPUNGE".to_string()));
+        assert_eq!(*commands.lock().unwrap(), observed);
+        commands.lock().unwrap().clear();
 
         let send_res = reg
             .invoke_by_name(
@@ -1963,6 +2156,127 @@ mod tests {
             assert!(!result.succeeded && result.content.contains("access changed"));
             gated_ctx.settings.set_total_privacy_mode(false);
         }
+
+        // No mutation may occur unless the approved UID and both mailboxes still match.
+        let target = json!({"account_id":"me@local.test","uid":42,"folder":"Receipts"});
+        let gate = &gated_ctx.gates.as_ref().unwrap().action;
+        let mut notices = gate.subscribe();
+        for case in [
+            "uidplus",
+            "missing",
+            "noselect",
+            "hidden trash",
+            "ambiguous",
+            "aliases",
+            "no validity",
+            "gone",
+            "already trash",
+            "padded source",
+            "permanent",
+        ] {
+            *scenario.lock().unwrap() = case;
+            let mut args = target.clone();
+            if case == "already trash" {
+                args["folder"] = json!("[Mail]/Bin");
+            }
+            if case == "padded source" {
+                args["folder"] = json!(" Receipts");
+            }
+            if case == "permanent" {
+                args["permanent"] = json!(true);
+            }
+            notices.borrow_and_update();
+            tokio::select! {
+                result = gated_reg.invoke_by_name("delete_email", args) => assert!(!result.succeeded, "{case}"),
+                _ = notices.changed() => panic!("unsafe target reached consent: {case}"),
+            }
+        }
+        let settings = &gated_ctx.settings;
+        let store = gestu_storage::EmailAccountStore::new(settings.clone());
+        let original = store.default_account().unwrap();
+        for case in [
+            "normal",
+            "decline",
+            "disable",
+            "account",
+            "late disable",
+            "replaced source",
+            "replaced bin",
+            "renamed",
+            "gone",
+            "uidplus",
+            "move refused",
+            "no-op",
+            "conventional",
+        ] {
+            let dest = if case == "conventional" {
+                "Deleted Items"
+            } else {
+                "[Mail]/Bin"
+            };
+            *scenario.lock().unwrap() = if case == "conventional" {
+                case
+            } else {
+                "normal"
+            };
+            notices.borrow_and_update();
+            let call = gated_reg.invoke_by_name("delete_email", target.clone());
+            tokio::pin!(call);
+            tokio::select! {
+                result = &mut call => panic!("{case} bypassed approval: {}", result.content),
+                note = notices.changed() => note.unwrap(),
+            }
+            let pending = gate.current_pending().unwrap();
+            assert_eq!(pending.action_type, DestructiveActionType::EmailDelete);
+            assert_eq!(pending.destination, dest);
+            for visible in ["me@local.test", "Receipts", "UID 42", dest] {
+                assert!(pending.target_name.contains(visible), "{visible}");
+            }
+            for field in ["me@local.test", "Receipts", "42", "21", "90", dest] {
+                assert!(
+                    pending.details.iter().any(|(_, value)| value == field),
+                    "{field}"
+                );
+            }
+            *scenario.lock().unwrap() = case;
+            match case {
+                "disable" => settings.set_tool_enabled("delete_email", false),
+                "account" => assert!(store.remove("me@local.test")),
+                _ => {}
+            }
+            if case == "normal" {
+                assert!(gate.respond_allow_session(pending.id));
+            } else {
+                assert!(gate.respond(pending.id, case != "decline"));
+            }
+            let result = call.await;
+            let success = matches!(case, "normal" | "conventional");
+            assert_eq!(result.succeeded, success, "{case}: {}", result.content);
+            if success {
+                let payload: Value = serde_json::from_str(&result.content).unwrap();
+                assert_eq!(payload["destination_folder"], dest);
+                assert_eq!(payload["moved_uid"], 42);
+            }
+            let wire = std::mem::take(&mut *commands.lock().unwrap());
+            let writes: Vec<_> = wire
+                .iter()
+                .filter(|cmd| {
+                    !matches!(
+                        cmd.split_whitespace().next(),
+                        Some("EXAMINE" | "SELECT" | "LIST" | "CAPABILITY" | "LOGOUT")
+                    ) && !cmd.starts_with("UID SEARCH ")
+                })
+                .cloned()
+                .collect();
+            if success || matches!(case, "move refused" | "no-op") {
+                assert_eq!(writes, [format!("UID MOVE 42 \"{dest}\"")]);
+            } else {
+                assert!(writes.is_empty(), "{case}: {writes:?}");
+            }
+            settings.set_tool_enabled("delete_email", true);
+            store.upsert(original.clone());
+        }
+        *scenario.lock().unwrap() = "normal";
 
         let declined_send = gated_reg
             .invoke_by_name(

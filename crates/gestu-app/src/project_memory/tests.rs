@@ -38,7 +38,7 @@ fn confirmation_never_evicts_or_rewrites_other_facts() {
             .is_err()
     );
     let queued = MemoryConsentQueueStore::new(s);
-    queued.enqueue("Queued", "hold", GENERAL);
+    queued.enqueue("Queued", "hold", GENERAL).unwrap();
     for (k, v) in [("Queued", "other"), ("unique", "hold")] {
         assert!(m.keep_project_fact(None, k, v, GENERAL, "project").is_err());
     }

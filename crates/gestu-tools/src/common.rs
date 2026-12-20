@@ -1175,6 +1175,151 @@ fn detect_skill_overlap_warning(
     None
 }
 
+use crate::gates::MemoryConsentOutcome;
+use gestu_storage::{
+    MemoryConsentClassifier, MemoryConsentQueueStore, MemoryWriteDecision, MemoryWriteRequest,
+    MemoryWriteTool,
+};
+
+fn memory_error(error: &str) -> Value {
+    json!({"success":false, "error":error})
+}
+
+async fn approve_memory_change(
+    ctx: &ToolContext,
+    tool: &dyn Tool,
+    key: &str,
+    details: &str,
+) -> bool {
+    let Some(gates) = &ctx.gates else {
+        return false;
+    };
+    if ctx.unattended || !ctx.still_allowed(tool) {
+        return false;
+    }
+    let forget = tool.id() == "memory_forget";
+    let expected = if forget {
+        MemoryConsentOutcome::Forget
+    } else {
+        MemoryConsentOutcome::Keep
+    };
+    gates.memory.request(key, details, forget).await == expected && ctx.still_allowed(tool)
+}
+
+async fn propose_memory(
+    ctx: &ToolContext,
+    tool: &dyn Tool,
+    operation: MemoryWriteTool,
+    args: Value,
+) -> Value {
+    if !ctx.still_allowed(tool) {
+        return memory_error("Memory writes are disabled.");
+    }
+    let key = args["key"].as_str().unwrap_or_default().trim();
+    let raw = args["content"].as_str().unwrap_or_default().trim();
+    let (category, source) = match memory_metadata(&args) {
+        Ok(meta) => meta,
+        Err(error) => return memory_error(error),
+    };
+    let content = match validate_memory_write(key, raw) {
+        Ok(value) => value,
+        Err(error) => return memory_error(&error),
+    };
+    if key.chars().count() > 120 || key.chars().chain(content.chars()).any(char::is_control) {
+        return memory_error("Use a short key (up to 120 characters) and plain text.");
+    }
+    let request = MemoryWriteRequest {
+        tool: operation,
+        key: key.into(),
+        content,
+        category,
+        source: source.map(str::to_owned),
+    };
+    let saved = ctx.memory_store.get_all_memories();
+    let previous = request.target(&saved);
+    // Model arguments (including source) cannot attest to typed/dictated user input.
+    match MemoryConsentClassifier::classify(
+        &request,
+        &saved,
+        ctx.settings.is_memory_writes_enabled(),
+        ctx.unattended,
+        None,
+    ) {
+        MemoryWriteDecision::Refuse(code) => return memory_error(code),
+        MemoryWriteDecision::Skip => {
+            return json!({"success":true,"unchanged":true,"entry":previous});
+        }
+        MemoryWriteDecision::Queue => {
+            let queue = MemoryConsentQueueStore::new(ctx.settings.clone());
+            return match queue.enqueue_request(&request, previous) {
+                Ok(_) => json!({
+                    "success":true, "queued":true, "saved":false,
+                    "message":"Pending review in Memory settings. No memory has been saved."
+                }),
+                Err(error) => memory_error(error),
+            };
+        }
+        MemoryWriteDecision::Ask | MemoryWriteDecision::Write => {}
+    }
+    let mut details = format!("{category:?} · {}", request.content);
+    if let Some(source) = source {
+        details.push_str(&format!("\nSource: {source}"));
+    }
+    if let Some(old) = previous {
+        details.push_str(&format!("\nReplaces: {}", old.content));
+    }
+    if !approve_memory_change(ctx, tool, key, &details).await {
+        return memory_error("Memory change was not approved.");
+    }
+    let entry = match ctx.memory_store.save_approved(&request, previous) {
+        Ok(entry) => entry,
+        Err(error) => return memory_error(error),
+    };
+    let mut out = json!({"success":true,"entry":entry});
+    if let Some(warning) = detect_skill_overlap_warning(ctx, key, &request.content, category) {
+        out["overlap_warning"] = json!(warning);
+    }
+    out
+}
+
+async fn change_existing_memory(ctx: &ToolContext, tool: &dyn Tool, args: Value) -> Value {
+    if ctx.unattended || !ctx.still_allowed(tool) {
+        return memory_error("This memory change requires interactive approval.");
+    }
+    let key = args["key"].as_str().unwrap_or_default().trim();
+    let Some(entry) = ctx
+        .memory_store
+        .get_all_memories()
+        .into_iter()
+        .find(|m| m.key == key)
+    else {
+        return memory_error("Memory key not found.");
+    };
+    let forget = tool.id() == "memory_forget";
+    let details = if forget {
+        format!("{}\nAlso remove matching pending proposals.", entry.content)
+    } else {
+        format!(
+            "Increase the usage count for this memory: {}",
+            entry.content
+        )
+    };
+    if !approve_memory_change(ctx, tool, key, &details).await {
+        return memory_error("Memory change was not approved.");
+    }
+    if forget {
+        match ctx.memory_store.forget_approved(&entry) {
+            Ok(()) => json!({"success":true}),
+            Err(error) => memory_error(error),
+        }
+    } else {
+        match ctx.memory_store.reinforce_approved(&entry, false) {
+            Ok(entry) => json!({"success":true,"entry":entry}),
+            Err(error) => memory_error(error),
+        }
+    }
+}
+
 pub struct MemoryStoreTool;
 impl Tool for MemoryStoreTool {
     fn id(&self) -> &'static str {
@@ -1204,36 +1349,7 @@ impl Tool for MemoryStoreTool {
         args: Value,
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
-        Box::pin(async move {
-            if !ctx.settings.is_memory_writes_enabled() {
-                return json!({ "success": false, "error": "Making new memories is currently toggled off." });
-            }
-            let key = args
-                .get("key")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let raw_content = args
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let (cat, source) = match memory_metadata(&args) {
-                Ok(meta) => meta,
-                Err(error) => return json!({"success":false,"error":error}),
-            };
-            let content = match validate_memory_write(key, raw_content) {
-                Ok(c) => c,
-                Err(e) => return json!({ "success": false, "error": e }),
-            };
-            let overlap_warning = detect_skill_overlap_warning(ctx, key, &content, cat);
-            let entry = ctx.memory_store.store(key, &content, cat, source);
-            let mut out = json!({ "success": true, "entry": entry });
-            if let Some(warn) = overlap_warning {
-                out["overlap_warning"] = json!(warn);
-            }
-            out
-        })
+        Box::pin(propose_memory(ctx, self, MemoryWriteTool::Store, args))
     }
 }
 
@@ -1344,36 +1460,7 @@ impl Tool for MemoryLearnTool {
         args: Value,
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
-        Box::pin(async move {
-            if !ctx.settings.is_memory_writes_enabled() {
-                return json!({ "success": false, "error": "Making new memories is currently toggled off." });
-            }
-            let key = args
-                .get("key")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let raw_content = args
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let (cat, source) = match memory_metadata(&args) {
-                Ok(meta) => meta,
-                Err(error) => return json!({"success":false,"error":error}),
-            };
-            let content = match validate_memory_write(key, raw_content) {
-                Ok(c) => c,
-                Err(e) => return json!({ "success": false, "error": e }),
-            };
-            let overlap_warning = detect_skill_overlap_warning(ctx, key, &content, cat);
-            let entry = ctx.memory_store.store(key, &content, cat, source);
-            let mut out = json!({ "success": true, "entry": entry });
-            if let Some(warn) = overlap_warning {
-                out["overlap_warning"] = json!(warn);
-            }
-            out
-        })
+        Box::pin(propose_memory(ctx, self, MemoryWriteTool::Learn, args))
     }
 }
 
@@ -1401,20 +1488,7 @@ impl Tool for MemoryReinforceTool {
         args: Value,
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
-        Box::pin(async move {
-            if !ctx.settings.is_memory_writes_enabled() {
-                return json!({ "success": false, "error": "Making new memories is currently toggled off." });
-            }
-            let key = args
-                .get("key")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            match ctx.memory_store.reinforce(key) {
-                Some(entry) => json!({ "success": true, "entry": entry }),
-                None => json!({ "success": false, "error": "Memory key not found" }),
-            }
-        })
+        Box::pin(change_existing_memory(ctx, self, args))
     }
 }
 
@@ -1442,18 +1516,7 @@ impl Tool for MemoryForgetTool {
         args: Value,
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
-        Box::pin(async move {
-            if !ctx.settings.is_memory_writes_enabled() {
-                return json!({ "success": false, "error": "Making new memories is currently toggled off." });
-            }
-            let key = args
-                .get("key")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let removed = ctx.memory_store.forget(key);
-            json!({ "success": removed })
-        })
+        Box::pin(change_existing_memory(ctx, self, args))
     }
 }
 
@@ -1505,6 +1568,17 @@ impl Tool for MemoryRecallTool {
 
 // --- Scheduling & Notes & Soul & Commitments ---
 
+mod reminder;
+
+// An imported reminder may still reference a legacy scheduled row. The task
+// tools must never change that row on behalf of a notification-only request.
+fn is_reminder_id(ctx: &ToolContext, id: &str) -> bool {
+    ctx.commitment_store
+        .list()
+        .iter()
+        .any(|c| c.id == id || c.linked_task_id.as_deref() == Some(id))
+}
+
 pub struct ScheduleTaskTool;
 impl Tool for ScheduleTaskTool {
     fn id(&self) -> &'static str {
@@ -1516,7 +1590,7 @@ impl Tool for ScheduleTaskTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Schedule or update a task (one-off execute_at ISO8601, recurring cron, or on_heartbeat).".into(),
+            description: "Schedule or update an agent run (execute_at, cron, or on_heartbeat). Notification-only reminders are handled separately.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1537,6 +1611,11 @@ impl Tool for ScheduleTaskTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
+            if args.get("mode").is_some_and(|v| v != "agent_run")
+                || args.get("commitment_id").is_some()
+            {
+                return json!({"success":false,"error":"Only agent runs are supported by schedule_task."});
+            }
             let desc = args
                 .get("description")
                 .and_then(|v| v.as_str())
@@ -1599,6 +1678,9 @@ impl Tool for ScheduleTaskTool {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                if is_reminder_id(ctx, tid) {
+                    return json!({"success":false,"error":"This is not an editable agent task."});
+                }
                 return match ctx.task_store.update_task(
                     tid,
                     Some(desc),
@@ -1752,6 +1834,9 @@ impl Tool for CancelTaskTool {
             if tid.is_empty() {
                 return json!({ "success": false, "error": "task_id is required" });
             }
+            if is_reminder_id(ctx, tid) || args.get("commitment_id").is_some() {
+                return json!({"success":false,"error":"This is not a cancellable agent task."});
+            }
             if let Some(gates) = &ctx.gates
                 && !gates
                     .action
@@ -1767,7 +1852,9 @@ impl Tool for CancelTaskTool {
             {
                 return json!({ "success": false, "error": "User declined task cancellation." });
             }
-            let removed = ctx.task_store.remove_task(tid);
+            let removed = ctx.still_allowed(self)
+                && !is_reminder_id(ctx, tid)
+                && ctx.task_store.remove_task(tid);
             json!({ "success": removed })
         })
     }
@@ -1862,19 +1949,33 @@ impl Tool for UpdateSoulTool {
             if addition.is_empty() {
                 return json!({ "success": false, "error": "addition is required" });
             }
-            let approved = match &ctx.gates {
-                Some(g) => g.soul.request_promotion(addition, reason).await,
-                None => true,
+            let Some(gates) = &ctx.gates else {
+                return memory_error("Soul approval is unavailable.");
             };
-            if !approved {
-                return json!({ "success": false, "error": "User declined soul promotion." });
+            let allowed = || {
+                !ctx.unattended
+                    && ctx.still_allowed(self)
+                    && !gestu_llm::pro::is_feature_locked_now(
+                        gestu_llm::pro::ProFeature::CustomSystemPrompt,
+                        &ctx.settings,
+                    )
+            };
+            use gestu_storage::settings::{DEFAULT_SOUL, KEY_SOUL};
+            let old = ctx.settings.get_string(KEY_SOUL);
+            if !allowed() || !gates.soul.request_promotion(addition, reason).await || !allowed() {
+                return memory_error("Soul change was not approved.");
             }
-            let mut soul = ctx.settings.soul_text();
+            let mut soul = old.as_deref().unwrap_or(DEFAULT_SOUL).to_string();
             if !soul.ends_with('\n') {
                 soul.push('\n');
             }
             soul.push_str(addition);
-            ctx.settings.set_soul_text(&soul);
+            if let Err(message) = ctx
+                .memory_store
+                .replace_soul_approved(old.as_deref(), &soul)
+            {
+                return memory_error(message);
+            }
             json!({ "success": true })
         })
     }
@@ -1886,29 +1987,34 @@ async fn confirm_commitment(
     title: &str,
     text: &str,
     due_ms: i64,
+    id: Option<&str>,
 ) -> bool {
-    if !ctx.unattended
-        && let Some(gates) = &ctx.gates
-    {
-        let due = DateTime::<Utc>::from_timestamp_millis(due_ms)
-            .map(|v| v.to_rfc3339())
-            .unwrap_or_else(|| due_ms.to_string());
-        if !gates
-            .action
-            .confirm_action(
-                DestructiveActionType::CommitmentChange,
-                title,
-                text,
-                vec![("Due".into(), due)],
-                "",
-                ctx.conversation_id.clone(),
-            )
-            .await
-        {
-            return false;
-        }
+    let Some(gates) = &ctx.gates else {
+        return false;
+    };
+    if ctx.unattended || !ctx.still_allowed(tool) {
+        return false;
     }
-    ctx.still_allowed(tool)
+    let due = DateTime::<Utc>::from_timestamp_millis(due_ms)
+        .map(|v| v.to_rfc3339())
+        .unwrap_or_else(|| due_ms.to_string());
+    let target = format!("{due} — {text}");
+    let mut details = vec![("Due".into(), due)];
+    if let Some(id) = id {
+        details.push(("Reminder ID".into(), id.into()));
+    }
+    gates
+        .action
+        .confirm_action_mandatory(
+            DestructiveActionType::CommitmentChange,
+            title,
+            target,
+            details,
+            "Reminders",
+            ctx.conversation_id.clone(),
+        )
+        .await
+        && ctx.still_allowed(tool)
 }
 
 pub struct CreateCommitmentTool;
@@ -1922,14 +2028,15 @@ impl Tool for CreateCommitmentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Track a user commitment or follow-up reminder with a due timestamp."
+            description: "Request approval for one local notification per turn. Copy the user's complete explicit reminder request sentence verbatim into text, including its time. No promises, questions, conditions or recurring tasks."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string" },
-                    "due_at": { "type": "string", "description": "ISO 8601 due time" }
+                    "text": { "type": "string", "maxLength":280 },
+                    "due_at": { "type": "string", "description": "Future RFC 3339 timestamp with timezone matching the quoted time (duration, day and clock, or ISO date)." }
                 },
+                "additionalProperties":false,
                 "required": ["text", "due_at"]
             }),
         }
@@ -1940,23 +2047,18 @@ impl Tool for CreateCommitmentTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let text = args
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let Some(due_ms) = args.get("due_at").and_then(Value::as_str).and_then(|s| {
-                DateTime::parse_from_rfc3339(s)
-                    .ok()
-                    .map(|dt| dt.timestamp_millis())
-            }) else {
-                return json!({"success":false,"error":"due_at requires an RFC 3339 timestamp with time zone."});
+            let (text, due_ms) = match reminder::verify(&args) {
+                Ok(request) => request,
+                Err(error) => return json!({"success":false,"error":error}),
             };
-            if text.is_empty() {
-                return json!({ "success": false, "error": "text is required" });
-            }
-            if !confirm_commitment(ctx, self, "Create commitment", text, due_ms).await {
+            if !confirm_commitment(ctx, self, "Create commitment", text, due_ms, None).await {
                 return json!({"success":false,"error":"Commitment creation declined or disabled."});
+            }
+            if due_ms <= Utc::now().timestamp_millis() {
+                return json!({"success":false,"error":"The due time passed before confirmation."});
+            }
+            if !crate::turn::claim_commitment() {
+                return json!({"success":false,"error":"Only one reminder may be created per turn."});
             }
             let entry = ctx
                 .commitment_store
@@ -1990,6 +2092,9 @@ impl Tool for ListCommitmentsTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
+            if !ctx.still_allowed(self) {
+                return json!({"success":false,"error":"Reminder listing is disabled."});
+            }
             let filter = match args.get("status") {
                 None => None,
                 Some(v) => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -2027,9 +2132,10 @@ impl Tool for CompleteCommitmentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Mark an open commitment as done by id.".into(),
+            description: "Request approval to mark an open reminder done using its exact ID from list_commitments.".into(),
             parameters: json!({
                 "type": "object",
+                "additionalProperties":false,
                 "properties": { "id": { "type": "string" } },
                 "required": ["id"]
             }),
@@ -2041,7 +2147,18 @@ impl Tool for CompleteCommitmentTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !ctx.still_allowed(self) {
+                return json!({"success":false,"error":"Reminder changes require interactive approval and enabled settings."});
+            }
+            let Some(id) = args
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s == s.trim())
+            else {
+                return json!({"success":false,"error":"Supply only the exact open reminder ID."});
+            };
             let Some(entry) = ctx
                 .commitment_store
                 .list()
@@ -2056,13 +2173,14 @@ impl Tool for CompleteCommitmentTool {
                 "Complete commitment",
                 &entry.text,
                 entry.due_at_epoch_ms,
+                Some(id),
             )
             .await
             {
                 return json!({"success":false,"error":"Commitment completion declined or disabled."});
             }
-            if !ctx.commitment_store.mark_done(id) {
-                return json!({"success":false,"error":"Commitment is no longer open."});
+            if !ctx.commitment_store.mark_done_if_unchanged(&entry) {
+                return json!({"success":false,"error":"Reminder changed or is no longer open."});
             }
             json!({ "success": true, "commitment_id":id,"status":CommitmentStatus::Done })
         })
@@ -2229,9 +2347,15 @@ impl Tool for MemoryLogTool {
                         .collect()
                 })
                 .unwrap_or_default();
+            let details = format!("Append to daily log: {content}\nTags: {}", json!(tags));
+            if !approve_memory_change(ctx, self, "Daily log", &details).await {
+                return memory_error("Daily log change was not approved.");
+            }
             let store = DailyMemoryLogStore::new(ctx.settings.clone());
-            let entry = store.append(content, &tags, None);
-            json!({ "success": true, "entry": entry })
+            match store.append_approved(content, &tags) {
+                Ok(entry) => json!({"success":true,"entry":entry}),
+                Err(error) => memory_error(error),
+            }
         })
     }
 }
@@ -2348,22 +2472,23 @@ impl Tool for PromoteLearningTool {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Repeatedly reinforced learning");
-            let approved = match &ctx.gates {
-                Some(g) => g.soul.request_promotion(&entry.content, reason).await,
-                None => true,
+            let Some(gates) = &ctx.gates else {
+                return memory_error("Promotion approval is unavailable.");
             };
-            if !approved {
-                return json!({ "success": false, "error": "User declined learning promotion." });
+            if ctx.unattended
+                || !ctx.still_allowed(self)
+                || !gates.soul.request_promotion(&entry.content, reason).await
+                || !ctx.still_allowed(self)
+                || gestu_llm::pro::is_feature_locked_now(
+                    gestu_llm::pro::ProFeature::CustomSystemPrompt,
+                    &ctx.settings,
+                )
+            {
+                return memory_error("Learning promotion was not approved.");
             }
-            let mut soul = ctx.settings.soul_text();
-            if !soul.contains(entry.content.trim()) {
-                if !soul.is_empty() && !soul.ends_with('\n') {
-                    soul.push('\n');
-                }
-                soul.push_str(entry.content.trim());
-                ctx.settings.set_soul_text(&soul);
+            if let Err(error) = ctx.memory_store.reinforce_approved(&entry, true) {
+                return memory_error(error);
             }
-            let _ = ctx.memory_store.reinforce(key);
             json!({
                 "success": true,
                 "promoted_key": key,

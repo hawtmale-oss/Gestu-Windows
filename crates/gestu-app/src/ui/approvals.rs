@@ -38,7 +38,7 @@ pub fn kind_label(kind: &str) -> &'static str {
     match kind {
         "action" => "Permission needed",
         "root" => "Elevated permission",
-        "memory" => "Remember this?",
+        "memory" => "Review memory change",
         "plan" => "Plan approval",
         "soul" => "Update persona?",
         _ => "Permission needed",
@@ -95,7 +95,12 @@ pub fn flatten_pending(queues: &[Vec<PendingQueueEntry>]) -> Vec<Row> {
                 id: entry.id,
                 kind: entry.kind,
                 label: kind_label(entry.kind),
-                summary: truncate_summary(&entry.summary, SUMMARY_MAX_CHARS),
+                // The scrollable approval card is the decision surface. A clipped
+                // replacement or destination can hide what the user would approve.
+                summary: match entry.kind {
+                    "action" | "memory" | "soul" => entry.summary.clone(),
+                    _ => truncate_summary(&entry.summary, SUMMARY_MAX_CHARS),
+                },
                 title: String::new(),
                 steps: Vec::new(),
             });
@@ -240,7 +245,6 @@ pub fn render_plan_edit_fields(
     let gates = ctrl.gates.clone();
     let editor_allow = editor.clone();
     let editor_cancel = editor.clone();
-    let req_allow = req.clone();
     let req_title_fallback = req.title.clone();
     let req_id = req.id;
     let title_ent = editor.title.clone();
@@ -495,13 +499,17 @@ fn approve_card(
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(argb_to_hsla(palette.on_primary_container))
-                                .child(row.label),
+                                .child(if is_forget {
+                                    "Forget this memory?"
+                                } else {
+                                    row.label
+                                }),
                         ),
                 )
                 .child(
                     div()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
+                        .w_full()
+                        .whitespace_normal()
                         .text_size(px(12.5))
                         .text_color(argb_to_hsla(palette.on_primary_container))
                         .child(row.summary.clone()),
@@ -562,7 +570,7 @@ fn approve_card(
                                 resolve_entry(&gates_allow, &row_allow, true, is_forget);
                                 app.refresh_windows();
                             })
-                            .child("Approve"),
+                            .child(if is_forget { "Forget" } else { "Approve" }),
                     )
                     .child(
                         div()
@@ -623,7 +631,7 @@ mod tests {
         // Exact kind strings written by each gate in gates.rs pending_queue().
         assert_eq!(kind_label("action"), "Permission needed");
         assert_eq!(kind_label("root"), "Elevated permission");
-        assert_eq!(kind_label("memory"), "Remember this?");
+        assert_eq!(kind_label("memory"), "Review memory change");
         assert_eq!(kind_label("plan"), "Plan approval");
         assert_eq!(kind_label("soul"), "Update persona?");
         assert_eq!(kind_label("bogus"), "Permission needed");
@@ -743,6 +751,18 @@ mod tests {
         let uni = truncate_summary(&"é".repeat(30), 10);
         assert_eq!(uni.chars().count(), 11);
         assert!(uni.ends_with('…'));
+    }
+
+    #[test]
+    fn approval_preserves_review_details_for_sensitive_changes() {
+        let detail = format!(
+            "{}\nAccount and destination or exact replacement",
+            "a".repeat(160)
+        );
+        for kind in ["action", "memory", "soul"] {
+            let rows = flatten_pending(&[vec![entry(1, kind, &detail)]]);
+            assert_eq!(rows[0].summary, detail);
+        }
     }
 
     #[test]

@@ -250,8 +250,8 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             card_ids::AGENT_MEMORY,
             SettingsSection::Agent,
             "Persistent Memory & Daily Log",
-            "Toggle memory consent gate, inspect active facts, evicted items, and daily logs",
-            "memory consent gate daily log facts remember forget learning",
+            "Review pending memory suggestions, saved facts and daily logs",
+            "memory consent queue pending review suggestions background approve discard daily log facts remember forget learning",
         ),
         (
             "agent-heartbeat",
@@ -690,6 +690,17 @@ mod navigation_tests {
         assert_eq!(result_summary(7, 3), "7 matches in 3 categories");
         assert_eq!(result_summary(1, 1), "1 match in 1 category");
         assert_eq!(result_summary(0, 0), "No matches");
+    }
+
+    #[test]
+    fn consent_parity_search_finds_the_background_review_queue() {
+        let hits = search_settings(&static_search_entries(), "pending memory");
+        assert_eq!(
+            hits.first()
+                .and_then(|group| group.hits.first())
+                .map(|hit| hit.card_id.as_str()),
+            Some(card_ids::AGENT_MEMORY)
+        );
     }
 
     #[test]

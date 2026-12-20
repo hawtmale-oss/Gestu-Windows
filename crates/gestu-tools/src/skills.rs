@@ -1407,16 +1407,18 @@ mod tests {
         assert!(big["error"].as_str().unwrap().contains("skill_create"));
 
         // Concise memory with optional category succeeds and flags skill overlap.
-        let dup = MemoryStoreTool
-            .execute(
-                json!({
-                    "key": "olg_three_card_poker",
-                    "content": "Uses Q-6-4 strategy in demo.",
-                    "category": "LEARNING"
-                }),
-                &ctx,
-            )
-            .await;
+        let approved = crate::tests::approve_memory(
+            &ctx.settings,
+            &data,
+            "memory_store",
+            json!({
+                "key": "olg_three_card_poker",
+                "content": "Uses Q-6-4 strategy in demo.",
+                "category": "LEARNING"
+            }),
+        )
+        .await;
+        let dup: serde_json::Value = serde_json::from_str(&approved.content).unwrap();
         assert_eq!(dup["success"], true);
         assert!(
             dup["overlap_warning"]
@@ -1444,7 +1446,7 @@ mod tests {
     #[tokio::test]
     async fn free_tier_locks_custom_skills_scheduling_over_two_heartbeat_tasks_and_soul_promotion()
     {
-        use crate::common::{MemoryStoreTool, PromoteLearningTool, ScheduleTaskTool};
+        use crate::common::{PromoteLearningTool, ScheduleTaskTool};
 
         let root = std::env::temp_dir().join(format!("gestu-free-gates-{}", uuid::Uuid::new_v4()));
         let data = root.join("data");
@@ -1513,13 +1515,14 @@ mod tests {
         assert_eq!(hb_task["locked"], true);
 
         // 3. Creating memories stays Free, while promoting into SOUL is locked on Free.
-        let mem = MemoryStoreTool
-            .execute(
-                json!({ "key": "pref_lang", "content": "User prefers Rust." }),
-                &ctx,
-            )
-            .await;
-        assert_eq!(mem["success"], true);
+        let mem = crate::tests::approve_memory(
+            &ctx.settings,
+            &data,
+            "memory_store",
+            json!({ "key": "pref_lang", "content": "User prefers Rust." }),
+        )
+        .await;
+        assert!(mem.succeeded);
 
         let promo = PromoteLearningTool
             .execute(json!({ "key": "pref_lang", "reason": "Confirmed" }), &ctx)

@@ -119,7 +119,8 @@ pub struct SchedulerDeps {
 /// Safe unattended `ToolExecutor` policy wrapper for scheduled tasks and heartbeats.
 /// Blocks destructive/world tools (shell, desktop control, file delete/write/move/edit,
 /// email send/delete, URL launching, task cancellation, soul mutation, and confirmation-gated MCP
-/// tools) unless Full Access is on. Shell commands always need their own opt-in.
+/// tools) unless Full Access is on. Shell commands need their own opt-in.
+/// Reminder changes always require interactive confirmation.
 pub struct UnattendedToolPolicy<E: ToolExecutor + ?Sized> {
     inner: Arc<E>,
     settings: AppSettings,
@@ -136,7 +137,11 @@ impl<E: ToolExecutor + ?Sized> UnattendedToolPolicy<E> {
     }
 
     pub fn is_tool_allowed(&self, tool_name: &str) -> bool {
-        let canonical = resolve_tool_alias(tool_name);
+        let normalized = tool_name.trim().to_ascii_lowercase();
+        let canonical = resolve_tool_alias(&normalized);
+        if gestu_tools::registry::ToolPolicy::is_commitment_write(canonical) {
+            return false;
+        }
         if gestu_tools::registry::ToolPolicy::is_shell(canonical) {
             return self.settings.unattended_shell_enabled();
         }
@@ -154,10 +159,7 @@ impl<E: ToolExecutor + ?Sized> UnattendedToolPolicy<E> {
 }
 
 fn is_unattended_safe_world_tool(canonical_name: &str) -> bool {
-    matches!(
-        canonical_name,
-        "send_notification" | "schedule_task" | "create_commitment" | "complete_commitment"
-    )
+    matches!(canonical_name, "send_notification" | "schedule_task")
 }
 
 fn is_unattended_blocked_tool(canonical_name: &str) -> bool {

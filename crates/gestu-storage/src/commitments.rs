@@ -50,11 +50,16 @@ impl CommitmentStore {
     }
 
     pub fn mark_done(&self, id: &str) -> bool {
-        self.set_status(id, CommitmentStatus::Done)
+        self.set_status(id, CommitmentStatus::Done, None)
+    }
+
+    /// Compare the approved row and apply the change under one store lock.
+    pub fn mark_done_if_unchanged(&self, approved: &Commitment) -> bool {
+        self.set_status(&approved.id, CommitmentStatus::Done, Some(approved))
     }
 
     pub fn cancel(&self, id: &str) -> bool {
-        self.set_status(id, CommitmentStatus::Cancelled)
+        self.set_status(id, CommitmentStatus::Cancelled, None)
     }
 
     pub fn due_unnotified(&self, now_epoch_ms: i64) -> Vec<Commitment> {
@@ -83,13 +88,20 @@ impl CommitmentStore {
         }
     }
 
-    fn set_status(&self, id: &str, status: CommitmentStatus) -> bool {
+    fn set_status(
+        &self,
+        id: &str,
+        status: CommitmentStatus,
+        approved: Option<&Commitment>,
+    ) -> bool {
         let _g = lock_recover(&self.lock);
         let now = chrono::Utc::now().timestamp_millis();
         let mut all = self.read();
-        if let Some(c) = all
-            .iter_mut()
-            .find(|c| c.id == id && c.status == CommitmentStatus::Open)
+        let mut matching = all.iter_mut().filter(|c| c.id == id);
+        if let Some(c) = matching.next()
+            && matching.next().is_none()
+            && c.status == CommitmentStatus::Open
+            && approved.is_none_or(|snapshot| snapshot == c)
         {
             c.status = status;
             c.resolved_at_epoch_ms = Some(now);
@@ -129,6 +141,20 @@ mod tests {
     use super::*;
     use gestu_crypto::InMemorySettings;
     use std::sync::Arc;
+
+    #[test]
+    fn commitment_completion_rejects_stale_approval() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = CommitmentStore::new(settings);
+        let approved = store.add("keep", 1, CommitmentBasis::UserRequest);
+        let mut changed = approved.clone();
+        changed.text = "changed".into();
+        store.write(&[changed.clone()]);
+        assert!(!store.mark_done_if_unchanged(&approved));
+        assert_eq!(store.list(), [changed.clone()]);
+        assert!(store.mark_done_if_unchanged(&changed));
+        assert!(!store.mark_done_if_unchanged(&changed));
+    }
 
     #[test]
     fn corrupt_commitments_json_is_backed_up_once() {

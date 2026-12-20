@@ -52,10 +52,29 @@ pub fn is_memory_write_tool(canonical: &str) -> bool {
             | "memory_reinforce"
             | "memory_forget"
             | "promote_learning"
+            | "update_soul"
     )
 }
 
 impl ToolPolicy {
+    pub fn is_commitment_write(canonical: &str) -> bool {
+        matches!(
+            canonical,
+            "create_commitment" | "complete_commitment" | "cancel_commitment"
+        )
+    }
+
+    // Notification-only reminders inherit the corresponding task control.
+    // Listing stays available when scheduling is paused.
+    fn commitment_control(canonical: &str) -> Option<&'static str> {
+        match canonical {
+            "create_commitment" => Some("schedule_task"),
+            "complete_commitment" | "cancel_commitment" => Some("cancel_task"),
+            "list_commitments" => Some("list_tasks"),
+            _ => None,
+        }
+    }
+
     /// Built-in tools that can start or control a shell process.
     pub fn is_shell(canonical: &str) -> bool {
         matches!(canonical, "execute_shell_command" | "bg_start" | "bg_stop")
@@ -71,7 +90,7 @@ impl ToolPolicy {
     /// [`crate::dispatch::ScopedExecutor`] (`DispatchScope`: `depth >= 1`, `preset`, `allow_shell`,
     /// `allow_browser`), so this method allows subagent-scoped tools through instead of blindly
     /// stripping write/shell/browser tools in Standard mode — except when the user has toggled off
-    /// memory creation, which applies everywhere (including Turbo / Full Access and subagents).
+    /// memory creation. Reminder checks also apply before the subagent exemption.
     pub fn evaluate_builtin_for_context(
         tool_id: &str,
         effect: ToolEffect,
@@ -89,6 +108,7 @@ impl ToolPolicy {
                 | "web_fetch"
                 | "setup_email"
                 | "list_email_accounts"
+                | "list_email_folders"
                 | "list_emails"
                 | "read_email"
                 | "search_emails"
@@ -97,6 +117,28 @@ impl ToolPolicy {
         ) && ctx.settings.total_privacy_mode()
         {
             return ToolPolicyDecision::Deny("Blocked by Total Privacy Mode.".into());
+        }
+        // A narrower read cannot revive a disabled data source, even in a child scope.
+        let source = match canonical {
+            "list_email_folders" => Some("list_emails"),
+            "get_battery_status" => Some("get_device_state"),
+            _ => None,
+        };
+        if source.is_some_and(|id| !ctx.settings.is_tool_enabled(id, true)) {
+            return ToolPolicyDecision::Deny("This data source is disabled in Settings.".into());
+        }
+        if canonical == "delete_email" && (ctx.unattended || ctx.gates.is_none()) {
+            return ToolPolicyDecision::Deny(
+                "Moving mail to Trash requires interactive approval.".into(),
+            );
+        }
+        if Self::commitment_control(canonical).is_some() {
+            if Self::is_commitment_write(canonical) && ctx.gates.is_none() {
+                return ToolPolicyDecision::Deny(
+                    "Reminder changes require interactive confirmation.".into(),
+                );
+            }
+            return Self::evaluate_builtin(canonical, effect, &ctx.settings, ctx.unattended);
         }
         // User-approved workers use the dispatch scope. Scheduler-launched
         // workers also carry the parent's outer unattended policy.
@@ -121,6 +163,22 @@ impl ToolPolicy {
             ));
         }
 
+        if let Some(related) = Self::commitment_control(canonical) {
+            if unattended && Self::is_commitment_write(canonical) {
+                return ToolPolicyDecision::Deny(
+                    "Reminder changes are blocked during unattended runs.".into(),
+                );
+            }
+            if !settings.is_commitments_enabled()
+                || !settings.is_tool_enabled(canonical, true)
+                || !settings.is_tool_enabled(related, true)
+                || (Self::is_commitment_write(canonical) && !settings.is_scheduling_enabled())
+            {
+                return ToolPolicyDecision::Deny(
+                    "Reminders are disabled by the current settings.".into(),
+                );
+            }
+        }
         if !unattended {
             return ToolPolicyDecision::Allow;
         }
@@ -140,8 +198,13 @@ impl ToolPolicy {
             ));
         }
 
-        // External email send / delete / account mutation require explicit full_access_mode when unattended.
-        if matches!(canonical, "send_email" | "delete_email" | "setup_email") {
+        if canonical == "delete_email" {
+            return ToolPolicyDecision::Deny(
+                "Moving mail to Trash requires interactive approval.".into(),
+            );
+        }
+        // External email send / account mutation require explicit full_access_mode when unattended.
+        if matches!(canonical, "send_email" | "setup_email") {
             if crate::gates::is_effective_full_access(settings) {
                 return ToolPolicyDecision::Allow;
             }
@@ -150,11 +213,8 @@ impl ToolPolicy {
             ));
         }
 
-        // Explicitly safe unattended world tools (user reminders, commitments, task scheduling).
-        if matches!(
-            canonical,
-            "send_notification" | "schedule_task" | "create_commitment" | "complete_commitment"
-        ) {
+        // Only ordinary agent jobs and notifications are safe here.
+        if matches!(canonical, "send_notification" | "schedule_task") {
             return ToolPolicyDecision::Allow;
         }
 
@@ -1138,6 +1198,7 @@ pub fn resolve_tool_alias(name: &str) -> &str {
     match name {
         "get_local_time" => "get_current_time",
         "fetch_url" => "web_fetch",
+        "search_email" => "search_emails",
         other => other,
     }
 }
@@ -1177,6 +1238,45 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn consent_parity_read_helpers_respect_parent_permissions() {
+        let tmp = tempfile_dir("read_helper_parity");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_tool_context(settings.clone(), tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        for (name, shared, parent) in [
+            ("search_email", "search_emails", "search_emails"),
+            (
+                "get_battery_status",
+                "get_battery_status",
+                "get_device_state",
+            ),
+            ("list_email_folders", "list_email_folders", "list_emails"),
+        ] {
+            assert_eq!(resolve_tool_alias(name), shared);
+            assert_eq!(reg.builtin_effect(shared), Some(ToolEffect::ReadOnly));
+            settings.set_tool_enabled(parent, false);
+            let found = reg
+                .invoke_by_name("find_tools", json!({"query":name}))
+                .await;
+            assert!(!found.content.contains(shared), "{name}");
+            assert!(!reg.invoke_by_name(name, json!({})).await.succeeded);
+            settings.set_tool_enabled(parent, true);
+            let found = reg
+                .invoke_by_name("find_tools", json!({"query":name}))
+                .await;
+            assert!(found.content.contains(shared), "{name}");
+        }
+        settings.set_total_privacy_mode(true);
+        for name in ["list_email_folders", "search_email"] {
+            let found = reg
+                .invoke_by_name("find_tools", json!({"query":name}))
+                .await;
+            assert!(!found.content.contains(resolve_tool_alias(name)));
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[tokio::test]
@@ -1450,6 +1550,304 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_consent_corrupt_queue_blocks_background_writes() {
+        let tmp = tempfile_dir("memory_corrupt");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.set_pending_memory_consent_queue_json("bad-data");
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        ctx.unattended = true;
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let args = json!({"key":"fixture","content":"synthetic"});
+        assert!(!reg.invoke_by_name("memory_store", args).await.succeeded);
+        assert!(reg.context.memory_store.get_all_memories().is_empty());
+        assert_eq!(settings.pending_memory_consent_queue_json(), "bad-data");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_consent_missing_gate_never_writes() {
+        let tmp = tempfile_dir("memory_gate");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings.set_full_access_mode(true);
+        let ctx = test_tool_context(settings.clone(), tmp.clone());
+        let saved = ctx
+            .memory_store
+            .store("old", "fixture", Default::default(), None);
+        let soul = settings.soul_text();
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        for name in [
+            "memory_store",
+            "memory_learn",
+            "memory_log",
+            "memory_reinforce",
+            "memory_forget",
+            "promote_learning",
+        ] {
+            let args = json!({"key":"old","content":"changed"});
+            assert!(!reg.invoke_by_name(name, args).await.succeeded, "{name}");
+        }
+        assert_eq!(reg.context.memory_store.get_all_memories(), vec![saved]);
+        assert_eq!(settings.soul_text(), soul);
+        assert!(
+            gestu_storage::DailyMemoryLogStore::new(settings.clone())
+                .get_all()
+                .is_empty()
+        );
+        assert!(
+            gestu_storage::MemoryConsentQueueStore::new(settings)
+                .list()
+                .is_empty()
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_consent_turn_text_and_subagent_cannot_bypass_approval() {
+        let tmp = tempfile_dir("memory_origin");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        ctx.subagent_mode = Some("worktree".into());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let text = "Remember a synthetic formatting preference";
+        let args = json!({"key":"fixture","content":text,"source":"typed"});
+        let output = crate::turn::with_user_text(
+            Some(text.into()),
+            reg.invoke_by_name("memory_store", args.clone()),
+        )
+        .await;
+        assert!(!output.succeeded);
+        assert!(reg.context.memory_store.get_all_memories().is_empty());
+        let mut background = test_tool_context(settings.clone(), tmp.clone());
+        background.subagent_mode = Some("worktree".into());
+        background.unattended = true;
+        let reg = ToolRegistry::new(Arc::new(background), crate::all_builtin_tools());
+        settings.set_memory_writes_enabled(false);
+        assert!(
+            !reg.invoke_by_name("memory_learn", args.clone())
+                .await
+                .succeeded
+        );
+        let queue = gestu_storage::MemoryConsentQueueStore::new(settings.clone());
+        assert!(queue.list().is_empty());
+        settings.set_memory_writes_enabled(true);
+        let _ = reg.invoke_by_name("memory_learn", args).await;
+        assert_eq!(queue.list().len(), 1);
+        let recall = reg.invoke_by_name("memory_recall", json!({})).await;
+        assert!(recall.succeeded && !recall.content.contains(text));
+        assert!(reg.context.memory_store.get_all_memories().is_empty());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_consent_background_proposes_without_writing_or_waiting() {
+        let tmp = tempfile_dir("memory_background");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        ctx.unattended = true;
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        for name in ["memory_store", "memory_learn"] {
+            let args = json!({"key":name,"content":format!("{name} synthetic"),"source":"test"});
+            let output = reg.invoke_by_name(name, args).await;
+            assert!(reg.context.memory_store.get_all_memories().is_empty());
+            let result: Value = serde_json::from_str(&output.content).unwrap();
+            assert_eq!(result["queued"], true);
+            assert_eq!(result["saved"], false);
+        }
+        let queue = gestu_storage::MemoryConsentQueueStore::new(settings.clone());
+        let rows = queue.list();
+        assert_eq!(rows.len(), 2);
+        for name in [
+            "memory_log",
+            "memory_reinforce",
+            "memory_forget",
+            "promote_learning",
+        ] {
+            let args = json!({"key":"memory_store","content":"background"});
+            assert!(!reg.invoke_by_name(name, args).await.succeeded);
+        }
+        assert!(
+            gestu_storage::DailyMemoryLogStore::new(settings.clone())
+                .get_all()
+                .is_empty()
+        );
+        assert_eq!(rows, queue.list());
+        settings.set_tool_enabled("memory_learn", false);
+        assert!(queue.review(&rows[1], true).is_err());
+        settings.set_tool_enabled("memory_learn", true);
+        settings.set_memory_writes_enabled(false);
+        assert!(queue.review(&rows[1], true).is_err());
+        queue.review(&rows[0], false).unwrap();
+        settings.set_memory_writes_enabled(true);
+        assert!(reg.context.memory_store.get_all_memories().is_empty());
+        queue.review(&rows[1], true).unwrap();
+        let saved = reg.context.memory_store.get_all_memories();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].content, "memory_learn synthetic");
+        assert_eq!(saved[0].source.as_deref(), Some("test"));
+        assert!(queue.list().is_empty());
+        assert!(queue.review(&rows[1], true).is_err());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_consent_soul_missing_gate_preserves_rules() {
+        let tmp = tempfile_dir("soul_missing");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings.set_full_access_mode(true);
+        let ctx = test_tool_context(settings.clone(), tmp.clone());
+        let soul = settings.soul_text();
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let args = json!({"addition":"synthetic rule","reason":"test"});
+        assert!(
+            !reg.invoke_by_name("update_soul", args.clone())
+                .await
+                .succeeded
+        );
+        assert_eq!(settings.soul_text(), soul);
+        assert!(
+            crate::tests::approve_memory(&settings, &tmp, "update_soul", args)
+                .await
+                .succeeded
+        );
+        assert!(settings.soul_text().ends_with("synthetic rule"));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_consent_promotion_requires_current_consent_and_permission() {
+        let tmp = tempfile_dir("memory_promotion");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings.set_full_access_mode(true);
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        ctx.gates = Some(gates.clone());
+        let original = ctx
+            .memory_store
+            .store("test", "synthetic", Default::default(), None);
+        let soul = settings.soul_text();
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        for attempt in ["deny", "pause", "disable", "accept"] {
+            let mut notices = gates.soul.subscribe();
+            notices.borrow_and_update();
+            let call = reg.invoke_by_name("promote_learning", json!({"key":"test"}));
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("promotion bypassed consent"),
+                note = notices.changed() => note.unwrap(),
+            }
+            let req = gates.soul.current_pending().unwrap();
+            assert_eq!(req.addition, "synthetic");
+            settings.set_memory_writes_enabled(attempt != "pause");
+            settings.set_tool_enabled("promote_learning", attempt != "disable");
+            assert!(gates.soul.respond(req.id, attempt != "deny"));
+            assert_eq!(call.await.succeeded, attempt == "accept");
+            settings.set_memory_writes_enabled(true);
+            settings.set_tool_enabled("promote_learning", true);
+            if attempt != "accept" {
+                assert_eq!(settings.soul_text(), soul);
+                assert_eq!(
+                    reg.context.memory_store.get_all_memories(),
+                    [original.clone()]
+                );
+            }
+        }
+        assert!(settings.soul_text().ends_with("synthetic"));
+        assert_eq!(reg.context.memory_store.get_all_memories()[0].hit_count, 2);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_consent_mutations_recheck_settings_and_target() {
+        use crate::gates::MemoryConsentOutcome::{Dismiss, Forget, Keep};
+        let tmp = tempfile_dir("memory_revoked");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings.set_full_access_mode(true);
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        ctx.gates = Some(gates.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let store = MemoryStore::new(settings.clone());
+        for name in [
+            "memory_store",
+            "memory_learn",
+            "memory_log",
+            "memory_reinforce",
+            "memory_forget",
+        ] {
+            for action in ["dismiss", "disable", "pause", "change", "approve"] {
+                if name == "memory_log" && action == "change" {
+                    continue;
+                }
+                let mut original = store.store("fixture", "original", Default::default(), None);
+                let args = json!({"key":"fixture","content":"synthetic note","source":"manual"});
+                let mut notices = gates.memory.subscribe();
+                notices.borrow_and_update();
+                let call = reg.invoke_by_name(name, args);
+                tokio::pin!(call);
+                tokio::select! {
+                    _ = &mut call => panic!("{name} bypassed consent"),
+                    note = notices.changed() => note.unwrap(),
+                }
+                let request = gates.memory.current_pending().unwrap();
+                assert_eq!(request.is_forget, name == "memory_forget");
+                assert!(request.content.contains(
+                    if matches!(name, "memory_forget" | "memory_reinforce") {
+                        "original"
+                    } else {
+                        "synthetic note"
+                    }
+                ));
+                assert_eq!(store.get_all_memories(), [original.clone()]);
+                match action {
+                    "disable" => settings.set_tool_enabled(name, false),
+                    "pause" => settings.set_memory_writes_enabled(false),
+                    "change" => original = store.update_content("fixture", "edited").unwrap(),
+                    _ => (),
+                }
+                let reply = match action {
+                    "dismiss" => Dismiss,
+                    _ if name == "memory_forget" => Forget,
+                    _ => Keep,
+                };
+                assert!(gates.memory.respond(request.id, reply));
+                assert_eq!(call.await.succeeded, action == "approve", "{name} {action}");
+                let saved = store.get_all_memories();
+                if action != "approve" {
+                    assert_eq!(saved, [original]);
+                } else {
+                    match name {
+                        "memory_reinforce" => {
+                            assert_eq!(saved[0].hit_count, original.hit_count + 1)
+                        }
+                        "memory_forget" => assert!(saved.is_empty()),
+                        "memory_log" => assert_eq!(saved, [original]),
+                        _ => assert_eq!(saved[0].content, "synthetic note"),
+                    }
+                }
+                if name == "memory_log" {
+                    let log = gestu_storage::DailyMemoryLogStore::new(settings.clone());
+                    assert_eq!(log.get_all().len(), usize::from(action == "approve"));
+                }
+                settings.set_tool_enabled(name, true);
+                settings.set_memory_writes_enabled(true);
+            }
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
     async fn workflows_memory_metadata_and_notes_are_explicit() {
         let tmp = tempfile_dir("metadata");
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
@@ -1462,7 +1860,7 @@ mod tests {
             settings.set_memory_writes_enabled(false);
             assert!(!reg.invoke_by_name(name, args.clone()).await.succeeded);
             settings.set_memory_writes_enabled(true);
-            let output = reg.invoke_by_name(name, args).await;
+            let output = crate::tests::approve_memory(&settings, &tmp, name, args).await;
             let result: Value = serde_json::from_str(&output.content).unwrap();
             assert_eq!(result["entry"]["source"], "explicit request");
             for bad in [
@@ -1484,6 +1882,18 @@ mod tests {
                 .all(|m| m.content == format!("{} prefers tea", m.key)
                     && m.source.as_deref() == Some("explicit request"))
         );
+        let duplicate = reg
+            .invoke_by_name(
+                "memory_store",
+                json!({
+                    "key":"memory_store", "content":"memory_store prefers tea"
+                }),
+            )
+            .await;
+        assert!(duplicate.succeeded);
+        let result: Value = serde_json::from_str(&duplicate.content).unwrap();
+        assert_eq!(result["unchanged"], true);
+        assert_eq!(reg.context.memory_store.get_all_memories(), saved);
         assert!(
             reg.invoke_by_name("update_notes", json!({"content":"plan"}))
                 .await
@@ -1506,11 +1916,284 @@ mod tests {
         std::fs::remove_dir_all(tmp).unwrap();
     }
 
+    const REMINDER: &str = "Remind me to pick up keys in 30 minutes";
+
+    fn reminder_args() -> Value {
+        let due = chrono::Utc::now() + chrono::Duration::minutes(30);
+        json!({"text":REMINDER, "due_at":due.to_rfc3339()})
+    }
+
+    #[tokio::test]
+    async fn commitment_policy_blocks_unattended_workers_and_missing_host_even_with_full_access() {
+        use gestu_storage::models::CommitmentBasis;
+        let tmp = tempfile_dir("commitment-policy");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        for full in [false, true] {
+            settings.set_full_access_mode(full);
+            assert_eq!(crate::gates::is_effective_full_access(&settings), full);
+            for (unattended, worker) in [(false, false), (true, false), (true, true)] {
+                let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+                ctx.unattended = unattended;
+                ctx.gates = unattended.then(|| gates.clone());
+                ctx.subagent_mode = worker.then(|| "worktree".into());
+                let row = ctx
+                    .commitment_store
+                    .add("keep", 1, CommitmentBasis::UserRequest);
+                let before = ctx.commitment_store.list();
+                let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+                for (name, args) in [
+                    ("create_commitment", reminder_args()),
+                    ("complete_commitment", json!({"id":row.id})),
+                ] {
+                    assert!(!reg.tool_schemas().iter().any(|s| s.name == name));
+                    assert!(!reg.catalog_sections_for(true).0.unwrap().contains(name));
+                    assert_eq!(
+                        reg.discovery("find_tools", &json!({"query":name}))["total"],
+                        0
+                    );
+                    assert_eq!(
+                        reg.discovery("load_tools", &json!({"names":[name]}))["success"],
+                        false
+                    );
+                    assert!(!reg.invoke_by_name(name, args.clone()).await.succeeded);
+                    let direct = crate::turn::with_user_text(
+                        Some(REMINDER.into()),
+                        builtin_arc(&reg, name).execute(args, &reg.context),
+                    )
+                    .await;
+                    assert_eq!(direct["success"], false);
+                }
+                assert_eq!(gates.action.pending_count(), 0);
+                assert_eq!(reg.context.commitment_store.list(), before);
+            }
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn commitment_task_paths_keep_notifications_separate_from_background_jobs() {
+        let tmp = tempfile_dir("commitment-task");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings.set_full_access_mode(true);
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        ctx.unattended = true;
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let mut job = json!({"description":"check cache","prompt":"check cache","execute_at":reminder_args()["due_at"]});
+        job["mode"] = json!("notify_only");
+        assert!(
+            !reg.invoke_by_name("schedule_task", job.clone())
+                .await
+                .succeeded
+        );
+        assert!(reg.context.task_store.list_tasks().is_empty());
+        job["mode"] = json!("agent_run");
+        assert!(
+            reg.invoke_by_name("schedule_task", job.clone())
+                .await
+                .succeeded
+        );
+        let before = reg.context.task_store.list_tasks();
+        let mut reminder = reg.context.commitment_store.add(
+            "keep",
+            1,
+            gestu_storage::models::CommitmentBasis::UserRequest,
+        );
+        reminder.linked_task_id = Some(before[0].id.clone());
+        reg.context.settings.put_string(
+            gestu_storage::settings::KEY_COMMITMENTS,
+            &json!([reminder]).to_string(),
+        );
+        for id in [&reminder.id, &before[0].id] {
+            job["task_id"] = json!(id);
+            job["description"] = json!("changed");
+            assert!(
+                !reg.invoke_by_name("schedule_task", job.clone())
+                    .await
+                    .succeeded
+            );
+            assert!(
+                !reg.invoke_by_name("cancel_task", json!({"task_id":id}))
+                    .await
+                    .succeeded
+            );
+        }
+        assert_eq!(reg.context.task_store.list_tasks(), before);
+        assert_eq!(reg.context.commitment_store.list(), [reminder]);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn commitment_one_per_turn_after_decline_and_approval() {
+        let tmp = tempfile_dir("commitment-limit");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        let gates = Arc::new(ConsentGates::new(settings, None));
+        ctx.gates = Some(gates.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        crate::turn::with_user_text(Some(REMINDER.into()), async {
+            for (allow, success) in [(false, false), (true, true), (true, false)] {
+                let mut notices = gates.action.subscribe();
+                notices.borrow_and_update();
+                let call = reg.invoke_by_name("create_commitment", reminder_args());
+                tokio::pin!(call);
+                tokio::select! {
+                    result = &mut call => {
+                        assert!(allow && !success && !result.succeeded);
+                        continue;
+                    }
+                    note = notices.changed() => note.unwrap(),
+                }
+                assert!(
+                    gates
+                        .action
+                        .respond(gates.action.current_pending().unwrap().id, allow)
+                );
+                assert_eq!(call.await.succeeded, success);
+            }
+        })
+        .await;
+        assert_eq!(reg.context.commitment_store.list().len(), 1);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn commitment_requires_current_request_matching_time_and_exact_open_id() {
+        let tmp = tempfile_dir("commitment-request");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        ctx.gates = Some(gates.clone());
+        let row = ctx.commitment_store.add(
+            "keep",
+            1,
+            gestu_storage::models::CommitmentBasis::UserRequest,
+        );
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let mut wrong_time = reminder_args();
+        wrong_time["due_at"] =
+            json!((chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339());
+        let mut forged_quote = reminder_args();
+        forged_quote["quote"] = json!("different");
+        let mut forged_basis = reminder_args();
+        forged_basis["basis"] = json!("promise");
+        for (turn, args) in [
+            (None, reminder_args()),
+            (Some("unrelated".into()), reminder_args()),
+            (Some(format!("Do not {REMINDER}")), reminder_args()),
+            (Some(format!("If possible, {REMINDER}")), reminder_args()),
+            (Some(format!("{REMINDER}?")), reminder_args()),
+            (Some(REMINDER.into()), wrong_time),
+            (Some(REMINDER.into()), forged_quote),
+            (Some(REMINDER.into()), forged_basis),
+            (
+                Some(REMINDER.into()),
+                json!({"text":REMINDER,"due_at":"2000-01-01T00:00:00Z"}),
+            ),
+            (
+                Some(REMINDER.into()),
+                json!({"text":REMINDER,"due_at":"2030-01-01"}),
+            ),
+        ] {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                crate::turn::with_user_text(turn, reg.invoke_by_name("create_commitment", args)),
+            )
+            .await
+            .expect("invalid request prompted for confirmation");
+            assert!(!result.succeeded);
+        }
+        for args in [
+            json!({"id":format!(" {} ",row.id)}),
+            json!({"id":row.id,"status":"cancelled"}),
+            json!({"id":true}),
+        ] {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                reg.invoke_by_name("complete_commitment", args),
+            )
+            .await
+            .expect("invalid id prompted for confirmation");
+            assert!(!result.succeeded);
+        }
+        assert_eq!(reg.context.commitment_store.list(), [row]);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn commitment_settings_are_live_for_discovery_and_approvals() {
+        let tmp = tempfile_dir("commitment-live");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        ctx.gates = Some(gates.clone());
+        let row = ctx.commitment_store.add(
+            "keep",
+            1,
+            gestu_storage::models::CommitmentBasis::UserRequest,
+        );
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let visible = |name| reg.tool_schemas().iter().any(|s| s.name == name);
+        settings.set_tool_enabled("list_tasks", false);
+        assert!(!visible("list_commitments"));
+        assert!(
+            !reg.invoke_by_name("list_commitments", json!({}))
+                .await
+                .succeeded
+        );
+        settings.set_tool_enabled("list_tasks", true);
+        settings.set_scheduling_enabled(false);
+        assert!(visible("list_commitments"));
+        settings.set_scheduling_enabled(true);
+        for (name, related, args) in [
+            ("create_commitment", "schedule_task", reminder_args()),
+            ("complete_commitment", "cancel_task", json!({"id":row.id})),
+        ] {
+            for toggle in [name, related, "scheduling", "commitments"] {
+                let set = |enabled| match toggle {
+                    "scheduling" => settings.set_scheduling_enabled(enabled),
+                    "commitments" => settings.set_commitments_enabled(enabled),
+                    id => settings.set_tool_enabled(id, enabled),
+                };
+                assert!(visible(name));
+                let mut notices = gates.action.subscribe();
+                notices.borrow_and_update();
+                let call = crate::turn::with_user_text(
+                    Some(REMINDER.into()),
+                    reg.invoke_by_name(name, args.clone()),
+                );
+                tokio::pin!(call);
+                tokio::select! {
+                    _ = &mut call => panic!("approval bypassed"),
+                    note = notices.changed()=>note.unwrap(),
+                }
+                let request = gates.action.current_pending().unwrap();
+                set(false);
+                assert!(!visible(name));
+                assert!(gates.action.respond(request.id, true));
+                assert!(!call.await.succeeded);
+                set(true);
+            }
+        }
+        assert_eq!(reg.context.commitment_store.list(), [row]);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
     #[tokio::test]
     async fn workflows_commitments_require_consent_and_filter_after_reload() {
         let tmp = tempfile_dir("commitments");
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
         let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings.set_full_access_mode(true);
         let gates = Arc::new(ConsentGates::new(settings.clone(), None));
         ctx.gates = Some(gates.clone());
         let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
@@ -1518,13 +2201,16 @@ mod tests {
         for name in ["create_commitment", "complete_commitment"] {
             for approve in [false, true] {
                 let args = if name == "create_commitment" {
-                    json!({"text":"pick up keys","due_at":"2031-10-15T09:30:00Z"})
+                    reminder_args()
                 } else {
                     json!({"id":id})
                 };
                 let mut notices = gates.action.subscribe();
                 notices.borrow_and_update();
-                let call = reg.invoke_by_name(name, args);
+                let call = crate::turn::with_user_text(
+                    Some(REMINDER.into()),
+                    reg.invoke_by_name(name, args),
+                );
                 tokio::pin!(call);
                 tokio::select! {
                     _ = &mut call => panic!("commitment write bypassed consent"),
@@ -1532,6 +2218,7 @@ mod tests {
                 }
                 let request = gates.action.current_pending().unwrap();
                 assert!(request.target_name.contains("pick up keys"));
+                assert!(request.target_name.contains(&request.details[0].1));
                 assert!(gates.action.respond(request.id, approve));
                 let result = call.await;
                 assert_eq!(result.succeeded, approve);
@@ -1593,10 +2280,7 @@ mod tests {
         let file = tmp.join("keep.txt");
         std::fs::write(&file, "keep").unwrap();
         for (name, args) in [
-            (
-                "create_commitment",
-                json!({"text":"pick up keys","due_at":"2031-10-15T09:30:00Z"}),
-            ),
+            ("create_commitment", reminder_args()),
             ("fs_write", json!({"path":"keep.txt","content":"modified"})),
             (
                 "fs_edit",
@@ -1609,7 +2293,8 @@ mod tests {
             }]);
             let mut notices = gates.action.subscribe();
             notices.borrow_and_update();
-            let call = reg.invoke_by_name(name, args);
+            let call =
+                crate::turn::with_user_text(Some(REMINDER.into()), reg.invoke_by_name(name, args));
             tokio::pin!(call);
             tokio::select! {
                 _ = &mut call => panic!("write bypassed consent"),
@@ -1766,7 +2451,11 @@ mod tests {
                 .succeeded
         );
         settings.set_memory_writes_enabled(true);
-        assert!(reg.invoke_by_name("memory_learn", learn).await.succeeded);
+        assert!(
+            crate::tests::approve_memory(&settings, &tmp, "memory_learn", learn)
+                .await
+                .succeeded
+        );
         assert!(
             reg.invoke_by_name("update_notes", json!({"notes":"keep"}))
                 .await
@@ -1787,33 +2476,15 @@ mod tests {
             .invoke_by_name("create_commitment", json!({"text":"test","due_at":"oops"}))
             .await;
         assert!(!bad.succeeded && reg.context.commitment_store.list().is_empty());
-        let created = reg
-            .invoke_by_name(
-                "create_commitment",
-                json!({"text":"test","due_at":"2030-05-01T12:00:00Z"}),
-            )
-            .await;
-        assert!(created.succeeded);
-        drop(reg);
-        let reg = reopen();
-        let list = reg.invoke_by_name("list_commitments", json!({})).await;
-        let parsed: Value = serde_json::from_str(&list.content).unwrap();
-        let item = &parsed["commitments"][0];
-        assert_eq!(item["status"], "OPEN");
+        let unhosted = crate::turn::with_user_text(
+            Some(REMINDER.into()),
+            reg.invoke_by_name("create_commitment", reminder_args()),
+        )
+        .await;
+        assert!(!unhosted.succeeded);
+        assert!(reopen().context.commitment_store.list().is_empty());
         assert!(
-            reg.invoke_by_name("complete_commitment", json!({"id":item["id"]}))
-                .await
-                .succeeded
-        );
-        assert!(
-            reopen()
-                .invoke_by_name("list_commitments", json!({}))
-                .await
-                .content
-                .contains("DONE")
-        );
-        assert!(
-            reg.invoke_by_name("memory_forget", json!({"key":"test"}))
+            crate::tests::approve_memory(&settings, &tmp, "memory_forget", json!({"key":"test"}))
                 .await
                 .succeeded
         );
@@ -1890,10 +2561,10 @@ mod tests {
     async fn parity_invalid_uid_never_wraps_or_reaches_account_lookup() {
         let tmp = tempfile_dir("mail");
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
-        let reg = ToolRegistry::new(
-            Arc::new(test_tool_context(settings, tmp.clone())),
-            crate::all_builtin_tools(),
-        );
+        // An approval host must be present to reach UID validation for Trash.
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        ctx.gates = Some(Arc::new(crate::gates::ConsentGates::new(settings, None)));
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
         for tool in ["read_email", "delete_email"] {
             for uid in [0, 4_294_967_297u64] {
                 let result = reg.invoke_by_name(tool, json!({"uid":uid})).await;
@@ -2114,6 +2785,7 @@ mod tests {
             "memory_reinforce",
             "memory_forget",
             "promote_learning",
+            "update_soul",
         ] {
             assert!(
                 !schema_names.contains(blocked),

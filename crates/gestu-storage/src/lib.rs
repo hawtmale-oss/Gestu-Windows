@@ -575,7 +575,9 @@ mod tests {
         // Queue store round-trip
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
         let queue = MemoryConsentQueueStore::new(settings);
-        let p = queue.enqueue("pref_editor", "concise", MemoryCategory::Preference);
+        let p = queue
+            .enqueue("pref_editor", "concise", MemoryCategory::Preference)
+            .unwrap();
         assert_eq!(queue.list().len(), 1);
         assert!(queue.remove(&p.id));
         assert!(queue.list().is_empty());

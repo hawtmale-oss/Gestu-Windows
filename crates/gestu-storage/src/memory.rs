@@ -4,8 +4,10 @@ use crate::db::lock_recover;
 use crate::models::{MemoryCategory, MemoryEntry};
 use crate::settings::{
     AppSettings, KEY_AGENT_EVICTED_MEMORIES, KEY_AGENT_MEMORIES, KEY_DAILY_MEMORY_LOG,
-    KEY_PENDING_MEMORY_CONSENT_QUEUE, parse_json_or_backup,
+    KEY_MEMORY_ENABLED, KEY_MEMORY_WRITES_ENABLED, KEY_PENDING_MEMORY_CONSENT_QUEUE,
+    KEY_TOOL_PREFIX, parse_json_or_backup,
 };
+use gestu_crypto::SettingsBatch;
 
 pub const MAX_MEMORY_ENTRIES: usize = 50;
 
@@ -215,16 +217,79 @@ impl MemoryStore {
     }
 
     pub fn forget(&self, key: &str) -> bool {
-        let _g = lock_recover(&self.lock);
-        let mut current = self.read_memories();
-        let before = current.len();
-        current.retain(|m| m.key != key);
-        if current.len() != before {
-            self.write_memories(&current);
-            true
-        } else {
-            false
+        self.get_all_memories()
+            .into_iter()
+            .find(|row| row.key == key)
+            .is_some_and(|row| {
+                self.change_record(&MemoryRecord::Saved(row), MemoryChange::Delete)
+                    .is_ok()
+            })
+    }
+
+    pub fn forget_approved(&self, entry: &MemoryEntry) -> Result<(), &'static str> {
+        self.change_checked(
+            &MemoryRecord::Saved(entry.clone()),
+            MemoryChange::Delete,
+            true,
+        )
+    }
+
+    /// Commit the reviewed rule and its memory permission checks together.
+    pub fn replace_soul_approved(
+        &self,
+        expected: Option<&str>,
+        replacement: &str,
+    ) -> Result<(), &'static str> {
+        use crate::settings::KEY_SOUL;
+        let _guard = lock_recover(&self.lock);
+        let snapshot = write_snapshot(&self.settings, "update_soul", KEY_SOUL)?;
+        if snapshot.string(KEY_SOUL) != expected {
+            return Err(CHANGED);
         }
+        let mut changes = SettingsBatch::default();
+        changes.put_string(KEY_SOUL, replacement);
+        publish(&self.settings, &snapshot, &changes)
+    }
+
+    pub fn reinforce_approved(
+        &self,
+        entry: &MemoryEntry,
+        promote: bool,
+    ) -> Result<MemoryEntry, &'static str> {
+        use crate::settings::{DEFAULT_SOUL, KEY_SOUL};
+        let _guard = lock_recover(&self.lock);
+        let tool = if promote {
+            "promote_learning"
+        } else {
+            "memory_reinforce"
+        };
+        let snapshot = write_snapshot(&self.settings, tool, KEY_SOUL)?;
+        let mut changes = SettingsBatch::default();
+        let mut rows: Vec<MemoryEntry> = read_list(&snapshot, KEY_AGENT_MEMORIES)?;
+        let mut matches = rows.iter_mut().filter(|row| row.key == entry.key);
+        let row = matches.next().ok_or(CHANGED)?;
+        if row != entry || matches.next().is_some() {
+            return Err(CHANGED);
+        }
+        row.hit_count = row.hit_count.saturating_add(1);
+        row.updated_at = now_epoch_ms();
+        let updated = row.clone();
+        set_list(&mut changes, KEY_AGENT_MEMORIES, &rows)?;
+        if promote {
+            let mut soul = snapshot
+                .string(KEY_SOUL)
+                .unwrap_or(DEFAULT_SOUL)
+                .to_string();
+            if !soul.contains(entry.content.trim()) {
+                if !soul.is_empty() && !soul.ends_with('\n') {
+                    soul.push('\n');
+                }
+                soul.push_str(entry.content.trim());
+                changes.put_string(KEY_SOUL, &soul);
+            }
+        }
+        publish(&self.settings, &snapshot, &changes)?;
+        Ok(updated)
     }
 
     pub fn get_promotion_candidates(&self, min_hits: i32) -> Vec<MemoryEntry> {
@@ -323,14 +388,34 @@ impl MemoryStore {
         expected: &MemoryRecord,
         change: MemoryChange<'_>,
     ) -> Result<(), &'static str> {
-        const CHANGED: &str = "This entry changed. Review the current version and try again.";
+        self.change_checked(expected, change, false)
+    }
+
+    fn change_checked(
+        &self,
+        expected: &MemoryRecord,
+        change: MemoryChange<'_>,
+        tool_forget: bool,
+    ) -> Result<(), &'static str> {
         let _guard = lock_recover(&self.lock);
         let (list, field, id) = match expected {
             MemoryRecord::Saved(m) => (KEY_AGENT_MEMORIES, "key", m.key.as_str()),
             MemoryRecord::Daily(e) => (KEY_DAILY_MEMORY_LOG, "id", e.id.as_str()),
         };
-        let raw = self.settings.get_string(list).ok_or(CHANGED)?;
-        let mut rows: Vec<serde_json::Value> = serde_json::from_str(&raw)
+        let snapshot = if tool_forget {
+            write_snapshot(
+                &self.settings,
+                "memory_forget",
+                KEY_PENDING_MEMORY_CONSENT_QUEUE,
+            )?
+        } else {
+            self.settings
+                .raw()
+                .snapshot(&[list.into(), KEY_PENDING_MEMORY_CONSENT_QUEUE.into()])
+        };
+        let mut changes = SettingsBatch::default();
+        let raw = snapshot.string(list).ok_or(CHANGED)?;
+        let mut rows: Vec<serde_json::Value> = serde_json::from_str(raw)
             .map_err(|_| "This list could not be read. No changes made.")?;
         let mut matching = rows
             .iter()
@@ -354,6 +439,19 @@ impl MemoryStore {
         match change {
             MemoryChange::Delete => {
                 rows.remove(index);
+                if let MemoryRecord::Saved(saved) = expected {
+                    let mut pending: Vec<QueuedMemoryProposal> =
+                        read_list(&snapshot, KEY_PENDING_MEMORY_CONSENT_QUEUE)?;
+                    let count = pending.len();
+                    pending.retain(|p| {
+                        p.key != saved.key
+                            && p.content.trim() != saved.content.trim()
+                            && p.previous.as_ref().is_none_or(|old| old.key != saved.key)
+                    });
+                    if pending.len() != count {
+                        set_list(&mut changes, KEY_PENDING_MEMORY_CONSENT_QUEUE, &pending)?;
+                    }
+                }
             }
             MemoryChange::Edit(value) => {
                 let value = value.trim();
@@ -373,17 +471,8 @@ impl MemoryStore {
                 }
             }
         }
-        let next = serde_json::to_string(&rows).map_err(|_| "Could not prepare this change.")?;
-        if !self
-            .settings
-            .raw()
-            .compare_and_set_string(list, Some(&raw), &next)
-        {
-            return Err(
-                "Could not save this change. Check that the entry still matches and try again.",
-            );
-        }
-        Ok(())
+        set_list(&mut changes, list, &rows)?;
+        publish(&self.settings, &snapshot, &changes)
     }
 }
 
@@ -409,6 +498,30 @@ impl DailyMemoryLogStore {
 
     pub fn append(&self, content: &str, tags: &[String], now_ms: Option<i64>) -> DailyMemoryEntry {
         let _g = lock_recover(&self.lock);
+        let entry = Self::new_entry(content, tags, now_ms);
+        let mut all = self.read_entries();
+        Self::push_entry(&mut all, &entry);
+        self.write_entries(&all);
+        entry
+    }
+
+    pub fn append_approved(
+        &self,
+        content: &str,
+        tags: &[String],
+    ) -> Result<DailyMemoryEntry, &'static str> {
+        let _guard = lock_recover(&self.lock);
+        let snapshot = write_snapshot(&self.settings, "memory_log", KEY_DAILY_MEMORY_LOG)?;
+        let mut all = read_list(&snapshot, KEY_DAILY_MEMORY_LOG)?;
+        let entry = Self::new_entry(content, tags, None);
+        Self::push_entry(&mut all, &entry);
+        let mut changes = SettingsBatch::default();
+        set_list(&mut changes, KEY_DAILY_MEMORY_LOG, &all)?;
+        publish(&self.settings, &snapshot, &changes)?;
+        Ok(entry)
+    }
+
+    fn new_entry(content: &str, tags: &[String], now_ms: Option<i64>) -> DailyMemoryEntry {
         let ts = now_ms.unwrap_or_else(now_epoch_ms);
         let trimmed: String = content
             .trim()
@@ -425,21 +538,21 @@ impl DailyMemoryLogStore {
                 }
             }
         }
-        let entry = DailyMemoryEntry {
+        DailyMemoryEntry {
             id: uuid::Uuid::new_v4().to_string(),
             date: Self::format_iso_date_utc(ts),
             timestamp_ms: ts,
             content: trimmed,
             tags: clean_tags,
-        };
-        let mut all = self.read_entries();
+        }
+    }
+
+    fn push_entry(all: &mut Vec<DailyMemoryEntry>, entry: &DailyMemoryEntry) {
         all.push(entry.clone());
         if all.len() > MAX_DAILY_LOG_ENTRIES {
             let drop_n = all.len() - MAX_DAILY_LOG_ENTRIES;
             all.drain(0..drop_n);
         }
-        self.write_entries(&all);
-        entry
     }
 
     pub fn get_all(&self) -> Vec<DailyMemoryEntry> {
@@ -595,7 +708,7 @@ pub struct MemoryWriteRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryWriteDecision {
-    /// Identical memory already stored; refresh timestamp without prompting.
+    /// Identical memory already stored. Leave its timestamp and metadata unchanged.
     Skip,
     /// Explicitly stated by user (typed/dictated verbatim span); auto-save without a card.
     Write,
@@ -626,11 +739,7 @@ impl MemoryConsentClassifier {
             return MemoryWriteDecision::Refuse(Self::CODE_MEMORY_DISABLED);
         }
 
-        let existing = memories.iter().find(|m| m.key == request.key).or_else(|| {
-            memories
-                .iter()
-                .find(|m| m.content.trim() == request.content.trim())
-        });
+        let existing = request.target(memories);
         if let Some(ex) = existing
             && Self::changes_nothing(request, ex)
         {
@@ -866,6 +975,162 @@ pub struct QueuedMemoryProposal {
     pub content: String,
     pub category: MemoryCategory,
     pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<MemoryEntry>,
+}
+
+const CHANGED: &str = "This memory or its settings changed. Review the current version.";
+
+fn write_snapshot(
+    settings: &AppSettings,
+    tool: &str,
+    extra: &str,
+) -> Result<SettingsBatch, &'static str> {
+    let toggle = format!("{KEY_TOOL_PREFIX}{tool}");
+    let snapshot = settings.raw().snapshot(&[
+        KEY_MEMORY_ENABLED.into(),
+        KEY_MEMORY_WRITES_ENABLED.into(),
+        toggle.clone(),
+        KEY_AGENT_MEMORIES.into(),
+        extra.into(),
+    ]);
+    if [KEY_MEMORY_ENABLED, KEY_MEMORY_WRITES_ENABLED, &toggle]
+        .iter()
+        .any(|key| snapshot.boolean(key) == Some(false))
+    {
+        return Err("This memory operation is disabled in Settings.");
+    }
+    Ok(snapshot)
+}
+
+fn read_list<T: serde::de::DeserializeOwned>(
+    snapshot: &SettingsBatch,
+    key: &str,
+) -> Result<Vec<T>, &'static str> {
+    serde_json::from_str(snapshot.string(key).unwrap_or("[]"))
+        .map_err(|_| "Could not read the memory list. No changes made.")
+}
+
+fn set_list<T: serde::Serialize>(
+    changes: &mut SettingsBatch,
+    key: &str,
+    rows: &[T],
+) -> Result<(), &'static str> {
+    let json = serde_json::to_string(rows).map_err(|_| "Could not encode this change.")?;
+    changes.put_string(key, &json);
+    Ok(())
+}
+
+fn publish(
+    settings: &AppSettings,
+    expected: &SettingsBatch,
+    changes: &SettingsBatch,
+) -> Result<(), &'static str> {
+    settings
+        .raw()
+        .commit(expected, changes)
+        .then_some(())
+        .ok_or(CHANGED)
+}
+
+impl MemoryWriteTool {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Store => "memory_store",
+            Self::Learn => "memory_learn",
+        }
+    }
+}
+
+impl MemoryWriteRequest {
+    pub fn target<'a>(&self, saved: &'a [MemoryEntry]) -> Option<&'a MemoryEntry> {
+        saved.iter().find(|m| m.key == self.key).or_else(|| {
+            saved
+                .iter()
+                .find(|m| m.content.trim() == self.content.trim())
+        })
+    }
+
+    fn check_target(
+        &self,
+        saved: &[MemoryEntry],
+        previous: Option<&MemoryEntry>,
+    ) -> Result<(), &'static str> {
+        let valid = |s: &str, max| {
+            !s.trim().is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control)
+        };
+        if !valid(&self.key, 120)
+            || !valid(&self.content, 220)
+            || self.source.as_deref().is_some_and(|s| !valid(s, 120))
+        {
+            return Err("Invalid memory request.");
+        }
+        if self.target(saved) != previous
+            || saved.iter().filter(|row| row.key == self.key).count() > 1
+        {
+            return Err(CHANGED);
+        }
+        if previous.is_some_and(|old| old.key != self.key) {
+            return Err("This content is already saved under another key.");
+        }
+        if previous.is_none() && saved.len() >= MAX_MEMORY_ENTRIES {
+            return Err("No free memory slot. Existing memories were kept.");
+        }
+        Ok(())
+    }
+
+    fn prepare(
+        &self,
+        snapshot: &SettingsBatch,
+        previous: Option<&MemoryEntry>,
+        changes: &mut SettingsBatch,
+    ) -> Result<MemoryEntry, &'static str> {
+        let mut rows = read_list(snapshot, KEY_AGENT_MEMORIES)?;
+        self.check_target(&rows, previous)?;
+        let now = now_epoch_ms();
+        let stored = MemoryEntry {
+            key: self.key.clone(),
+            content: self.content.clone(),
+            category: self.category,
+            source: self
+                .source
+                .clone()
+                .or_else(|| previous.and_then(|old| old.source.clone())),
+            created_at: previous.map_or(now, |old| old.created_at),
+            updated_at: now,
+            hit_count: previous.map_or(1, |old| old.hit_count),
+        };
+        if let Some(row) = rows.iter_mut().find(|row| row.key == self.key) {
+            *row = stored.clone();
+        } else {
+            rows.push(stored.clone());
+        }
+        set_list(changes, KEY_AGENT_MEMORIES, &rows)?;
+        Ok(stored)
+    }
+}
+
+impl MemoryStore {
+    pub fn save_approved(
+        &self,
+        request: &MemoryWriteRequest,
+        previous: Option<&MemoryEntry>,
+    ) -> Result<MemoryEntry, &'static str> {
+        let _guard = lock_recover(&self.lock);
+        let snapshot = write_snapshot(
+            &self.settings,
+            request.tool.id(),
+            KEY_PENDING_MEMORY_CONSENT_QUEUE,
+        )?;
+        let mut changes = SettingsBatch::default();
+        let stored = request.prepare(&snapshot, previous, &mut changes)?;
+        publish(&self.settings, &snapshot, &changes)?;
+        Ok(stored)
+    }
 }
 
 pub struct MemoryConsentQueueStore {
@@ -881,50 +1146,63 @@ impl MemoryConsentQueueStore {
         }
     }
 
+    /// The legacy helper creates a store proposal. Tool callers preserve their
+    /// exact operation, source and previously displayed record via enqueue_request.
     pub fn enqueue(
         &self,
         key: &str,
         content: &str,
         category: MemoryCategory,
-    ) -> QueuedMemoryProposal {
-        let _g = lock_recover(&self.lock);
+    ) -> Result<QueuedMemoryProposal, &'static str> {
+        let req = MemoryWriteRequest {
+            tool: MemoryWriteTool::Store,
+            key: key.into(),
+            content: content.into(),
+            category,
+            source: None,
+        };
+        let saved = MemoryStore::new(self.settings.clone()).get_all_memories();
+        self.enqueue_request(&req, req.target(&saved))
+    }
+
+    pub fn enqueue_request(
+        &self,
+        request: &MemoryWriteRequest,
+        previous: Option<&MemoryEntry>,
+    ) -> Result<QueuedMemoryProposal, &'static str> {
+        let _guard = lock_recover(&self.lock);
+        let snapshot = write_snapshot(
+            &self.settings,
+            request.tool.id(),
+            KEY_PENDING_MEMORY_CONSENT_QUEUE,
+        )?;
+        let saved: Vec<MemoryEntry> = read_list(&snapshot, KEY_AGENT_MEMORIES)?;
+        request.check_target(&saved, previous)?;
+        let mut items: Vec<QueuedMemoryProposal> =
+            read_list(&snapshot, KEY_PENDING_MEMORY_CONSENT_QUEUE)?;
         let proposal = QueuedMemoryProposal {
             id: uuid::Uuid::new_v4().to_string(),
-            key: key.to_string(),
-            content: content.to_string(),
-            category,
+            key: request.key.clone(),
+            content: request.content.clone(),
+            category: request.category,
+            source: request.source.clone(),
+            tool: Some(request.tool.id().into()),
+            previous: previous.cloned(),
             created_at_ms: now_epoch_ms(),
         };
-        let mut items = self.read_items();
-        items.retain(|p| p.key != key);
-        items.push(proposal.clone());
-        if items.len() > MAX_MEMORY_ENTRIES {
-            let drop_n = items.len() - MAX_MEMORY_ENTRIES;
-            items.drain(0..drop_n);
+        items.retain(|p| p.key != proposal.key);
+        if items.len() >= MAX_MEMORY_ENTRIES {
+            return Err("Review pending memory requests before queuing more.");
         }
-        self.write_items(&items);
-        proposal
+        items.push(proposal.clone());
+        let mut changes = SettingsBatch::default();
+        set_list(&mut changes, KEY_PENDING_MEMORY_CONSENT_QUEUE, &items)?;
+        publish(&self.settings, &snapshot, &changes)?;
+        Ok(proposal)
     }
 
     pub fn list(&self) -> Vec<QueuedMemoryProposal> {
-        let _g = lock_recover(&self.lock);
-        self.read_items()
-    }
-
-    pub fn remove(&self, id: &str) -> bool {
-        let _g = lock_recover(&self.lock);
-        let mut items = self.read_items();
-        let before = items.len();
-        items.retain(|p| p.id != id);
-        if items.len() != before {
-            self.write_items(&items);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn read_items(&self) -> Vec<QueuedMemoryProposal> {
+        let _guard = lock_recover(&self.lock);
         let raw = self.settings.pending_memory_consent_queue_json();
         if raw.trim().is_empty() {
             return Vec::new();
@@ -937,10 +1215,53 @@ impl MemoryConsentQueueStore {
         )
     }
 
-    fn write_items(&self, items: &[QueuedMemoryProposal]) {
-        if let Ok(json) = serde_json::to_string(items) {
-            self.settings.set_pending_memory_consent_queue_json(&json);
+    pub fn remove(&self, id: &str) -> bool {
+        self.list()
+            .iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| self.review(p, false).is_ok())
+    }
+
+    /// Save or dismiss precisely the displayed proposal. The queue, affected
+    /// record and policy must still match at the single checked commit.
+    pub fn review(
+        &self,
+        proposal: &QueuedMemoryProposal,
+        approve: bool,
+    ) -> Result<(), &'static str> {
+        let _guard = lock_recover(&self.lock);
+        let mut changes = SettingsBatch::default();
+        let snapshot = if approve {
+            let tool = match proposal.tool.as_deref() {
+                None | Some("memory_store") => MemoryWriteTool::Store,
+                Some("memory_learn") => MemoryWriteTool::Learn,
+                _ => return Err("Unknown memory tool."),
+            };
+            let snapshot =
+                write_snapshot(&self.settings, tool.id(), KEY_PENDING_MEMORY_CONSENT_QUEUE)?;
+            let request = MemoryWriteRequest {
+                tool,
+                key: proposal.key.clone(),
+                content: proposal.content.clone(),
+                category: proposal.category,
+                source: proposal.source.clone(),
+            };
+            request.prepare(&snapshot, proposal.previous.as_ref(), &mut changes)?;
+            snapshot
+        } else {
+            self.settings
+                .raw()
+                .snapshot(&[KEY_PENDING_MEMORY_CONSENT_QUEUE.into()])
+        };
+        let mut items: Vec<QueuedMemoryProposal> =
+            read_list(&snapshot, KEY_PENDING_MEMORY_CONSENT_QUEUE)?;
+        if items.iter().filter(|p| p.id == proposal.id).count() != 1 {
+            return Err(CHANGED);
         }
+        let index = items.iter().position(|p| p == proposal).ok_or(CHANGED)?;
+        items.remove(index);
+        set_list(&mut changes, KEY_PENDING_MEMORY_CONSENT_QUEUE, &items)?;
+        publish(&self.settings, &snapshot, &changes)
     }
 }
 
@@ -949,6 +1270,117 @@ mod tests {
     use super::*;
     use gestu_crypto::InMemorySettings;
     use std::sync::Arc;
+
+    #[test]
+    fn memory_consent_soul_commit_requires_matching_text_and_enabled_policy() {
+        use crate::settings::KEY_SOUL;
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let store = MemoryStore::new(settings.clone());
+        settings.set_memory_writes_enabled(false);
+        assert!(store.replace_soul_approved(None, "blocked").is_err());
+        settings.set_memory_writes_enabled(true);
+        settings.set_tool_enabled("update_soul", false);
+        assert!(store.replace_soul_approved(None, "blocked").is_err());
+        settings.set_tool_enabled("update_soul", true);
+        store.replace_soul_approved(None, "first").unwrap();
+        assert!(store.replace_soul_approved(None, "stale").is_err());
+        assert_eq!(settings.get_string(KEY_SOUL).as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn memory_consent_review_rejects_stale_or_disabled_writes_but_allows_dismissal() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let queue = MemoryConsentQueueStore::new(settings.clone());
+        let store = MemoryStore::new(settings.clone());
+        let original = store.store("key", "old", MemoryCategory::General, None);
+        let first = queue
+            .enqueue("key", "one", MemoryCategory::General)
+            .unwrap();
+        let next = queue
+            .enqueue("key", "two", MemoryCategory::Learning)
+            .unwrap();
+        assert!(queue.review(&first, true).is_err());
+        assert!(queue.review(&first, false).is_err());
+        assert_eq!(queue.list(), [next.clone()]);
+        settings.set_tool_enabled("memory_store", false);
+        assert!(queue.review(&next, true).is_err());
+        assert_eq!(store.get_all_memories(), [original]);
+        settings.set_tool_enabled("memory_store", true);
+        let edited = store.update_content("key", "manual edit").unwrap();
+        assert!(queue.review(&next, true).is_err());
+        settings.set_memory_enabled(false);
+        queue.review(&next, false).unwrap();
+        assert!(queue.list().is_empty());
+        assert_eq!(store.get_all_memories(), [edited]);
+    }
+
+    #[test]
+    fn memory_consent_forget_also_drops_the_queued_copy_of_the_record() {
+        for from_settings in [false, true] {
+            let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+            let queue = MemoryConsentQueueStore::new(settings.clone());
+            let store = MemoryStore::new(settings.clone());
+            let original = store.store("key", "old", MemoryCategory::General, None);
+            let pending = queue
+                .enqueue("key", "new", MemoryCategory::General)
+                .unwrap();
+            let keep = queue
+                .enqueue("other", "different", MemoryCategory::General)
+                .unwrap();
+            if from_settings {
+                store
+                    .change_record(&MemoryRecord::Saved(original), MemoryChange::Delete)
+                    .unwrap();
+            } else {
+                assert!(store.forget("key"));
+            }
+            assert!(store.get_all_memories().is_empty());
+            assert_eq!(queue.list(), [keep]);
+            assert!(queue.review(&pending, true).is_err());
+        }
+    }
+
+    #[test]
+    fn memory_consent_legacy_queue_requires_store_permission_and_cannot_replace() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let queue = MemoryConsentQueueStore::new(settings.clone());
+        let store = MemoryStore::new(settings.clone());
+        let raw = r#"[{"id":"one","key":"test","content":"fixture","category":"GENERAL","createdAtMs":1}]"#;
+        settings.set_pending_memory_consent_queue_json(raw);
+        let row = queue.list().pop().unwrap();
+        settings.set_tool_enabled("memory_store", false);
+        assert!(queue.review(&row, true).is_err());
+        assert_eq!(settings.pending_memory_consent_queue_json(), raw);
+        settings.set_tool_enabled("memory_store", true);
+        queue.review(&row, true).unwrap();
+        assert!(queue.list().is_empty());
+        assert_eq!(store.get_all_memories()[0].content, "fixture");
+        let edited = store.update_content("test", "latest").unwrap();
+        settings.set_pending_memory_consent_queue_json(raw);
+        assert!(queue.review(&row, true).is_err());
+        assert_eq!(store.get_all_memories(), [edited]);
+    }
+
+    #[test]
+    fn memory_consent_corrupt_or_disabled_queue_stays_untouched() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let queue = MemoryConsentQueueStore::new(settings.clone());
+        settings.set_pending_memory_consent_queue_json("unreadable");
+        assert!(
+            queue
+                .enqueue("fixture", "synthetic", MemoryCategory::Learning)
+                .is_err()
+        );
+        assert_eq!(settings.pending_memory_consent_queue_json(), "unreadable");
+        settings.set_pending_memory_consent_queue_json("[]");
+        settings.set_memory_enabled(false);
+        assert!(
+            queue
+                .enqueue("fixture", "synthetic", MemoryCategory::Learning)
+                .is_err()
+        );
+        assert!(queue.list().is_empty());
+    }
 
     #[test]
     fn corrupt_memories_json_is_backed_up_once() {

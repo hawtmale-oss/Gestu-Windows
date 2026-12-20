@@ -9,7 +9,9 @@ use crate::ui::tokens::GestuRadius;
 use gestu_llm::prompt::{
     LOCAL_MEMORY_BUDGET_CHARS, REMOTE_MEMORY_BUDGET_CHARS, memory_key_overlaps_skill,
 };
-use gestu_storage::memory::{DailyMemoryEntry, MemoryChange, MemoryRecord};
+use gestu_storage::memory::{
+    DailyMemoryEntry, MemoryChange, MemoryConsentQueueStore, MemoryRecord, QueuedMemoryProposal,
+};
 use gestu_storage::models::{MemoryCategory, MemoryEntry};
 use gestu_tools::common::MAX_MEMORY_TOOL_CONTENT_CHARS;
 use gestu_tools::skills::render_skill_markdown;
@@ -18,6 +20,38 @@ use gpui_kit::{Div, Focusable as _, FontWeight, ParentElement, Styled, div, px};
 use std::sync::Arc;
 
 const PAGE: usize = 25;
+
+#[cfg(test)]
+mod consent_tests {
+    use super::*;
+    use gestu_storage::settings::AppSettings;
+
+    #[test]
+    fn consent_parity_save_button_tracks_memory_and_the_originating_tool() {
+        let s = AppSettings::new(Arc::new(gestu_crypto::InMemorySettings::new()));
+        s.set_memory_enabled(true);
+        s.set_memory_writes_enabled(true);
+        assert!(can_save_proposal(&s, Some("memory_learn")));
+        s.set_tool_enabled("memory_learn", false);
+        assert!(!can_save_proposal(&s, Some("memory_learn")));
+        assert!(!can_save_proposal(&s, Some("other")));
+        s.set_tool_enabled("memory_store", false);
+        assert!(!can_save_proposal(&s, None));
+        s.set_tool_enabled("memory_store", true);
+        s.set_memory_writes_enabled(false);
+        assert!(!can_save_proposal(&s, Some("memory_store")));
+        s.set_memory_enabled(false);
+        s.set_memory_writes_enabled(true);
+        assert!(!can_save_proposal(&s, Some("memory_store")));
+    }
+}
+
+fn can_save_proposal(settings: &gestu_storage::settings::AppSettings, tool: Option<&str>) -> bool {
+    let name = tool.unwrap_or("memory_store");
+    matches!(name, "memory_store" | "memory_learn")
+        && settings.is_memory_writes_enabled()
+        && settings.is_tool_enabled(name, true)
+}
 
 #[derive(Default)]
 pub(super) struct MemoryPanel {
@@ -71,6 +105,7 @@ pub(super) fn rows(
     inputs: &SettingsInputs,
     saved: Vec<MemoryEntry>,
     daily: Vec<DailyMemoryEntry>,
+    pending: Vec<QueuedMemoryProposal>,
 ) -> Div {
     let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(10.));
     let panel = &inputs.memory_panel;
@@ -89,6 +124,30 @@ pub(super) fn rows(
                 }))
                 .child(message),
         );
+    }
+
+    if !pending.is_empty() {
+        list = list.child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb_to_hsla(palette.on_background))
+                .child("Review suggested memories"),
+        );
+        let hint = if ctrl.settings.is_memory_writes_enabled() {
+            "Background tasks suggested these changes. Only saved items are used in future chats."
+        } else {
+            "Saving is paused. You can still discard suggestions without enabling memory."
+        };
+        list = list.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(argb_to_hsla(palette.on_surface_variant))
+                .child(hint),
+        );
+        for proposal in pending.into_iter().rev() {
+            list = list.child(proposal_row(ctrl, palette, inputs, proposal));
+        }
     }
 
     let enabled_skills = ctrl.skills.enabled_skill_ids();
@@ -265,6 +324,99 @@ pub(super) fn rows(
         ));
     }
     list
+}
+
+fn proposal_row(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    inputs: &SettingsInputs,
+    proposal: QueuedMemoryProposal,
+) -> Div {
+    let muted = argb_to_hsla(palette.on_surface_variant);
+    let mut card = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .p(px(12.))
+        .rounded(px(GestuRadius::CONTROL))
+        .border_1()
+        .border_color(hairline(palette))
+        .bg(argb_to_hsla(palette.surface_container))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(muted)
+                .child(format!("{:?} · {}", proposal.category, proposal.key)),
+        );
+    if let Some(old) = &proposal.previous {
+        card = card.child(
+            div()
+                .text_size(px(13.))
+                .text_color(muted)
+                .child(format!("Previously saved · {}", old.content)),
+        );
+    }
+    card = card.child(
+        div()
+            .text_size(px(14.))
+            .text_color(argb_to_hsla(palette.on_background))
+            .child(proposal.content.clone()),
+    );
+    if let Some(source) = &proposal.source {
+        card = card.child(
+            div()
+                .text_size(px(12.))
+                .text_color(muted)
+                .child(format!("Suggested source · {source}")),
+        );
+    }
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.));
+    let can_save = can_save_proposal(&ctrl.settings, proposal.tool.as_deref());
+    if !can_save && ctrl.settings.is_memory_writes_enabled() {
+        card = card.child(
+            div()
+                .text_size(px(12.))
+                .text_color(muted)
+                .child("The tool that suggested this memory is disabled."),
+        );
+    }
+    for approve in [true, false] {
+        if approve && !can_save {
+            continue;
+        }
+        let queue = MemoryConsentQueueStore::new(ctrl.settings.clone());
+        let row = proposal.clone();
+        let status = inputs.memory_panel.clone();
+        let (label, notice) = match (approve, row.previous.is_some()) {
+            (true, true) => ("Replace saved memory", "Memory updated."),
+            (true, false) => ("Save memory", "Memory saved."),
+            (false, _) => ("Discard", "Suggestion discarded."),
+        };
+        actions = actions.child(action_pill(
+            format!("memory-review-{}-{approve}", row.id),
+            label,
+            approve,
+            false,
+            palette,
+            move |_, cx| {
+                // Review checks the same proposal, prior record and current permissions atomically.
+                write_recover(&status).notice = Some(match queue.review(&row, approve) {
+                    Ok(()) => (notice.into(), false),
+                    Err(message) => (message.into(), true),
+                });
+                cx.refresh_windows();
+            },
+        ));
+    }
+    card.child(actions)
 }
 
 fn record_row(

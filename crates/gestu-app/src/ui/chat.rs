@@ -2100,11 +2100,7 @@ pub fn render_chat(
             let g_session = ctrl.gates.action.clone();
             let g_deny = ctrl.gates.action.clone();
             let req_id = req.id;
-            let allow_session_pill = (!matches!(
-                req.action_type,
-                gestu_tools::gates::DestructiveActionType::HostFileDelete
-                    | gestu_tools::gates::DestructiveActionType::EmailSend
-            ))
+            let allow_session_pill = req.action_type.allows_session_consent()
             .then(|| {
                 div()
                     .id(SharedString::from("gate-action-allow-session"))
@@ -2178,7 +2174,8 @@ pub fn render_chat(
                 "gate-memory",
                 palette,
                 &format!(
-                    "Memory update approval{}",
+                    "{}{}",
+                    if req.is_forget { "Forget this memory?" } else { "Approve memory change?" },
                     approval_depth_suffix(ctrl.gates.memory.pending_count())
                 ),
                 &format!("{}: {}", req.key, req.content),

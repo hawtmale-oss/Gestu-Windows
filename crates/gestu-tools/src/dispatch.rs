@@ -28,7 +28,7 @@
 //! |------------|------------------------------------------------------|------------|
 //! | Safe       | Deny every `World` tool + shell/desktop/network ids (incl. `ReadOnly`-effect `web_fetch`/`web_search`); allow reads, memory, notes, and the scheduler's benign world allowlist. | As attended, plus `LocalState` writes denied (Safe never writes unattended). |
 //! | Standard   | Allow all at this layer — existing consent gates still prompt for edits/shell/network. | Allow in-root file edits + benign allowlist + `LocalState`; deny shell, desktop, network, email mutation, `open_url`, `fs_delete`, and any other `World` tool. |
-//! | FullAccess | Allow all (gates still apply per existing semantics; no new bypass added). | Allow all at this layer. |
+//! | FullAccess | Allow all (gates still apply). | Deny reminder changes. |
 //!
 //! Tool-id classification reuses the existing taxonomies rather than
 //! inventing new ones: category lists mirror `ToolPolicy::evaluate_*` in
@@ -191,14 +191,11 @@ fn is_file_edit_tool(canonical: &str) -> bool {
 
 /// World tools the scheduler already deems safe unattended
 /// (`is_unattended_safe_world_tool` in `gestu-win/src/scheduler.rs`):
-/// user-visible notifications and local task/commitment bookkeeping. These
+/// user-visible notifications and ordinary agent tasks. These
 /// are the one documented exception to Safe's "deny every World tool" —
 /// they change no files and reach nobody off-device.
 fn is_benign_world_tool(canonical: &str) -> bool {
-    matches!(
-        canonical,
-        "send_notification" | "schedule_task" | "create_commitment" | "complete_commitment"
-    )
+    matches!(canonical, "send_notification" | "schedule_task")
 }
 
 /// Canonical tool id for every dispatch decision: trimmed, ASCII-lowercased,
@@ -279,6 +276,11 @@ pub fn enforce_tool(
     let canonical = canonical_owned.as_str();
     let preset = scope.preset;
 
+    let reminder_write = crate::registry::ToolPolicy::is_commitment_write(canonical);
+    if scope.unattended && reminder_write {
+        return Err("Reminder changes require interactive confirmation.".into());
+    }
+
     // Depth rule, independent of preset (checked before the FullAccess
     // allow-all below): a dispatch running inside a dispatch may not start
     // another one. At depth 0 these ids fall through to the ordinary
@@ -329,9 +331,7 @@ pub fn enforce_tool(
         ));
     }
 
-    // FullAccess: allow all at this layer (all predicates true, attended or
-    // not). Existing consent gates inside the tools and the registry's own
-    // settings-based ToolPolicy still apply underneath — nothing is bypassed.
+    // FullAccess allows the remaining tools subject to registry policy and consent.
     if preset == SafetyPreset::FullAccess {
         return Ok(());
     }
@@ -354,9 +354,8 @@ pub fn enforce_tool(
 
     if preset == SafetyPreset::Safe {
         // Safe: look-and-suggest only, attended or not.
-        if is_benign_world_tool(canonical) && effect == ToolEffect::World {
-            // Scheduler's benign allowlist (notifications / local task &
-            // commitment bookkeeping), except unattended: Safe never
+        if (is_benign_world_tool(canonical) || reminder_write) && effect == ToolEffect::World {
+            // Local notifications, tasks and confirmed reminders. Safe never
             // writes unattended (conjunctive predicate:
             // allows_unattended() == false).
             if scope.unattended {
@@ -1066,13 +1065,16 @@ mod tests {
         // silently inherit an allow. UI Automation input is a desktop mutation.)
         assert_eq!(
             builtins.len(),
-            93,
+            95,
             "builtin count changed — reclassify f4 matrix: {builtins:?}"
         );
         let effect_of: std::collections::HashMap<&str, ToolEffect> =
             builtins.iter().map(|(id, e)| (id.as_str(), *e)).collect();
 
         assert_eq!(effect_of.get("desktop_ui_action"), Some(&ToolEffect::World));
+        for read in ["get_battery_status", "list_email_folders"] {
+            assert_eq!(effect_of.get(read), Some(&ToolEffect::ReadOnly));
+        }
         let is_benign = |id: &str| {
             matches!(
                 id,
@@ -1115,7 +1117,7 @@ mod tests {
             ) || is_desktop(id)
                 || is_web(id)
                 || is_email_mut(id)
-                || id == "open_url"
+                || matches!(id, "open_url" | "create_commitment" | "complete_commitment")
             {
                 return false;
             }
@@ -1199,6 +1201,8 @@ mod tests {
         }
         allow(&safe_att, "get_device_state");
         allow(&std_una, "get_device_state");
+        allow(&safe_att, "get_battery_status");
+        allow(&std_una, "get_battery_status");
         // email: mutations denied everywhere restricted; reads allowed
         // (DOCUMENTED RESIDUAL: reads are IMAP network ops with ReadOnly
         // effect — allowed here consistent with scheduler precedent, but
@@ -1212,6 +1216,7 @@ mod tests {
             "read_email",
             "search_emails",
             "list_email_accounts",
+            "list_email_folders",
         ] {
             allow(&safe_att, id);
             allow(&std_una, id);
@@ -1262,13 +1267,13 @@ mod tests {
             allow(&safe_una, id);
             allow(&std_una, id);
         }
-        // benign four: Safe attended + StdUna allow; Safe unattended deny.
-        for id in [
-            "send_notification",
-            "schedule_task",
-            "create_commitment",
-            "complete_commitment",
-        ] {
+        for id in ["create_commitment", "complete_commitment"] {
+            allow(&safe_att, id);
+            deny(&std_una, id);
+            deny(&safe_una, id);
+            deny(&scope(SafetyPreset::FullAccess, true), id);
+        }
+        for id in ["send_notification", "schedule_task"] {
             allow(&safe_att, id);
             allow(&std_una, id);
             deny(&safe_una, id);

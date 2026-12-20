@@ -19,6 +19,8 @@ use crate::registry::{Tool, ToolContext, ToolEffect};
 const NET_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_EMAIL_BODY_CHARS: usize = 16_000;
 const MAX_LIST_EMAILS: usize = 50;
+const LIST_MAILBOXES: &str = r#"LIST "" "*""#;
+const MAX_MAILBOXES: usize = 4096;
 
 const TOTAL_PRIVACY_EMAIL_ERR: &str = "Blocked by Total Privacy Mode: email tools are disabled.";
 
@@ -303,6 +305,15 @@ impl ImapClient {
             let line = self.stream.read_line().await?;
             let trimmed = line.trim_end_matches(['\r', '\n']);
 
+            // Never resolve a Trash target from a truncated listing.
+            if cmd == LIST_MAILBOXES
+                && (lines.len() > MAX_MAILBOXES
+                    || trimmed.len() > 4096
+                    || extract_imap_literal_len(trimmed).is_some())
+            {
+                return Err("Unsupported or oversized IMAP mailbox listing.".into());
+            }
+
             // Handle IMAP literal `{N}` at the end of an untagged response line.
             if let Some(lit_len) = extract_imap_literal_len(trimmed) {
                 lines.push(trimmed.to_string());
@@ -404,39 +415,162 @@ impl ImapClient {
         })
     }
 
-    async fn delete_message(&mut self, mailbox: &str, uid: u32) -> Result<(), String> {
-        // Never expunge unrelated messages flagged by other clients. Refuse before
-        // setting any flags unless the server supports targeted UID EXPUNGE.
+    async fn list_mailboxes(&mut self) -> Result<MailboxListing, String> {
+        let lines = self
+            .command(LIST_MAILBOXES)
+            .await
+            .map_err(|_| "Could not read a complete IMAP mailbox listing.")?;
+        parse_mailboxes(&lines)
+    }
+
+    async fn mailbox_validity(&mut self, mailbox: &str, writable: bool) -> Result<u32, String> {
+        let verb = if writable { "SELECT" } else { "EXAMINE" };
+        let lines = self
+            .command(&format!("{verb} {}", imap_quote(mailbox)?))
+            .await?;
+        let mut validity = None;
+        for line in lines {
+            let upper = line.to_ascii_uppercase();
+            if upper.starts_with("* OK [UIDNOTSTICKY]") {
+                return Err("Mailbox UIDs are not stable.".into());
+            }
+            if let Some(rest) = upper.strip_prefix("* OK [UIDVALIDITY ") {
+                let value = rest
+                    .split_once(']')
+                    .and_then(|(n, _)| n.parse::<u32>().ok());
+                if validity.is_some() || value.is_none_or(|n| n == 0) {
+                    return Err("Invalid mailbox UIDVALIDITY.".into());
+                }
+                validity = value;
+            }
+        }
+        validity.ok_or_else(|| "Missing mailbox UIDVALIDITY.".into())
+    }
+
+    async fn trash_target(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+        writable: bool,
+    ) -> Result<TrashTarget, String> {
         let supported = self.command("CAPABILITY").await?.iter().any(|line| {
             let mut fields = line.split_ascii_whitespace();
             fields.next() == Some("*")
                 && fields
                     .next()
                     .is_some_and(|s| s.eq_ignore_ascii_case("CAPABILITY"))
-                && fields.any(|s| {
-                    s.eq_ignore_ascii_case("UIDPLUS") || s.eq_ignore_ascii_case("IMAP4rev2")
-                })
+                && fields
+                    .any(|s| s.eq_ignore_ascii_case("MOVE") || s.eq_ignore_ascii_case("IMAP4rev2"))
         });
         if !supported {
-            return Err("Deletion requires IMAP UIDPLUS or IMAP4rev2. No message changed.".into());
+            return Err("Moving to Trash requires IMAP MOVE or IMAP4rev2.".into());
         }
-        self.select(mailbox).await?;
+        let listing = self.list_mailboxes().await?;
+        let trash = listing
+            .trash
+            .ok_or("The server must list one unambiguous Trash mailbox.")?;
+        if mailbox.eq_ignore_ascii_case(&trash) {
+            return Err("Message is already in Trash.".into());
+        }
+        // Examine the destination first so the source stays selected for UID MOVE.
+        let trash_validity = self.mailbox_validity(&trash, false).await?;
+        let source_validity = self.mailbox_validity(mailbox, writable).await?;
         let found = self.command(&format!("UID SEARCH UID {uid}")).await?;
-        if !parse_imap_search_uids(&found).contains(&uid) {
-            return Err("Message UID not found. No message changed.".into());
+        if parse_imap_search_uids(&found) != [uid] {
+            return Err("Message UID not found.".into());
         }
-        let _ = self
-            .command(&format!("UID STORE {uid} +FLAGS (\\Deleted)"))
-            .await?;
-        self.command(&format!("UID EXPUNGE {uid}")).await.map_err(
-            |_| "Targeted expunge failed. The message may still be marked for deletion.",
-        )?;
-        Ok(())
+        Ok(TrashTarget {
+            trash,
+            trash_validity,
+            source_validity,
+        })
     }
 
     async fn logout(mut self) {
         let _ = self.command("LOGOUT").await;
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct TrashTarget {
+    trash: String,
+    trash_validity: u32,
+    source_validity: u32,
+}
+
+struct MailboxListing {
+    names: Vec<String>,
+    trash: Option<String>,
+}
+
+fn parse_mailboxes(lines: &[String]) -> Result<MailboxListing, String> {
+    // Accept only complete LIST records. A literal, malformed response, or
+    // unsupported extension could hide a second Trash and must fail closed.
+    static LIST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)^\* LIST \(([^()]*)\) (?:NIL|"(?:[^"\\]|\\["\\])") (?:"((?:[^"\\]|\\["\\])*)"|([^(){%*"\\\s]+))$"#).unwrap()
+    });
+    const CONVENTIONAL: &[&str] = &[
+        "Trash",
+        "Deleted Items",
+        "Deleted Messages",
+        "Bin",
+        "[Gmail]/Trash",
+        "INBOX.Trash",
+    ];
+    let mut names = Vec::new();
+    let mut marked = Vec::new();
+    let mut unavailable_trash = false;
+    let mut conventional = Vec::new();
+    for line in lines {
+        let Some(fields) = LIST.captures(line) else {
+            if line
+                .split_ascii_whitespace()
+                .nth(1)
+                .is_some_and(|word| word.eq_ignore_ascii_case("LIST"))
+            {
+                return Err("Cannot verify the server's mailbox listing.".into());
+            }
+            continue;
+        };
+        let has = |flag: &str| {
+            fields[1]
+                .split_ascii_whitespace()
+                .any(|s| s.eq_ignore_ascii_case(flag))
+        };
+        if has(r"\Noselect") || has(r"\NonExistent") {
+            unavailable_trash |= has(r"\Trash");
+            continue;
+        }
+        let name = match fields.get(2) {
+            Some(quoted) => quoted.as_str().replace("\\\"", "\"").replace("\\\\", "\\"),
+            None => fields[3].to_owned(),
+        };
+        if name.is_empty()
+            || name.len() > 1024
+            || name != name.trim()
+            || name.chars().any(char::is_control)
+        {
+            return Err("Invalid IMAP mailbox name.".into());
+        }
+        if has(r"\Trash") {
+            marked.push(name.clone());
+        } else if CONVENTIONAL.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+            conventional.push(name.clone());
+        }
+        names.push(name);
+    }
+    names.sort_unstable();
+    names.dedup();
+    let candidates = if marked.is_empty() {
+        conventional
+    } else {
+        marked
+    };
+    let trash = match candidates.as_slice() {
+        [name] if !unavailable_trash && !name.eq_ignore_ascii_case("INBOX") => Some(name.clone()),
+        _ => None,
+    };
+    Ok(MailboxListing { names, trash })
 }
 
 fn extract_imap_literal_len(line: &str) -> Option<usize> {
@@ -815,6 +949,104 @@ impl Tool for ListEmailAccountsTool {
     }
 }
 
+pub struct ListEmailFoldersTool;
+impl Tool for ListEmailFoldersTool {
+    fn id(&self) -> &'static str {
+        "list_email_folders"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "List selectable email folders and identify Trash when unambiguous. Use next_offset for another page.".into(),
+            parameters: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "account_id":{"type":"string","description":"Account ID or email address (defaults to primary)"},
+                    "account":{"type":"string","description":"Account ID, label or email address instead of account_id"},
+                    "offset":{"type":"integer","minimum":0,"description":"Folders to skip (default 0)"},
+                    "limit":{"type":"integer","minimum":1,"description":"Page size (default and cap 50)"}
+                }
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.settings.total_privacy_mode() {
+                return json!({"success":false,"error":TOTAL_PRIVACY_EMAIL_ERR});
+            }
+            if !args.as_object().is_some_and(|items| {
+                items
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "account_id" | "account" | "limit" | "offset"))
+            }) {
+                return json!({"success":false,"error":"Unsupported folder listing options."});
+            }
+            let offset = match args.get("offset") {
+                None => 0,
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) => n,
+                    None => {
+                        return json!({"success":false,"error":"offset must be a nonnegative integer."});
+                    }
+                },
+            };
+            let limit = match args.get("limit") {
+                None => MAX_LIST_EMAILS,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n > 0 => n.min(MAX_LIST_EMAILS as u64) as usize,
+                    _ => {
+                        return json!({"success":false,"error":"limit must be a positive integer."});
+                    }
+                },
+            };
+            let account = match resolve_account(ctx, &args) {
+                Ok(a) => a,
+                Err(e) => return json!({"success":false,"error":e}),
+            };
+            let allowed =
+                || ctx.still_allowed(self) && ctx.settings.is_tool_enabled("list_emails", true);
+            if !allowed() {
+                return json!({"success":false,"error":"Email folder listing is disabled."});
+            }
+            let mut client = match ImapClient::connect(&account).await {
+                Ok(c) => c,
+                Err(_) => {
+                    return json!({"success":false,"error":"Could not connect to IMAP for folder listing."});
+                }
+            };
+            let listing = client.list_mailboxes().await;
+            client.logout().await;
+            if !allowed() || resolve_account(ctx, &args).as_ref() != Ok(&account) {
+                return json!({"success":false,"error":"Email access changed during folder listing."});
+            }
+            let listing = match listing {
+                Ok(value) => value,
+                Err(e) => return json!({"success":false,"error":e}),
+            };
+            let folders: Vec<_> = listing
+                .names
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|name| json!({"name":name,"is_trash":listing.trash.as_ref()==Some(name)}))
+                .collect();
+            let end = offset + folders.len();
+            json!({
+                "success":true,"account":account.email,"count":folders.len(),"folders":folders,
+                "total":listing.names.len(),"next_offset":(end < listing.names.len()).then_some(end)
+            })
+        })
+    }
+}
+
 pub struct ListEmailsTool;
 impl Tool for ListEmailsTool {
     fn id(&self) -> &'static str {
@@ -1157,7 +1389,7 @@ impl Tool for DeleteEmailTool {
         ToolSchema {
             name: self.id().into(),
             description:
-                "Permanently delete one IMAP UID. Requires confirmation and UIDPLUS or IMAP4rev2."
+                "Move one IMAP UID to the Trash mailbox after explicit approval. Requires IMAP MOVE or IMAP4rev2."
                     .into(),
             parameters: json!({
                 "type": "object",
@@ -1189,7 +1421,7 @@ impl Tool for DeleteEmailTool {
                     )
                 })
             }) {
-                return json!({"success":false,"error":"Unsupported deletion options. This action permanently deletes a single UID."});
+                return json!({"success":false,"error":"Unsupported deletion options. Only a single move to Trash is supported."});
             }
             let Some(uid) = args
                 .get("uid")
@@ -1208,38 +1440,119 @@ impl Tool for DeleteEmailTool {
                 Err(e) => return json!({"success":false,"error":e}),
             };
 
-            if let Some(gates) = &ctx.gates
-                && !gates
-                    .action
-                    .confirm_action(
-                        DestructiveActionType::EmailDelete,
-                        "Delete email",
-                        format!("UID {uid} in {mailbox}"),
-                        vec![
-                            ("Account".into(), account.email.clone()),
-                            ("Mailbox".into(), mailbox.to_string()),
-                            ("UID".into(), uid.to_string()),
-                        ],
-                        account.email.clone(),
-                        ctx.conversation_id.clone(),
-                    )
-                    .await
+            // The general selector trims inputs. Never silently retarget a move.
+            if mailbox.chars().any(char::is_control)
+                || args
+                    .get("mailbox")
+                    .or_else(|| args.get("folder"))
+                    .is_some_and(|v| v.as_str() != Some(mailbox))
+            {
+                return json!({"success":false,"error":"Use an exact, nonblank mailbox name without padding or controls."});
+            }
+            let Some(gates) = &ctx.gates else {
+                return json!({"success":false,"error":"Moving email to Trash requires interactive confirmation."});
+            };
+            let allowed =
+                || ctx.still_allowed(self) && resolve_account(ctx, &args).as_ref() == Ok(&account);
+            let changed =
+                || json!({"success":false,"error":"Email access changed during approval."});
+            if !allowed() {
+                return changed();
+            }
+            let mut preview = match ImapClient::connect(&account).await {
+                Ok(c) => c,
+                Err(e) => return json!({"success":false,"error":e}),
+            };
+            let target = preview.trash_target(mailbox, uid, false).await;
+            preview.logout().await;
+            let target = match target {
+                Ok(t) => t,
+                Err(e) => return json!({"success":false,"error":e}),
+            };
+            if !allowed() {
+                return changed();
+            }
+            if !gates
+                .action
+                .confirm_action_mandatory(
+                    DestructiveActionType::EmailDelete,
+                    "Move email to Trash",
+                    format!(
+                        "{}: UID {uid} in {mailbox} to {}",
+                        account.email, target.trash
+                    ),
+                    vec![
+                        ("Account".into(), account.email.clone()),
+                        ("Mailbox".into(), mailbox.to_string()),
+                        ("UID".into(), uid.to_string()),
+                        (
+                            "Source UIDVALIDITY".into(),
+                            target.source_validity.to_string(),
+                        ),
+                        ("Trash".into(), target.trash.clone()),
+                        (
+                            "Trash UIDVALIDITY".into(),
+                            target.trash_validity.to_string(),
+                        ),
+                    ],
+                    target.trash.clone(),
+                    ctx.conversation_id.clone(),
+                )
+                .await
             {
                 return json!({ "success": false, "error": "User declined delete_email." });
             }
-            if !ctx.still_allowed(self) || resolve_account(ctx, &args).as_ref() != Ok(&account) {
-                return json!({"success":false,"error":"Email access changed during approval."});
+            if !allowed() {
+                return changed();
             }
-
             let mut client = match ImapClient::connect(&account).await {
                 Ok(c) => c,
-                Err(e) => return json!({ "success": false, "error": e }),
+                Err(e) => return json!({"success":false,"error":e}),
             };
-            let res = client.delete_message(mailbox, uid).await;
+            let result = async {
+                if client.trash_target(mailbox, uid, true).await? != target {
+                    return Err(
+                        "Mailbox changed during approval. Review the message again.".to_string()
+                    );
+                }
+                let trash = imap_quote(&target.trash)?;
+                if !allowed() {
+                    return Err("Email access changed during approval.".to_string());
+                }
+                // Never fall back to STORE, COPY or EXPUNGE, even on a lost response.
+                // A vanished UID may get tagged OK without moving any message.
+                // This session has not enabled QRESYNC, so expect an EXPUNGE
+                // notification from the server for an actual move.
+                let uncertain = "Could not confirm the move. Check Trash before retrying.";
+                let response = client
+                    .command(&format!("UID MOVE {uid} {trash}"))
+                    .await
+                    .map_err(|_| uncertain.to_string())?;
+                if response.iter().any(|line| {
+                    let mut parts = line.split_ascii_whitespace();
+                    parts.next() == Some("*")
+                        && parts
+                            .next()
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .is_some_and(|n| n > 0)
+                        && parts
+                            .next()
+                            .is_some_and(|op| op.eq_ignore_ascii_case("EXPUNGE"))
+                        && parts.next().is_none()
+                }) {
+                    Ok(())
+                } else {
+                    Err(uncertain.to_string())
+                }
+            }
+            .await;
             client.logout().await;
-            match res {
-                Ok(()) => json!({ "success": true, "deleted_uid": uid, "mailbox": mailbox }),
-                Err(e) => json!({ "success": false, "error": e }),
+            match result {
+                Ok(()) => json!({
+                    "success":true, "account":account.email, "mailbox":mailbox,
+                    "moved_uid":uid, "destination_folder":target.trash, "trash_folder":target.trash,
+                }),
+                Err(e) => json!({"success":false,"error":e}),
             }
         })
     }
@@ -1267,6 +1580,7 @@ pub fn email_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(SetupEmailTool),
         Arc::new(ListEmailAccountsTool),
+        Arc::new(ListEmailFoldersTool),
         Arc::new(ListEmailsTool),
         Arc::new(ReadEmailTool),
         Arc::new(SearchEmailsTool),

@@ -271,6 +271,7 @@ pub fn is_research_tool(tool_name: &str) -> bool {
             | "list_tasks"
             | "list_commitments"
             | "list_email_accounts"
+            | "list_email_folders"
             | "list_emails"
             | "search_emails"
             | "memory_search"

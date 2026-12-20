@@ -48,13 +48,15 @@ pub const DEFAULT_STRUCTURED_LEARNING_SECTION: &str = "## Structured Learning & 
 Put each kind of knowledge in one tier — never duplicate:\n\
 1. **Core Memory (`memory_store` / `memory_learn`, 1 line <= 200 chars, always-on):** user identity, \
 preferences (`PREFERENCE`), active project facts (`GENERAL`), brief gotchas (`LEARNING`/`ERROR`). \
-Rewrite existing keys in place.\n\
+Ask before replacing a fact. A suggestion pending review is not saved.\n\
 2. **Skills (`skill_create`, 0 tokens until triggered):** multi-step workflows, playbooks, checklists, \
 UI guides, or rulebooks. Never put playbooks in `memory_store`.\n\
 3. **Episodic Log (`memory_log`, 0 prompt tokens):** dated session outcomes/metrics; search via `memory_search`.\n\
 Use `memory_reinforce` for helpful learnings and `memory_recall` for archived/off-topic memories.";
 
 pub const DEFAULT_AUTOMATION_SECTION: &str = "## Automation\n\
+For one reminder, use `create_commitment` once with the user's exact request and a future `due_at` \
+with time zone. Only create it from this chat turn, after approval. Never substitute an agent task.\n\
 All background/scheduled runs use `schedule_task` (mutually exclusive triggers: `execute_at`, `cron`, \
 or `on_heartbeat: true` for standing heartbeat instructions). Each run starts fresh, so include \
 needed context in `prompt`.\n\
@@ -171,7 +173,7 @@ fn email_accounts_section(addresses: &[String]) -> Option<String> {
     Some(format!(
         "## Email Accounts\n\
 Connected accounts: {}. Use the email tools directly — don't suggest adding/re-authenticating \
-unless asked. Unread counts aren't in this prompt; check mail with tools.\n\
+unless asked. Check mail with tools. `delete_email` moves one approved message to Trash. Never purge it.\n\
 **Sending policy**: before `send_email`, `compose_email`, or `reply_email`, show the full draft \
 (to, subject, body) and get explicit confirmation in a later turn (re-confirm if edited).",
         clean.join(", ")
@@ -643,6 +645,21 @@ Fix these in your next widget, and do not repeat them.",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_parity_explains_pending_and_recoverable_actions() {
+        let prompt = build_chat_system_prompt(&ChatSystemPromptParams {
+            variant: Some(SystemPromptVariant::ChatRemote),
+            has_tools: true,
+            scheduling_enabled: true,
+            memory_enabled: true,
+            email_accounts: vec!["fixture@example.invalid".into()],
+            ..Default::default()
+        });
+        assert!(prompt.contains("pending review"));
+        assert!(prompt.contains("create_commitment"));
+        assert!(prompt.contains("Trash"));
+    }
 
     #[test]
     fn chat_local_prompt_discourages_web_loops_teaches_choice_cards_and_stays_compact() {

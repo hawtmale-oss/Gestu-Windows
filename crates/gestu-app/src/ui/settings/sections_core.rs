@@ -413,33 +413,27 @@ pub fn render_general(
                         cx.refresh_windows();
                     },
                 ))
-                .child({
-                    let mem_master = ctrl.settings.is_memory_enabled();
+                .when(ctrl.settings.is_memory_enabled(), |el| {
                     let mem_writes = ctrl.settings.is_memory_writes_enabled();
                     let c_mw = ctrl.clone();
-                    toggle_row(
+                    el.child(toggle_row(
                         "gen-memory-writes-toggle",
                         Some(IconName::Bookmark),
-                        "Create New Memories",
-                        if !mem_master {
-                            "Persistent Memory is disabled in Agent settings."
-                        } else if mem_writes {
-                            "Allow Gestu to save, update, log, or forget memories during turns. Turn off in Turbo / Full Access mode to keep existing memories read-only."
+                        "Allow memory changes",
+                        if mem_writes {
+                            "Review each change before saving. Find background suggestions in Agent settings under Persistent Memory."
                         } else {
                             "Paused — existing memories remain readable, but Gestu will not create or modify memories (even in Turbo / Full Access mode)."
                         },
                         mem_writes,
                         palette,
                         move |_, cx| {
-                            if !mem_master {
-                                c_mw.settings.set_memory_enabled(true);
-                                c_mw.settings.set_memory_writes_enabled(true);
-                            } else {
+                            if c_mw.settings.is_memory_enabled() {
                                 c_mw.settings.set_memory_writes_enabled(!mem_writes);
                             }
                             cx.refresh_windows();
                         },
-                    )
+                    ))
                 })
                 .child({
                     let current_sb = ctrl.settings.shell_sandbox_mode();
@@ -1361,8 +1355,8 @@ pub fn render_agent(
                     inputs.is_highlighted("toggle-memory-enabled"),
                     "toggle-memory-enabled",
                     None,
-                    "Memory & Consent Gate",
-                    "Allow Gestu to remember long-term facts across chats (subject to your consent queue).",
+                    "Persistent memory",
+                    "Use saved facts in future chats. Review suggested changes below.",
                     mem_enabled,
                     palette,
                     move |_, cx| {
@@ -1370,32 +1364,27 @@ pub fn render_agent(
                         cx.refresh_windows();
                     },
                 ))
-                .child({
+                .when(mem_enabled, |el| {
                     let mem_writes = ctrl.settings.is_memory_writes_enabled();
                     let c_mem_writes = ctrl.clone();
-                    toggle_row(
+                    el.child(toggle_row(
                         "toggle-memory-writes-enabled",
                         Some(IconName::Bookmark),
-                        "Create New Memories",
-                        if !mem_enabled {
-                            "Enable Memory above to allow reading or creating memories."
-                        } else if mem_writes {
-                            "Allow Gestu to create, update, log, reinforce, or forget memories. Toggle off to pause memory creation (especially useful in Turbo / Full Access mode)."
+                        "Allow memory changes",
+                        if mem_writes {
+                            "Review changes before saving, even in Full Access. Background suggestions wait here for your decision."
                         } else {
                             "Paused — existing memories remain readable in chat, but no new memories or daily log entries will be written."
                         },
                         mem_writes,
                         palette,
                         move |_, cx| {
-                            if !mem_enabled {
-                                c_mem_writes.settings.set_memory_enabled(true);
-                                c_mem_writes.settings.set_memory_writes_enabled(true);
-                            } else {
+                            if c_mem_writes.settings.is_memory_enabled() {
                                 c_mem_writes.settings.set_memory_writes_enabled(!mem_writes);
                             }
                             cx.refresh_windows();
                         },
-                    )
+                    ))
                 })
                 .child(
                     div()
@@ -1422,7 +1411,7 @@ pub fn render_agent(
                             palette,
                         ))
                         .child(status_badge(
-                            format!("Pending Consent: {}", consent_queue.len()),
+                            format!("Pending review · {}", consent_queue.len()),
                             None,
                             if consent_queue.is_empty() {
                                 BadgeTone::Neutral
@@ -1432,7 +1421,7 @@ pub fn render_agent(
                             palette,
                         )),
                 )
-                .child(super::memory_panel::rows(ctrl, palette, inputs, memories, daily_entries))
+                .child(super::memory_panel::rows(ctrl, palette, inputs, memories, daily_entries, consent_queue))
             },
         ))
         // Heartbeat & Scheduled Tasks Card

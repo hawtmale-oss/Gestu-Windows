@@ -627,6 +627,12 @@ See https://example.com/raw-url for details.";
             assert!(!policy.is_tool_allowed(tool));
         }
         assert!(policy.is_tool_allowed("send_email"));
+        for name in ["create_commitment", "complete_commitment"] {
+            assert!(!policy.is_tool_allowed(name));
+            assert!(!policy.tool_schemas().iter().any(|s| s.name == name));
+        }
+        assert!(policy.is_tool_allowed("schedule_task"));
+        assert!(policy.is_tool_allowed("send_notification"));
         settings.set_full_access_mode(false);
 
         // Elevation via root_access_enabled + unattended_root_allowed

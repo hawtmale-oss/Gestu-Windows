@@ -233,7 +233,8 @@ fn tool_scope(effect: Option<gestu_tools::registry::ToolEffect>, id: &str) -> &'
     match id {
         "execute_shell_command" | "bg_start" => "Can change this PC",
         "send_email" => "Sends to recipients",
-        "fs_delete" | "delete_email" => "Can permanently delete data",
+        "fs_delete" => "Can permanently delete data",
+        "delete_email" => "Moves one approved message to Trash",
         "desktop_screenshot" => "Can see private content",
         _ => match effect {
             Some(ToolEffect::ReadOnly) => "Read access",
