@@ -1549,6 +1549,7 @@ mod tests {
         assert_eq!(found.expires_at_epoch_ms, d.expires_at_epoch_ms);
     }
 
+    #[test]
     fn paired_devices_round_trip_find_and_revoke() {
         let s = test_settings();
         assert!(s.paired_devices().is_empty());
