@@ -7563,14 +7563,15 @@ pub fn pm_task_result_preview(ctrl: &AppController, task: &WorkTask) -> Option<S
 
 /// Start a dispatch from the phone PM composer: same validation and
 /// spawn path as the desktop Projects form, pinned to the local
-/// model instance when one exists. Returns the new task id.
+/// model instance when one exists. Returns the task ID and whether this delivery created it.
 pub fn start_pm_task(
     ctrl: &Arc<AppController>,
     project_id: &str,
     title: &str,
     prompt: &str,
     preset: Option<SafetyPreset>,
-) -> Result<String, String> {
+    delivery: Option<(&str, &str)>,
+) -> Result<(String, bool), String> {
     let prompt = validate_dispatch_prompt(prompt)?;
     match ctrl.conversations_db.get_project(project_id) {
         Ok(Some(_)) => {}
@@ -7588,30 +7589,40 @@ pub fn start_pm_task(
     let mut task = build_dispatch_work_task(project_id, title, prompt, preset);
     task.model_instance_id = pm_local_instance_id(ctrl);
     let task_id = task.id.clone();
-    ctrl.conversations_db
-        .create_work_task(&task)
-        .map_err(|e| format!("Couldn't save this job. Please try again. ({e})"))?;
+    let previous = match delivery {
+        Some((device, message)) => ctrl.conversations_db.create_relay_task(device, message, &task),
+        None => ctrl.conversations_db.create_work_task(&task).map(|_| None),
+    }
+    .map_err(|e| format!("Couldn't save this job. Please try again. ({e})"))?;
+    if let Some(existing) = previous {
+        let prior = ctrl.conversations_db.get_work_task(&existing).map_err(|e| e.to_string())?;
+        if prior.is_none_or(|job| job.project_id != project_id) {
+            return Err("This request was already handled. Refresh your projects.".into());
+        }
+        return Ok((existing, false));
+    }
     ctrl.spawn_dispatch_run(&task_id);
     let _ = ctrl.ui_tx.send(UiNotification::Refresh);
-    Ok(task_id)
+    Ok((task_id, true))
 }
 
 /// Re-run a phone PM job with an explicit preset override (the
 /// roadblock escape hatch: a Safe-preset job that stopped with "no
 /// write tool" retries under Standard/Full and can actually write).
-/// Returns the NEW task id; the original is left untouched.
+/// Returns the retry ID and whether it was created. The original is untouched.
 pub fn pm_retry_task(
     ctrl: &Arc<AppController>,
     task_id: &str,
     preset: Option<SafetyPreset>,
-) -> Result<String, String> {
+    delivery: Option<(&str, &str)>,
+) -> Result<(String, bool), String> {
     let task = ctrl
         .conversations_db
         .get_work_task(task_id)
         .map_err(|e| format!("Couldn't load that job. Please try again. ({e})"))?
         .ok_or_else(|| "That job couldn't be found.".to_string())?;
     let preset = preset.or_else(|| task.safety_preset.as_deref().map(SafetyPreset::from_name));
-    start_pm_task(ctrl, &task.project_id, &task.title, &task.prompt, preset)
+    start_pm_task(ctrl, &task.project_id, &task.title, &task.prompt, preset, delivery)
 }
 
 /// Phone PM job actions: cancel a running job, keep its worktree

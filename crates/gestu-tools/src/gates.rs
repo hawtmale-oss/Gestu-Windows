@@ -1,10 +1,16 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gestu_storage::settings::AppSettings;
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+
+// A delayed phone reply must never target a counter restarted at one.
+// Stay in the exact integer range of all clients, including JavaScript.
+fn fresh_request_id() -> u64 {
+    let (_, bits) = uuid::Uuid::new_v4().as_u64_pair();
+    (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52)
+}
 
 pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -174,7 +180,6 @@ impl<R, A> Drop for ClearOnDrop<R, A> {
 pub struct ActionConfirmationGate {
     settings: AppSettings,
     turn_lock: AsyncMutex<()>,
-    next_id: AtomicU64,
     pending: Arc<std::sync::Mutex<VecDeque<PendingSlot<DestructiveActionRequest, bool>>>>,
     session_allowed_types: std::sync::Mutex<std::collections::HashSet<DestructiveActionType>>,
     session_allowed_shell_prefixes: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -221,7 +226,6 @@ impl ActionConfirmationGate {
         Self {
             settings,
             turn_lock: AsyncMutex::new(()),
-            next_id: AtomicU64::new(1),
             pending: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             session_allowed_types: std::sync::Mutex::new(std::collections::HashSet::new()),
             session_allowed_shell_prefixes: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -389,7 +393,7 @@ impl ActionConfirmationGate {
             return true;
         }
 
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = fresh_request_id();
         let req = DestructiveActionRequest {
             id,
             action_type,
@@ -454,7 +458,7 @@ impl ActionConfirmationGate {
         destination: impl Into<String>,
         conversation_id: Option<String>,
     ) -> bool {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = fresh_request_id();
         let req = DestructiveActionRequest {
             id,
             action_type,
@@ -493,7 +497,6 @@ impl ActionConfirmationGate {
 pub struct RootAccessGate {
     settings: AppSettings,
     turn_lock: AsyncMutex<()>,
-    next_id: AtomicU64,
     pending: Arc<std::sync::Mutex<VecDeque<PendingSlot<RootAccessRequest, bool>>>>,
     notify_tx: Arc<watch::Sender<u64>>,
     notify_rx: watch::Receiver<u64>,
@@ -513,7 +516,6 @@ impl RootAccessGate {
         Self {
             settings,
             turn_lock: AsyncMutex::new(()),
-            next_id: AtomicU64::new(1),
             pending: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             notify_tx: Arc::new(tx),
             notify_rx: rx,
@@ -595,7 +597,7 @@ impl RootAccessGate {
             return true;
         }
 
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = fresh_request_id();
         let req = RootAccessRequest {
             id,
             command: command.to_string(),
@@ -640,7 +642,6 @@ pub enum MemoryConsentOutcome {
 
 pub struct MemoryConsentGate {
     settings: AppSettings,
-    next_id: AtomicU64,
     pending:
         Arc<std::sync::Mutex<VecDeque<PendingSlot<MemoryConsentRequest, MemoryConsentOutcome>>>>,
     notify_tx: Arc<watch::Sender<u64>>,
@@ -653,7 +654,6 @@ impl MemoryConsentGate {
         let (tx, rx) = watch::channel(0u64);
         Self {
             settings,
-            next_id: AtomicU64::new(1),
             pending: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             notify_tx: Arc::new(tx),
             notify_rx: rx,
@@ -730,7 +730,7 @@ impl MemoryConsentGate {
                 MemoryConsentOutcome::Keep
             };
         }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = fresh_request_id();
         let req = MemoryConsentRequest {
             id,
             key: key.to_string(),
@@ -773,7 +773,6 @@ pub struct PlanApprovalRequest {
 
 pub struct PlanApprovalGate {
     settings: AppSettings,
-    next_id: AtomicU64,
     pending:
         Arc<std::sync::Mutex<VecDeque<PendingSlot<PlanApprovalRequest, PlanApprovalDecision>>>>,
     notify_tx: Arc<watch::Sender<u64>>,
@@ -786,7 +785,6 @@ impl PlanApprovalGate {
         let (tx, rx) = watch::channel(0u64);
         Self {
             settings,
-            next_id: AtomicU64::new(1),
             pending: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             notify_tx: Arc::new(tx),
             notify_rx: rx,
@@ -870,7 +868,7 @@ impl PlanApprovalGate {
         if steps.is_empty() || is_effective_full_access(&self.settings) {
             return PlanApprovalDecision::ApproveOnce;
         }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = fresh_request_id();
         let req = PlanApprovalRequest {
             id,
             title: title.to_string(),
@@ -904,7 +902,6 @@ pub struct SoulPromotionRequest {
 pub struct SoulPromotionGate {
     settings: AppSettings,
     turn_lock: AsyncMutex<()>,
-    next_id: AtomicU64,
     pending: Arc<std::sync::Mutex<VecDeque<PendingSlot<SoulPromotionRequest, bool>>>>,
     notify_tx: Arc<watch::Sender<u64>>,
     notify_rx: watch::Receiver<u64>,
@@ -917,7 +914,6 @@ impl SoulPromotionGate {
         Self {
             settings,
             turn_lock: AsyncMutex::new(()),
-            next_id: AtomicU64::new(1),
             pending: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             notify_tx: Arc::new(tx),
             notify_rx: rx,
@@ -983,7 +979,7 @@ impl SoulPromotionGate {
         if is_effective_full_access(&self.settings) {
             return true;
         }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = fresh_request_id();
         let req = SoulPromotionRequest {
             id,
             addition: addition.to_string(),
@@ -1063,6 +1059,26 @@ mod tests {
 
     fn test_settings() -> AppSettings {
         AppSettings::new(Arc::new(InMemorySettings::new()))
+    }
+
+    #[tokio::test]
+    async fn approval_from_a_previous_session_never_resolves_the_next_plan() {
+        let settings = test_settings();
+        let first = PlanApprovalGate::new(settings.clone());
+        let old = first.request_plan("First", vec!["Read".to_owned()]);
+        tokio::pin!(old);
+        tokio::select! { biased; _ = &mut old => panic!("unexpected completion"), _ = tokio::task::yield_now() => {} }
+        let stale = first.pending_requests()[0].id;
+
+        let second = PlanApprovalGate::new(settings);
+        let fresh = second.request_plan("Second", vec!["Write".to_owned()]);
+        tokio::pin!(fresh);
+        tokio::select! { biased; _ = &mut fresh => panic!("unexpected completion"), _ = tokio::task::yield_now() => {} }
+        let current = second.pending_requests()[0].id;
+        assert!(!second.resolve(stale, PlanApprovalDecision::ApproveOnce));
+        assert!(current > 0 && current < (1_u64 << 53));
+        assert!(second.resolve(current, PlanApprovalDecision::Cancel));
+        assert!(matches!(fresh.await, PlanApprovalDecision::Cancel));
     }
 
     fn root_settings() -> AppSettings {

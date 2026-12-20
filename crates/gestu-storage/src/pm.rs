@@ -204,6 +204,46 @@ impl ConversationStore {
         Ok(task.clone())
     }
 
+    /// Commit the relay receipt and job in one transaction. A lost ACK must
+    /// return the previous task ID without spawning another run, even after
+    /// restart or deletion of the original task. No prompts enter the receipt.
+    pub fn create_relay_task(
+        &self,
+        device: &str,
+        message: &str,
+        task: &WorkTask,
+    ) -> Result<Option<String>, DbError> {
+        let mut conn = lock_recover(&self.conn);
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS relayTaskReceipt (
+                device TEXT NOT NULL, message TEXT NOT NULL,
+                taskId TEXT NOT NULL, receivedAt INTEGER NOT NULL,
+                PRIMARY KEY(device, message)
+            ) WITHOUT ROWID;",
+        )?;
+        if let Some(previous) = tx.query_row(
+            "SELECT taskId FROM relayTaskReceipt WHERE device=?1 AND message=?2",
+            params![device, message],
+            |row| row.get::<_, String>(0),
+        ).optional()? {
+            return Ok(Some(previous));
+        }
+        // Mailbox messages expire after seven days. Keep a day of margin.
+        let now = now_epoch_ms();
+        tx.execute(
+            "DELETE FROM relayTaskReceipt WHERE receivedAt < ?1",
+            params![now - 8 * 24 * 60 * 60 * 1000],
+        )?;
+        tx.execute(
+            "INSERT INTO relayTaskReceipt (device,message,taskId,receivedAt) VALUES (?1,?2,?3,?4)",
+            params![device, message, task.id, now],
+        )?;
+        insert_work_task(&tx, task)?;
+        tx.commit()?;
+        Ok(None)
+    }
+
     pub fn get_work_task(&self, id: &str) -> Result<Option<WorkTask>, DbError> {
         let conn = lock_recover(&self.conn);
         let sql = format!("SELECT {WORK_TASK_COLS} FROM workTaskEntity WHERE id = ?1");
@@ -665,6 +705,27 @@ mod tests {
 
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_task_delivery_survives_restart_and_rollback() {
+        let (dir, db) = fresh_store("gestu-relay-dedupe");
+        db.create_project(&sample_project("p1", 10)).unwrap();
+        let task = sample_task("first", "p1", 11);
+        let retry = sample_task("repeat", "p1", 12);
+        assert_eq!(db.create_relay_task("phone-a", "msg1", &task).unwrap(), None);
+        assert_eq!(db.create_relay_task("phone-a", "msg1", &retry).unwrap().as_deref(), Some("first"));
+        drop(db);
+        let db = ConversationStore::open(&dir.join("conversations.db"), HEX_KEY).unwrap();
+        assert_eq!(db.create_relay_task("phone-a", "msg1", &retry).unwrap().as_deref(), Some("first"));
+        assert!(db.get_work_task("repeat").unwrap().is_none());
+        assert!(db.create_relay_task("phone-b", "msg1", &task).is_err());
+        assert_eq!(db.create_relay_task("phone-b", "msg1", &retry).unwrap(), None);
+        db.delete_work_task("first").unwrap();
+        assert_eq!(db.create_relay_task("phone-a", "msg1", &task).unwrap().as_deref(), Some("first"));
+        assert!(db.get_work_task("first").unwrap().is_none());
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -308,6 +308,7 @@ fn handle_relay_command(
     payload: &Value,
     sync: &mut job_sync::JobSync,
     pairing: &RelayPairing,
+    message_id: &str,
 ) -> Option<Value> {
     match payload.get("type").and_then(|t| t.as_str()) {
         Some("personal_sync") => crate::personal_sync::handle(ctrl, pairing, payload),
@@ -435,19 +436,24 @@ fn handle_relay_command(
                                 .and_then(|x| x.as_str())
                                 .filter(|s| !s.trim().is_empty())
                                 .map(SafetyPreset::from_name);
-                            match start_pm_task(ctrl, &project_id, &title, prompt, preset) {
-                                Ok(task_id) => {
-                                    let project_name = projects
-                                        .iter()
-                                        .find(|p| p.id == project_id)
-                                        .map(|p| p.name.clone())
-                                        .unwrap_or_else(|| project_id.clone());
-                                    record_phone_pm_event(
-                                        ctrl,
-                                        format!(
-                                            "[Phone] Started job '{title}' in {project_name}."
-                                        ),
-                                    );
+                            match start_pm_task(
+                                ctrl, &project_id, &title, prompt, preset,
+                                Some((&pairing.device_id, message_id)),
+                            ) {
+                                Ok((task_id, created)) => {
+                                    if created {
+                                        let project_name = projects
+                                            .iter()
+                                            .find(|p| p.id == project_id)
+                                            .map(|p| p.name.clone())
+                                            .unwrap_or_else(|| project_id.clone());
+                                        record_phone_pm_event(
+                                            ctrl,
+                                            format!(
+                                                "[Phone] Started job '{title}' in {project_name}."
+                                            ),
+                                        );
+                                    }
                                     Some(json!({
                                         "type": "pm_new_task_result",
                                         "task_id": task_id,
@@ -473,19 +479,21 @@ fn handle_relay_command(
                 .and_then(|x| x.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(SafetyPreset::from_name);
-            match pm_retry_task(ctrl, task_id, preset) {
-                Ok(new_id) => {
-                    let orig_title = ctrl
-                        .conversations_db
-                        .get_work_task(task_id)
-                        .ok()
-                        .flatten()
-                        .map(|t| t.title)
-                        .unwrap_or_else(|| task_id.to_string());
-                    record_phone_pm_event(
-                        ctrl,
-                        format!("[Phone] Retried job '{orig_title}' with write access."),
-                    );
+            match pm_retry_task(ctrl, task_id, preset, Some((&pairing.device_id, message_id))) {
+                Ok((new_id, created)) => {
+                    if created {
+                        let orig_title = ctrl
+                            .conversations_db
+                            .get_work_task(task_id)
+                            .ok()
+                            .flatten()
+                            .map(|t| t.title)
+                            .unwrap_or_else(|| task_id.to_string());
+                        record_phone_pm_event(
+                            ctrl,
+                            format!("[Phone] Retried job '{orig_title}' with write access."),
+                        );
+                    }
                     Some(json!({
                         "type": "pm_retry_task_result",
                         "task_id": task_id,
@@ -743,7 +751,7 @@ async fn poll_inbox(
         let Ok(payload) = serde_json::from_slice::<Value>(&opened) else {
             continue;
         };
-        let Some(reply) = handle_relay_command(ctrl, &payload, jobs, pairing) else {
+        let Some(reply) = handle_relay_command(ctrl, &payload, jobs, pairing, id) else {
             continue;
         };
         schedule.command(payload["type"].as_str().unwrap_or_default(), Instant::now());
@@ -947,8 +955,8 @@ fn dispatch_bot_message(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(SafetyPreset::from_name);
-    match start_pm_task(ctrl, &project.id, &title, msg.text.trim(), preset) {
-        Ok(task_id) => {
+    match start_pm_task(ctrl, &project.id, &title, msg.text.trim(), preset, None) {
+        Ok((task_id, _)) => {
             record_phone_pm_event(
                 ctrl,
                 format!("[{label}] Started job '{title}' in {}.", project.name),
