@@ -985,7 +985,9 @@ impl Tool for FsWriteTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let content_arg = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(content_arg) = args.get("content").and_then(Value::as_str) else {
+                return Value::String("Error: content must be a string.".into());
+            };
             let resolver = self.slot.resolver(ctx);
             let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), true) {
                 Ok(r) => r,

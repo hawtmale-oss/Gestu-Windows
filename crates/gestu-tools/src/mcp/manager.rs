@@ -160,6 +160,7 @@ impl McpServerManager {
                             })
                         });
                         all_dynamic.push(Arc::new(DynamicTool {
+                            server: Some(crate::registry::McpRegistration::from(&cfg)),
                             id: namespaced.clone(),
                             server_name: cfg.name.clone(),
                             require_confirmation: cfg.require_write_confirmation,

@@ -1776,7 +1776,9 @@ impl Tool for UpdateNotesTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let notes = args.get("notes").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(notes) = args.get("notes").and_then(Value::as_str) else {
+                return json!({"success":false,"error":"notes must be a string. Pass an empty string to clear."});
+            };
             let mut guard = ctx.pinned_notes.lock().unwrap_or_else(|e| e.into_inner());
             *guard = notes.to_string();
             json!({ "success": true })
@@ -1879,15 +1881,13 @@ impl Tool for CreateCommitmentTool {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            let due_ms = args
-                .get("due_at")
-                .and_then(|v| v.as_str())
-                .and_then(|s| {
-                    DateTime::parse_from_rfc3339(s)
-                        .ok()
-                        .map(|dt| dt.timestamp_millis())
-                })
-                .unwrap_or_else(|| Utc::now().timestamp_millis() + 3_600_000);
+            let Some(due_ms) = args.get("due_at").and_then(Value::as_str).and_then(|s| {
+                DateTime::parse_from_rfc3339(s)
+                    .ok()
+                    .map(|dt| dt.timestamp_millis())
+            }) else {
+                return json!({"success":false,"error":"due_at requires an RFC 3339 timestamp with time zone."});
+            };
             if text.is_empty() {
                 return json!({ "success": false, "error": "text is required" });
             }
@@ -2271,14 +2271,15 @@ impl Tool for ReadResultTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Read or grep an earlier truncated tool result by id.".into(),
+            description: "Read a truncated result in this chat. Use result_id or stdout_id/stderr_id as id. Repeat grep with next_offset to page matches.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
-                    "offset": { "type": "integer", "description": "Start char offset (default 0)" },
-                    "length": { "type": "integer", "description": format!("Chars to read (default {DEFAULT_READ_RESULT_LENGTH}, 500..12000)") },
-                    "grep": { "type": "string", "description": "Case-insensitive line filter" }
+                    "offset": { "type": "integer", "minimum":0, "description": "Start char offset (default 0)" },
+                    "length": { "type": "integer", "minimum":1, "description": format!("Chars to read (default {DEFAULT_READ_RESULT_LENGTH}, capped at 12000)") },
+                    "limit": { "type":"integer", "minimum":1, "description":"Alias of length, use only one" },
+                    "grep": { "type": "string", "minLength":1, "maxLength":200, "description": "Case-insensitive line filter" }
                 },
                 "required": ["id"]
             }),
@@ -2290,29 +2291,7 @@ impl Tool for ReadResultTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if id.is_empty() {
-                return json!({ "success": false, "error": "read_result needs the id of a truncated tool result." });
-            }
-            let store = ToolResultStore::for_data_dir(&ctx.data_dir);
-            let Some(stored) = store.get(id) else {
-                return json!({ "success": false, "error": format!("No tool result with id \"{id}\".") });
-            };
-            let offset = args
-                .get("offset")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize);
-            let length = args
-                .get("length")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize);
-            let grep = args.get("grep").and_then(|v| v.as_str());
-            let page = ToolResultStore::read_page(&stored.content, offset, length, grep);
-            json!({
-                "success": true,
-                "id": stored.id,
-                "content": page,
-            })
+            ToolResultStore::new(&ctx.data_dir, ctx.conversation_id.as_deref()).read(&args)
         })
     }
 }

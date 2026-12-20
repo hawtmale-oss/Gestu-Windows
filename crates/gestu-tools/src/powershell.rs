@@ -230,8 +230,12 @@ pub fn default_documents_gestu_workspace() -> PathBuf {
 /// Keep valid JSON and both ends of each stream in the model's context.
 /// Include page handles before the generic registry truncation step can
 /// sever the JSON or discard the contents a user actually asked to read.
-pub(crate) fn page_output(output: &mut Value, store: &crate::tool_results::ToolResultStore) {
+pub(crate) fn page_output(
+    output: &mut Value,
+    store: Option<&crate::tool_results::ToolResultStore>,
+) {
     let mut paged = false;
+    let budget = crate::tool_results::model_limit("execute_shell_command").saturating_sub(1300);
     for (field, max) in [("stdout", MAX_OUTPUT_CHARS), ("stderr", MAX_STDERR_CHARS)] {
         if !output[field].is_string() {
             continue;
@@ -240,7 +244,11 @@ pub(crate) fn page_output(output: &mut Value, store: &crate::tool_results::ToolR
         let raw = value.as_str().unwrap();
         let field_truncated = format!("{field}_truncated");
         let capped = output[&field_truncated] == true;
-        let mut budget = max;
+        let mut budget = max.min(if field == "stdout" {
+            budget * 2 / 3
+        } else {
+            budget / 3
+        });
         let mut preview = cap_head_tail_chars(raw, budget).0;
         // JSON escapes, especially in Windows paths and control characters,
         // can otherwise push a valid preview over the registry limit.
@@ -257,7 +265,7 @@ pub(crate) fn page_output(output: &mut Value, store: &crate::tool_results::ToolR
         if preview != raw || capped {
             output[&field_truncated] = true.into();
             output[format!("{field}_capture_capped")] = capped.into();
-            if let Some(entry) = store.record_shell(raw) {
+            if let Some(entry) = store.and_then(|s| s.record_shell(raw, output)) {
                 output[format!("{field}_id")] = entry.id.into();
                 output[format!("{field}_chars")] = entry.original_chars.into();
                 paged = true;
@@ -267,6 +275,9 @@ pub(crate) fn page_output(output: &mut Value, store: &crate::tool_results::ToolR
             }
         }
         output[field] = preview.into();
+    }
+    if output["stdout_truncated"] == true || output["stderr_truncated"] == true {
+        output["truncated"] = true.into();
     }
     if paged {
         output["paging"]="Use read_result with stdout_id or stderr_id as id and offset/length or grep. If capture_capped, the middle exceeds the capture limit. Read a narrower source range.".into();
@@ -592,9 +603,9 @@ mod tests {
     #[tokio::test]
     async fn large_json_stays_parseable_and_flags_the_outer_bound() {
         let dir = std::env::temp_dir().join(format!("ps-escape-{}", uuid::Uuid::new_v4()));
-        let store = crate::tool_results::ToolResultStore::for_data_dir(&dir);
+        let store = crate::tool_results::ToolResultStore::new(&dir, Some("test"));
         let mut data = json!({"stdout":"\"\\\n".repeat(10000),"stderr":"\u{1}".repeat(8000),"stderr_truncated":true});
-        page_output(&mut data, &store);
+        page_output(&mut data, Some(&store));
         assert!(data.to_string().len() < crate::tool_results::TOOL_RESULT_SPILL_THRESHOLD_CHARS);
         assert_eq!(data["stderr_capture_capped"], true);
         assert_eq!(data["stdout_capture_capped"], false);

@@ -6893,12 +6893,14 @@ Fix these in your next widget, and do not repeat them.",
             None
         };
 
-        let mut sys_prompt = self.build_system_prompt_with_context(
-            &candidates[0],
-            false,
-            Some(&worktree_path),
-            Some(&task.prompt),
-        );
+        let mut sys_prompt = scoped.scope().with_catalog(|| {
+            self.build_system_prompt_with_context(
+                &candidates[0],
+                false,
+                Some(&worktree_path),
+                Some(&task.prompt),
+            )
+        });
         sys_prompt.push_str("\n\n## Gestu Dispatch (isolated task run)\n");
         sys_prompt.push_str(&format!(
             "- Workspace (worktree) directory: {}\n\
@@ -8423,7 +8425,8 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                 &candidates[0].service,
                 &candidates[0].credentials,
             );
-            let (child_cat, child_loaded) = child_registry.catalog_sections_for(is_local_target);
+            let (child_cat, child_loaded) =
+                scope.with_catalog(|| child_registry.catalog_sections_for(is_local_target));
             let scoped = Arc::new(ScopedExecutor::new(child_registry, scope));
             // An approved interactive worker also runs without prompts. Only jobs
             // delegated by the scheduler inherit the background permission switches.

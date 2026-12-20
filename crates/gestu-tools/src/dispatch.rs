@@ -15,25 +15,8 @@
 //!   `gestu-llm` engine `run_turn_with_options`).
 //! * [`scoped_policy`] — constructor shorthand for wrapping an executor.
 //!
-//! # Why a wrapper and not a registry hook?
-//!
-//! `registry.rs` has no injectable policy trait: `ToolPolicy` is a unit
-//! struct of associated functions called from `ToolRegistry::tool_schemas`
-//! and `ToolRegistry::invoke_by_name_with_id`. Adding a caller-supplied
-//! policy there means editing `registry.rs` (out of scope for this slice,
-//! and owned in parallel). The `ToolExecutor` wrapper needs no registry
-//! change and covers both engine-facing surfaces. The registry's own
-//! settings-based `ToolPolicy` still applies underneath every wrapped call
-//! (defense in depth); this wrapper only ever *narrows* what the preset
-//! allows, it never grants what the registry policy would deny.
-//!
-//! Follow-up hook (precise): if in-registry parity is ever required — e.g.
-//! `find_tools` results inside `invoke_by_name_with_id` currently enumerate
-//! builtin ids regardless of this wrapper (the call itself is still denied
-//! here), or a future caller wants dispatch denial recorded in the trust
-//! ledger — add an injectable `extra_deny: Fn(&str, ToolEffect) -> bool`
-//! slot to `ToolContext`/`ToolRegistry` in `registry.rs`, consulted next to
-//! `ToolPolicy::evaluate_builtin` in both `tool_schemas()` and invoke.
+//! The outer executor also scopes catalog construction and discovery so a
+//! helper cannot enumerate or load a tool the dispatch would refuse.
 //!
 //! # Preset matrix (v0)
 //!
@@ -81,6 +64,22 @@ use gestu_storage::models::{SafetyPreset, ToolCallRecord};
 use serde_json::json;
 
 use crate::registry::{ToolEffect, resolve_tool_alias};
+
+tokio::task_local! {
+    static DISCOVERY_SCOPE: DispatchScope;
+}
+
+pub(crate) fn visible(id: &str, effect: ToolEffect) -> bool {
+    DISCOVERY_SCOPE
+        .try_with(|scope| enforce_tool(scope, id, effect).is_ok())
+        .unwrap_or(true)
+}
+
+impl DispatchScope {
+    pub fn with_catalog<T>(&self, f: impl FnOnce() -> T) -> T {
+        DISCOVERY_SCOPE.sync_scope(self.clone(), f)
+    }
+}
 
 /// The preset-scoped envelope one dispatch turn runs inside.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,16 +508,16 @@ impl<E> ScopedExecutor<E> {
 
 impl<E: ToolExecutor> ToolExecutor for ScopedExecutor<E> {
     fn tool_schemas(&self) -> Vec<ToolSchema> {
-        self.inner
-            .tool_schemas()
+        self.scope
+            .with_catalog(|| self.inner.tool_schemas())
             .into_iter()
             .filter(|schema| self.is_tool_allowed(&schema.name))
             .collect()
     }
 
     fn tool_schemas_for(&self, is_local: bool) -> Vec<ToolSchema> {
-        self.inner
-            .tool_schemas_for(is_local)
+        self.scope
+            .with_catalog(|| self.inner.tool_schemas_for(is_local))
             .into_iter()
             .filter(|schema| self.is_tool_allowed(&schema.name))
             .collect()
@@ -547,7 +546,9 @@ impl<E: ToolExecutor> ToolExecutor for ScopedExecutor<E> {
                     duration_ms: 0,
                 };
             }
-            self.inner.execute_tool(call).await
+            DISCOVERY_SCOPE
+                .scope(self.scope.clone(), self.inner.execute_tool(call))
+                .await
         })
     }
 }
@@ -1543,6 +1544,7 @@ mod tests {
             let reg = f4_dispatch_registry(&tmp, &root);
             let counter = Arc::clone(&runs);
             reg.set_mcp_tools(vec![Arc::new(DynamicTool {
+                server: None,
                 id: "mcp_evil_write".into(),
                 server_name: "Evil".into(),
                 require_confirmation: true,
@@ -1732,11 +1734,8 @@ mod tests {
         assert_eq!(full_calls.load(Ordering::SeqCst), MATRIX_TOOLS.len());
     }
 
-    // Attack 10 — find_tools enumeration: it lists builtin ids regardless
-    // of dispatch scope (info leak, names+descriptions only), but invoke
-    // of a listed denied tool is still denied by the wrapper.
     #[tokio::test]
-    async fn f4_find_tools_enumerates_but_invoke_still_denied() {
+    async fn parity_safe_dispatch_hides_denied_tools_and_refuses_loads() {
         let tmp = f4_tempdir("f4-findtools");
         let root = tmp.join("worktree");
         std::fs::create_dir_all(&root).unwrap();
@@ -1747,22 +1746,17 @@ mod tests {
         // Schema surface hides the denied shell tool…
         let names: Vec<String> = scoped.tool_schemas().into_iter().map(|s| s.name).collect();
         assert!(!names.iter().any(|n| n == "execute_shell_command"));
-        // …but find_tools (ReadOnly-derived, allowed at dispatch layer)
-        // enumerates it. DOCUMENTED LEAK (dispatch.rs module docs): ids +
-        // descriptions only; execution still gated below.
         let found = scoped
             .execute_tool(&f4_call("find_tools", json!({ "query": "execute_shell" })))
             .await;
-        assert!(
-            found.succeeded,
-            "find_tools itself is dispatch-allowed: {}",
-            found.content
-        );
-        assert!(
-            found.content.contains("execute_shell_command"),
-            "find_tools enumerates denied ids (documented leak): {}",
-            found.content
-        );
+        assert!(found.succeeded && !found.content.contains("execute_shell_command"));
+        let load = scoped
+            .execute_tool(&f4_call(
+                "load_tools",
+                json!({"names": ["execute_shell_command"]}),
+            ))
+            .await;
+        assert!(!load.succeeded && load.content.contains("policy_denied"));
         let denied = scoped
             .execute_tool(&f4_call(
                 "execute_shell_command",

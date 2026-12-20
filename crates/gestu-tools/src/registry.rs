@@ -13,7 +13,7 @@ use gestu_storage::{CommitmentStore, MemoryStore, TaskStore, TrustLedgerStore};
 use serde_json::{Value, json};
 
 use crate::gates::{ConsentGates, read_recover, write_recover};
-use crate::tool_results::{TOOL_RESULT_SPILL_THRESHOLD_CHARS, ToolResultStore};
+use crate::tool_results::ToolResultStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolEffect {
@@ -82,6 +82,21 @@ impl ToolPolicy {
             return ToolPolicyDecision::Deny(format!(
                 "Blocked: making new memories is currently turned off by the user ('{canonical}' is disabled)."
             ));
+        }
+        if matches!(
+            canonical,
+            "web_search"
+                | "web_fetch"
+                | "setup_email"
+                | "list_email_accounts"
+                | "list_emails"
+                | "read_email"
+                | "search_emails"
+                | "send_email"
+                | "delete_email"
+        ) && ctx.settings.total_privacy_mode()
+        {
+            return ToolPolicyDecision::Deny("Blocked by Total Privacy Mode.".into());
         }
         // User-approved workers use the dispatch scope. Scheduler-launched
         // workers also carry the parent's outer unattended policy.
@@ -164,6 +179,11 @@ impl ToolPolicy {
         settings: &AppSettings,
         unattended: bool,
     ) -> ToolPolicyDecision {
+        if !settings.is_tool_enabled(&tool.id, true) || !tool.server_allowed(settings) {
+            return ToolPolicyDecision::Deny(
+                "MCP tool is unavailable under current settings.".into(),
+            );
+        }
         if !unattended || !tool.require_confirmation {
             return ToolPolicyDecision::Allow;
         }
@@ -217,12 +237,48 @@ pub trait Tool: Send + Sync {
 pub type ToolRunner =
     Arc<dyn Fn(Value) -> Pin<Box<dyn Future<Output = Value> + Send>> + Send + Sync>;
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct McpRegistration {
+    id: String,
+    stdio: bool,
+}
+
+impl From<&gestu_storage::models::McpServerConfig> for McpRegistration {
+    fn from(cfg: &gestu_storage::models::McpServerConfig) -> Self {
+        Self {
+            id: cfg.id.clone(),
+            stdio: cfg.is_stdio(),
+        }
+    }
+}
+
 pub struct DynamicTool {
+    /// Present for MCP manager registrations, so removal or privacy changes
+    /// take effect even before the next server refresh.
+    pub server: Option<McpRegistration>,
     pub id: String,
     pub server_name: String,
     pub require_confirmation: bool,
     pub schema: ToolSchema,
     pub runner: ToolRunner,
+}
+
+impl DynamicTool {
+    fn server_allowed(&self, settings: &AppSettings) -> bool {
+        let Some(server) = &self.server else {
+            // Unmanaged registrations have no proof of a local-only transport.
+            return !settings.total_privacy_mode();
+        };
+        !gestu_llm::pro::is_feature_locked_now(gestu_llm::pro::ProFeature::McpServers, settings)
+            && settings.mcp_servers().iter().any(|cfg| {
+                cfg.id == server.id
+                    && cfg.is_stdio() == server.stdio
+                    && cfg.name == self.server_name
+                    && cfg.is_enabled
+                    && cfg.require_write_confirmation == self.require_confirmation
+                    && (!settings.total_privacy_mode() || cfg.is_stdio())
+            })
+    }
 }
 
 pub struct ToolRegistry {
@@ -235,7 +291,10 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn new(context: Arc<ToolContext>, builtin: Vec<Arc<dyn Tool>>) -> Self {
-        let result_store = Arc::new(ToolResultStore::for_data_dir(&context.data_dir));
+        let result_store = Arc::new(ToolResultStore::new(
+            &context.data_dir,
+            context.conversation_id.as_deref(),
+        ));
         Self {
             context,
             builtin,
@@ -245,13 +304,8 @@ impl ToolRegistry {
         }
     }
 
-    /// Shallow clone sharing the builtin tools, MCP tool list, and result store,
-    /// replacing only the dispatch context.
-    ///
-    /// Per-dispatch registries must NOT rebuild the ~52 builtin tools or lose the
-    /// result store (spilled results are addressed by call id across turns), so this
-    /// clones the `Arc` fields and the builtin `Vec<Arc<dyn Tool>>` instead of calling
-    /// [`ToolRegistry::new`].
+    /// Reuse the registered tools and MCP servers. Resolve spills against the
+    /// replacement context so a new chat never inherits the parent's handles.
     ///
     /// One deliberate exception: the 8 scoped-fs tools are re-instantiated as thin
     /// root-bound wrappers confined to `ctx.workspace_dir` (see
@@ -266,11 +320,14 @@ impl ToolRegistry {
     pub fn with_context(&self, ctx: ToolContext) -> ToolRegistry {
         let builtin = crate::scoped_fs::reroot_scoped_fs_tools(&self.builtin, &ctx.workspace_dir);
         ToolRegistry {
+            result_store: Arc::new(ToolResultStore::new(
+                &ctx.data_dir,
+                ctx.conversation_id.as_deref(),
+            )),
             context: Arc::new(ctx),
             builtin,
             mcp_tools: Arc::clone(&self.mcp_tools),
             loaded_mcp_names: Arc::new(RwLock::new(HashSet::new())),
-            result_store: Arc::clone(&self.result_store),
         }
     }
 
@@ -279,11 +336,14 @@ impl ToolRegistry {
     /// worktree/project root was requested, so they can inspect the user's configured shared folders).
     pub fn with_context_keeping_shared_folders(&self, ctx: ToolContext) -> ToolRegistry {
         ToolRegistry {
+            result_store: Arc::new(ToolResultStore::new(
+                &ctx.data_dir,
+                ctx.conversation_id.as_deref(),
+            )),
             context: Arc::new(ctx),
             builtin: self.builtin.clone(),
             mcp_tools: Arc::clone(&self.mcp_tools),
             loaded_mcp_names: Arc::new(RwLock::new(HashSet::new())),
-            result_store: Arc::clone(&self.result_store),
         }
     }
 
@@ -311,13 +371,176 @@ impl ToolRegistry {
         self.context.settings.is_tool_enabled(id, true)
     }
 
-    pub fn load_mcp_tools(&self, names: &[String]) -> usize {
-        let mut loaded = write_recover(&self.loaded_mcp_names);
-        let before = loaded.len();
-        for name in names {
-            loaded.insert(name.clone());
+    fn can_page(&self) -> bool {
+        self.builtin
+            .iter()
+            .any(|t| t.id() == "read_result" && self.builtin_visible(t.as_ref()))
+    }
+
+    fn builtin_visible(&self, tool: &dyn Tool) -> bool {
+        let id = tool.id();
+        (id != "read_result"
+            || self
+                .context
+                .conversation_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+            && self.is_tool_enabled(id)
+            && crate::dispatch::visible(id, tool.effect())
+            && ToolPolicy::evaluate_builtin_for_context(id, tool.effect(), &self.context)
+                .is_allowed()
+    }
+
+    fn mcp_visible(&self, t: &DynamicTool) -> bool {
+        let effect = if t.require_confirmation {
+            ToolEffect::World
+        } else {
+            ToolEffect::ReadOnly
+        };
+        t.id.len() <= 128
+            && crate::dispatch::visible(&t.id, effect)
+            && ToolPolicy::evaluate_mcp(t, &self.context.settings, self.context.unattended)
+                .is_allowed()
+    }
+
+    fn readable_origins(&self) -> HashSet<crate::tool_results::Origin> {
+        use crate::tool_results::Origin;
+        let mut origins: HashSet<_> = self
+            .builtin
+            .iter()
+            .filter(|t| t.id() != "read_result" && self.builtin_visible(t.as_ref()))
+            .map(|t| Origin::Builtin(t.id().into()))
+            .collect();
+        origins.extend(
+            read_recover(&self.mcp_tools)
+                .iter()
+                .filter(|t| self.mcp_visible(t))
+                .map(|t| Origin::mcp(t)),
+        );
+        origins
+    }
+
+    fn discovery(&self, helper: &str, args: &Value) -> Value {
+        let local = gestu_llm::engine::TOOL_REQUEST
+            .try_with(|r| r.0)
+            .unwrap_or(true);
+        let tools = read_recover(&self.mcp_tools);
+        let mcp: Vec<_> = tools.iter().filter(|t| self.mcp_visible(t)).collect();
+        let defer_mcp = local || mcp.len() > 8;
+        if helper == "load_tools" {
+            let Some(names) = args["names"].as_array().filter(|a| {
+                (1..=8).contains(&a.len())
+                    && a.iter().all(|v| {
+                        v.as_str().is_some_and(|s| {
+                            (1..=128).contains(&s.len())
+                                && !s.trim().is_empty()
+                                && !s.contains(char::is_control)
+                        })
+                    })
+            }) else {
+                return json!({"success":false, "error":"Pass 1 to 8 valid tool names."});
+            };
+            let mut loaded = write_recover(&self.loaded_mcp_names);
+            let mut unavailable = json!({});
+            let mut count = 0;
+            let mut accepted = 0;
+            for name in names.iter().filter_map(Value::as_str) {
+                let id = resolve_tool_alias(name.trim());
+                let deferred = if let Some(t) = self.builtin.iter().find(|t| t.id() == id) {
+                    if !self.builtin_visible(t.as_ref()) {
+                        unavailable[name] = if self.is_tool_enabled(id) {
+                            "policy_denied"
+                        } else {
+                            "disabled"
+                        }
+                        .into();
+                        continue;
+                    }
+                    local && !LOCAL_CORE_BUILTIN_TOOLS.contains(&id)
+                } else if mcp.iter().any(|t| t.id == id) {
+                    defer_mcp
+                } else {
+                    // A denied private server must be indistinguishable from an absent one.
+                    unavailable[name] = "unsupported".into();
+                    continue;
+                };
+                accepted += 1;
+                if deferred && loaded.insert(id.to_owned()) {
+                    count += 1;
+                }
+            }
+            let mut result = json!({"success":accepted > 0, "newly_loaded":count,
+                "requested":names, "unavailable":unavailable});
+            if accepted == 0 {
+                result["error"] = "No requested tools are available.".into();
+            }
+            return result;
         }
-        loaded.len() - before
+
+        if !args.is_object()
+            || args.get("query").is_some_and(|q| !q.is_string())
+            || args.get("offset").is_some_and(|o| !o.is_u64())
+            || args
+                .get("limit")
+                .is_some_and(|n| !matches!(n.as_u64(), Some(1..=8)))
+        {
+            return json!({"success":false, "error":"Use a text query, nonnegative offset and limit of 1 to 8."});
+        }
+        let query = args["query"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let query = resolve_tool_alias(&query);
+        let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = args["limit"].as_u64().unwrap_or(8) as usize;
+        let loaded = read_recover(&self.loaded_mcp_names);
+        let mut matches = Vec::new();
+        let mut room = crate::tool_results::model_limit("find_tools").saturating_sub(300);
+        let mut total = 0;
+        let mut add = |id: &str, server: &str, description: &str, eager: bool| {
+            if !query.is_empty()
+                && ![id, server, description]
+                    .iter()
+                    .any(|s| s.to_ascii_lowercase().contains(query))
+            {
+                return;
+            }
+            if total >= offset && matches.len() < limit {
+                let item = json!({
+                    "name": id, "server": compact_catalog_summary(server, 48),
+                    "description": compact_catalog_summary(description, 100),
+                    "loaded": eager || loaded.contains(id),
+                });
+                let size = item.to_string().chars().count() + 1;
+                if size <= room {
+                    matches.push(item);
+                    room -= size;
+                } else {
+                    room = 0;
+                }
+            }
+            total += 1;
+        };
+        for t in mcp {
+            add(&t.id, &t.server_name, &t.schema.description, !defer_mcp);
+        }
+        for t in self
+            .builtin
+            .iter()
+            .filter(|t| self.builtin_visible(t.as_ref()))
+        {
+            add(
+                t.id(),
+                "builtin",
+                &t.schema().description,
+                !local || LOCAL_CORE_BUILTIN_TOOLS.contains(&t.id()),
+            );
+        }
+        let end = offset.saturating_add(matches.len());
+        json!({"success":true, "count":matches.len(), "total":total, "matches":matches,
+            "next_offset":(end < total).then_some(end), "truncated":end < total,
+            "hint":"Use load_tools with names to request deferred schemas. Permissions still apply."})
     }
 
     pub fn catalog_sections(&self) -> (Option<String>, Option<String>) {
@@ -331,6 +554,7 @@ impl ToolRegistry {
     pub fn catalog_sections_for(&self, is_local: bool) -> (Option<String>, Option<String>) {
         let tools = read_recover(&self.mcp_tools);
         let loaded = read_recover(&self.loaded_mcp_names);
+        let tools: Vec<_> = tools.iter().filter(|t| self.mcp_visible(t)).collect();
         let defer_all = tools.len() > 8 || is_local;
         let mut unloaded_lines = Vec::new();
         let mut unloaded_by_server: std::collections::BTreeMap<String, Vec<String>> =
@@ -366,7 +590,7 @@ impl ToolRegistry {
                 std::collections::BTreeMap::new();
             for b in &self.builtin {
                 let id = b.id();
-                if !self.is_tool_enabled(id)
+                if !self.builtin_visible(b.as_ref())
                     || LOCAL_CORE_BUILTIN_TOOLS.contains(&id)
                     || loaded.contains(id)
                 {
@@ -440,81 +664,13 @@ impl ToolRegistry {
         let start = Instant::now();
         let resolved_name = resolve_tool_alias(name);
 
-        if resolved_name == "find_tools" {
-            let query = args
-                .get("query")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let mcp = read_recover(&self.mcp_tools);
-            let loaded = read_recover(&self.loaded_mcp_names);
-            let mut matches: Vec<Value> = mcp
-                .iter()
-                .filter(|t| {
-                    query.is_empty()
-                        || t.id.to_ascii_lowercase().contains(&query)
-                        || t.server_name.to_ascii_lowercase().contains(&query)
-                        || t.schema.description.to_ascii_lowercase().contains(&query)
-                })
-                .map(|t| {
-                    json!({
-                        "name": t.id,
-                        "server": t.server_name,
-                        "description": t.schema.description,
-                        "loaded": loaded.contains(&t.id) || mcp.len() <= 8,
-                    })
-                })
-                .collect();
-            for b in &self.builtin {
-                if !self.is_tool_enabled(b.id()) {
-                    continue;
-                }
-                let schema = b.schema();
-                if query.is_empty()
-                    || b.id().to_ascii_lowercase().contains(&query)
-                    || schema.description.to_ascii_lowercase().contains(&query)
-                {
-                    matches.push(json!({
-                        "name": b.id(),
-                        "server": "builtin",
-                        "description": schema.description,
-                        "loaded": loaded.contains(b.id()) || LOCAL_CORE_BUILTIN_TOOLS.contains(&b.id()),
-                    }));
-                }
-            }
+        if matches!(resolved_name, "find_tools" | "load_tools") {
+            let result = self.discovery(resolved_name, &args);
             return ToolExecutionOutput {
                 tool_call_id: call_id.to_string(),
                 tool_name: name.to_string(),
-                content: json!({
-                    "success": true,
-                    "count": matches.len(),
-                    "matches": matches,
-                    "hint": "Call load_tools with names to load any unloaded built-in or MCP tools.",
-                })
-                .to_string(),
-                succeeded: true,
-                duration_ms: start.elapsed().as_millis() as i64,
-            };
-        }
-
-        if resolved_name == "load_tools" {
-            let names: Vec<String> = args
-                .get("names")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let count = self.load_mcp_tools(&names);
-            return ToolExecutionOutput {
-                tool_call_id: call_id.to_string(),
-                tool_name: name.to_string(),
-                content: json!({ "success": true, "newly_loaded": count, "requested": names })
-                    .to_string(),
-                succeeded: true,
+                succeeded: result["success"] == true,
+                content: result.to_string(),
                 duration_ms: start.elapsed().as_millis() as i64,
             };
         }
@@ -584,7 +740,11 @@ impl ToolRegistry {
                     | "desktop_observe"
             )
             .then(crate::activity::reading);
-            let mut out_val = if gestu_llm::control::is_control(resolved_name) {
+            let mut out_val = if resolved_name == "read_result" {
+                crate::tool_results::READABLE_ORIGINS
+                    .scope(self.readable_origins(), job)
+                    .await
+            } else if gestu_llm::control::is_control(resolved_name) {
                 crate::control::scope(&self.context, &args, job).await
             } else if matches!(resolved_name, "fs_search" | "execute_shell_command") {
                 crate::progress::track(call_id, job).await
@@ -593,7 +753,10 @@ impl ToolRegistry {
             };
             drop(reading);
             if resolved_name == "execute_shell_command" {
-                crate::powershell::page_output(&mut out_val, &self.result_store);
+                crate::powershell::page_output(
+                    &mut out_val,
+                    self.can_page().then_some(&self.result_store),
+                );
             }
             let mut raw_content = match &out_val {
                 Value::String(s) => s.clone(),
@@ -610,27 +773,40 @@ impl ToolRegistry {
             )
             .await
             {
-                raw_content.push_str("\n\n[PostToolUse hook]\n");
-                raw_content.push_str(&hook_note);
+                if out_val.is_object() {
+                    let limit = crate::tool_results::model_limit(resolved_name);
+                    let room = limit.saturating_sub(raw_content.chars().count() + 24);
+                    let note = if resolved_name == "read_result" {
+                        crate::tool_results::bounded_text(&hook_note, room, room)
+                    } else {
+                        hook_note
+                    };
+                    out_val["hook_feedback"] = note.into();
+                    raw_content = out_val.to_string();
+                } else {
+                    raw_content.push_str("\n\n[PostToolUse hook]\n");
+                    raw_content.push_str(&hook_note);
+                }
             }
-            let content = if resolved_name == "read_result" {
-                raw_content
-            } else {
-                self.result_store.truncate_for_model(
-                    call_id,
-                    Some(resolved_name),
-                    &raw_content,
-                    TOOL_RESULT_SPILL_THRESHOLD_CHARS,
-                )
-            };
             let succeeded = out_val
                 .get("success")
                 .and_then(|v| v.as_bool())
                 .unwrap_or_else(|| {
-                    !content.starts_with("Error:")
-                        && !content.starts_with("Error ")
-                        && !content.starts_with("User declined")
+                    !raw_content.starts_with("Error:")
+                        && !raw_content.starts_with("Error ")
+                        && !raw_content.starts_with("User declined")
                 });
+            let content = if resolved_name == "read_result" {
+                raw_content
+            } else {
+                self.result_store.for_model(
+                    crate::tool_results::Origin::Builtin(resolved_name.into()),
+                    &out_val,
+                    &raw_content,
+                    succeeded,
+                    self.can_page(),
+                )
+            };
             self.record_trust(resolved_name, succeeded);
             return ToolExecutionOutput {
                 tool_call_id: call_id.to_string(),
@@ -694,17 +870,18 @@ impl ToolRegistry {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
-            let content = self.result_store.truncate_for_model(
-                call_id,
-                Some(&mcp.id),
-                &raw_content,
-                TOOL_RESULT_SPILL_THRESHOLD_CHARS,
-            );
             let succeeded = !val
                 .get("isError")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
                 && val.get("success").and_then(|v| v.as_bool()).unwrap_or(true);
+            let content = self.result_store.for_model(
+                crate::tool_results::Origin::mcp(&mcp),
+                &val,
+                &raw_content,
+                succeeded,
+                self.can_page(),
+            );
             self.record_trust(resolved_name, succeeded);
             return ToolExecutionOutput {
                 tool_call_id: call_id.to_string(),
@@ -794,16 +971,13 @@ impl ToolExecutor for ToolRegistry {
     }
 
     fn tool_schemas_for(&self, is_local: bool) -> Vec<ToolSchema> {
+        let mcp = read_recover(&self.mcp_tools);
         let loaded = read_recover(&self.loaded_mcp_names);
         let mut has_deferred_builtin = false;
         let mut schemas: Vec<ToolSchema> = self
             .builtin
             .iter()
-            .filter(|t| {
-                self.is_tool_enabled(t.id())
-                    && ToolPolicy::evaluate_builtin_for_context(t.id(), t.effect(), &self.context)
-                        .is_allowed()
-            })
+            .filter(|t| self.builtin_visible(t.as_ref()))
             .filter(|t| {
                 if !is_local {
                     return true;
@@ -849,56 +1023,37 @@ impl ToolExecutor for ToolRegistry {
             })
             .collect();
 
-        let mcp = read_recover(&self.mcp_tools);
-        let allowed_mcp: Vec<&Arc<DynamicTool>> = mcp
-            .iter()
-            .filter(|t| {
-                ToolPolicy::evaluate_mcp(t, &self.context.settings, self.context.unattended)
-                    .is_allowed()
-            })
-            .collect();
+        let allowed_mcp: Vec<_> = mcp.iter().filter(|t| self.mcp_visible(t)).collect();
         let defer_mcp = allowed_mcp.len() > 8 || (is_local && !allowed_mcp.is_empty());
-        if defer_mcp || has_deferred_builtin {
+        if !allowed_mcp.is_empty() || has_deferred_builtin {
             schemas.push(ToolSchema {
                 name: "find_tools".into(),
-                description: "Search available built-in and MCP tools by keyword to discover deferred tool names before loading them.".into(),
+                description: "Search eligible tools. Pass next_offset as offset to continue."
+                    .into(),
                 parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Optional search keyword" }
+                    "type":"object", "properties":{
+                        "query":{"type":"string"},
+                        "offset":{"type":"integer","minimum":0},
+                        "limit":{"type":"integer","minimum":1,"maximum":8}
                     }
                 }),
             });
+        }
+        if defer_mcp || has_deferred_builtin {
             schemas.push(ToolSchema {
                 name: "load_tools".into(),
                 description: "Load deferred built-in or MCP tools by name so their full schemas become available on the next step.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "names": { "type": "array", "items": { "type": "string" } }
+                        "names": { "type": "array", "minItems":1, "maxItems":8, "items": { "type": "string", "maxLength":128 } }
                     },
                     "required": ["names"]
                 }),
             });
-            for t in allowed_mcp {
-                if !defer_mcp || loaded.contains(&t.id) {
-                    schemas.push(t.schema.clone());
-                }
-            }
-        } else {
-            if !allowed_mcp.is_empty() {
-                schemas.push(ToolSchema {
-                    name: "find_tools".into(),
-                    description: "Search available MCP and built-in tools by keyword.".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "query": { "type": "string", "description": "Optional search keyword" }
-                        }
-                    }),
-                });
-            }
-            for t in allowed_mcp {
+        }
+        for t in allowed_mcp {
+            if !defer_mcp || loaded.contains(&t.id) {
                 schemas.push(t.schema.clone());
             }
         }
@@ -1016,13 +1171,443 @@ mod tests {
         dir
     }
 
+    #[tokio::test]
+    async fn parity_discovery_filters_policy_and_supports_paged_loading() {
+        let tmp = tempfile_dir("discovery");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.set_tool_enabled("fs_write", false);
+        settings.set_total_privacy_mode(true);
+        settings.set_memory_writes_enabled(false);
+        let mut ctx = test_tool_context(settings, tmp.clone());
+        ctx.unattended = true;
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let cat = reg.catalog_sections_for(true).0.unwrap();
+        for id in ["fs_write", "memory_learn", "list_emails", "desktop_click"] {
+            assert!(!cat.contains(id), "{id}");
+            let found = reg.invoke_by_name("find_tools", json!({"query":id})).await;
+            assert!(!found.content.contains(id));
+        }
+        for invalid in [
+            json!({"limit":0}),
+            json!({"offset":-1}),
+            json!({"query":false}),
+        ] {
+            assert!(!reg.invoke_by_name("find_tools", invalid).await.succeeded);
+        }
+        let found = reg.invoke_by_name("find_tools", json!({"limit":2})).await;
+        let v: Value = serde_json::from_str(&found.content).unwrap();
+        assert_eq!(v["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(v["next_offset"], 2);
+        let second = reg
+            .invoke_by_name("find_tools", json!({"limit":2,"offset":2}))
+            .await;
+        let page: Value = serde_json::from_str(&second.content).unwrap();
+        assert_ne!(v["matches"], page["matches"]);
+        let load = reg.invoke_by_name("load_tools", json!({"names":
+            ["fs_write","memory_learn","list_emails","get_contacts","list_commitments","list_commitments"]})).await;
+        let v: Value = serde_json::from_str(&load.content).unwrap();
+        assert_eq!(v["newly_loaded"], 1);
+        assert_eq!(v["unavailable"]["fs_write"], "disabled");
+        assert_eq!(v["unavailable"]["memory_learn"], "policy_denied");
+        assert_eq!(v["unavailable"]["list_emails"], "policy_denied");
+        assert_eq!(v["unavailable"]["get_contacts"], "unsupported");
+        assert!(
+            reg.tool_schemas_for(true)
+                .iter()
+                .any(|s| s.name == "list_commitments")
+        );
+        assert!(
+            reg.invoke_by_name("list_commitments", json!({}))
+                .await
+                .succeeded
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parity_local_mcp_and_alias_discovery_is_compact_and_honest() {
+        let tmp = tempfile_dir("discovery_mcp");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_tool_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        reg.set_mcp_tools(vec![Arc::new(DynamicTool {
+            server: None,
+            id: "mcp_demo".into(),
+            server_name: "Demo".into(),
+            schema: ToolSchema {
+                name: "mcp_demo".into(),
+                description: "large docs ".repeat(5000),
+                parameters: json!({"type":"object"}),
+            },
+            require_confirmation: false,
+            runner: Arc::new(|_| Box::pin(async { json!({"success":true}) })),
+        })]);
+        assert!(
+            !reg.tool_schemas_for(true)
+                .iter()
+                .any(|s| s.name == "mcp_demo")
+        );
+        let remote = gestu_llm::engine::TOOL_REQUEST
+            .scope(
+                (false, 1),
+                reg.invoke_by_name("find_tools", json!({"query":"mcp_demo"})),
+            )
+            .await;
+        let remote: Value = serde_json::from_str(&remote.content).unwrap();
+        assert_eq!(remote["matches"][0]["loaded"], true);
+        let out = reg
+            .invoke_by_name("find_tools", json!({"query":"mcp_demo"}))
+            .await;
+        assert!(out.content.len() < 700);
+        let v: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(v["matches"][0]["loaded"], false);
+        let alias = reg
+            .invoke_by_name("find_tools", json!({"query":"fetch_url"}))
+            .await;
+        assert!(alias.content.contains("web_fetch"));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parity_mcp_spills_expire_on_server_removal_or_transport_change() {
+        use gestu_storage::models::{McpServerConfig, McpTransportType};
+        let tmp = tempfile_dir("revoked_mcp");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        let mut cfg: McpServerConfig = serde_json::from_value(json!({
+            "id":"fixture","name":"Demo","url":"https://example.invalid"
+        }))
+        .unwrap();
+        settings.set_mcp_servers(&[cfg.clone()]);
+        let ctx = test_tool_context(settings.clone(), tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        reg.set_mcp_tools(vec![Arc::new(DynamicTool {
+            server: Some(crate::registry::McpRegistration::from(&cfg)),
+            id: "mcp_demo_docs".into(),
+            server_name: cfg.name.clone(),
+            require_confirmation: false,
+            schema: ToolSchema {
+                name: "mcp_demo_docs".into(),
+                description: "fixture".into(),
+                parameters: json!({}),
+            },
+            runner: Arc::new(|_| {
+                Box::pin(async { json!({"tool":"calculate","body":"private".repeat(4000)}) })
+            }),
+        })]);
+        let out = reg.invoke_by_name("mcp_demo_docs", json!({})).await;
+        assert!(out.succeeded, "{}", out.content);
+        let preview: Value = serde_json::from_str(&out.content).unwrap();
+        let read = || {
+            reg.invoke_by_name(
+                "read_result",
+                json!({"id":preview["result_id"],"length":120}),
+            )
+        };
+        let ok = read().await;
+        assert!(ok.succeeded);
+        let page: Value = serde_json::from_str(&ok.content).unwrap();
+        assert_eq!(page["source"]["tool"], "mcp_demo_docs");
+        settings.set_mcp_servers(&[]);
+        assert!(!read().await.succeeded);
+        settings.set_mcp_servers(&[cfg.clone()]);
+        settings.set_total_privacy_mode(true);
+        assert!(!read().await.succeeded);
+        cfg.transport_type = McpTransportType::Stdio;
+        settings.set_mcp_servers(&[cfg]);
+        assert!(
+            !read().await.succeeded,
+            "Old HTTP registrations cannot become local by changing the configuration."
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parity_read_result_rechecks_builtin_policy_and_scope() {
+        use crate::dispatch::DispatchScope;
+        use gestu_storage::models::SafetyPreset;
+        let tmp = tempfile_dir("revoked");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_tool_context(settings.clone(), tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let preview = reg.result_store().for_model(
+            crate::tool_results::Origin::Builtin("web_fetch".into()),
+            &json!({"tool":"calculate"}),
+            &"private".repeat(4_000),
+            true,
+            true,
+        );
+        let v: Value = serde_json::from_str(&preview).unwrap();
+        let read =
+            || reg.invoke_by_name("read_result", json!({"id":v["result_id"],"grep":"private"}));
+        assert!(read().await.succeeded);
+        settings.set_total_privacy_mode(true);
+        let denied = read().await;
+        assert!(!denied.succeeded && !denied.content.contains("private"));
+        settings.set_total_privacy_mode(false);
+        let scope = DispatchScope::attended(SafetyPreset::Safe, tmp.clone(), 30);
+        let scoped = crate::dispatch::scoped_policy(reg, scope);
+        let call = ToolCallRecord {
+            id: "read".into(),
+            name: "read_result".into(),
+            arguments: json!({"id":v["result_id"]}).to_string(),
+            thought_signature: None,
+            responses_reasoning_items: None,
+        };
+        assert!(!scoped.execute_tool(&call).await.succeeded);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parity_local_spill_preserves_failure_and_pages_without_broken_json() {
+        use gestu_llm::compaction::ToolResultPruner;
+        use gestu_llm::engine::TOOL_REQUEST;
+        let tmp = tempfile_dir("local_spill");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_tool_context(settings.clone(), tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        reg.set_mcp_tools(vec![Arc::new(DynamicTool {
+            server: None,
+            id: "mcp_failure".into(),
+            server_name: "Demo".into(),
+            schema: ToolSchema {
+                name: "mcp_failure".into(),
+                description: "Synthetic failure".into(),
+                parameters: json!({"type":"object"}),
+            },
+            require_confirmation: false,
+            runner: Arc::new(|_| {
+                Box::pin(async {
+                    json!({"data":"🦀\\\n".repeat(1800), "isError":true, "status":"failed",
+                    "exit_code":7, "error":"invalid input"})
+                })
+            }),
+        })]);
+        TOOL_REQUEST
+            .scope((true, 2), async {
+                let out = reg.invoke_by_name("mcp_failure", json!({})).await;
+                assert!(!out.succeeded);
+                let raw = ToolResultPruner::cap_local_tool_result("mcp_failure", &out.content, 2);
+                let v: Value = serde_json::from_str(&raw).expect("valid error envelope");
+                assert_eq!(v["status"], "failed");
+                assert_eq!(v["success"], false);
+                assert_eq!(v["exit_code"], 7);
+                assert_eq!(v["error"], "invalid input");
+                assert_eq!(v["truncated"], true);
+                let id = v["result_id"].as_str().unwrap();
+                let original = reg.result_store().get(id).unwrap();
+                let mut text = v["preview"].as_str().unwrap().to_string();
+                let mut offset = v["next_offset"].clone();
+                while !offset.is_null() {
+                    assert_eq!(offset, text.chars().count());
+                    let page = reg
+                        .invoke_by_name(
+                            "read_result",
+                            json!({"id":id,"offset":offset,"limit":12000}),
+                        )
+                        .await;
+                    let raw =
+                        ToolResultPruner::cap_local_tool_result("read_result", &page.content, 2);
+                    let chunk: Value = serde_json::from_str(&raw).expect("valid page");
+                    assert!(page.succeeded);
+                    assert_eq!(chunk["source"]["exit_code"], 7);
+                    text.push_str(chunk["content"].as_str().unwrap());
+                    offset = chunk["next_offset"].clone();
+                }
+                assert_eq!(text, original.content);
+                settings.set_tool_enabled("mcp_failure", false);
+                assert!(
+                    !reg.invoke_by_name("read_result", json!({"id":id}))
+                        .await
+                        .succeeded
+                );
+                settings.set_tool_enabled("mcp_failure", true);
+                settings.set_tool_enabled("read_result", false);
+                let out = reg.invoke_by_name("mcp_failure", json!({})).await;
+                let preview: Value = serde_json::from_str(&out.content).unwrap();
+                assert_eq!(preview["truncated"], true);
+                assert!(preview.get("result_id").is_none() && preview.get("next_offset").is_none());
+                settings.set_tool_enabled("read_result", true);
+                reg.set_mcp_tools(vec![]);
+                assert!(
+                    !reg.invoke_by_name("read_result", json!({"id":id}))
+                        .await
+                        .succeeded
+                );
+            })
+            .await;
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parity_planning_rejects_silent_mutations_and_reopens_state() {
+        let tmp = tempfile_dir("planning");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let reopen = || {
+            ToolRegistry::new(
+                Arc::new(test_tool_context(settings.clone(), tmp.clone())),
+                crate::all_builtin_tools(),
+            )
+        };
+        let reg = reopen();
+        let learn = json!({"key":"test","content":"prefers paper","category":"PREFERENCE"});
+        settings.set_memory_writes_enabled(false);
+        assert!(
+            !reg.invoke_by_name("memory_learn", learn.clone())
+                .await
+                .succeeded
+        );
+        settings.set_memory_writes_enabled(true);
+        assert!(reg.invoke_by_name("memory_learn", learn).await.succeeded);
+        assert!(
+            reg.invoke_by_name("update_notes", json!({"notes":"keep"}))
+                .await
+                .succeeded
+        );
+        assert!(
+            !reg.invoke_by_name("update_notes", json!({}))
+                .await
+                .succeeded
+        );
+        assert_eq!(*reg.context.pinned_notes.lock().unwrap(), "keep");
+        assert!(
+            reg.invoke_by_name("update_notes", json!({"notes":""}))
+                .await
+                .succeeded
+        );
+        let bad = reg
+            .invoke_by_name("create_commitment", json!({"text":"test","due_at":"oops"}))
+            .await;
+        assert!(!bad.succeeded && reg.context.commitment_store.list().is_empty());
+        let created = reg
+            .invoke_by_name(
+                "create_commitment",
+                json!({"text":"test","due_at":"2030-05-01T12:00:00Z"}),
+            )
+            .await;
+        assert!(created.succeeded);
+        drop(reg);
+        let reg = reopen();
+        let list = reg.invoke_by_name("list_commitments", json!({})).await;
+        let parsed: Value = serde_json::from_str(&list.content).unwrap();
+        let item = &parsed["commitments"][0];
+        assert_eq!(item["status"], "OPEN");
+        assert!(
+            reg.invoke_by_name("complete_commitment", json!({"id":item["id"]}))
+                .await
+                .succeeded
+        );
+        assert!(
+            reopen()
+                .invoke_by_name("list_commitments", json!({}))
+                .await
+                .content
+                .contains("DONE")
+        );
+        assert!(
+            reg.invoke_by_name("memory_forget", json!({"key":"test"}))
+                .await
+                .succeeded
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parity_file_write_requires_content_and_honors_read_only_roots() {
+        use gestu_storage::models::SharedFolderConfig;
+        let tmp = tempfile_dir("export");
+        std::fs::write(tmp.join("note.txt"), "original").unwrap();
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let reg = ToolRegistry::new(
+            Arc::new(test_tool_context(settings.clone(), tmp.clone())),
+            crate::all_builtin_tools(),
+        );
+        let folder = |read_only| SharedFolderConfig {
+            path: tmp.display().to_string(),
+            read_only,
+        };
+        settings.set_shared_folders(&[folder(true)]);
+        assert!(
+            reg.invoke_by_name("fs_read", json!({"path":"note.txt"}))
+                .await
+                .content
+                .contains("original")
+        );
+        assert!(
+            !reg.invoke_by_name("fs_write", json!({"path":"note.txt","content":"changed"}))
+                .await
+                .succeeded
+        );
+        settings.set_shared_folders(&[folder(false)]);
+        assert!(
+            !reg.invoke_by_name("fs_write", json!({"path":"note.txt"}))
+                .await
+                .succeeded
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("note.txt")).unwrap(),
+            "original"
+        );
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        let gates = Arc::new(ConsentGates::new(settings, None));
+        ctx.gates = Some(gates.clone());
+        let gated = reg.with_context_keeping_shared_folders(ctx);
+        for approve in [false, true] {
+            let mut notices = gates.action.subscribe();
+            // The cloned receiver can still have the previous response pending.
+            notices.borrow_and_update();
+            let write =
+                gated.invoke_by_name("fs_write", json!({"path":"note.txt","content":"export"}));
+            tokio::pin!(write);
+            tokio::select! {
+                _ = &mut write => panic!("write bypassed consent"),
+                note = notices.changed() => note.unwrap(),
+            }
+            let request = gates.action.current_pending().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(tmp.join("note.txt")).unwrap(),
+                "original"
+            );
+            assert!(gates.action.respond(request.id, approve));
+            assert_eq!(write.await.succeeded, approve);
+        }
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("note.txt")).unwrap(),
+            "export"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parity_invalid_uid_never_wraps_or_reaches_account_lookup() {
+        let tmp = tempfile_dir("mail");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let reg = ToolRegistry::new(
+            Arc::new(test_tool_context(settings, tmp.clone())),
+            crate::all_builtin_tools(),
+        );
+        for tool in ["read_email", "delete_email"] {
+            for uid in [0, 4_294_967_297u64] {
+                let result = reg.invoke_by_name(tool, json!({"uid":uid})).await;
+                assert!(
+                    !result.succeeded && result.content.contains("uid"),
+                    "{}",
+                    result.content
+                );
+            }
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
     fn builtin_arc<'a>(reg: &'a ToolRegistry, id: &str) -> &'a Arc<dyn Tool> {
         reg.builtin.iter().find(|t| t.id() == id).expect(id)
     }
 
     /// F3a: two registries derived via `with_context` with different workspace dirs each
-    /// resolve fs-relative paths against their own root, while sharing the result store
-    /// and the non-fs builtin tool instances.
+    /// resolve fs-relative paths against their own root, while isolating the result store
+    /// and sharing the non-fs builtin tool instances.
     #[tokio::test]
     async fn with_context_registries_each_report_their_own_root() {
         let tmp = tempfile_dir("f3a_roots");
@@ -1043,9 +1628,8 @@ mod tests {
         assert_eq!(reg_a.context.workspace_dir, root_a);
         assert_eq!(reg_b.context.workspace_dir, root_b);
 
-        // Result store and non-fs builtin instances are shared, not rebuilt.
-        assert!(std::ptr::eq(reg_a.result_store(), reg_b.result_store()));
-        assert!(std::ptr::eq(reg_a.result_store(), base.result_store()));
+        // Keep non-fs builtins but isolate spill storage by context.
+        assert!(!std::ptr::eq(reg_a.result_store(), reg_b.result_store()));
         assert!(Arc::ptr_eq(
             builtin_arc(&reg_a, "execute_shell_command"),
             builtin_arc(&base, "execute_shell_command"),
@@ -1146,6 +1730,7 @@ mod tests {
             .map(|i| {
                 let id = format!("mcp_demo_tool_{i}");
                 Arc::new(DynamicTool {
+                    server: None,
                     id: id.clone(),
                     server_name: "DemoServer".into(),
                     schema: ToolSchema {

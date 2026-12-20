@@ -437,6 +437,11 @@ pub struct ToolExecutionOutput {
     pub duration_ms: i64,
 }
 
+tokio::task_local! {
+    /// Per-batch model route and iteration, including parallel and ordered calls.
+    pub static TOOL_REQUEST: (bool, usize);
+}
+
 pub trait ToolExecutor: Send + Sync {
     fn tool_schemas(&self) -> Vec<ToolSchema>;
 
@@ -1871,6 +1876,7 @@ impl ChatTurnEngine {
                 }
                 crate::control::execute_ordered(&control_session, exec, &calls, &exec_indices).await
             };
+            let run_batch = TOOL_REQUEST.scope((target_is_local, iteration), run_batch);
             let shell = exec_indices
                 .iter()
                 .any(|&i| calls[i].name == "execute_shell_command");

@@ -970,7 +970,6 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
             let full_access = child_reg.context.settings.is_full_access_mode();
             let is_local =
                 gestu_llm::catalog::is_local_endpoint(&candidate.service, &candidate.credentials);
-            let (child_cat, child_loaded) = child_reg.catalog_sections_for(is_local);
             let scope = DispatchScope {
                 preset: if (is_worktree || is_shell_mode) && full_access {
                     SafetyPreset::FullAccess
@@ -986,6 +985,8 @@ impl gestu_tools::subagent::SubagentRunner for CliSubagentRunner {
                 allow_shell: true,
                 allow_browser: false,
             };
+            let (child_cat, child_loaded) =
+                scope.with_catalog(|| child_reg.catalog_sections_for(is_local));
             let scoped = ScopedExecutor::new(child_reg, scope);
             let rt_ctx = ChatPromptRuntimeContext {
                 platform: "Windows CLI Subagent".into(),

@@ -130,7 +130,11 @@ impl ToolResultPruner {
     /// Caps an individual tool result payload for local on-device turns (tighter on multi-iteration
     /// turns and for verbose web/read tools such as `web_fetch`, `read_result`, `web_search`).
     pub fn cap_local_tool_result(tool_name: &str, content: &str, iteration: usize) -> String {
-        let max_chars = if Self::is_native_browser_tool(tool_name) {
+        Self::prune_str(content, Self::local_result_limit(tool_name, iteration))
+    }
+
+    pub fn local_result_limit(tool_name: &str, iteration: usize) -> usize {
+        if Self::is_native_browser_tool(tool_name) {
             if iteration == 0 {
                 LOCAL_BROWSER_TOOL_RESULT_MAX_CHARS
             } else {
@@ -146,8 +150,7 @@ impl ToolResultPruner {
             LOCAL_TOOL_RESULT_MAX_CHARS
         } else {
             LOCAL_TOOL_RESULT_MULTI_ITER_MAX_CHARS
-        };
-        Self::prune_str(content, max_chars)
+        }
     }
 
     /// Prunes `MessagePart::ToolResult` payloads in turns strictly older than the last

@@ -822,7 +822,7 @@ impl Tool for ReadEmailTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "uid": { "type": "integer" },
+                    "uid": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                     "account": { "type": "string" },
                     "mailbox": { "type": "string", "description": "Default INBOX" }
                 },
@@ -839,8 +839,13 @@ impl Tool for ReadEmailTool {
             if ctx.settings.total_privacy_mode() {
                 return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
             }
-            let Some(uid) = args.get("uid").and_then(|v| v.as_u64()).map(|u| u as u32) else {
-                return json!({ "success": false, "error": "uid is required" });
+            let Some(uid) = args
+                .get("uid")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+            else {
+                return json!({ "success": false, "error": "uid must be a positive 32-bit integer" });
             };
             let account = match resolve_account(ctx, &args) {
                 Ok(a) => a,
@@ -1043,7 +1048,7 @@ impl Tool for DeleteEmailTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "uid": { "type": "integer" },
+                    "uid": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
                     "account": { "type": "string" },
                     "mailbox": { "type": "string", "description": "Default INBOX" }
                 },
@@ -1060,8 +1065,13 @@ impl Tool for DeleteEmailTool {
             if ctx.settings.total_privacy_mode() {
                 return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
             }
-            let Some(uid) = args.get("uid").and_then(|v| v.as_u64()).map(|u| u as u32) else {
-                return json!({ "success": false, "error": "uid is required" });
+            let Some(uid) = args
+                .get("uid")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+            else {
+                return json!({ "success": false, "error": "uid must be a positive 32-bit integer" });
             };
             let account = match resolve_account(ctx, &args) {
                 Ok(a) => a,

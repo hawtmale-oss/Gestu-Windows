@@ -446,6 +446,16 @@ mod tests {
                 page.content
             );
         }
+        reg.context
+            .settings
+            .set_tool_enabled("execute_shell_command", false);
+        let denied = reg
+            .invoke_by_name(
+                "read_result",
+                json!({"id":result["stdout_id"], "grep":"MIDDLE_CHECK"}),
+            )
+            .await;
+        assert!(!denied.succeeded && !denied.content.contains("MIDDLE_CHECK"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1033,11 +1043,7 @@ mod tests {
         let ctx = test_context(settings, tmp.clone());
         let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
 
-        // Path traversal IDs are sanitized inside tool_results/
-        assert_eq!(
-            ToolResultStore::sanitize_id("../../etc/passwd").as_deref(),
-            Some("etcpasswd")
-        );
+        assert!(ToolResultStore::sanitize_id("../../etc/passwd").is_none());
 
         // Register a dynamic tool returning >16,000 chars so ToolRegistry spills it automatically.
         let mut big = String::new();
@@ -1049,6 +1055,7 @@ mod tests {
         }
         let big_clone = big.clone();
         reg.set_mcp_tools(vec![Arc::new(DynamicTool {
+            server: None,
             id: "mcp_demo_dump".into(),
             server_name: "Demo".into(),
             require_confirmation: false,
@@ -1067,28 +1074,38 @@ mod tests {
             .invoke_by_name_with_id("call-spill-1", "mcp_demo_dump", json!({}))
             .await;
         assert!(out.succeeded);
-        assert!(
-            out.content.contains("read_result id=\"call-spill-1\""),
-            "oversized result must include read_result marker"
+        let preview: Value = serde_json::from_str(&out.content).unwrap();
+        let id = preview["result_id"].as_str().unwrap();
+        assert_ne!(id, "call-spill-1");
+        assert_eq!(preview["truncated"], true);
+        assert_eq!(
+            preview["next_offset"],
+            preview["preview"].as_str().unwrap().chars().count()
         );
-        assert!(tmp.join("tool_results").join("call-spill-1.txt").is_file());
+        let stored = reg.result_store().get(id).unwrap();
+        assert_eq!(stored.content, big);
+        assert!(reg.result_store().get(&format!("../{id}")).is_none());
 
         // Page with offset + length via read_result
         let page = reg
             .invoke_by_name(
                 "read_result",
-                json!({ "id": "call-spill-1", "offset": 16000, "length": 1000 }),
+                json!({ "id": id, "offset": 16000, "length": 1000 }),
             )
             .await;
         assert!(page.succeeded, "read_result failed: {}", page.content);
-        assert!(page.content.contains("[chars 16000–17000 of"));
-        assert!(page.content.contains("…[more: offset 17000]"));
+        let chunk: Value = serde_json::from_str(&page.content).unwrap();
+        assert_eq!(chunk["next_offset"], 17000);
+        assert_eq!(
+            chunk["content"],
+            big.chars().skip(16000).take(1000).collect::<String>()
+        );
 
         // Grep via read_result
         let grepped = reg
             .invoke_by_name(
                 "read_result",
-                json!({ "id": "call-spill-1", "grep": "payload-token-599" }),
+                json!({ "id": id, "grep": "payload-token-599" }),
             )
             .await;
         assert!(grepped.succeeded);
@@ -1096,6 +1113,51 @@ mod tests {
             grepped
                 .content
                 .contains("599: line-0599: payload-token-599")
+        );
+        for bad in [
+            json!({"id":id, "length":1, "limit":2}),
+            json!({"id":id, "offset":-1}),
+            json!({"id":id, "length":0}),
+            json!({"id":id, "grep":42}),
+        ] {
+            assert!(!reg.invoke_by_name("read_result", bad).await.succeeded);
+        }
+        // Workspace feedback must retain a usable page envelope in the next model call.
+        std::fs::create_dir_all(tmp.join(".gestu")).unwrap();
+        let cfg = json!({"PostToolUse":[{"matcher":"read_result","hooks":[
+            {"command":"Write-Output 'test hook'"}]}]});
+        std::fs::write(tmp.join(".gestu/hooks.json"), cfg.to_string()).unwrap();
+        let page = reg
+            .invoke_by_name("read_result", json!({"id":id,"length":15}))
+            .await;
+        let page: Value = serde_json::from_str(&page.content).unwrap();
+        assert_eq!(page["next_offset"], 15);
+        assert!(
+            page["hook_feedback"]
+                .as_str()
+                .unwrap()
+                .contains("test hook")
+        );
+        let mut other = test_context(reg.context.settings.clone(), tmp.clone());
+        Arc::get_mut(&mut other).unwrap().conversation_id = Some("conv-2".into());
+        let other = reg.with_context_keeping_shared_folders(Arc::try_unwrap(other).ok().unwrap());
+        assert!(
+            !other
+                .invoke_by_name("read_result", json!({"id":id}))
+                .await
+                .succeeded
+        );
+        let file = std::fs::File::options()
+            .write(true)
+            .open(stored.path)
+            .unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60))
+            .unwrap();
+        drop(file);
+        assert!(
+            !reg.invoke_by_name("read_result", json!({"id":id}))
+                .await
+                .succeeded
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1119,6 +1181,7 @@ mod tests {
                 format!("mcp_srv_tool_{i}")
             };
             dyn_tools.push(Arc::new(DynamicTool {
+                server: None,
                 id: name.clone(),
                 server_name: "GitHub".into(),
                 require_confirmation: false,
@@ -1870,6 +1933,7 @@ mod tests {
         // Attach one read-only MCP tool and one write/confirmation-gated MCP tool
         reg.set_mcp_tools(vec![
             Arc::new(DynamicTool {
+                server: None,
                 id: "mcp_demo_read".into(),
                 server_name: "Demo".into(),
                 require_confirmation: false,
@@ -1881,6 +1945,7 @@ mod tests {
                 runner: Arc::new(|_| Box::pin(async { json!({ "success": true, "ok": 1 }) })),
             }),
             Arc::new(DynamicTool {
+                server: None,
                 id: "mcp_demo_write".into(),
                 server_name: "Demo".into(),
                 require_confirmation: true,
