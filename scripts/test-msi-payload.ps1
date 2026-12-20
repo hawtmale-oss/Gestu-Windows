@@ -19,6 +19,26 @@ function Assert-Rejected($arguments, $expected) {
     }
     throw "Unexpectedly accepted $expected"
 }
+
+function Assert-MsiChangeRejected($sql, $expected) {
+    # Modify only a disposable copy, keeping the filename and cabinet intact.
+    $copy = Join-Path $root "Gestu-$version.msi"
+    Copy-Item -LiteralPath $msi -Destination $copy -Force
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    try {
+        $db = $installer.OpenDatabase($copy, 1)
+        $view = $db.OpenView($sql)
+        $view.Execute()
+        $view.Close()
+        $db.Commit()
+    } finally {
+        foreach ($object in @($view, $db, $installer)) {
+            if ($object) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($object) }
+        }
+    }
+    Assert-Rejected @{BinaryPath=$gui; CliPath=$cli; VerifyMsi=$copy} $expected
+}
+
 try {
     New-Item -ItemType Directory -Path $root | Out-Null
     # A bad runtime directory prevents linking even if PE validation regresses.
@@ -38,22 +58,11 @@ try {
 
     & $build -BinaryPath $gui -CliPath $cli -VerifyMsi $msi
 
-    # Relabel a copy in the MSI database, leaving its filename and cabinet intact.
-    $copy = Join-Path $root "Gestu-$version.msi"
-    Copy-Item -LiteralPath $msi -Destination $copy
-    $installer = New-Object -ComObject WindowsInstaller.Installer
-    try {
-        $db = $installer.OpenDatabase($copy, 1)
-        $view = $db.OpenView("UPDATE Property SET Value = '0.0.0' WHERE Property = 'ProductVersion'")
-        $view.Execute()
-        $view.Close()
-        $db.Commit()
-    } finally {
-        foreach ($object in @($view, $db, $installer)) {
-            if ($object) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($object) }
-        }
+    Assert-MsiChangeRejected "UPDATE Property SET Value = '0.0.0' WHERE Property = 'ProductVersion'" "MSI metadata"
+    # Reproduce the old order, then try removing the old product after finalization.
+    foreach ($position in 1401, 6601) {
+        Assert-MsiChangeRejected "UPDATE InstallExecuteSequence SET Sequence = $position WHERE Action = 'RemoveExistingProducts'" "upgrade schedule"
     }
-    Assert-Rejected @{BinaryPath=$gui; CliPath=$cli; VerifyMsi=$copy} "MSI metadata"
 
     foreach ($name in @("Gestu.exe", "gestu-cli.exe")) {
         Copy-Item -LiteralPath $gui, $cli -Destination $root -Force
@@ -70,4 +79,4 @@ try {
 } finally {
     if ((Resolve-Path -LiteralPath $root).Path -eq $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
-Write-Output "Rejected renamed, non-x64 and byte-mismatched executables and incorrect MSI metadata"
+Write-Output "Rejected renamed, non-x64 and byte-mismatched executables, incorrect MSI metadata and unsafe upgrade schedules"

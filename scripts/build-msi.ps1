@@ -164,6 +164,34 @@ Write-Host "Using WiX Toolset: $WixBinDir"
 Write-Host "Product Version:   $Version"
 Write-Host "Gestu Binary:      $BinaryPath"
 
+# Read the linked sequence. Removing the old app before InstallInitialize
+# leaves it outside the new transaction if an upgrade fails.
+function Assert-UpgradeSequence([string]$path) {
+    $db = $view = $null
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    try {
+        $db = $installer.OpenDatabase($path, 0)
+        $view = $db.OpenView('SELECT `Action`, `Sequence` FROM `InstallExecuteSequence`')
+        $view.Execute()
+        $sequence = @{}
+        while ($row = $view.Fetch()) {
+            $sequence[$row.StringData(1)] = $row.IntegerData(2)
+        }
+        $view.Close()
+    } finally {
+        foreach ($object in @($view, $db, $installer)) {
+            if ($object) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($object) }
+        }
+    }
+    $start = $sequence.InstallInitialize
+    $remove = $sequence.RemoveExistingProducts
+    $process = $sequence.ProcessComponents
+    if (!($start -gt 0 -and $start -lt $remove -and $remove -lt $process)) {
+        throw "Unexpected MSI upgrade schedule. Expected InstallInitialize ($start) < RemoveExistingProducts ($remove) < ProcessComponents ($process)"
+    }
+    Write-Host "Verified upgrade removal inside transaction ($start < $remove < $process)"
+}
+
 function Assert-GestuMsi([string]$MsiPath) {
     $msi = Get-Item -LiteralPath $MsiPath
     if ($msi.Name -cne "Gestu-$Version.msi") { throw "Expected Gestu-$Version.msi" }
@@ -185,6 +213,7 @@ function Assert-GestuMsi([string]$MsiPath) {
         }
         $ns = [Xml.XmlNamespaceManager]::new($xml.NameTable)
         $ns.AddNamespace("w", "http://schemas.microsoft.com/wix/2006/wi")
+        Assert-UpgradeSequence $msi.FullName
         $component = "//w:Directory[@Id='INSTALLFOLDER']/w:Component[@Id='MainExecutableComponent'][@Win64='yes']"
         foreach ($item in @{GestuExe=$BinaryPath; GestuCliExe=$CliPath}.GetEnumerator()) {
             $name = [IO.Path]::GetFileName($item.Value)
