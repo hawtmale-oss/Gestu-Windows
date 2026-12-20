@@ -2136,7 +2136,7 @@ pub fn render_developer(
                                         palette,
                                     ),
                                     UpdateUiState::Downloading(pct, _) => status_badge(
-                                        if *pct >= 255 {
+                                        if *pct == u8::MAX {
                                             "Downloading…".to_string()
                                         } else {
                                             format!("Downloading… {pct}%")
