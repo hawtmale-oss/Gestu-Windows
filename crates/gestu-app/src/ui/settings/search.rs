@@ -563,6 +563,10 @@ pub(crate) fn choose(
     cx.refresh_windows();
 }
 
+pub(super) fn focus_control(card: &str) -> bool {
+    matches!(card, card_ids::LOCAL_VOICE | card_ids::SERVICES_LOCAL_MODELS)
+}
+
 pub(super) fn expansion(card: &str) -> Option<&str> {
     use card_ids::*;
     matches!(card, LOCAL_VOICE | SERVICES_LOCAL_MODELS | SERVICES_LOCAL_ENGINES | SERVICES_PROVIDERS)
@@ -587,6 +591,7 @@ mod navigation_tests {
         let first = &hits[0].hits[0];
         let expand = expansion(&first.card_id);
         assert_eq!(expand, Some(card_ids::LOCAL_VOICE));
+        assert!(focus_control(&first.card_id));
         assert_eq!(expansion(card_ids::SERVICES_LOCAL_MODELS), Some(card_ids::SERVICES_LOCAL_MODELS));
         assert_eq!(expansion(card_ids::VOICE_STT), None);
     }
@@ -848,6 +853,9 @@ pub fn render_search_results(
 
                     div()
                         .id(SharedString::from(format!("search-hit-{}", hit.id)))
+                        .tab_index(0)
+                        .role(gpui_kit::Role::Button)
+                        .aria_label(hit.title.clone())
                         .cursor_pointer()
                         .w_full()
                         .min_w_0()

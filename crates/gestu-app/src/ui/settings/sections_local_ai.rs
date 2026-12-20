@@ -24,7 +24,7 @@ use gestu_llm::local_models::{
 use gestu_storage::models::LocalEngineLaunchConfig;
 use gpui_kit::component::input::Input;
 use gpui_kit::{
-    Div, FontWeight, ParentElement, Styled, div, prelude::FluentBuilder as _, px,
+    Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::icons::{IconName, icon};
@@ -467,7 +467,12 @@ fn voice_model_card(
                     true, false, palette, move |_, cx| {
                         *write_recover(&toggle) = !open;
                         cx.refresh_windows();
-                    }))
+                    })
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("Choose local voice model")
+                    .aria_expanded(open)
+                    .when_some(inputs.is_highlighted(card_ids::LOCAL_VOICE).control_focus(),
+                        |button, focus| button.track_focus(&focus)))
                 .child(chip_pill("voice-edit-persona", if editing { "Hide persona" } else { "Edit persona" },
                     editing, palette, move |_, cx| {
                         *write_recover(&edit) = !editing;
@@ -728,7 +733,11 @@ fn render_local_models_card(
                             drop(s);
                             cx.refresh_windows();
                         },
-                    )),
+                    ).role(gpui_kit::Role::Button)
+                        .aria_label("Local chat models")
+                        .aria_expanded(models_open)
+                        .when_some(inputs.is_highlighted(card_ids::SERVICES_LOCAL_MODELS).control_focus(),
+                            |button, focus| button.track_focus(&focus))),
             );
             if !models_open {
                 return card;

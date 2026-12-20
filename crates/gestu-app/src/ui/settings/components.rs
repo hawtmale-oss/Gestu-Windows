@@ -25,18 +25,20 @@ use crate::ui::tokens::{
 #[derive(Clone)]
 pub struct CardTarget {
     pub highlighted: bool,
+    focus_control: bool,
     anchor: Option<(gpui_kit::ScrollAnchor, gpui_kit::FocusHandle, String)>,
 }
 
 impl From<bool> for CardTarget {
     fn from(highlighted: bool) -> Self {
-        Self { highlighted, anchor: None }
+        Self { highlighted, focus_control: false, anchor: None }
     }
 }
 
 impl CardTarget {
     pub fn jump(
         scroll: gpui_kit::ScrollHandle,
+        focus_control: bool,
         label: String,
         window: &mut Window,
         cx: &mut App,
@@ -49,7 +51,11 @@ impl CardTarget {
             handle.focus(window, cx);
             cx.refresh_windows();
         });
-        Self { highlighted: true, anchor: Some((anchor, focus, label)) }
+        Self { highlighted: true, focus_control, anchor: Some((anchor, focus, label)) }
+    }
+
+    pub fn control_focus(&self) -> Option<gpui_kit::FocusHandle> {
+        self.anchor.as_ref().filter(|_| self.focus_control).map(|(_, handle, _)| handle.clone())
     }
 
     pub fn wrap(self, card: Div) -> Div {
@@ -57,7 +63,7 @@ impl CardTarget {
         div().w_full().min_w_0().child(
             card.id("settings-result-destination")
                 .anchor_scroll(Some(anchor))
-                .track_focus(&focus)
+                .when(!self.focus_control, |el| el.track_focus(&focus))
                 .role(gpui_kit::Role::Group)
                 .aria_label(label)
                 .accessibility_id("settings-result-destination")
@@ -330,7 +336,7 @@ pub fn action_pill_icon(
     danger: bool,
     palette: &GestuPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> impl IntoElement + StatefulInteractiveElement {
     let (bg, fg, border_c) = if danger {
         (
             argb_to_hsla(palette.error_container),

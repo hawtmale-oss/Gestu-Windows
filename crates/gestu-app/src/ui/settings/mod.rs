@@ -311,7 +311,9 @@ impl SettingsInputs {
             }
             _ => {}
         }
-        let target = components::CardTarget::jump(scroll.clone(), hit.title, window, cx);
+        let target = components::CardTarget::jump(
+            scroll.clone(), search::focus_control(&hit.card_id), hit.title, window, cx,
+        );
         *self.highlighted_card.borrow_mut() = Some((hit.card_id, Instant::now(), target));
     }
 

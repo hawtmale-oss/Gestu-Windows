@@ -8,21 +8,24 @@ pub(crate) struct ProviderDraft {
     pub fields: ServiceCredentials,
     pub staged: bool,
     selected_at_open: String,
+    saved_fields: Option<ServiceCredentials>,
 }
 
 impl ProviderDraft {
     pub fn saved(settings: &AppSettings, instance: &ServiceInstance) -> Self {
         let id = &instance.instance_id;
+        let fields = ServiceCredentials {
+            api_key: settings.instance_api_key(id),
+            model_id: settings.instance_effective_model_id(id),
+            base_url: settings.instance_base_url(id),
+            ..Default::default()
+        };
         Self {
             instance: instance.clone(),
             selected_at_open: settings.current_service_id(),
             staged: false,
-            fields: ServiceCredentials {
-                api_key: settings.instance_api_key(id),
-                model_id: settings.instance_effective_model_id(id),
-                base_url: settings.instance_base_url(id),
-                ..Default::default()
-            },
+            saved_fields: Some(fields.clone()),
+            fields,
         }
     }
 
@@ -34,6 +37,7 @@ impl ProviderDraft {
             },
             selected_at_open: settings.current_service_id(),
             staged: true,
+            saved_fields: None,
             fields: ServiceCredentials {
                 model_id: service_by_id(service).default_model.unwrap_or_default().into(),
                 ..Default::default()
@@ -47,7 +51,12 @@ impl ProviderDraft {
         }
         let list = settings.configured_service_instances();
         let row = list.iter().find(|i| i.instance_id == self.instance.instance_id);
-        if self.staged { row.is_none() } else { row == Some(&self.instance) }
+        let Some(saved) = &self.saved_fields else { return row.is_none() };
+        let id = &self.instance.instance_id;
+        row == Some(&self.instance)
+            && saved.api_key == settings.instance_api_key(id)
+            && saved.base_url == settings.instance_base_url(id)
+            && saved.model_id == settings.instance_effective_model_id(id)
     }
 
     fn validate(&self, settings: &AppSettings, discovery: bool) -> Result<(), &'static str> {
@@ -249,6 +258,20 @@ mod tests {
         b.save(&settings).unwrap();
         assert_eq!(settings.instance_api_key("a"), "fake-a");
         assert_eq!(settings.instance_api_key("b"), "fake-b");
+    }
+
+    #[test]
+    fn replacing_saved_credentials_invalidates_an_older_editor_for_the_same_id() {
+        let settings = settings();
+        let rows = settings.configured_service_instances();
+        let old = ProviderDraft::saved(&settings, &rows[0]);
+        settings.set_instance_api_key("a", "rotated");
+        assert!(old.fetch_credentials(&settings).is_err());
+        assert!(old.save(&settings).is_err());
+        assert_eq!(settings.instance_api_key("a"), "rotated");
+        let reopened = ProviderDraft::saved(&settings, &rows[0]);
+        settings.set_instance_base_url("a", "http://localhost:8999");
+        assert!(reopened.fetch_credentials(&settings).is_err());
     }
 
     #[test]
