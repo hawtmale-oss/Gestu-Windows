@@ -224,6 +224,34 @@ impl InstanceSnapshot {
         })
     }
 
+    /// Keep a draft across unrelated roster changes. The returned snapshot
+    /// still guards the entire latest roster when the editor commits its work.
+    pub fn refresh_for_edit(
+        &self,
+        settings: &AppSettings,
+        instance: &ServiceInstance,
+        staged: bool,
+    ) -> Option<Self> {
+        if !self.matches_instance(instance, staged) {
+            return None;
+        }
+        let latest = settings.instance_snapshot(&self.id);
+        if self == &latest {
+            return Some(latest);
+        }
+        if !latest.matches_instance(instance, staged) {
+            return None;
+        }
+        // Only the serialized roster may differ. Check selection, credentials
+        // and every remaining provider field, including explicit absence.
+        let mut expected = self.records.clone();
+        match latest.records.string(KEY_CONFIGURED_SERVICES) {
+            Some(rows) => expected.put_string(KEY_CONFIGURED_SERVICES, rows),
+            None => expected.remove(KEY_CONFIGURED_SERVICES),
+        }
+        (expected == latest.records).then_some(latest)
+    }
+
     pub fn save(
         &self, settings: &AppSettings, instance: &ServiceInstance, staged: bool,
         api_key: &str, model_id: &str, base_url: &str,

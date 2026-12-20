@@ -39,9 +39,12 @@ impl ProviderDraft {
         }
     }
 
+    fn checked_snapshot(&self, settings: &AppSettings) -> Option<InstanceSnapshot> {
+        self.original.refresh_for_edit(settings, &self.instance, self.staged)
+    }
+
     pub fn current(&self, settings: &AppSettings) -> bool {
-        self.original.matches_instance(&self.instance, self.staged)
-            && self.original == settings.instance_snapshot(&self.instance.instance_id)
+        self.checked_snapshot(settings).is_some()
     }
 
     fn validate(&self, settings: &AppSettings, discovery: bool) -> Result<(), &'static str> {
@@ -102,11 +105,10 @@ impl ProviderDraft {
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<(), &'static str> {
-        if !self.current(settings) {
-            return Err("The provider changed. Reopen it before saving.");
-        }
+        let snapshot = self.checked_snapshot(settings)
+            .ok_or("The provider changed. Reopen it before saving.")?;
         self.validate(settings, false)?;
-        if !self.original.save(settings, &self.instance, self.staged, self.fields.api_key.trim(),
+        if !snapshot.save(settings, &self.instance, self.staged, self.fields.api_key.trim(),
             self.fields.model_id.trim(), self.fields.base_url.trim())
         {
             return Err("Could not save this provider. Check your settings and try again.");
@@ -314,6 +316,38 @@ mod tests {
                 if writer.is_finished() && reads >= 500 { break; }
             }
         });
+    }
+
+    #[test]
+    fn provider_reorder_preserves_open_edits_and_the_new_order_on_save() {
+        let settings = settings();
+        let mut rows = settings.configured_service_instances();
+        let mut draft = ProviderDraft::saved(&settings, &rows[0]);
+        draft.fields.api_key = "edited-a".into();
+        rows.reverse();
+        settings.set_configured_service_instances(&rows);
+        assert!(draft.current(&settings));
+        assert_eq!(draft.fetch_credentials(&settings).unwrap().api_key, "edited-a");
+        draft.save(&settings).unwrap();
+        assert_eq!(settings.configured_service_instances(), rows);
+        assert_eq!(settings.instance_api_key("a"), "edited-a");
+        assert_eq!(settings.instance_api_key("b"), "fake-b");
+    }
+
+    #[test]
+    fn provider_reorder_preserves_staged_edits_but_rejects_a_claimed_id() {
+        let settings = settings();
+        let mut rows = settings.configured_service_instances();
+        let mut draft = ProviderDraft::stage(&settings, "openai");
+        draft.fields.api_key = "edited-new".into();
+        rows.reverse();
+        settings.set_configured_service_instances(&rows);
+        assert!(draft.current(&settings));
+        rows.push(draft.instance.clone());
+        settings.set_configured_service_instances(&rows);
+        assert!(!draft.current(&settings));
+        assert!(draft.save(&settings).is_err());
+        assert!(settings.instance_api_key(&draft.instance.instance_id).is_empty());
     }
 
     #[test]
