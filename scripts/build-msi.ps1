@@ -17,6 +17,10 @@
 .PARAMETER CliPath
     Path to the compiled gestu-cli.exe binary. Defaults to dist\gestu-cli.exe.
 
+.PARAMETER VerifyMsi
+    Only verify this existing MSI against the workspace and staged binaries.
+    Use after signing, before hashing or uploading.
+
 .PARAMETER LlamaDir
     Path to a directory containing llama-server.exe and its DLLs.
     Defaults to $env:GESTU_LLAMA_RUNTIME_DIR. Use stage-llama-cpu.ps1 for the Windows release.
@@ -40,14 +44,14 @@ param(
     [switch]$IncludeLlama = $true,
     [string]$OutputDir,
     [ValidateSet("none", "low", "medium", "high", "mszip")]
-    [string]$CompressionLevel = "mszip"
+    [string]$CompressionLevel = "mszip",
+    [string]$VerifyMsi
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$CargoTomlPath = Join-Path $RepoRoot "Cargo.toml"
 $WixSourceDir = Join-Path $RepoRoot "wix"
 $IconPath = Join-Path $RepoRoot "assets\icons\gestu.ico"
 $LicenseRtfPath = Join-Path $WixSourceDir "License.rtf"
@@ -64,23 +68,7 @@ if (-not $OutputDir) {
     $OutputDir = Join-Path $RepoRoot "dist"
 }
 
-# A version override is an assertion about this checkout, never a relabel.
-$cargoContent = Get-Content -LiteralPath $CargoTomlPath -Raw
-if ($cargoContent -notmatch '(?ms)^\[workspace\.package\]\s*(?:(?!^\[).)*?^\s*version\s*=\s*"(\d+\.\d+\.\d+)"') {
-    throw "Could not parse [workspace.package] version from $CargoTomlPath"
-}
-$cargoVersion = $Matches[1]
-if ($Version -and $Version -ne $cargoVersion) {
-    throw "Requested version $Version does not match Cargo $cargoVersion"
-}
-$Version = $cargoVersion
-[xml]$wix = Get-Content -LiteralPath $ProductWxsPath -Raw
-if ($wix.Wix.Product.Name -ne "Gestu" -or
-    $wix.Wix.Product.UpgradeCode -ne "A9E3C6B4-52F1-4D87-9C3E-71B8A2D4F605" -or
-    $wix.Wix.Product.Version -ne '$(var.ProductVersion)' -or
-    !(Test-Path -LiteralPath (Join-Path $RepoRoot "crates/gestu-app/Cargo.toml"))) {
-    throw "Expected the Gestu Rust workspace and Windows installer identity"
-}
+$Version = & "$PSScriptRoot\assert-release.ps1" -Version $Version
 
 if (-not (Test-Path $BinaryPath)) {
     throw "Release binary not found at '$BinaryPath'. Build Gestu.exe first."
@@ -92,16 +80,37 @@ if (-not (Test-Path $IconPath)) {
     throw "Icon file not found at '$IconPath'."
 }
 
-function Assert-GestuBinary([string]$ImagePath, [string]$ExpectedName) {
+function Assert-GestuBinary([string]$ImagePath, [string]$ExpectedName, [string]$Role) {
     $imageFile = Get-Item -LiteralPath $ImagePath
     if ($imageFile.Name -ne $ExpectedName -or
         $imageFile.VersionInfo.ProductName -ne "gestu-app" -or
         $imageFile.VersionInfo.ProductVersion -ne $Version) {
         throw "Expected $ExpectedName from gestu-app $Version. Rebuild and stage both release binaries."
     }
+
+    # Both bins inherit the same resource metadata. Check the COFF machine
+    # and PE32+ subsystem to distinguish the GUI from a renamed console app.
+    $reader = [IO.BinaryReader]::new($imageFile.OpenRead())
+    try {
+        if ($reader.ReadUInt16() -ne 0x5a4d) { throw "Invalid DOS header in $ExpectedName" }
+        $reader.BaseStream.Position = 0x3c
+        $pe = $reader.ReadUInt32()
+        $reader.BaseStream.Position = $pe
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+            throw "Expected an x64 PE for $ExpectedName"
+        }
+        $optionalHeader = $pe + 24
+        $reader.BaseStream.Position = $optionalHeader
+        if ($reader.ReadUInt16() -ne 0x20b) { throw "Expected PE32+ for $ExpectedName" }
+        $reader.BaseStream.Position = $optionalHeader + 68
+        $subsystem = if ($Role -eq "GUI") { 2 } else { 3 }
+        if ($reader.ReadUInt16() -ne $subsystem) {
+            throw "Expected Windows $Role subsystem for $ExpectedName"
+        }
+    } finally { $reader.Dispose() }
 }
-Assert-GestuBinary $BinaryPath "Gestu.exe"
-Assert-GestuBinary $CliPath "gestu-cli.exe"
+Assert-GestuBinary $BinaryPath "Gestu.exe" "GUI"
+Assert-GestuBinary $CliPath "gestu-cli.exe" "console"
 
 # Fail before packaging if source locations expose the Windows build account.
 # Check both native Rust strings and UTF-16 Windows resources.
@@ -155,6 +164,54 @@ Write-Host "Using WiX Toolset: $WixBinDir"
 Write-Host "Product Version:   $Version"
 Write-Host "Gestu Binary:      $BinaryPath"
 
+function Assert-GestuMsi([string]$MsiPath) {
+    $msi = Get-Item -LiteralPath $MsiPath
+    if ($msi.Name -cne "Gestu-$Version.msi") { throw "Expected Gestu-$Version.msi" }
+
+    # Read the MSI database and embedded cabinets without installing anything.
+    $extract = Join-Path $WorkDir "verify"
+    $manifest = Join-Path $extract "package.wxs"
+    New-Item -ItemType Directory -Path $extract | Out-Null
+    try {
+        & "$WixBinDir\dark.exe" -nologo -sui -x $extract $msi.FullName -out $manifest
+        if ($LASTEXITCODE -ne 0) { throw "dark.exe failed with exit code $LASTEXITCODE" }
+        [xml]$xml = Get-Content -LiteralPath $manifest -Raw
+        $product = $xml.Wix.Product
+        if ($product.Name -cne "Gestu" -or $product.Manufacturer -cne "Gestu" -or
+            $product.UpgradeCode -ne "{A9E3C6B4-52F1-4D87-9C3E-71B8A2D4F605}" -or
+            $product.Version -cne $Version -or $product.Package.Platform -ne "x64" -or
+            $product.Package.InstallPrivileges -ne "limited") {
+            throw "Unexpected MSI metadata. Expected Gestu $Version for Windows x64, per user."
+        }
+        $ns = [Xml.XmlNamespaceManager]::new($xml.NameTable)
+        $ns.AddNamespace("w", "http://schemas.microsoft.com/wix/2006/wi")
+        $component = "//w:Directory[@Id='INSTALLFOLDER']/w:Component[@Id='MainExecutableComponent'][@Win64='yes']"
+        foreach ($item in @{GestuExe=$BinaryPath; GestuCliExe=$CliPath}.GetEnumerator()) {
+            $name = [IO.Path]::GetFileName($item.Value)
+            $node = $xml.SelectSingleNode("$component/w:File[@Id='$($item.Key)']", $ns)
+            $file = Join-Path $extract "File\$($item.Key)"
+            if (!$node -or $node.Name -ne $name -or !(Test-Path -LiteralPath $file -PathType Leaf) -or
+                (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne
+                (Get-FileHash -LiteralPath $item.Value -Algorithm SHA256).Hash) {
+                throw "MSI payload does not match staged $name"
+            }
+        }
+        Write-Host "Verified MSI identity and both staged executables for Gestu $Version."
+    } finally {
+        if ((Resolve-Path -LiteralPath $extract).Path -eq [IO.Path]::GetFullPath($extract)) {
+            Remove-Item -LiteralPath $extract -Recurse -Force
+        }
+    }
+}
+
+# Isolate WiX intermediates for each build, including parallel builds.
+$BuildRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
+$WorkDir = Join-Path (Join-Path $BuildRoot "wix") ([guid]::NewGuid().ToString("N"))
+if ($PSBoundParameters.ContainsKey("VerifyMsi")) {
+    Assert-GestuMsi $VerifyMsi
+    return
+}
+
 # Resolve optional llama.cpp runtime directory
 if (-not $LlamaDir) {
     if ($env:GESTU_LLAMA_RUNTIME_DIR -and (Test-Path $env:GESTU_LLAMA_RUNTIME_DIR)) {
@@ -173,9 +230,6 @@ if ($IncludeLlama) {
     }
 }
 
-# Isolate WiX intermediates for each build, including parallel builds.
-$BuildRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
-$WorkDir = Join-Path (Join-Path $BuildRoot "wix") ([guid]::NewGuid().ToString("N"))
 $ObjDir = Join-Path $WorkDir "obj"
 $LlamaStageDir = Join-Path $WorkDir "llama-stage"
 
@@ -260,6 +314,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $WixObjFiles = @(Get-ChildItem -Path $ObjDir -Filter "*.wixobj" | ForEach-Object { $_.FullName })
 $OutputMsiPath = Join-Path $OutputDir "Gestu-$Version.msi"
+$linkedMsi = Join-Path $WorkDir "Gestu-$Version.msi"
 
 # Link .wixobj -> .msi
 # Suppress ICE91 (informational warning for per-user installs targeting LocalAppDataFolder)
@@ -268,7 +323,7 @@ $LightArgs = @(
     "-ext", "WixUIExtension",
     "-cultures:en-US",
     "-sice:ICE91",
-    "-out", $OutputMsiPath
+    "-out", $linkedMsi
 ) + $WixObjFiles
 
 Write-Host "Running light.exe (packaging MSI)..."
@@ -277,7 +332,11 @@ if ($LASTEXITCODE -ne 0) {
     throw "light.exe failed with exit code $LASTEXITCODE"
 }
 
-$msiInfo = Get-Item $OutputMsiPath
+# Keep unverified files out of dist, even when WiX linked successfully.
+Assert-GestuMsi $linkedMsi
+Move-Item -LiteralPath "$WorkDir\Gestu-$Version.wixpdb" -Destination $OutputDir -Force
+Move-Item -LiteralPath $linkedMsi -Destination $OutputMsiPath -Force
+$msiInfo = Get-Item -LiteralPath $OutputMsiPath
 Write-Host ""
 Write-Host "MSI build succeeded!"
 Write-Host "  Path:   $($msiInfo.FullName)"

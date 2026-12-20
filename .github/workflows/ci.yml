@@ -23,6 +23,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Test Windows packaging preflight
+        shell: pwsh
+        run: .\scripts\test-msi-inputs.ps1
+
       # rustup is preinstalled on windows-latest. With no toolchain argument,
       # `rustup toolchain install` installs the toolchain (and components)
       # pinned in rust-toolchain.toml at the repo root, so CI always builds
@@ -96,6 +100,7 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
+      RELEASE_TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v7
 
@@ -118,40 +123,29 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      # The tag, the Cargo workspace version, and the MSI version must all
-      # agree (the in-app updater compares release tags against the running
-      # app version). Fail here rather than packaging a mismatched MSI.
-      - name: Verify tag matches Cargo workspace version
+      - name: Verify Gestu Rust workspace, installer identity, Windows x64 target and tag
         shell: pwsh
         run: |
-          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
-          $content = Get-Content "Cargo.toml" -Raw
-          if ($content -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
-            $cargoVersion = $Matches[1]
-          } else {
-            throw "Could not parse [workspace.package] version from Cargo.toml"
-          }
-          if ($tagVersion -ne $cargoVersion) {
-            throw "Tag $env:GITHUB_REF_NAME does not match Cargo workspace version $cargoVersion. Bump Cargo.toml workspace.package.version and re-tag."
-          }
-          Write-Host "Tag and Cargo workspace version both $cargoVersion"
+          $version = & .\scripts\assert-release.ps1 -Tag $env:GITHUB_REF_NAME `
+            -RunnerOS $env:RUNNER_OS -RunnerArch $env:RUNNER_ARCH -Target $env:RELEASE_TARGET
+          Write-Host "Verified Gestu $version for $env:RELEASE_TARGET"
 
       - name: Build release binaries
         run: |
           & .\scripts\prepare-sherpa.ps1
           . .\scripts\release-paths.ps1
-          cargo build --release -p gestu-app --bins
+          cargo build --locked --release --target $env:RELEASE_TARGET -p gestu-app --bins
 
       # scripts/build-msi.ps1 does NOT build the binaries itself: it expects
       # prebuilt dist\Gestu.exe + dist\gestu-cli.exe and throws if either is
-      # missing. Cargo emits target\release\gestu.exe + gestu-cli.exe, so
+      # missing. Cargo emits both under the explicit release target, so
       # stage both where the script looks.
       - name: Stage Gestu.exe for MSI packaging
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-          Copy-Item -Path "target\release\gestu.exe" -Destination "dist\Gestu.exe" -Force
-          Copy-Item -Path "target\release\gestu-cli.exe" -Destination "dist\gestu-cli.exe" -Force
+          Copy-Item -Path "target\$env:RELEASE_TARGET\release\gestu.exe" -Destination "dist\Gestu.exe" -Force
+          Copy-Item -Path "target\$env:RELEASE_TARGET\release\gestu-cli.exe" -Destination "dist\gestu-cli.exe" -Force
           Get-Item "dist\Gestu.exe", "dist\gestu-cli.exe"
 
       # Import the optional code-signing certificate into the per-user cert
@@ -240,6 +234,10 @@ jobs:
             throw "signtool failed for MSI with exit code $LASTEXITCODE"
           }
 
+      - name: Verify final MSI metadata and both payloads against staged binaries
+        shell: pwsh
+        run: .\scripts\build-msi.ps1 -VerifyMsi $env:MSI_PATH
+
       # Hash AFTER any signing: this digest describes the final artifact.
       # The same value appears in the GitHub Release asset's `digest` field
       # once the MSI is uploaded to a release (see docs/RELEASE.md).
@@ -258,8 +256,8 @@ jobs:
         with:
           name: Gestu-${{ github.ref_name }}-msi
           path: |
-            dist/Gestu-*.msi
-            dist/Gestu-*.msi.sha256
+            dist/${{ env.MSI_NAME }}
+            dist/${{ env.MSI_NAME }}.sha256
           if-no-files-found: error
 
       - name: Remove signing certificate (if configured)
