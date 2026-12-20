@@ -570,12 +570,13 @@ fn render_system_capabilities_card(
                 .w_full()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(div().flex_1().child(card_header(
+                .child(div().flex_1().min_w(px(180.)).child(card_header(
                     IconName::Cpu,
                     "This System",
-                    Some("Current hardware capabilities report for local AI models"),
+                    Some("Hardware for local AI"),
                     palette,
                 )))
                 .child(status_badge(badge_label, None, badge_tone, palette))
