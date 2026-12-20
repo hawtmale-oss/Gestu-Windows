@@ -587,6 +587,36 @@ mod tests {
         }
     }
 
+    fn recognized_priority_question(text: &str) -> bool {
+        // Whisper may normalize a spoken number to digits. Require the
+        // surrounding words too, so "13" and unrelated phrases cannot pass.
+        let words: Vec<_> = text
+            .split_whitespace()
+            .map(|word| word.trim_matches(|c: char| c.is_ascii_punctuation()))
+            .collect();
+        words
+            .windows(5)
+            .any(|phrase| matches!(phrase, ["top", "three" | "3", "priorities", "for", "today"]))
+    }
+
+    #[test]
+    fn priority_question_accepts_the_same_number_in_words_or_digits() {
+        for number in ["three", "3"] {
+            let text =
+                format!("hello, i'm jenny. what are your top {number} priorities for today?");
+            assert!(recognized_priority_question(&text), "{text}");
+        }
+        for text in [
+            "top 13 priorities for today",
+            "top thirty-three priorities for today",
+            "top 3.5 priorities for today",
+            "top three priorities for tomorrow",
+            "top three priorities for todayish",
+        ] {
+            assert!(!recognized_priority_question(text), "{text}");
+        }
+    }
+
     #[test]
     #[ignore = "explicit verified pack and test output directory required; no microphone or speakers"]
     fn jenny_round_trip() {
@@ -645,6 +675,6 @@ mod tests {
             .unwrap()
             .to_lowercase();
         println!("Final transcript: {text}");
-        assert!(text.contains("today") && text.contains("three"), "{text}");
+        assert!(recognized_priority_question(&text), "{text}");
     }
 }
