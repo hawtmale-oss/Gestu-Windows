@@ -977,8 +977,13 @@ impl ProManager {
     /// An API key supplied for a Meta connection belongs to that connection.
     /// Keep legacy keyless Meta rows usable for existing managed subscriptions.
     pub fn managed_base_url_for_instance(&self, instance: &ServiceInstance) -> Option<String> {
-        if instance.service_id != MANAGED_SERVICE_ID
-            || !self.settings.instance_api_key(&instance.instance_id).trim().is_empty()
+        self.managed_base_url_for_snapshot(instance, &self.settings.instance_snapshot(&instance.instance_id))
+    }
+
+    pub fn managed_base_url_for_snapshot(
+        &self, instance: &ServiceInstance, snapshot: &gestu_storage::settings::InstanceSnapshot,
+    ) -> Option<String> {
+        if instance.service_id != MANAGED_SERVICE_ID || !snapshot.api_key().trim().is_empty()
         {
             return None;
         }
@@ -1046,12 +1051,18 @@ impl ProManager {
     }
 
     pub fn managed_prompt_alias(&self, instance: &ServiceInstance) -> Option<String> {
+        self.managed_prompt_alias_for_snapshot(instance, &self.settings.instance_snapshot(&instance.instance_id))
+    }
+
+    pub fn managed_prompt_alias_for_snapshot(
+        &self, instance: &ServiceInstance, snapshot: &gestu_storage::settings::InstanceSnapshot,
+    ) -> Option<String> {
         let svc = service_by_id(&instance.service_id);
-        let base_url = self.settings.instance_base_url(&instance.instance_id);
+        let base_url = snapshot.base_url();
         if is_managed_gateway_url(&base_url) && svc.id == "openai-compatible" {
             return Some(FREE_MANAGED_MODEL_ALIAS.to_string());
         }
-        if self.managed_base_url_for_instance(instance).is_some() {
+        if self.managed_base_url_for_snapshot(instance, snapshot).is_some() {
             return Some(self.entitlement().plan.model_alias().to_string());
         }
         None

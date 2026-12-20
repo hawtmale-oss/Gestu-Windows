@@ -4577,9 +4577,18 @@ impl AppController {
             .into_iter()
             .filter(|i| i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
                 || self.pro_manager.managed_base_url_for_instance(i).is_some())
-            .map(|inst| {
+            .filter_map(|inst| {
                 let svc = service_by_id(&inst.service_id);
-                let raw_base = self.settings.instance_base_url(&inst.instance_id);
+                let snapshot = self.settings.instance_snapshot(&inst.instance_id);
+                if !snapshot.enabled() || (!snapshot.matches_instance(&inst, false)
+                    && !(total_privacy && !has_local && inst.instance_id == "litert"))
+                {
+                    return None;
+                }
+                Some((inst, svc, snapshot))
+            })
+            .map(|(inst, svc, snapshot)| {
+                let raw_base = snapshot.base_url().to_owned();
                 if self.free_cloud.is_managed_instance(&inst.instance_id) {
                     return ProviderCandidate {
                         instance_id: inst.instance_id,
@@ -4600,7 +4609,7 @@ impl AppController {
                     // Local CLI agent: the instance Base URL setting carries the
                     // command template (e.g. `claude -p {prompt}`); the adapter
                     // runs it as a subprocess per turn. No API key, no managed route.
-                    let m = self.settings.instance_effective_model_id(&inst.instance_id);
+                    let m = snapshot.effective_model_id().to_owned();
                     let model_id = if m.is_empty() {
                         svc.default_model.unwrap_or("cli").to_string()
                     } else {
@@ -4631,7 +4640,7 @@ impl AppController {
                     // The global selection wins over the instance's own model id: an older build
                     // stored `custom-<stem>` ids there that no longer resolve once a file lives in
                     // a model folder rather than the imports folder.
-                    let m = self.settings.instance_effective_model_id(&inst.instance_id);
+                    let m = snapshot.effective_model_id().to_owned();
                     let model_id = if !local_selected.is_empty() {
                         local_selected.clone()
                     } else {
@@ -4650,7 +4659,7 @@ impl AppController {
                             api_key: String::new(),
                             model_id,
                             base_url: raw_base,
-                            thinking_effort: self.settings.instance_thinking_mode(&inst.instance_id),
+                            thinking_effort: snapshot.thinking_mode().to_owned(),
                             is_managed_route: false,
                             is_free_managed_route: false,
                         },
@@ -4666,7 +4675,7 @@ impl AppController {
                     } else {
                         String::new()
                     };
-                    let m = self.settings.instance_effective_model_id(&inst.instance_id);
+                    let m = snapshot.effective_model_id().to_owned();
                     let model_id = if m.is_empty() {
                         gestu_llm::subscription_auth::OPENAI_SIWC_DEFAULT_MODEL.to_string()
                     } else {
@@ -4679,7 +4688,7 @@ impl AppController {
                             api_key,
                             model_id,
                             base_url: raw_base,
-                            thinking_effort: self.settings.instance_thinking_mode(&inst.instance_id),
+                            thinking_effort: snapshot.thinking_mode().to_owned(),
                             is_managed_route: false,
                             is_free_managed_route: false,
                         },
@@ -4689,17 +4698,17 @@ impl AppController {
                     };
                 }
 
-                let managed_url = self.pro_manager.managed_base_url_for_instance(&inst);
+                let managed_url = self.pro_manager.managed_base_url_for_snapshot(&inst, &snapshot);
                 let api_key = if managed_url.is_some() {
                     self.pro_manager.virtual_key()
                 } else {
-                    self.settings.instance_api_key(&inst.instance_id)
+                    snapshot.api_key().to_owned()
                 };
                 let model_id = self
                     .pro_manager
-                    .managed_prompt_alias(&inst)
+                    .managed_prompt_alias_for_snapshot(&inst, &snapshot)
                     .unwrap_or_else(|| {
-                        let m = self.settings.instance_effective_model_id(&inst.instance_id);
+                        let m = snapshot.effective_model_id().to_owned();
                         if m.is_empty() {
                             svc.default_model.unwrap_or("").to_string()
                         } else {
@@ -4715,7 +4724,7 @@ impl AppController {
                         api_key,
                         model_id,
                         base_url,
-                        thinking_effort: self.settings.instance_thinking_mode(&inst.instance_id),
+                        thinking_effort: snapshot.thinking_mode().to_owned(),
                         is_managed_route: managed_url.is_some(),
                         is_free_managed_route: false,
                     },
@@ -5027,10 +5036,12 @@ Fix these in your next widget, and do not repeat them.",
     }
 
     pub fn remove_service_instance(&self, instance_id: &str) {
-        let mut list = self.settings.configured_service_instances();
-        list.retain(|i| i.instance_id != instance_id);
-        self.settings.set_configured_service_instances(&list);
-        self.settings.remove_instance_settings(instance_id);
+        if !self.settings.remove_instance_settings(instance_id) {
+            let _ = self.ui_tx.send(UiNotification::StatusMessage(
+                "Could not remove the provider. Please try again.".into(),
+            ));
+            return;
+        }
         if self.settings.current_service_id() == instance_id {
             self.repair_provider_selection();
         }

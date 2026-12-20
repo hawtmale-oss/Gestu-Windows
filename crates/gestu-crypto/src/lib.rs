@@ -24,9 +24,61 @@ pub(crate) fn write_recover<T>(r: &std::sync::RwLock<T>) -> std::sync::RwLockWri
     }
 }
 
+/// A subset of typed settings, including explicit absence for checked writes.
+/// Grouping keys keeps the existing GSS1 records and Kotlin storage contract.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SettingsBatch(IndexMap<String, Option<String>>);
+
+impl SettingsBatch {
+    fn read(values: &IndexMap<String, String>, keys: &[String]) -> Self {
+        Self(keys.iter().map(|k| (k.clone(), values.get(k).cloned())).collect())
+    }
+
+    fn matches(&self, values: &IndexMap<String, String>) -> bool {
+        self.0.iter().all(|(k, v)| values.get(k) == v.as_ref())
+    }
+
+    fn apply(&self, values: &mut IndexMap<String, String>) {
+        for (key, value) in &self.0 {
+            if let Some(value) = value {
+                values.insert(key.clone(), value.clone());
+            } else {
+                values.shift_remove(key);
+            }
+        }
+    }
+
+    pub fn string(&self, key: &str) -> Option<&str> {
+        self.0.get(key)?.as_deref()?.strip_prefix("s:")
+    }
+
+    pub fn boolean(&self, key: &str) -> Option<bool> {
+        match self.0.get(key)?.as_deref()? {
+            "b:1" => Some(true),
+            "b:0" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn put_string(&mut self, key: &str, value: &str) {
+        self.0.insert(key.to_owned(), Some(format!("s:{value}")));
+    }
+
+    pub fn put_bool(&mut self, key: &str, value: bool) {
+        self.0.insert(key.to_owned(), Some(format!("b:{}", u8::from(value))));
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.0.insert(key.to_owned(), None);
+    }
+}
+
 /// Abstract key-value typed settings backend (backed by `DpapiSettings` in production,
 /// `InMemorySettings` in unit tests).
 pub trait SettingsStore: Send + Sync {
+    fn snapshot(&self, keys: &[String]) -> SettingsBatch;
+    /// Publish the whole batch only if the checked snapshot still matches.
+    fn commit(&self, expected: &SettingsBatch, changes: &SettingsBatch) -> bool;
     fn keys(&self) -> Vec<String>;
     fn has_key(&self, key: &str) -> bool;
     fn remove(&self, key: &str);
@@ -82,6 +134,17 @@ impl InMemorySettings {
 }
 
 impl SettingsStore for InMemorySettings {
+    fn snapshot(&self, keys: &[String]) -> SettingsBatch {
+        SettingsBatch::read(&read_recover(&self.values), keys)
+    }
+
+    fn commit(&self, expected: &SettingsBatch, changes: &SettingsBatch) -> bool {
+        let mut values = write_recover(&self.values);
+        if !expected.matches(&values) { return false; }
+        changes.apply(&mut values);
+        true
+    }
+
     fn keys(&self) -> Vec<String> {
         read_recover(&self.values).keys().cloned().collect()
     }

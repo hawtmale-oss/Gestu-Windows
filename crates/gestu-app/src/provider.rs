@@ -1,43 +1,37 @@
 //! Provider edits live in one window. Only a validated save publishes them to chat.
 use gestu_llm::{catalog::{ApiProtocol, service_by_id}, stream::ServiceCredentials};
-use gestu_storage::{models::ServiceInstance, settings::AppSettings};
+use gestu_storage::{models::ServiceInstance, settings::{AppSettings, InstanceSnapshot}};
 
 #[derive(Clone)]
 pub(crate) struct ProviderDraft {
     pub instance: ServiceInstance,
     pub fields: ServiceCredentials,
     pub staged: bool,
-    selected_at_open: String,
-    saved_fields: Option<ServiceCredentials>,
+    original: InstanceSnapshot,
 }
 
 impl ProviderDraft {
     pub fn saved(settings: &AppSettings, instance: &ServiceInstance) -> Self {
-        let id = &instance.instance_id;
-        let fields = ServiceCredentials {
-            api_key: settings.instance_api_key(id),
-            model_id: settings.instance_effective_model_id(id),
-            base_url: settings.instance_base_url(id),
-            ..Default::default()
-        };
+        let original = settings.instance_snapshot(&instance.instance_id);
         Self {
             instance: instance.clone(),
-            selected_at_open: settings.current_service_id(),
+            fields: ServiceCredentials {
+                api_key: original.api_key().into(),
+                model_id: original.effective_model_id().into(),
+                base_url: original.base_url().into(),
+                ..Default::default()
+            },
             staged: false,
-            saved_fields: Some(fields.clone()),
-            fields,
+            original,
         }
     }
 
     pub fn stage(settings: &AppSettings, service: &str) -> Self {
+        let instance_id = settings.generate_instance_id(service);
         Self {
-            instance: ServiceInstance {
-                instance_id: settings.generate_instance_id(service),
-                service_id: service.into(),
-            },
-            selected_at_open: settings.current_service_id(),
+            original: settings.instance_snapshot(&instance_id),
+            instance: ServiceInstance { instance_id, service_id: service.into() },
             staged: true,
-            saved_fields: None,
             fields: ServiceCredentials {
                 model_id: service_by_id(service).default_model.unwrap_or_default().into(),
                 ..Default::default()
@@ -46,17 +40,8 @@ impl ProviderDraft {
     }
 
     pub fn current(&self, settings: &AppSettings) -> bool {
-        if self.selected_at_open != settings.current_service_id() {
-            return false;
-        }
-        let list = settings.configured_service_instances();
-        let row = list.iter().find(|i| i.instance_id == self.instance.instance_id);
-        let Some(saved) = &self.saved_fields else { return row.is_none() };
-        let id = &self.instance.instance_id;
-        row == Some(&self.instance)
-            && saved.api_key == settings.instance_api_key(id)
-            && saved.base_url == settings.instance_base_url(id)
-            && saved.model_id == settings.instance_effective_model_id(id)
+        self.original.matches_instance(&self.instance, self.staged)
+            && self.original == settings.instance_snapshot(&self.instance.instance_id)
     }
 
     fn validate(&self, settings: &AppSettings, discovery: bool) -> Result<(), &'static str> {
@@ -121,17 +106,10 @@ impl ProviderDraft {
             return Err("The provider changed. Reopen it before saving.");
         }
         self.validate(settings, false)?;
-        let id = &self.instance.instance_id;
-        settings.set_instance_api_key(id, self.fields.api_key.trim());
-        settings.set_instance_model_id(id, self.fields.model_id.trim());
-        settings.set_instance_use_custom_model(id, false);
-        settings.set_instance_base_url(id, self.fields.base_url.trim());
-        if self.staged {
-            let mut list = settings.configured_service_instances();
-            list.push(self.instance.clone());
-            settings.set_service_instance_enabled(id, true);
-            settings.set_configured_service_instances(&list);
-            settings.set_current_service_id(id);
+        if !self.original.save(settings, &self.instance, self.staged, self.fields.api_key.trim(),
+            self.fields.model_id.trim(), self.fields.base_url.trim())
+        {
+            return Err("Could not save this provider. Check your settings and try again.");
         }
         Ok(())
     }
@@ -258,6 +236,84 @@ mod tests {
         b.save(&settings).unwrap();
         assert_eq!(settings.instance_api_key("a"), "fake-a");
         assert_eq!(settings.instance_api_key("b"), "fake-b");
+    }
+
+    #[test]
+    fn locked_secure_store_rejects_provider_save_without_publishing_partial_fields() {
+        use gestu_crypto::DpapiSettings;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("gestu-provider-{}", uuid::Uuid::new_v4()));
+        let open = || AppSettings::new(Arc::new(DpapiSettings::open(&dir).unwrap()));
+        let settings = open();
+        let mut initial = ProviderDraft::stage(&settings, "openai");
+        initial.fields.api_key = "fake-old".into();
+        initial.fields.base_url = "http://localhost:8011".into();
+        initial.save(&settings).unwrap();
+        let mut change = ProviderDraft::saved(&settings, &initial.instance);
+        change.fields.api_key = "fake-new".into();
+        change.fields.base_url = "http://localhost:8022".into();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0)
+            .open(dir.join("secure.bin")).unwrap();
+        let save = change.save(&settings);
+        let mut staged = ProviderDraft::stage(&settings, "openai");
+        staged.fields = change.fields.clone();
+        let add = staged.save(&settings);
+        settings.remove_instance_settings("openai");
+        drop(held);
+        let persisted = open();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(save.is_err() && add.is_err());
+        for view in [&settings, &persisted] {
+            let snapshot = ProviderDraft::saved(view, &initial.instance);
+            assert_eq!(snapshot.fields.api_key, "fake-old");
+            assert_eq!(snapshot.fields.base_url, "http://localhost:8011");
+            assert_eq!(view.configured_service_instances().len(), 1);
+            assert_eq!(view.current_service_id(), "openai");
+        }
+    }
+
+    #[test]
+    fn restoring_a_partial_endpoint_never_reuses_an_unrelated_stored_key() {
+        use gestu_storage::import_export::{ImportSection, import_from_json};
+        let settings = settings();
+        let patch = serde_json::json!({
+            "instance_settings": [{"instanceId":"a", "base_url":"http://localhost:9999"}]
+        });
+        assert!(import_from_json(&settings, None, &patch, &[ImportSection::Services].into()).is_err());
+        assert_eq!(settings.instance_api_key("a"), "fake-a");
+        assert_eq!(settings.instance_base_url("a"), "http://127.0.0.1:8111/v1");
+    }
+
+    #[test]
+    fn simultaneous_provider_reads_never_mix_keys_models_and_urls() {
+        let settings = settings();
+        let instance = settings.configured_service_instances().remove(0);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                barrier.wait();
+                for n in 0..500 {
+                    let mut draft = ProviderDraft::saved(&settings, &instance);
+                    draft.fields.api_key = format!("fake-{n}");
+                    draft.fields.model_id = format!("model-{n}");
+                    draft.fields.base_url = format!("http://localhost:8000/{n}");
+                    draft.save(&settings).unwrap();
+                }
+            });
+            barrier.wait();
+            let mut reads = 0;
+            loop {
+                let fields = ProviderDraft::saved(&settings, &instance).fields;
+                if fields.api_key != "fake-a" {
+                    let n = fields.api_key.strip_prefix("fake-").unwrap();
+                    assert_eq!(fields.base_url, format!("http://localhost:8000/{n}"));
+                    assert_eq!(fields.model_id, format!("model-{n}"));
+                }
+                reads += 1;
+                if writer.is_finished() && reads >= 500 { break; }
+            }
+        });
     }
 
     #[test]

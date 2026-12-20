@@ -9,7 +9,7 @@ use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW
 use windows::core::PCWSTR;
 use zeroize::Zeroizing;
 
-use crate::{SettingsStore, read_recover, write_recover};
+use crate::{SettingsBatch, SettingsStore, read_recover, write_recover};
 use crate::dpapi::{CryptoError, dpapi_protect, dpapi_unprotect};
 
 pub const MAGIC: [u8; 4] = *b"GSS1";
@@ -185,6 +185,24 @@ impl DpapiSettings {
 }
 
 impl SettingsStore for DpapiSettings {
+    fn snapshot(&self, keys: &[String]) -> SettingsBatch {
+        SettingsBatch::read(&read_recover(&self.values), keys)
+    }
+
+    fn commit(&self, expected: &SettingsBatch, changes: &SettingsBatch) -> bool {
+        let _disk_guard = self.persist_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut next = {
+            let current = read_recover(&self.values);
+            if !expected.matches(&current) { return false; }
+            current.clone()
+        };
+        changes.apply(&mut next);
+        // Readers retain the previous complete record until atomic replacement succeeds.
+        if self.persist_locked(&next).is_err() { return false; }
+        *write_recover(&self.values) = next;
+        true
+    }
+
     fn keys(&self) -> Vec<String> {
         read_recover(&self.values)
             .keys()

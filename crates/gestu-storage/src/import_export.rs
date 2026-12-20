@@ -73,35 +73,39 @@ pub fn export_to_json(
         );
         let mut per_instance = Vec::new();
         for inst in &instances {
+            let snapshot = settings.instance_snapshot(&inst.instance_id);
+            if !snapshot.matches_instance(inst, false) {
+                return Err(DbError::Migration("Providers changed during export. Try again.".into()));
+            }
             let mut obj = Map::new();
             obj.insert("instanceId".into(), json!(inst.instance_id));
             obj.insert(
                 "api_key".into(),
-                Value::String(settings.instance_api_key(&inst.instance_id)),
+                Value::String(snapshot.api_key().into()),
             );
             obj.insert(
                 "model_id".into(),
-                Value::String(settings.instance_model_id(&inst.instance_id)),
+                Value::String(snapshot.model_id().into()),
             );
             obj.insert(
                 "base_url".into(),
-                Value::String(settings.instance_base_url(&inst.instance_id)),
+                Value::String(snapshot.base_url().into()),
             );
             obj.insert(
                 "use_custom_model".into(),
-                Value::Bool(settings.instance_use_custom_model(&inst.instance_id)),
+                Value::Bool(snapshot.use_custom_model()),
             );
             obj.insert(
                 "custom_model_id".into(),
-                Value::String(settings.instance_custom_model_id(&inst.instance_id)),
+                Value::String(snapshot.custom_model_id().into()),
             );
             obj.insert(
                 "thinking_mode".into(),
-                Value::String(settings.instance_thinking_mode(&inst.instance_id)),
+                Value::String(snapshot.thinking_mode().into()),
             );
             obj.insert(
                 "enabled".into(),
-                Value::Bool(settings.service_instance_enabled(&inst.instance_id)),
+                Value::Bool(snapshot.enabled()),
             );
             per_instance.push(Value::Object(obj));
         }
@@ -202,40 +206,47 @@ pub fn import_from_json(
     let mut applied = 0usize;
 
     if sections.contains(&ImportSection::Services) {
+        let mut changes = gestu_crypto::SettingsBatch::default();
+        let rows = portable::instances(&payload["instance_settings"])?;
+        let mut keys = vec![KEY_CONFIGURED_SERVICES.to_owned(), KEY_CURRENT_SERVICE_ID.to_owned()];
+        for id in rows.keys() {
+            keys.push(format!("instance_{id}_api_key"));
+            keys.push(format!("instance_{id}_base_url"));
+        }
+        let previous = settings.raw().snapshot(&keys);
         if let Some(id) = obj.get(KEY_CURRENT_SERVICE_ID).and_then(Value::as_str) {
-            settings.set_current_service_id(id);
+            changes.put_string(KEY_CURRENT_SERVICE_ID, id);
         }
         if let Some(arr) = obj.get(KEY_CONFIGURED_SERVICES) {
-            settings.put_string(KEY_CONFIGURED_SERVICES, &arr.to_string());
+            changes.put_string(KEY_CONFIGURED_SERVICES, &arr.to_string());
         }
-        if let Some(instances) = obj.get("instance_settings") {
-            for (inst_id, val) in portable::instances(instances)? {
-                let inst_id = inst_id.as_str();
-                let Some(fields) = val.as_object() else {
-                    continue;
-                };
-                if let Some(v) = fields.get("api_key").and_then(Value::as_str) {
-                    settings.set_instance_api_key(inst_id, v);
+        if !rows.is_empty() {
+            for (id, val) in rows {
+                let Some(fields) = val.as_object() else { continue };
+                let old_key = previous.string(&format!("instance_{id}_api_key")).unwrap_or_default();
+                let old_base = previous.string(&format!("instance_{id}_base_url")).unwrap_or_default();
+                let key = fields.get("api_key").and_then(Value::as_str);
+                let base = fields.get("base_url").and_then(Value::as_str);
+                if (key.is_none() && !old_key.is_empty() && base.is_some_and(|v| v != old_base))
+                    || (base.is_none() && !old_base.is_empty() && key.is_some_and(|v| v != old_key))
+                {
+                    return Err(DbError::Migration("The provider backup is missing its key or endpoint.".into()));
                 }
-                if let Some(v) = fields.get("model_id").and_then(Value::as_str) {
-                    settings.set_instance_model_id(inst_id, v);
-                }
-                if let Some(v) = fields.get("base_url").and_then(Value::as_str) {
-                    settings.set_instance_base_url(inst_id, v);
+                for field in ["api_key", "model_id", "base_url", "custom_model_id", "thinking_mode"] {
+                    if let Some(v) = fields.get(field).and_then(Value::as_str) {
+                        changes.put_string(&format!("instance_{id}_{field}"), v);
+                    }
                 }
                 if let Some(v) = fields.get("use_custom_model").and_then(Value::as_bool) {
-                    settings.set_instance_use_custom_model(inst_id, v);
-                }
-                if let Some(v) = fields.get("custom_model_id").and_then(Value::as_str) {
-                    settings.set_instance_custom_model_id(inst_id, v);
-                }
-                if let Some(v) = fields.get("thinking_mode").and_then(Value::as_str) {
-                    settings.set_instance_thinking_mode(inst_id, v);
+                    changes.put_bool(&format!("instance_{id}_use_custom_model"), v);
                 }
                 if let Some(v) = fields.get("enabled").and_then(Value::as_bool) {
-                    settings.set_service_instance_enabled(inst_id, v);
+                    changes.put_bool(&format!("service_instance_enabled_{id}"), v);
                 }
             }
+        }
+        if !settings.raw().commit(&previous, &changes) {
+            return Err(DbError::Migration("Could not save imported providers.".into()));
         }
         applied += 1;
     }
