@@ -223,6 +223,14 @@ pub struct ToolContext {
     pub browser_profile: Option<String>,
 }
 
+impl ToolContext {
+    /// Re-evaluate live toggles and policy after awaiting an approval.
+    pub(crate) fn still_allowed(&self, tool: &dyn Tool) -> bool {
+        self.settings.is_tool_enabled(tool.id(), true)
+            && ToolPolicy::evaluate_builtin_for_context(tool.id(), tool.effect(), self).is_allowed()
+    }
+}
+
 pub trait Tool: Send + Sync {
     fn id(&self) -> &'static str;
     fn effect(&self) -> ToolEffect;
@@ -1438,6 +1446,304 @@ mod tests {
                 );
             })
             .await;
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflows_memory_metadata_and_notes_are_explicit() {
+        let tmp = tempfile_dir("metadata");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let reg = ToolRegistry::new(
+            Arc::new(test_tool_context(settings.clone(), tmp.clone())),
+            crate::all_builtin_tools(),
+        );
+        for name in ["memory_store", "memory_learn"] {
+            let args = json!({"key":name,"content":format!("{name} prefers tea"),"source":"explicit request"});
+            settings.set_memory_writes_enabled(false);
+            assert!(!reg.invoke_by_name(name, args.clone()).await.succeeded);
+            settings.set_memory_writes_enabled(true);
+            let output = reg.invoke_by_name(name, args).await;
+            let result: Value = serde_json::from_str(&output.content).unwrap();
+            assert_eq!(result["entry"]["source"], "explicit request");
+            for bad in [
+                json!({"source":false}),
+                json!({"source":"two\nlines"}),
+                json!({"category":"unknown"}),
+            ] {
+                let mut args = bad;
+                args["key"] = json!(name);
+                args["content"] = json!("changed");
+                assert!(!reg.invoke_by_name(name, args).await.succeeded);
+            }
+        }
+        let saved = MemoryStore::new(settings).get_all_memories();
+        assert_eq!(saved.len(), 2);
+        assert!(
+            saved
+                .iter()
+                .all(|m| m.content == format!("{} prefers tea", m.key)
+                    && m.source.as_deref() == Some("explicit request"))
+        );
+        assert!(
+            reg.invoke_by_name("update_notes", json!({"content":"plan"}))
+                .await
+                .succeeded
+        );
+        for invalid in [
+            json!({"notes":"a","content":"b"}),
+            json!({"content":false}),
+            json!({"content":"x".repeat(4001)}),
+        ] {
+            assert!(!reg.invoke_by_name("update_notes", invalid).await.succeeded);
+            assert_eq!(*reg.context.pinned_notes.lock().unwrap(), "plan");
+        }
+        assert!(
+            reg.invoke_by_name("update_notes", json!({"content":""}))
+                .await
+                .succeeded
+        );
+        assert!(reg.context.pinned_notes.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflows_commitments_require_consent_and_filter_after_reload() {
+        let tmp = tempfile_dir("commitments");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        ctx.gates = Some(gates.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let mut id = String::new();
+        for name in ["create_commitment", "complete_commitment"] {
+            for approve in [false, true] {
+                let args = if name == "create_commitment" {
+                    json!({"text":"pick up keys","due_at":"2031-10-15T09:30:00Z"})
+                } else {
+                    json!({"id":id})
+                };
+                let mut notices = gates.action.subscribe();
+                notices.borrow_and_update();
+                let call = reg.invoke_by_name(name, args);
+                tokio::pin!(call);
+                tokio::select! {
+                    _ = &mut call => panic!("commitment write bypassed consent"),
+                    note = notices.changed() => note.unwrap(),
+                }
+                let request = gates.action.current_pending().unwrap();
+                assert!(request.target_name.contains("pick up keys"));
+                assert!(gates.action.respond(request.id, approve));
+                let result = call.await;
+                assert_eq!(result.succeeded, approve);
+                let reopened = CommitmentStore::new(settings.clone());
+                if id.is_empty() && !approve {
+                    assert!(reopened.list().is_empty());
+                } else if id.is_empty() {
+                    let body: Value = serde_json::from_str(&result.content).unwrap();
+                    id = body["commitment_id"].as_str().unwrap().to_string();
+                    assert_eq!(id, reopened.list()[0].id);
+                } else {
+                    assert_eq!(
+                        reopened
+                            .list()
+                            .iter()
+                            .filter(|c| c.status == gestu_storage::models::CommitmentStatus::Open)
+                            .count(),
+                        if approve { 0 } else { 1 }
+                    );
+                }
+            }
+        }
+        for (status, n) in [
+            ("all", 1),
+            ("open", 0),
+            ("DONE", 1),
+            ("cancelled", 0),
+            ("expired", 0),
+        ] {
+            let result = reg
+                .invoke_by_name("list_commitments", json!({"status":status}))
+                .await;
+            let body: Value = serde_json::from_str(&result.content).unwrap();
+            assert_eq!(body["commitments"].as_array().unwrap().len(), n);
+            assert_eq!(body["open_count"], 0);
+        }
+        assert!(
+            !reg.invoke_by_name("list_commitments", json!({"status":"missing"}))
+                .await
+                .succeeded
+        );
+        assert!(
+            !reg.invoke_by_name("complete_commitment", json!({"id":id}))
+                .await
+                .succeeded
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflows_recheck_permissions_while_approval_is_pending() {
+        use gestu_storage::models::SharedFolderConfig;
+        let tmp = tempfile_dir("revoked");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let mut ctx = test_tool_context(settings.clone(), tmp.clone());
+        let gates = Arc::new(ConsentGates::new(settings.clone(), None));
+        ctx.gates = Some(gates.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+        let file = tmp.join("keep.txt");
+        std::fs::write(&file, "keep").unwrap();
+        for (name, args) in [
+            (
+                "create_commitment",
+                json!({"text":"pick up keys","due_at":"2031-10-15T09:30:00Z"}),
+            ),
+            ("fs_write", json!({"path":"keep.txt","content":"modified"})),
+            (
+                "fs_edit",
+                json!({"path":"keep.txt","old":"keep","new":"bad"}),
+            ),
+        ] {
+            settings.set_shared_folders(&[SharedFolderConfig {
+                path: tmp.display().to_string(),
+                read_only: false,
+            }]);
+            let mut notices = gates.action.subscribe();
+            notices.borrow_and_update();
+            let call = reg.invoke_by_name(name, args);
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("write bypassed consent"),
+                note = notices.changed()=>note.unwrap(),
+            }
+            if name == "create_commitment" {
+                settings.set_tool_enabled(name, false);
+            } else {
+                settings.set_shared_folders(&[SharedFolderConfig {
+                    path: tmp.display().to_string(),
+                    read_only: true,
+                }]);
+            }
+            let request = gates.action.current_pending().unwrap();
+            assert!(gates.action.respond(request.id, true));
+            assert!(!call.await.succeeded);
+            assert!(reg.context.commitment_store.list().is_empty());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflows_single_file_search_resumes_by_line_in_read_only_scope() {
+        use gestu_storage::models::SharedFolderConfig;
+        let tmp = tempfile_dir("search-file");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.set_shared_folders(&[SharedFolderConfig {
+            path: tmp.display().to_string(),
+            read_only: true,
+        }]);
+        let reg = ToolRegistry::new(
+            Arc::new(test_tool_context(settings.clone(), tmp.clone())),
+            crate::all_builtin_tools(),
+        );
+        std::fs::write(
+            tmp.join("one.txt"),
+            format!(
+                "skip\n{}CAFÉ.*\nCafé alone\ncafé.* final\n",
+                "🌍".repeat(350)
+            ),
+        )
+        .unwrap();
+        std::fs::write(tmp.join("bad.txt"), [0xfe, 0xff]).unwrap();
+        let mut args = json!({"path":"one.txt","query":"café.*","offset":0,"limit":1});
+        let first = reg.invoke_by_name("fs_search", args.clone()).await;
+        assert!(first.succeeded, "{}", first.content);
+        let page: Value = serde_json::from_str(&first.content).unwrap();
+        assert_eq!(page["count"], 1);
+        assert_eq!(page["matches"][0]["line"], 2);
+        assert_eq!(page["matches"][0]["truncated"], true);
+        let snippet = page["matches"][0]["text"].as_str().unwrap();
+        assert!(snippet.contains("CAFÉ.*") && snippet.chars().count() <= 300);
+        assert_eq!(page["next_offset"], 3);
+        args["offset"] = page["next_offset"].clone();
+        let last = reg.invoke_by_name("fs_search", args.clone()).await;
+        let page: Value = serde_json::from_str(&last.content).unwrap();
+        assert_eq!(page["matches"][0]["line"], 4);
+        assert_eq!(page["truncated"], false);
+        assert!(page.get("next_offset").is_none());
+        for (key, value) in [
+            ("path", json!("../one.txt")),
+            ("path", json!(".")),
+            ("path", json!("bad.txt")),
+            ("path", json!(false)),
+            ("offset", json!(-1)),
+            ("limit", json!(0)),
+            ("query", json!("x".repeat(129))),
+            ("query", json!("a\nb")),
+            ("regex", json!(true)),
+        ] {
+            let mut invalid = args.clone();
+            invalid[key] = value;
+            assert!(!reg.invoke_by_name("fs_search", invalid).await.succeeded);
+        }
+        settings.set_shared_folders(&[]);
+        assert!(!reg.invoke_by_name("fs_search", args).await.succeeded);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflows_files_refuse_accidental_overwrites_and_omitted_replacements() {
+        use gestu_storage::models::SharedFolderConfig;
+        let tmp = tempfile_dir("file-guards");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        settings.set_shared_folders(&[SharedFolderConfig {
+            path: tmp.display().to_string(),
+            read_only: false,
+        }]);
+        let reg = ToolRegistry::new(
+            Arc::new(test_tool_context(settings.clone(), tmp.clone())),
+            crate::all_builtin_tools(),
+        );
+        let file = tmp.join("keep.txt");
+        std::fs::write(&file, "keep").unwrap();
+        for (name, mut args) in [
+            ("fs_write", json!({"content":"bad","overwrite":false})),
+            ("fs_write", json!({"content":"bad","overwrite":"invalid"})),
+            ("fs_edit", json!({"old":"keep"})),
+            ("fs_edit", json!({"edits":[{"old":"keep"}]})),
+            ("fs_edit", json!({"old":"keep","new":false})),
+            (
+                "fs_edit",
+                json!({"old":"keep","new":"bad","replace_all":"true"}),
+            ),
+            ("fs_read", json!({"offset":-1})),
+            ("fs_read", json!({"limit":0})),
+        ] {
+            args["path"] = json!("keep.txt");
+            assert!(
+                !reg.invoke_by_name(name, args.clone()).await.succeeded,
+                "{name} {args}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+        }
+        assert!(
+            reg.invoke_by_name("fs_read", json!({"path":"keep.txt","offset":u64::MAX}))
+                .await
+                .succeeded
+        );
+        assert!(
+            reg.invoke_by_name("fs_edit", json!({"path":"keep.txt","old":"keep","new":""}))
+                .await
+                .succeeded
+        );
+        assert!(std::fs::read(&file).unwrap().is_empty());
+        assert!(
+            reg.invoke_by_name(
+                "fs_write",
+                json!({"path":"new.txt","content":"ok","overwrite":false})
+            )
+            .await
+            .succeeded
+        );
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use gestu_llm::stream::ToolSchema;
-use gestu_storage::models::{CommitmentBasis, MemoryCategory, TaskTrigger};
+use gestu_storage::models::{CommitmentBasis, CommitmentStatus, MemoryCategory, TaskTrigger};
 use gestu_storage::tasks::AddTaskResult;
 use gestu_storage::{CronExpression, DailyMemoryLogStore};
 use serde_json::{Value, json};
@@ -1094,18 +1094,33 @@ fn strip_html_tags(raw: &str) -> String {
 /// or dated session transcripts (which belong in `memory_log`).
 pub const MAX_MEMORY_TOOL_CONTENT_CHARS: usize = 220;
 
-fn parse_memory_category(raw: Option<&str>) -> MemoryCategory {
-    match raw
-        .unwrap_or("GENERAL")
-        .trim()
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "PREFERENCE" => MemoryCategory::Preference,
-        "LEARNING" => MemoryCategory::Learning,
-        "ERROR" => MemoryCategory::Error,
-        _ => MemoryCategory::General,
-    }
+fn memory_metadata(args: &Value) -> Result<(MemoryCategory, Option<&str>), &'static str> {
+    let category = match args.get("category") {
+        Some(value) => match value
+            .as_str()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .as_deref()
+        {
+            Some("GENERAL") => MemoryCategory::General,
+            Some("PREFERENCE") => MemoryCategory::Preference,
+            Some("LEARNING") => MemoryCategory::Learning,
+            Some("ERROR") => MemoryCategory::Error,
+            _ => return Err("category must be GENERAL, PREFERENCE, LEARNING or ERROR."),
+        },
+        None => MemoryCategory::General,
+    };
+    let source = match args.get("source") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|s| !s.chars().any(char::is_control))
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 120)
+                .ok_or("source must be one nonempty line of at most 120 characters.")?,
+        ),
+    };
+    Ok((category, source))
 }
 
 fn validate_memory_write(key: &str, raw_content: &str) -> Result<String, String> {
@@ -1177,6 +1192,7 @@ impl Tool for MemoryStoreTool {
                 "properties": {
                     "key": { "type": "string", "description": "Short snake_case key (reuse to update)" },
                     "content": { "type": "string", "description": "1-line fact <= 200 chars (max 220)" },
+                    "source": { "type": "string", "description":"Optional source of the fact, one line", "maxLength":120 },
                     "category": { "type": "string", "enum": ["GENERAL", "PREFERENCE", "LEARNING", "ERROR"], "description": "Default GENERAL" }
                 },
                 "required": ["key", "content"]
@@ -1202,13 +1218,16 @@ impl Tool for MemoryStoreTool {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            let cat = parse_memory_category(args.get("category").and_then(|v| v.as_str()));
+            let (cat, source) = match memory_metadata(&args) {
+                Ok(meta) => meta,
+                Err(error) => return json!({"success":false,"error":error}),
+            };
             let content = match validate_memory_write(key, raw_content) {
                 Ok(c) => c,
                 Err(e) => return json!({ "success": false, "error": e }),
             };
             let overlap_warning = detect_skill_overlap_warning(ctx, key, &content, cat);
-            let entry = ctx.memory_store.store(key, &content, cat, None);
+            let entry = ctx.memory_store.store(key, &content, cat, source);
             let mut out = json!({ "success": true, "entry": entry });
             if let Some(warn) = overlap_warning {
                 out["overlap_warning"] = json!(warn);
@@ -1313,9 +1332,10 @@ impl Tool for MemoryLearnTool {
                 "properties": {
                     "key": { "type": "string" },
                     "content": { "type": "string", "description": "1-line fact <= 200 chars (max 220)" },
+                    "source": { "type": "string", "description":"Optional source of the fact, one line", "maxLength":120 },
                     "category": { "type": "string", "enum": ["GENERAL", "PREFERENCE", "LEARNING", "ERROR"] }
                 },
-                "required": ["key", "content", "category"]
+                "required": ["key", "content"]
             }),
         }
     }
@@ -1338,13 +1358,16 @@ impl Tool for MemoryLearnTool {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            let cat = parse_memory_category(args.get("category").and_then(|v| v.as_str()));
+            let (cat, source) = match memory_metadata(&args) {
+                Ok(meta) => meta,
+                Err(error) => return json!({"success":false,"error":error}),
+            };
             let content = match validate_memory_write(key, raw_content) {
                 Ok(c) => c,
                 Err(e) => return json!({ "success": false, "error": e }),
             };
             let overlap_warning = detect_skill_overlap_warning(ctx, key, &content, cat);
-            let entry = ctx.memory_store.store(key, &content, cat, None);
+            let entry = ctx.memory_store.store(key, &content, cat, source);
             let mut out = json!({ "success": true, "entry": entry });
             if let Some(warn) = overlap_warning {
                 out["overlap_warning"] = json!(warn);
@@ -1765,8 +1788,11 @@ impl Tool for UpdateNotesTool {
                 .into(),
             parameters: json!({
                 "type": "object",
-                "properties": { "notes": { "type": "string" } },
-                "required": ["notes"]
+                "properties": {
+                    "notes": { "type": "string", "maxLength":4000 },
+                    "content": { "type":"string", "maxLength":4000, "description":"Use instead of notes. An empty string clears the scratchpad." }
+                },
+                "oneOf":[{"required":["content"]},{"required":["notes"]}]
             }),
         }
     }
@@ -1776,8 +1802,15 @@ impl Tool for UpdateNotesTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let Some(notes) = args.get("notes").and_then(Value::as_str) else {
-                return json!({"success":false,"error":"notes must be a string. Pass an empty string to clear."});
+            let notes = match (args.get("content"), args.get("notes")) {
+                (Some(Value::String(text)), None) | (None, Some(Value::String(text)))
+                    if text.chars().count() <= 4000 =>
+                {
+                    text
+                }
+                _ => {
+                    return json!({"success":false,"error":"Provide exactly one of content or notes as a string up to 4000 characters. Pass an empty string to clear."});
+                }
             };
             let mut guard = ctx.pinned_notes.lock().unwrap_or_else(|e| e.into_inner());
             *guard = notes.to_string();
@@ -1847,6 +1880,37 @@ impl Tool for UpdateSoulTool {
     }
 }
 
+async fn confirm_commitment(
+    ctx: &ToolContext,
+    tool: &dyn Tool,
+    title: &str,
+    text: &str,
+    due_ms: i64,
+) -> bool {
+    if !ctx.unattended
+        && let Some(gates) = &ctx.gates
+    {
+        let due = DateTime::<Utc>::from_timestamp_millis(due_ms)
+            .map(|v| v.to_rfc3339())
+            .unwrap_or_else(|| due_ms.to_string());
+        if !gates
+            .action
+            .confirm_action(
+                DestructiveActionType::CommitmentChange,
+                title,
+                text,
+                vec![("Due".into(), due)],
+                "",
+                ctx.conversation_id.clone(),
+            )
+            .await
+        {
+            return false;
+        }
+    }
+    ctx.still_allowed(tool)
+}
+
 pub struct CreateCommitmentTool;
 impl Tool for CreateCommitmentTool {
     fn id(&self) -> &'static str {
@@ -1891,10 +1955,13 @@ impl Tool for CreateCommitmentTool {
             if text.is_empty() {
                 return json!({ "success": false, "error": "text is required" });
             }
+            if !confirm_commitment(ctx, self, "Create commitment", text, due_ms).await {
+                return json!({"success":false,"error":"Commitment creation declined or disabled."});
+            }
             let entry = ctx
                 .commitment_store
                 .add(text, due_ms, CommitmentBasis::UserRequest);
-            json!({ "success": true, "commitment": entry })
+            json!({ "success": true,"commitment_id":entry.id,"status":entry.status, "commitment": entry })
         })
     }
 }
@@ -1910,18 +1977,42 @@ impl Tool for ListCommitmentsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "List tracked commitments.".into(),
-            parameters: json!({ "type": "object", "properties": {} }),
+            description: "List tracked commitments, optionally filtered by status (default all)."
+                .into(),
+            parameters: json!({ "type": "object", "properties": {
+                "status":{"type":"string","enum":["open","done","cancelled","expired","all"]}
+            } }),
         }
     }
     fn execute<'a>(
         &'a self,
-        _args: Value,
+        args: Value,
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
-        Box::pin(
-            async move { json!({ "success": true, "commitments": ctx.commitment_store.list() }) },
-        )
+        Box::pin(async move {
+            let filter = match args.get("status") {
+                None => None,
+                Some(v) => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                    Some("all") => None,
+                    Some("open") => Some(CommitmentStatus::Open),
+                    Some("done") => Some(CommitmentStatus::Done),
+                    Some("cancelled") => Some(CommitmentStatus::Cancelled),
+                    Some("expired") => Some(CommitmentStatus::Expired),
+                    _ => {
+                        return json!({"success":false,"error":"status must be open, done, cancelled, expired or all."});
+                    }
+                },
+            };
+            let mut entries = ctx.commitment_store.list();
+            let open_count = entries
+                .iter()
+                .filter(|e| e.status == CommitmentStatus::Open)
+                .count();
+            if let Some(status) = filter {
+                entries.retain(|e| e.status == status);
+            }
+            json!({"success":true,"count":entries.len(),"open_count":open_count,"commitments":entries})
+        })
     }
 }
 
@@ -1951,7 +2042,29 @@ impl Tool for CompleteCommitmentTool {
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            json!({ "success": ctx.commitment_store.mark_done(id) })
+            let Some(entry) = ctx
+                .commitment_store
+                .list()
+                .into_iter()
+                .find(|item| item.id == id && item.status == CommitmentStatus::Open)
+            else {
+                return json!({"success":false,"error":"No open commitment with that id."});
+            };
+            if !confirm_commitment(
+                ctx,
+                self,
+                "Complete commitment",
+                &entry.text,
+                entry.due_at_epoch_ms,
+            )
+            .await
+            {
+                return json!({"success":false,"error":"Commitment completion declined or disabled."});
+            }
+            if !ctx.commitment_store.mark_done(id) {
+                return json!({"success":false,"error":"Commitment is no longer open."});
+            }
+            json!({ "success": true, "commitment_id":id,"status":CommitmentStatus::Done })
         })
     }
 }

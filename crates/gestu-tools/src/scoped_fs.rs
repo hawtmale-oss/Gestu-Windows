@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::future::Future;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -698,18 +698,22 @@ impl Tool for FsReadTool {
                     (String::from_utf8_lossy(&bytes).into_owned(), String::new())
                 };
             let lines: Vec<&str> = text.lines().collect();
-            let offset = args
-                .get("offset")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1)
-                .max(1) as usize;
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
+            for field in ["offset", "limit"] {
+                if args
+                    .get(field)
+                    .is_some_and(|v| v.as_u64().unwrap_or_default() == 0)
+                {
+                    return Value::String(format!("Error: {field} must be a positive integer."));
+                }
+            }
+            let offset =
+                usize::try_from(args["offset"].as_u64().unwrap_or(1)).unwrap_or(usize::MAX);
+            let limit = args["limit"]
+                .as_u64()
                 .unwrap_or(READ_LINE_LIMIT_DEFAULT as u64)
-                .clamp(1, READ_LINE_LIMIT_MAX as u64) as usize;
+                .min(READ_LINE_LIMIT_MAX as u64) as usize;
             let start = offset - 1;
-            let end = (start + limit).min(lines.len());
+            let end = start.saturating_add(limit).min(lines.len());
             let mut out = format!(
                 "{} ({} lines{header_suffix})\n",
                 resolved.path.display(),
@@ -731,6 +735,89 @@ impl Tool for FsReadTool {
             Value::String(out.trim_end_matches('\n').to_string())
         })
     }
+}
+
+/// Single-file search uses the same line cursor as the mobile sandbox search.
+/// An explicit file is still resolved within this tool's own allowed roots.
+fn search_text_file(path: &Path, args: &Value) -> Value {
+    if args.as_object().is_none_or(|fields| {
+        fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "path" | "query" | "offset" | "limit" | "case_sensitive" | "regex"
+            )
+        })
+    }) || args
+        .get("regex")
+        .is_some_and(|value| value.as_bool() != Some(false))
+        || args
+            .get("case_sensitive")
+            .is_some_and(|value| !value.is_boolean())
+    {
+        return json!({"success":false,"error":"Single-file search supports literal text, offset, limit and case_sensitive only."});
+    }
+    let query = args["query"].as_str().unwrap_or_default();
+    if query.trim().is_empty()
+        || query.chars().count() > 128
+        || query.contains(['\r', '\n', '\0', '\u{85}', '\u{2028}', '\u{2029}'])
+    {
+        return json!({"success":false,"error":"Search requires one line of 1 to 128 characters."});
+    }
+    let (Some(offset), Some(limit)) = (
+        args.get("offset").map_or(Some(0), Value::as_u64),
+        args.get("limit")
+            .map_or(Some(20), Value::as_u64)
+            .filter(|v| *v > 0),
+    ) else {
+        return json!({"success":false,"error":"Use a nonnegative line offset and positive limit."});
+    };
+    let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(args["case_sensitive"] != true)
+        .build()
+    else {
+        return json!({"success":false,"error":"Invalid text query."});
+    };
+    let Ok(file) = fs::File::open(path) else {
+        return json!({"success":false,"error":"Cannot open the requested file."});
+    };
+    let mut text = String::new();
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= SEARCH_MAX_FILE_BYTES)
+        || file
+            .take(SEARCH_MAX_FILE_BYTES + 1)
+            .read_to_string(&mut text)
+            .is_err()
+        || text.len() as u64 > SEARCH_MAX_FILE_BYTES
+        || text.contains('\0')
+    {
+        return json!({"success":false,"error":format!("Search requires a regular UTF-8 file up to {SEARCH_MAX_FILE_BYTES} bytes.")});
+    }
+    let mut matches = Vec::new();
+    for (index, line) in text
+        .lines()
+        .enumerate()
+        .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+    {
+        let Some(found) = pattern.find(line) else {
+            continue;
+        };
+        if matches.len() >= limit.min(60) as usize {
+            return json!({"success":true,"count":matches.len(),"matches":matches,"truncated":true,"next_offset":index});
+        }
+        let end = line[found.start()..]
+            .char_indices()
+            .nth(220)
+            .map_or(line.len(), |(i, _)| found.start() + i);
+        let start = line[..end]
+            .char_indices()
+            .rev()
+            .nth(299)
+            .map_or(0, |(i, _)| i);
+        let snippet: String = line[start..].chars().take(300).collect();
+        matches.push(json!({"line":index+1,"text":snippet,"truncated":snippet.len()<line.len()}));
+    }
+    json!({"success":true,"count":matches.len(),"matches":matches,"truncated":false})
 }
 
 #[derive(Default)]
@@ -756,13 +843,15 @@ impl Tool for FsSearchTool {
         ToolSchema {
             name: self.id().into(),
             description:
-                "Search workspace files (literal or Rust regex) with glob and .gitignore filtering."
+                "Search a folder (literal or regex, glob and .gitignore) or page literal matches in one UTF-8 file up to 2 MB."
                     .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Text or regex" },
-                    "path": { "type": "string", "description": "Folder (default: root)" },
+                    "query": { "type": "string", "description": "Text or folder regex. One file accepts 1-128 literal characters." },
+                    "path": { "type": "string", "description": "File or folder (default: root)" },
+                    "offset":{"type":"integer","minimum":0,"description":"Single file only. Lines to skip. Resume at next_offset."},
+                    "limit":{"type":"integer","minimum":1,"description":"Single file only. Maximum hits, default 20, cap 60."},
                     "pattern": { "type": "string", "description": "File glob (e.g. '*.{rs,toml}')" },
                     "regex": { "type": "boolean", "description": "Treat query as regex (default false)" },
                     "case_sensitive": { "type": "boolean", "description": "Case-sensitive (default false)" },
@@ -788,12 +877,25 @@ impl Tool for FsSearchTool {
             else {
                 return Value::String("Error: query is required.".into());
             };
+            if args.get("path").is_some_and(|v| !v.is_string()) {
+                return Value::String("Error: path must be a string.".into());
+            }
             let resolver = self.slot.resolver(ctx);
             let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), false)
             {
                 Ok(r) => r,
                 Err(e) => return Value::String(format!("Error: {e}")),
             };
+            if resolved.path.is_file() {
+                return tokio::task::spawn_blocking(move || {
+                    search_text_file(&resolved.path, &args)
+                })
+                .await
+                .unwrap_or_else(|_| json!({"success":false,"error":"File search interrupted."}));
+            }
+            if args.get("offset").is_some() || args.get("limit").is_some() {
+                return Value::String("Error: offset and limit require a single file.".into());
+            }
             if !resolved.path.is_dir() {
                 return Value::String(format!(
                     "Error: {} is not a folder.",
@@ -973,7 +1075,8 @@ impl Tool for FsWriteTool {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "file path" },
-                    "content": { "type": "string", "description": "full file content" }
+                    "content": { "type": "string", "description": "full file content" },
+                    "overwrite": {"type":"boolean","description":"Set false to create only. Overwrites require the existing write permission and approval."}
                 },
                 "required": ["path", "content"]
             }),
@@ -997,6 +1100,13 @@ impl Tool for FsWriteTool {
                 return Value::String(format!("Error: {} is a folder.", resolved.path.display()));
             }
             let existed = resolved.path.exists();
+            match args.get("overwrite") {
+                Some(Value::Bool(false)) if existed => {
+                    return Value::String("Error: file exists and overwrite is false.".into());
+                }
+                Some(Value::Bool(_)) | None => (),
+                _ => return Value::String("Error: overwrite must be boolean.".into()),
+            }
             let target_str = resolved.path.display().to_string();
             if !confirm_fs_write(
                 ctx,
@@ -1011,6 +1121,15 @@ impl Tool for FsWriteTool {
             .await
             {
                 return Value::String("User declined fs_write.".into());
+            }
+            if !ctx.still_allowed(self)
+                || !resolver
+                    .resolve(args["path"].as_str(), true)
+                    .is_ok_and(|r| r.path == resolved.path)
+            {
+                return Value::String(
+                    "Error: write access or destination changed during approval.".into(),
+                );
             }
             if let Some(parent) = resolved.path.parent()
                 && let Err(e) = fs::create_dir_all(parent)
@@ -1027,7 +1146,16 @@ impl Tool for FsWriteTool {
                     final_content = final_content.replace('\n', "\r\n");
                 }
             }
-            match fs::write(&resolved.path, final_content.as_bytes()) {
+            // A file could have appeared during approval. A create is never an overwrite.
+            let write = if existed {
+                fs::File::options()
+                    .write(true)
+                    .truncate(true)
+                    .open(&resolved.path)
+            } else {
+                fs::File::create_new(&resolved.path)
+            };
+            match write.and_then(|mut file| file.write_all(final_content.as_bytes())) {
                 Ok(()) => {
                     let size_bytes = final_content.len() as u64;
                     let name = resolved
@@ -1111,44 +1239,47 @@ impl Tool for FsEditTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let mut specs: Vec<(String, String, bool)> = Vec::new();
-            if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
-                for (i, item) in arr.iter().enumerate() {
-                    let Some(o) = item
-                        .get("old")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    else {
-                        return Value::String(format!(
-                            "Error: edits[{i}].old is required and non-empty."
-                        ));
-                    };
-                    let n = item.get("new").and_then(|v| v.as_str()).unwrap_or("");
-                    let ra = item
-                        .get("replace_all")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    specs.push((o.to_string(), n.to_string(), ra));
+            let edits = match args.get("edits") {
+                None => std::slice::from_ref(&args),
+                Some(Value::Array(batch))
+                    if !batch.is_empty()
+                        && ["old", "new", "replace_all"]
+                            .iter()
+                            .all(|key| args.get(*key).is_none()) =>
+                {
+                    batch.as_slice()
                 }
-            } else {
-                let Some(old_text) = args
-                    .get("old")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                else {
+                _ => {
                     return Value::String(
-                        "Error: old is required (or pass non-empty edits array).".into(),
+                        "Error: supply either a single edit or a nonempty edits array.".into(),
                     );
+                }
+            };
+            let mut specs = Vec::with_capacity(edits.len());
+            for (i, item) in edits.iter().enumerate() {
+                let Some(old) = item["old"].as_str().filter(|s| !s.is_empty()) else {
+                    return Value::String(format!(
+                        "Error: edit #{} requires nonempty old text.",
+                        i + 1
+                    ));
                 };
-                let new_text = args.get("new").and_then(|v| v.as_str()).unwrap_or("");
-                let replace_all = args
-                    .get("replace_all")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                specs.push((old_text.to_string(), new_text.to_string(), replace_all));
-            }
-            if specs.is_empty() {
-                return Value::String("Error: no edits provided.".into());
+                let Some(new) = item["new"].as_str() else {
+                    return Value::String(format!(
+                        "Error: edit #{} requires an explicit new string.",
+                        i + 1
+                    ));
+                };
+                let replace_all = match item.get("replace_all") {
+                    Some(Value::Bool(b)) => *b,
+                    None => false,
+                    _ => {
+                        return Value::String(format!(
+                            "Error: edit #{} replace_all must be boolean.",
+                            i + 1
+                        ));
+                    }
+                };
+                specs.push((old, new, replace_all));
             }
 
             let resolver = self.slot.resolver(ctx);
@@ -1165,12 +1296,14 @@ impl Tool for FsEditTool {
             if is_binary(&raw_bytes) {
                 return Value::String("Error: cannot edit binary file.".into());
             }
-            let original = String::from_utf8_lossy(&raw_bytes).to_string();
+            let Ok(original) = std::str::from_utf8(&raw_bytes) else {
+                return Value::String("Error: cannot safely edit non-UTF-8 text.".into());
+            };
             let crlf = original.contains("\r\n");
             let mut working = if crlf {
                 original.replace("\r\n", "\n")
             } else {
-                original
+                original.to_string()
             };
             let mut total_replacements = 0usize;
             let mut first_changed_line: Option<usize> = None;
@@ -1266,6 +1399,20 @@ impl Tool for FsEditTool {
             .await
             {
                 return Value::String("User declined fs_edit.".into());
+            }
+            if !ctx.still_allowed(self)
+                || !resolver
+                    .resolve(args["path"].as_str(), true)
+                    .is_ok_and(|r| r.path == resolved.path)
+            {
+                return Value::String(
+                    "Error: edit access or destination changed during approval.".into(),
+                );
+            }
+            if !fs::read(&resolved.path).is_ok_and(|bytes| bytes == raw_bytes) {
+                return Value::String(
+                    "Error: file changed during approval. Re-read and retry the edit.".into(),
+                );
             }
             let to_write = if crlf {
                 working.replace('\n', "\r\n")

@@ -38,6 +38,7 @@ pub type ApprovalWakeupFn = Arc<dyn Fn(&str) + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DestructiveActionType {
     TaskCancel,
+    CommitmentChange,
     HostFileWrite,
     HostFileDelete,
     ShellCommand,

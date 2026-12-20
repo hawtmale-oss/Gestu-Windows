@@ -285,7 +285,10 @@ impl ImapClient {
         let mut client = Self { stream, tag_seq: 0 };
         let user_q = imap_quote(&account.username)?;
         let pass_q = imap_quote(&account.password)?;
-        client.command(&format!("LOGIN {user_q} {pass_q}")).await?;
+        client
+            .command(&format!("LOGIN {user_q} {pass_q}"))
+            .await
+            .map_err(|_| "IMAP authentication failed.")?;
         Ok(client)
     }
 
@@ -331,45 +334,18 @@ impl ImapClient {
         limit: usize,
         unread_only: bool,
     ) -> Result<Vec<EmailMessageSummary>, String> {
-        self.select(mailbox).await?;
         let criteria = if unread_only { "UNSEEN" } else { "ALL" };
-        let lines = self.command(&format!("UID SEARCH {criteria}")).await?;
-        let mut uids = parse_imap_search_uids(&lines);
-        uids.sort_unstable();
-        let take_uids: Vec<u32> = uids
-            .into_iter()
-            .rev()
-            .take(limit.clamp(1, MAX_LIST_EMAILS))
-            .collect();
-
-        let mut out = Vec::with_capacity(take_uids.len());
-        for uid in take_uids {
-            let resp = self
-                .command(&format!(
-                    "UID FETCH {uid} (BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])"
-                ))
-                .await?;
-            let joined = resp.join("\n");
-            let (subject, from, _, date) = parse_email_headers(&joined);
-            out.push(EmailMessageSummary {
-                uid,
-                subject,
-                from,
-                date,
-            });
-        }
-        Ok(out)
+        self.search_messages(mailbox, criteria, limit).await
     }
 
     async fn search_messages(
         &mut self,
         mailbox: &str,
-        query: &str,
+        criteria: &str,
         limit: usize,
     ) -> Result<Vec<EmailMessageSummary>, String> {
         self.select(mailbox).await?;
-        let q = imap_quote(query)?;
-        let lines = self.command(&format!("UID SEARCH TEXT {q}")).await?;
+        let lines = self.command(&format!("UID SEARCH {criteria}")).await?;
         let mut uids = parse_imap_search_uids(&lines);
         uids.sort_unstable();
         let take_uids: Vec<u32> = uids
@@ -429,11 +405,32 @@ impl ImapClient {
     }
 
     async fn delete_message(&mut self, mailbox: &str, uid: u32) -> Result<(), String> {
+        // Never expunge unrelated messages flagged by other clients. Refuse before
+        // setting any flags unless the server supports targeted UID EXPUNGE.
+        let supported = self.command("CAPABILITY").await?.iter().any(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            fields.next() == Some("*")
+                && fields
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("CAPABILITY"))
+                && fields.any(|s| {
+                    s.eq_ignore_ascii_case("UIDPLUS") || s.eq_ignore_ascii_case("IMAP4rev2")
+                })
+        });
+        if !supported {
+            return Err("Deletion requires IMAP UIDPLUS or IMAP4rev2. No message changed.".into());
+        }
         self.select(mailbox).await?;
+        let found = self.command(&format!("UID SEARCH UID {uid}")).await?;
+        if !parse_imap_search_uids(&found).contains(&uid) {
+            return Err("Message UID not found. No message changed.".into());
+        }
         let _ = self
             .command(&format!("UID STORE {uid} +FLAGS (\\Deleted)"))
             .await?;
-        let _ = self.command("EXPUNGE").await?;
+        self.command(&format!("UID EXPUNGE {uid}")).await.map_err(
+            |_| "Targeted expunge failed. The message may still be marked for deletion.",
+        )?;
         Ok(())
     }
 
@@ -517,8 +514,12 @@ async fn send_via_smtp(
         let _ = smtp_expect(&mut stream, Some("AUTH LOGIN"), 3).await?;
         let user_b64 = BASE64.encode(account.username.as_bytes());
         let pass_b64 = BASE64.encode(account.password.as_bytes());
-        let _ = smtp_expect(&mut stream, Some(&user_b64), 3).await?;
-        let _ = smtp_expect(&mut stream, Some(&pass_b64), 2).await?;
+        let _ = smtp_expect(&mut stream, Some(&user_b64), 3)
+            .await
+            .map_err(|_| "SMTP authentication failed.")?;
+        let _ = smtp_expect(&mut stream, Some(&pass_b64), 2)
+            .await
+            .map_err(|_| "SMTP authentication failed.")?;
     }
 
     let from_clean = validate_email_address(&account.email)?;
@@ -536,16 +537,95 @@ async fn send_via_smtp(
 
 // --- 7 Core Email Tools ---
 
+/// Keep legacy defaults only for the native keys. A malformed or conflicting
+/// selector must never silently route a request to a different account or folder.
+fn selector<'a>(
+    args: &'a Value,
+    native: &str,
+    portable: &str,
+    default: &'a str,
+) -> Result<&'a str, String> {
+    let (key, value) = match (args.get(native), args.get(portable)) {
+        (Some(_), Some(_)) => return Err(format!("Use either {native} or {portable}, not both.")),
+        (Some(value), None) => (native, value),
+        (None, Some(value)) => (portable, value),
+        (None, None) => return Ok(default),
+    };
+    let value = value
+        .as_str()
+        .ok_or_else(|| format!("{key} must be a string."))?;
+    validate_no_crlf(key, value)?;
+    if value.trim().is_empty() {
+        if key == portable {
+            return Err(format!("{key} cannot be blank."));
+        }
+        return Ok(default);
+    }
+    Ok(value.trim())
+}
+
 fn resolve_account(ctx: &ToolContext, args: &Value) -> Result<EmailAccountConfig, String> {
     let store = EmailAccountStore::new(ctx.settings.clone());
-    let key = args
-        .get("account")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    store
-        .get(key)
-        .ok_or_else(|| "No email account configured. Use setup_email first.".to_string())
+    let key = selector(args, "account", "account_id", "")?;
+    if key.is_empty() {
+        return store
+            .default_account()
+            .ok_or_else(|| "No email account configured. Use setup_email first.".into());
+    }
+    let mut matches = store.list().into_iter().filter(|account| {
+        account.id == key
+            || account.email.eq_ignore_ascii_case(key)
+            || (args.get("account_id").is_none() && account.label.eq_ignore_ascii_case(key))
+    });
+    let account = matches
+        .next()
+        .ok_or("No matching email account. Check list_email_accounts.")?;
+    if matches.next().is_some() {
+        return Err("Ambiguous account selector. Specify a unique account_id.".into());
+    }
+    Ok(account)
+}
+
+/// IMAP SEARCH keys are implicitly ANDed. Quote every user-supplied string
+/// and re-render validated dates so none can be interpreted as a search key.
+fn search_criteria(args: &Value) -> Result<String, String> {
+    let mut criteria = Vec::new();
+    for (key, op) in [
+        ("query", "TEXT"),
+        ("from", "FROM"),
+        ("subject", "SUBJECT"),
+        ("since", "SINCE"),
+    ] {
+        let Some(value) = args.get(key) else {
+            continue;
+        };
+        let raw = value
+            .as_str()
+            .ok_or_else(|| format!("{key} must be a string."))?;
+        let text = validate_no_crlf(key, raw)?;
+        if text.is_empty() {
+            return Err(format!("{key} cannot be blank."));
+        }
+        let token = if key == "since" {
+            let date = chrono::NaiveDate::parse_from_str(&text, "%d-%b-%Y")
+                .map_err(|_| "since must be an IMAP date such as 2-Jan-2026.")?;
+            let canonical = date.format("%d-%b-%Y").to_string();
+            if canonical.len() != 11
+                || !text.eq_ignore_ascii_case(&canonical)
+                    && !text.eq_ignore_ascii_case(canonical.trim_start_matches('0'))
+            {
+                return Err("since must be an IMAP date such as 2-Jan-2026.".into());
+            }
+            canonical
+        } else {
+            imap_quote(&text)?
+        };
+        criteria.push(format!("{op} {token}"));
+    }
+    if criteria.is_empty() {
+        return Err("Provide query, from, subject or since.".into());
+    }
+    Ok(criteria.join(" "))
 }
 
 pub struct SetupEmailTool;
@@ -750,7 +830,9 @@ impl Tool for ListEmailsTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "account_id": { "type": "string", "description":"Account ID or address instead of account" },
                     "account": { "type": "string", "description": "Account id, label, or address" },
+                    "folder": { "type":"string","description":"Alternative to mailbox" },
                     "mailbox": { "type": "string", "description": "Folder to browse (default INBOX)" },
                     "limit": { "type": "integer", "description": "Recent messages to fetch (1..50, default 15)" },
                     "unread_only": { "type": "boolean", "description": "Restrict listing to unseen messages" }
@@ -771,21 +853,24 @@ impl Tool for ListEmailsTool {
                 Ok(a) => a,
                 Err(e) => return json!({ "success": false, "error": e }),
             };
-            let mailbox = args
-                .get("mailbox")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("INBOX");
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .map(|l| l as usize)
-                .unwrap_or(15);
-            let unread_only = args
-                .get("unread_only")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let mailbox = match selector(&args, "mailbox", "folder", "INBOX") {
+                Ok(value) => value,
+                Err(e) => return json!({"success":false,"error":e}),
+            };
+            let limit = match args.get("limit") {
+                None => 15,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n > 0 => n.min(MAX_LIST_EMAILS as u64) as usize,
+                    _ => {
+                        return json!({"success":false,"error":"limit must be a positive integer."});
+                    }
+                },
+            };
+            let unread_only = match args.get("unread_only") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                _ => return json!({"success":false,"error":"unread_only must be boolean."}),
+            };
 
             let mut client = match ImapClient::connect(&account).await {
                 Ok(c) => c,
@@ -818,12 +903,15 @@ impl Tool for ReadEmailTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Read an email's headers and body by IMAP UID.".into(),
+            description: "Read an email's headers and body by IMAP UID without marking it read."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "uid": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
+                    "account_id": { "type": "string", "description":"Account ID or address instead of account" },
                     "account": { "type": "string" },
+                    "folder": { "type":"string","description":"Alternative to mailbox" },
                     "mailbox": { "type": "string", "description": "Default INBOX" }
                 },
                 "required": ["uid"]
@@ -839,6 +927,12 @@ impl Tool for ReadEmailTool {
             if ctx.settings.total_privacy_mode() {
                 return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
             }
+            if args
+                .get("mark_read")
+                .is_some_and(|v| v.as_bool() != Some(false))
+            {
+                return json!({"success":false,"error":"read_email is read-only. Omit mark_read or set it to false."});
+            }
             let Some(uid) = args
                 .get("uid")
                 .and_then(Value::as_u64)
@@ -851,12 +945,10 @@ impl Tool for ReadEmailTool {
                 Ok(a) => a,
                 Err(e) => return json!({ "success": false, "error": e }),
             };
-            let mailbox = args
-                .get("mailbox")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("INBOX");
+            let mailbox = match selector(&args, "mailbox", "folder", "INBOX") {
+                Ok(value) => value,
+                Err(e) => return json!({"success":false,"error":e}),
+            };
 
             let mut client = match ImapClient::connect(&account).await {
                 Ok(c) => c,
@@ -883,16 +975,21 @@ impl Tool for SearchEmailsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Filter stored correspondence via full-text query matching sender, subject, keyword, or body phrase (IMAP TEXT match).".into(),
+            description: "Search email using one or more of query (full text), from, subject or since. All filters must match.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Keyword, sender, subject, or phrase to match" },
+                    "query": { "type": "string", "description": "Full-text match" },
+                    "from": { "type": "string", "description":"Sender contains" },
+                    "subject": { "type": "string", "description":"Subject contains" },
+                    "since": { "type": "string", "description":"IMAP date e.g. 2-Jan-2026" },
+                    "account_id": { "type": "string", "description":"Account ID or address instead of account" },
                     "account": { "type": "string", "description": "Connected profile selector (optional)" },
+                    "folder": { "type":"string","description":"Alternative to mailbox" },
                     "mailbox": { "type": "string", "description": "Target folder scope (omitted uses primary inbox)" },
                     "limit": { "type": "integer", "description": "Maximum matching hits (default 15, cap 50)" }
                 },
-                "required": ["query"]
+                "anyOf": [{"required":["query"]},{"required":["from"]},{"required":["subject"]},{"required":["since"]}]
             }),
         }
     }
@@ -905,35 +1002,33 @@ impl Tool for SearchEmailsTool {
             if ctx.settings.total_privacy_mode() {
                 return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
             }
-            let Some(query) = args
-                .get("query")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return json!({ "success": false, "error": "query is required" });
+            let criteria = match search_criteria(&args) {
+                Ok(value) => value,
+                Err(e) => return json!({"success":false,"error":e}),
             };
             let account = match resolve_account(ctx, &args) {
                 Ok(a) => a,
                 Err(e) => return json!({ "success": false, "error": e }),
             };
-            let mailbox = args
-                .get("mailbox")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("INBOX");
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .map(|l| l as usize)
-                .unwrap_or(15);
+            let mailbox = match selector(&args, "mailbox", "folder", "INBOX") {
+                Ok(value) => value,
+                Err(e) => return json!({"success":false,"error":e}),
+            };
+            let limit = match args.get("limit") {
+                None => 15,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n > 0 => n.min(MAX_LIST_EMAILS as u64) as usize,
+                    _ => {
+                        return json!({"success":false,"error":"limit must be a positive integer."});
+                    }
+                },
+            };
 
             let mut client = match ImapClient::connect(&account).await {
                 Ok(c) => c,
                 Err(e) => return json!({ "success": false, "error": e }),
             };
-            let res = client.search_messages(mailbox, query, limit).await;
+            let res = client.search_messages(mailbox, &criteria, limit).await;
             client.logout().await;
             match res {
                 Ok(messages) => json!({
@@ -966,6 +1061,7 @@ impl Tool for SendEmailTool {
                     "cc": { "type": "string", "description": "CC recipient(s)" },
                     "subject": { "type": "string" },
                     "body": { "type": "string" },
+                    "account_id": { "type": "string", "description":"Account ID or address instead of account" },
                     "account": { "type": "string" }
                 },
                 "required": ["to", "subject", "body"]
@@ -981,6 +1077,16 @@ impl Tool for SendEmailTool {
             if ctx.settings.total_privacy_mode() {
                 return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
             }
+            if args.as_object().is_some_and(|items| {
+                items.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "to" | "cc" | "subject" | "body" | "account" | "account_id"
+                    )
+                })
+            }) {
+                return json!({"success":false,"error":"send_email sends immediately after approval. Drafts, Bcc and attachments are unsupported."});
+            }
             let to_list = parse_recipient_list(args.get("to"));
             if to_list.is_empty() {
                 return json!({ "success": false, "error": "At least one recipient in 'to' is required" });
@@ -991,7 +1097,9 @@ impl Tool for SendEmailTool {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(body) = args.get("body").and_then(Value::as_str) else {
+                return json!({"success":false,"error":"body is required."});
+            };
             if subject.is_empty() {
                 return json!({ "success": false, "error": "subject is required" });
             }
@@ -1010,6 +1118,7 @@ impl Tool for SendEmailTool {
                         vec![
                             ("From".into(), account.email.clone()),
                             ("To".into(), to_list.join(", ")),
+                            ("Cc".into(), cc_list.join(", ")),
                             ("Subject".into(), subject.to_string()),
                         ],
                         to_list.join(", "),
@@ -1020,6 +1129,9 @@ impl Tool for SendEmailTool {
                 return json!({ "success": false, "error": "User declined send_email." });
             }
 
+            if !ctx.still_allowed(self) || resolve_account(ctx, &args).as_ref() != Ok(&account) {
+                return json!({"success":false,"error":"Email access changed during approval."});
+            }
             match send_via_smtp(&account, &to_list, &cc_list, subject, body).await {
                 Ok(()) => json!({
                     "success": true,
@@ -1044,12 +1156,16 @@ impl Tool for DeleteEmailTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Permanently delete an email by IMAP UID (requires confirmation).".into(),
+            description:
+                "Permanently delete one IMAP UID. Requires confirmation and UIDPLUS or IMAP4rev2."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "uid": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
+                    "account_id": { "type": "string", "description":"Account ID or address instead of account" },
                     "account": { "type": "string" },
+                    "folder": { "type":"string","description":"Alternative to mailbox" },
                     "mailbox": { "type": "string", "description": "Default INBOX" }
                 },
                 "required": ["uid"]
@@ -1065,6 +1181,16 @@ impl Tool for DeleteEmailTool {
             if ctx.settings.total_privacy_mode() {
                 return json!({ "success": false, "error": TOTAL_PRIVACY_EMAIL_ERR });
             }
+            if args.as_object().is_some_and(|items| {
+                items.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "uid" | "mailbox" | "folder" | "account" | "account_id"
+                    )
+                })
+            }) {
+                return json!({"success":false,"error":"Unsupported deletion options. This action permanently deletes a single UID."});
+            }
             let Some(uid) = args
                 .get("uid")
                 .and_then(Value::as_u64)
@@ -1077,12 +1203,10 @@ impl Tool for DeleteEmailTool {
                 Ok(a) => a,
                 Err(e) => return json!({ "success": false, "error": e }),
             };
-            let mailbox = args
-                .get("mailbox")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("INBOX");
+            let mailbox = match selector(&args, "mailbox", "folder", "INBOX") {
+                Ok(value) => value,
+                Err(e) => return json!({"success":false,"error":e}),
+            };
 
             if let Some(gates) = &ctx.gates
                 && !gates
@@ -1102,6 +1226,9 @@ impl Tool for DeleteEmailTool {
                     .await
             {
                 return json!({ "success": false, "error": "User declined delete_email." });
+            }
+            if !ctx.still_allowed(self) || resolve_account(ctx, &args).as_ref() != Ok(&account) {
+                return json!({"success":false,"error":"Email access changed during approval."});
             }
 
             let mut client = match ImapClient::connect(&account).await {

@@ -1671,8 +1671,11 @@ mod tests {
         // Mock plain-TCP IMAP + SMTP servers on loopback to verify end-to-end protocol & confirmation gate
         let imap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let imap_port = imap_listener.local_addr().unwrap().port();
+        let commands = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let observed = commands.clone();
         let imap_task = tokio::spawn(async move {
-            for _ in 0..4 {
+            for connection in 0..6 {
+                let observed = observed.clone();
                 let Ok((mut sock, _)) = imap_listener.accept().await else {
                     break;
                 };
@@ -1689,7 +1692,24 @@ mod tests {
                             let mut parts = line.splitn(2, ' ');
                             let tag = parts.next().unwrap_or("A0");
                             let rest = parts.next().unwrap_or("").trim();
-                            if rest.starts_with("UID SEARCH") {
+                            if rest.starts_with("SELECT ")
+                                || rest.starts_with("UID SEARCH")
+                                || rest.starts_with("UID STORE")
+                                || rest.contains("EXPUNGE")
+                            {
+                                observed.lock().unwrap().push(rest.to_owned());
+                            }
+                            if rest == "CAPABILITY" {
+                                let extension = if connection == 4 { "" } else { " UIDPLUS" };
+                                let _ = sock
+                                    .write_all(
+                                        format!(
+                                            "* CAPABILITY IMAP4rev1{extension}\r\n{tag} OK\r\n"
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await;
+                            } else if rest.starts_with("UID SEARCH") {
                                 let _ = sock
                                     .write_all(
                                         format!("* SEARCH 42\r\n{tag} OK SEARCH done\r\n")
@@ -1819,6 +1839,65 @@ mod tests {
             search_res.content
         );
         assert!(search_res.content.contains("Mock Mail"));
+        let scoped = reg
+            .invoke_by_name(
+                "search_emails",
+                json!({
+                    "account_id":"me@local.test","folder":"Receipts","from":"sender@example.com",
+                    "subject":"May \"rent\"","since":"2-Jan-2026"
+                }),
+            )
+            .await;
+        assert!(scoped.succeeded, "{}", scoped.content);
+        let observed = commands.lock().unwrap().clone();
+        assert!(observed.contains(&r#"SELECT "Receipts""#.to_string()));
+        assert!(
+            observed.contains(
+                &r#"UID SEARCH FROM "sender@example.com" SUBJECT "May \"rent\"" SINCE 02-Jan-2026"#
+                    .to_string()
+            )
+        );
+        for args in [
+            json!({"query":"rent","account_id":"nonexistent"}),
+            json!({"query":"rent","account_id":"me@local.test","account":"other"}),
+            json!({"query":"rent","folder":"Receipts","mailbox":"INBOX"}),
+            json!({"query":"rent","since":"31-Feb-2026"}),
+            json!({"query":"rent","from":"fake\r\nbogus"}),
+            json!({"query":"rent","subject":false}),
+        ] {
+            let rejected = reg.invoke_by_name("search_emails", args).await;
+            assert!(!rejected.succeeded);
+            assert!(!rejected.content.contains("app-password-secret"));
+        }
+
+        for (tool, args) in [
+            ("read_email", json!({"uid":42,"mark_read":true})),
+            (
+                "send_email",
+                json!({"to":"dest@example.com","subject":"x","body":"x","draft":true}),
+            ),
+            ("delete_email", json!({"uid":42,"permanent":false})),
+            ("list_emails", json!({"unread_only":1})),
+            ("search_emails", json!({"query":"x","limit":-1})),
+        ] {
+            assert!(!reg.invoke_by_name(tool, args).await.succeeded);
+        }
+        // A mailbox-wide EXPUNGE would erase unrelated messages flagged by other clients.
+        let target = json!({"uid":42,"folder":"Receipts","account_id":"me@local.test"});
+        let unsupported = reg.invoke_by_name("delete_email", target.clone()).await;
+        assert!(!unsupported.succeeded && unsupported.content.contains("UIDPLUS"));
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("UID STORE"))
+        );
+        let deleted = reg.invoke_by_name("delete_email", target).await;
+        assert!(deleted.succeeded, "{}", deleted.content);
+        let observed = commands.lock().unwrap().clone();
+        assert!(observed.contains(&"UID EXPUNGE 42".to_string()));
+        assert!(!observed.contains(&"EXPUNGE".to_string()));
 
         let send_res = reg
             .invoke_by_name(
@@ -1860,7 +1939,31 @@ mod tests {
             subagent_mode: None,
             browser_profile: None,
         });
-        let gated_reg = ToolRegistry::new(gated_ctx, crate::all_builtin_tools());
+        let gated_reg = ToolRegistry::new(gated_ctx.clone(), crate::all_builtin_tools());
+        for (name, args) in [
+            (
+                "send_email",
+                json!({"to":"dest@example.com","cc":"other@example.com","subject":"Check","body":"x"}),
+            ),
+            ("delete_email", json!({"uid":42})),
+        ] {
+            let gate = &gated_ctx.gates.as_ref().unwrap().action;
+            let mut notices = gate.subscribe();
+            notices.borrow_and_update();
+            let call = gated_reg.invoke_by_name(name, args);
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("mail operation bypassed consent"),
+                note=notices.changed()=>note.unwrap(),
+            }
+            let pending = gate.current_pending().unwrap();
+            gated_ctx.settings.set_total_privacy_mode(true);
+            assert!(gate.respond(pending.id, true));
+            let result = call.await;
+            assert!(!result.succeeded && result.content.contains("access changed"));
+            gated_ctx.settings.set_total_privacy_mode(false);
+        }
+
         let declined_send = gated_reg
             .invoke_by_name(
                 "send_email",
