@@ -56,7 +56,13 @@ impl Gguf {
         }
     }
 
-    fn adapt(&self, hw: Hardware, cfg: &LlamaLaunchConfig, layers: i32, optimized: bool) -> Result<AdaptedGgufLaunch, String> {
+    fn adapt(
+        &self,
+        hw: Hardware,
+        cfg: &LlamaLaunchConfig,
+        layers: i32,
+        optimized: bool,
+    ) -> Result<AdaptedGgufLaunch, String> {
         let cache = Self::resolve_cache_type(cfg, layers, optimized);
         let resident_weights = self.resident_weights_mib();
         let mut notes: Vec<String> = Vec::new();
@@ -130,7 +136,8 @@ impl Gguf {
         eff.context_tokens = context_tokens;
         eff.moe_cpu_layers = moe_cpu_layers;
         let plan = self.plan(hw, &eff, layers, optimized)?;
-        let note = (!notes.is_empty()).then(|| format!("Auto-adapted launch: {}", notes.join(" · ")));
+        let note =
+            (!notes.is_empty()).then(|| format!("Auto-adapted launch: {}", notes.join(" · ")));
         Ok(AdaptedGgufLaunch {
             plan,
             context_tokens,
@@ -375,8 +382,12 @@ impl LocalLlamaEngine {
                         .flatten();
                     let model = Gguf::inspect(&path, projector.as_deref())?;
                     if crate::local_llama::find_llama_server_executable(
-                        Some(&cfg.server_executable_path), Some(&path), &search_dirs,
-                    ).is_some_and(|exe| crate::local_llama::is_bundled_cpu_runner(&exe)) {
+                        Some(&cfg.server_executable_path),
+                        Some(&path),
+                        &search_dirs,
+                    )
+                    .is_some_and(|exe| crate::local_llama::is_bundled_cpu_runner(&exe))
+                    {
                         let cpu = model.preview(hardware::detect(false)?, &cfg, 0)?;
                         return Ok(format!("Bundled CPU engine · {}", cpu.explanation));
                     }
@@ -670,7 +681,10 @@ mod tests {
         }
         .normalized();
         let adapted = model.adapt(desktop, &auto_cfg, 99, true).unwrap();
-        assert_eq!(adapted.moe_cpu_layers, 0, "qwen4exp must stay on native -fit on");
+        assert_eq!(
+            adapted.moe_cpu_layers, 0,
+            "qwen4exp must stay on native -fit on"
+        );
         assert_eq!(adapted.context_tokens, 32_768);
         assert!(
             adapted

@@ -57,7 +57,10 @@ impl DiagnosticsLogBuffer {
     ) {
         let now = Utc::now();
         let raw_msg = message.into();
-        let bounded_msg: String = raw_msg.chars().take(MAX_DIAGNOSTICS_MESSAGE_CHARS).collect();
+        let bounded_msg: String = raw_msg
+            .chars()
+            .take(MAX_DIAGNOSTICS_MESSAGE_CHARS)
+            .collect();
         let entry = DiagnosticsLogEntry {
             timestamp_epoch_ms: now.timestamp_millis(),
             timestamp_iso: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -82,10 +85,7 @@ impl DiagnosticsLogBuffer {
     }
 
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -194,7 +194,6 @@ impl<S: Subscriber> Layer<S> for DiagnosticsLayer {
         let mut visitor = MessageVisitor::default();
         event.record(&mut visitor);
         let msg = visitor.format_message();
-        self.buffer
-            .push(meta.level().as_str(), meta.target(), msg);
+        self.buffer.push(meta.level().as_str(), meta.target(), msg);
     }
 }

@@ -270,11 +270,7 @@ mod tests {
 
     #[test]
     fn dismissing_everything_yields_no_tip() {
-        let all = dismissed(&[
-            "tip.first_review",
-            "tip.worktree_copy",
-            "tip.access_levels",
-        ]);
+        let all = dismissed(&["tip.first_review", "tip.worktree_copy", "tip.access_levels"]);
         assert_eq!(chosen_id(&all, true, true), None);
         assert_eq!(chosen_id(&all, false, false), None);
         // Access tip dismissed alone, nothing triggered: nothing shows.

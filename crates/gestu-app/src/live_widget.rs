@@ -10,9 +10,9 @@
 //! The window runs on its own thread with its own event loop. WebView2 pumps Windows messages while
 //! it starts; doing that inside a gpui handler would re-enter gpui and abort the app.
 
+use crate::turn_runtime::{lock_recover, write_recover};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
-use crate::turn_runtime::{lock_recover, write_recover};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::state::{AppController, AppRoute, UiNotification};
@@ -45,7 +45,9 @@ impl WidgetFinding {
     pub fn note(self) -> &'static str {
         match self {
             Self::Truncated => "The widget was too long and was cut short.",
-            Self::StrippedExternal => "External scripts, styles or media were removed — widgets run offline.",
+            Self::StrippedExternal => {
+                "External scripts, styles or media were removed — widgets run offline."
+            }
             Self::Repaired => "Unclosed tags were repaired.",
             Self::Network => "It tried to reach the network; that is blocked.",
             Self::Storage => "It tried to use browser storage; that is blocked.",
@@ -75,11 +77,26 @@ const BLOCKED: &[&str] = &[
 ];
 const WRAPPERS: &[&str] = &["html", "head", "body"];
 const URL_ATTRS: &[&str] = &[
-    "src", "href", "poster", "data", "srcset", "xlink:href", "background", "action", "cite",
-    "longdesc", "codebase",
+    "src",
+    "href",
+    "poster",
+    "data",
+    "srcset",
+    "xlink:href",
+    "background",
+    "action",
+    "cite",
+    "longdesc",
+    "codebase",
 ];
 const DROPPED_ATTRS: &[&str] = &[
-    "srcdoc", "formaction", "ping", "manifest", "http-equiv", "integrity", "crossorigin",
+    "srcdoc",
+    "formaction",
+    "ping",
+    "manifest",
+    "http-equiv",
+    "integrity",
+    "crossorigin",
     "referrerpolicy",
 ];
 
@@ -188,7 +205,9 @@ fn parse_attrs(text: &str) -> Vec<(String, Option<String>)> {
 }
 
 fn escape_attr(v: &str) -> String {
-    v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;")
+    v.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
 }
 
 /// Zero-allocation ASCII case-insensitive substring search starting at byte offset `from`.
@@ -207,9 +226,7 @@ fn find_ci(hay: &str, needle: &str, from: usize) -> Option<usize> {
     let mut pos = 0usize;
     while pos <= limit {
         let b = hb[pos];
-        if (b == first_lo || b == first_hi)
-            && hb[pos..pos + nb.len()].eq_ignore_ascii_case(nb)
-        {
+        if (b == first_lo || b == first_hi) && hb[pos..pos + nb.len()].eq_ignore_ascii_case(nb) {
             return Some(from + pos);
         }
         pos += 1;
@@ -363,7 +380,10 @@ fn sanitize_html(source: &str) -> SanitizedWidget {
         }
         i = lt;
         if input[i..].starts_with("<!--") {
-            i = input[i + 4..].find("-->").map(|e| i + 4 + e + 3).unwrap_or(n);
+            i = input[i + 4..]
+                .find("-->")
+                .map(|e| i + 4 + e + 3)
+                .unwrap_or(n);
             continue;
         }
         if input[i..].starts_with("<!") || input[i..].starts_with("<?") {
@@ -493,11 +513,16 @@ fn sanitize_html(source: &str) -> SanitizedWidget {
                         continue;
                     }
                     scripts.push_str(&content);
-                    let ty = attr("type").map(|t| format!(" type=\"{}\"", escape_attr(&t))).unwrap_or_default();
+                    let ty = attr("type")
+                        .map(|t| format!(" type=\"{}\"", escape_attr(&t)))
+                        .unwrap_or_default();
                     body.push_str(&format!("<script{ty}>{content}</script>"));
                 }
                 _ => {
-                    body.push_str(&format!("<{lower}>{}</{lower}>", content.replace('<', "&lt;")));
+                    body.push_str(&format!(
+                        "<{lower}>{}</{lower}>",
+                        content.replace('<', "&lt;")
+                    ));
                 }
             }
             continue;
@@ -522,7 +547,11 @@ fn sanitize_html(source: &str) -> SanitizedWidget {
             }
             match v {
                 Some(v) => {
-                    let v = if kl == "style" { clean_css(v, &mut findings) } else { v.clone() };
+                    let v = if kl == "style" {
+                        clean_css(v, &mut findings)
+                    } else {
+                        v.clone()
+                    };
                     tag.push_str(&format!(" {k}=\"{}\"", escape_attr(&v)));
                 }
                 None => tag.push_str(&format!(" {k}")),
@@ -543,13 +572,20 @@ fn sanitize_html(source: &str) -> SanitizedWidget {
 
     let s = scripts.as_str();
     let has = |pat: &str| s.contains(pat);
-    if has("fetch(") || has("XMLHttpRequest") || has("WebSocket") || has("EventSource") || has("sendBeacon") || has("importScripts(") {
+    if has("fetch(")
+        || has("XMLHttpRequest")
+        || has("WebSocket")
+        || has("EventSource")
+        || has("sendBeacon")
+        || has("importScripts(")
+    {
         findings.insert(WidgetFinding::Network);
     }
     if has("document.cookie") || has("localStorage") || has("sessionStorage") || has("indexedDB") {
         findings.insert(WidgetFinding::Storage);
     }
-    if has("window.open(") || has("new Worker(") || has("new SharedWorker(") || has("serviceWorker") {
+    if has("window.open(") || has("new Worker(") || has("new SharedWorker(") || has("serviceWorker")
+    {
         findings.insert(WidgetFinding::Popup);
     }
 
@@ -636,8 +672,18 @@ impl WidgetTheme {
         format!(
             ":root{{color-scheme:{};--g-surface:{};--g-surface-2:{};--g-ink:{};--g-ink-2:{};--g-ink-3:{};--g-line:{};--g-gold:{};--g-on-gold:{};--g-frost:{};--g-sage:{};--g-coral:{};--g-violet:{};}}",
             if self.dark { "dark" } else { "light" },
-            self.surface, self.surface2, self.ink, self.ink2, self.ink3, self.line, self.gold,
-            self.on_gold, self.frost, self.sage, self.coral, self.violet
+            self.surface,
+            self.surface2,
+            self.ink,
+            self.ink2,
+            self.ink3,
+            self.line,
+            self.gold,
+            self.on_gold,
+            self.frost,
+            self.sage,
+            self.coral,
+            self.violet
         )
     }
 
@@ -645,10 +691,24 @@ impl WidgetTheme {
         let s = js_string;
         format!(
             "{{\"dark\":{},\"surface\":{},\"surface2\":{},\"ink\":{},\"ink2\":{},\"ink3\":{},\"line\":{},\"gold\":{},\"onGold\":{},\"frost\":{},\"sage\":{},\"coral\":{},\"violet\":{},\"series\":[{},{},{},{},{}]}}",
-            self.dark, s(&self.surface), s(&self.surface2), s(&self.ink), s(&self.ink2),
-            s(&self.ink3), s(&self.line), s(&self.gold), s(&self.on_gold), s(&self.frost),
-            s(&self.sage), s(&self.coral), s(&self.violet), s(&self.gold), s(&self.frost),
-            s(&self.sage), s(&self.coral), s(&self.violet)
+            self.dark,
+            s(&self.surface),
+            s(&self.surface2),
+            s(&self.ink),
+            s(&self.ink2),
+            s(&self.ink3),
+            s(&self.line),
+            s(&self.gold),
+            s(&self.on_gold),
+            s(&self.frost),
+            s(&self.sage),
+            s(&self.coral),
+            s(&self.violet),
+            s(&self.gold),
+            s(&self.frost),
+            s(&self.sage),
+            s(&self.coral),
+            s(&self.violet)
         )
     }
 }
@@ -658,7 +718,9 @@ pub fn document(widget: &SanitizedWidget, theme: &WidgetTheme) -> String {
     let mut d = String::with_capacity(RUNTIME_JS.len() + widget.body.len() + 4096);
     d.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
     d.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
-    d.push_str(&format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{CONTENT_SECURITY_POLICY}\">"));
+    d.push_str(&format!(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"{CONTENT_SECURITY_POLICY}\">"
+    ));
     d.push_str("<style>");
     d.push_str(&theme.css());
     d.push_str(BASE_CSS);
@@ -720,7 +782,9 @@ pub fn report_runtime_error(err: &str) {
     }
     let _ = ctrl
         .ui_tx
-        .send(UiNotification::StatusMessage(format_widget_status_banner(err)));
+        .send(UiNotification::StatusMessage(format_widget_status_banner(
+            err,
+        )));
 }
 
 /// Formats sanitizer findings into a concise report for the next turn's
@@ -761,7 +825,10 @@ pub fn open_widget_window(ctrl: &Arc<AppController>, source: &str, palette: &Ges
         ctrl.record_widget_report(report);
     }
     let theme = WidgetTheme::from_palette(palette);
-    let title = widget.title.clone().unwrap_or_else(|| "Live widget".to_string());
+    let title = widget
+        .title
+        .clone()
+        .unwrap_or_else(|| "Live widget".to_string());
     let token = uuid::Uuid::new_v4().simple().to_string();
     let page = host_shell(&document(&widget, &theme), &token, &theme.surface);
     let ctrl = ctrl.clone();
@@ -823,18 +890,24 @@ fn run_widget_window(
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |req| {
             let body = req.body();
-            let Some((tok, json)) = body.split_once('\n') else { return };
+            let Some((tok, json)) = body.split_once('\n') else {
+                return;
+            };
             if tok != token {
                 return;
             }
-            let Ok(msg) = serde_json::from_str::<serde_json::Value>(json) else { return };
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(json) else {
+                return;
+            };
             match msg.get("t").and_then(|t| t.as_str()) {
                 Some("p") => {
                     if let Some(text) = msg.get("v").and_then(|v| v.as_str())
                         && !text.trim().is_empty()
                     {
                         *write_recover(&ipc_ctrl.active_route) = AppRoute::Chat;
-                        let _ = ipc_ctrl.ui_tx.send(UiNotification::Navigate(AppRoute::Chat));
+                        let _ = ipc_ctrl
+                            .ui_tx
+                            .send(UiNotification::Navigate(AppRoute::Chat));
                         let _ = ipc_ctrl.ui_tx.send(UiNotification::WindowActivate);
                         ipc_ctrl.send_user_message(text.to_string());
                         let _ = ipc_ctrl.ui_tx.send(UiNotification::Refresh);
@@ -877,7 +950,9 @@ mod tests {
 
     #[test]
     fn strips_external_resources_and_keeps_inline_code() {
-        let w = sanitize(r#"<html><head><title>Growth</title><link rel="stylesheet" href="https://cdn/x.css"><style>.a{background:url(https://x/y.png)}</style></head><body><script src="https://cdn/chart.js"></script><div class="a" onclick="go()">Hi</div><img src="https://x/y.png"><script>const s = Gestu.state({a:1}); if (1 < 2) {}</script></body></html>"#);
+        let w = sanitize(
+            r#"<html><head><title>Growth</title><link rel="stylesheet" href="https://cdn/x.css"><style>.a{background:url(https://x/y.png)}</style></head><body><script src="https://cdn/chart.js"></script><div class="a" onclick="go()">Hi</div><img src="https://x/y.png"><script>const s = Gestu.state({a:1}); if (1 < 2) {}</script></body></html>"#,
+        );
         assert_eq!(w.title.as_deref(), Some("Growth"));
         assert!(w.findings.contains(&WidgetFinding::StrippedExternal));
         assert!(!w.body.contains("cdn/chart.js"));
@@ -897,7 +972,9 @@ mod tests {
 
     #[test]
     fn blocks_frames_and_flags_network_attempts() {
-        let w = sanitize("<iframe src='https://evil'><p>inside</p></iframe><script>fetch('https://x')</script>");
+        let w = sanitize(
+            "<iframe src='https://evil'><p>inside</p></iframe><script>fetch('https://x')</script>",
+        );
         assert!(!w.body.contains("iframe"));
         assert!(!w.body.contains("inside"));
         assert!(w.findings.contains(&WidgetFinding::Network));
@@ -942,7 +1019,9 @@ mod tests {
         let clean = sanitize("<p>hello</p>");
         assert_eq!(format_findings_report(&clean.findings), None);
 
-        let dirty = sanitize("<script>fetch('https://example.com'); localStorage.setItem('a','b');</script>");
+        let dirty = sanitize(
+            "<script>fetch('https://example.com'); localStorage.setItem('a','b');</script>",
+        );
         let report = format_findings_report(&dirty.findings).expect("findings report");
         assert!(report.contains("network"));
         assert!(report.contains("storage"));

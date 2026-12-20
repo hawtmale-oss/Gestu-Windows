@@ -84,9 +84,7 @@ impl Tool for PatchTool {
                     PatchOperation::Add { path, .. } => {
                         bump_detail(&mut details, "Added", path);
                     }
-                    PatchOperation::Update {
-                        path, move_to, ..
-                    } => {
+                    PatchOperation::Update { path, move_to, .. } => {
                         bump_detail(&mut details, "Updated", path);
                         if let Some(dest) = move_to {
                             bump_detail(&mut details, "Moved", dest);
@@ -175,7 +173,11 @@ impl Tool for PatchTool {
 
 fn bump_detail(details: &mut Vec<(String, String)>, label: &str, path: &str) {
     if let Some((_, value)) = details.iter_mut().find(|(k, _)| k == label) {
-        if let Some(count) = value.split_whitespace().next().and_then(|n| n.parse::<usize>().ok()) {
+        if let Some(count) = value
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<usize>().ok())
+        {
             *value = format!("{} ({})", count + 1, path);
         }
     } else {
@@ -256,8 +258,14 @@ mod tests {
         let out = PatchTool.execute(json!({ "patch": patch }), &ctx).await;
         let text = as_text(&out);
         assert!(!text.starts_with("Error:"), "unexpected error: {text}");
-        assert!(text.contains("1 added"), "summary must mention the add: {text}");
-        assert!(text.contains("sub/new.txt"), "summary must mention the path: {text}");
+        assert!(
+            text.contains("1 added"),
+            "summary must mention the add: {text}"
+        );
+        assert!(
+            text.contains("sub/new.txt"),
+            "summary must mention the path: {text}"
+        );
         assert_eq!(
             std::fs::read_to_string(tmp.join("sub/new.txt")).unwrap(),
             "alpha\nbeta\n"
@@ -275,8 +283,14 @@ mod tests {
         let out = PatchTool.execute(json!({ "patch": patch }), &ctx).await;
         let text = as_text(&out);
         assert!(!text.starts_with("Error:"), "unexpected error: {text}");
-        assert!(text.contains("1 updated"), "summary must mention the update: {text}");
-        assert!(text.contains("hello.txt"), "summary must mention the path: {text}");
+        assert!(
+            text.contains("1 updated"),
+            "summary must mention the update: {text}"
+        );
+        assert!(
+            text.contains("hello.txt"),
+            "summary must mention the path: {text}"
+        );
         assert_eq!(
             std::fs::read_to_string(tmp.join("hello.txt")).unwrap(),
             "line1\nLINE_TWO\nline3\n"
@@ -311,7 +325,10 @@ mod tests {
 
         let out = PatchTool.execute(json!({ "patch": patch }), &ctx).await;
         let text = as_text(&out);
-        assert!(text.starts_with("Error:"), "malformed patch must error: {text}");
+        assert!(
+            text.starts_with("Error:"),
+            "malformed patch must error: {text}"
+        );
         assert!(
             !tmp.join("should_not_exist.txt").exists(),
             "parse failure must not write any file"
@@ -332,7 +349,10 @@ mod tests {
 
         let out = PatchTool.execute(json!({ "patch": patch }), &ctx).await;
         let text = as_text(&out);
-        assert!(text.starts_with("Error:"), "apply-stage failure must error: {text}");
+        assert!(
+            text.starts_with("Error:"),
+            "apply-stage failure must error: {text}"
+        );
         assert!(
             !tmp.join("added.txt").exists(),
             "two-phase atomic patch must NOT leave earlier Add files behind on hunk failure"

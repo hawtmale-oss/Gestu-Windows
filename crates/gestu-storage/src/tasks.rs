@@ -123,10 +123,7 @@ impl TaskStore {
     /// in `build_task` (heartbeat → `0`; non-cron → the caller's
     /// `scheduled_at_epoch_ms`). Returns `Ok(false)` when no task has
     /// that id.
-    pub fn update_scheduled_task(
-        &self,
-        task: &ScheduledTask,
-    ) -> Result<bool, DbError> {
+    pub fn update_scheduled_task(&self, task: &ScheduledTask) -> Result<bool, DbError> {
         let _g = lock_recover(&self.lock);
         let now = chrono::Utc::now().timestamp_millis();
         let mut current = self.read_tasks();
@@ -249,11 +246,20 @@ impl TaskStore {
         self.claim_runnable_tasks(now_epoch_ms, true)
     }
 
-    pub fn claim_runnable_tasks(&self, now_epoch_ms: i64, allow_unbound: bool) -> Vec<ScheduledTask> {
+    pub fn claim_runnable_tasks(
+        &self,
+        now_epoch_ms: i64,
+        allow_unbound: bool,
+    ) -> Vec<ScheduledTask> {
         self.claim_batch(now_epoch_ms, allow_unbound, usize::MAX)
     }
 
-    pub fn claim_batch(&self, now_epoch_ms: i64, allow_unbound: bool, limit: usize) -> Vec<ScheduledTask> {
+    pub fn claim_batch(
+        &self,
+        now_epoch_ms: i64,
+        allow_unbound: bool,
+        limit: usize,
+    ) -> Vec<ScheduledTask> {
         let _g = lock_recover(&self.lock);
         let mut current = self.read_tasks();
         let mut claimed = Vec::new();
@@ -261,7 +267,9 @@ impl TaskStore {
             return claimed;
         }
         for task in &mut current {
-            if claimed.len() == limit { break; }
+            if claimed.len() == limit {
+                break;
+            }
             if !allow_unbound && task.project_id.is_none() {
                 continue;
             }
@@ -286,9 +294,11 @@ impl TaskStore {
         let mut tasks = self.read_tasks();
         let mut interrupted = Vec::new();
         for task in &mut tasks {
-            if task.status == TaskStatus::Pending && task.trigger != TaskTrigger::Heartbeat
+            if task.status == TaskStatus::Pending
+                && task.trigger != TaskTrigger::Heartbeat
                 && task.running_since_epoch_ms > 0
-                && now.saturating_sub(task.running_since_epoch_ms) >= STALE_RUN_CLAIM_MS {
+                && now.saturating_sub(task.running_since_epoch_ms) >= STALE_RUN_CLAIM_MS
+            {
                 interrupted.push(task.clone());
                 Self::finish_row(task, now, false, reason, false);
             }
@@ -303,10 +313,16 @@ impl TaskStore {
     pub fn retry_reviewed(&self, reviewed: &ScheduledTask, now_ms: i64) -> bool {
         let _guard = lock_recover(&self.lock);
         let mut tasks = self.read_tasks();
-        let Some(task) = tasks.iter_mut().find(|t| t.id == reviewed.id) else { return false };
-        if task != reviewed || task.trigger != TaskTrigger::Time || task.is_hidden
-            || task.status != TaskStatus::Completed || task.running_since_epoch_ms != 0
-            || !task.recent_executions.first().is_some_and(|e| !e.success) {
+        let Some(task) = tasks.iter_mut().find(|t| t.id == reviewed.id) else {
+            return false;
+        };
+        if task != reviewed
+            || task.trigger != TaskTrigger::Time
+            || task.is_hidden
+            || task.status != TaskStatus::Completed
+            || task.running_since_epoch_ms != 0
+            || !task.recent_executions.first().is_some_and(|e| !e.success)
+        {
             return false;
         }
         task.status = TaskStatus::Pending;
@@ -326,8 +342,14 @@ impl TaskStore {
         self.finish_attempt(task_id, now_epoch_ms, success, result_summary, true);
     }
 
-    pub fn finish_attempt(&self, task_id: &str, now_epoch_ms: i64, success: bool,
-                          result_summary: &str, retry_safe: bool) {
+    pub fn finish_attempt(
+        &self,
+        task_id: &str,
+        now_epoch_ms: i64,
+        success: bool,
+        result_summary: &str,
+        retry_safe: bool,
+    ) {
         let _g = lock_recover(&self.lock);
         let mut current = self.read_tasks();
         let Some(task) = current.iter_mut().find(|t| t.id == task_id) else {
@@ -337,8 +359,13 @@ impl TaskStore {
         self.write_tasks(&current);
     }
 
-    fn finish_row(task: &mut ScheduledTask, now_epoch_ms: i64, success: bool,
-                  result_summary: &str, retry_safe: bool) {
+    fn finish_row(
+        task: &mut ScheduledTask,
+        now_epoch_ms: i64,
+        success: bool,
+        result_summary: &str,
+        retry_safe: bool,
+    ) {
         let reviewed_retry = std::mem::take(&mut task.reviewed_retry);
         task.running_since_epoch_ms = 0;
         task.last_result = Some(result_summary.to_string());
@@ -544,10 +571,7 @@ mod tests {
         updated.last_result = Some("bogus".to_string());
         updated.consecutive_failures = 7;
         updated.running_since_epoch_ms = 123;
-        assert!(matches!(
-            store.update_scheduled_task(&updated),
-            Ok(true)
-        ));
+        assert!(matches!(store.update_scheduled_task(&updated), Ok(true)));
 
         let stored = store
             .list_tasks()
@@ -573,9 +597,6 @@ mod tests {
 
         let mut unknown = created.clone();
         unknown.id = "no-such-task".to_string();
-        assert!(matches!(
-            store.update_scheduled_task(&unknown),
-            Ok(false)
-        ));
+        assert!(matches!(store.update_scheduled_task(&unknown), Ok(false)));
     }
 }

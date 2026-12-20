@@ -18,10 +18,10 @@
 //! new-window requests load in-pane, downloads denied (v1), and an
 //! always-installed-but-inert picker script armed from the host.
 
+use crate::turn_runtime::lock_recover;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use crate::turn_runtime::lock_recover;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -333,10 +333,7 @@ fn scheme_of(url: &str) -> Option<&str> {
 /// with userinfo stripped. `None` when there is no `://`.
 fn http_host(url: &str) -> Option<&str> {
     let after = url.split_once("://")?.1;
-    let hostport = after
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
+    let hostport = after.split(['/', '?', '#']).next().unwrap_or_default();
     let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
     // Strip a trailing :port (but keep bracketed IPv6 literals whole).
     let host = if hostport.starts_with('[') {
@@ -362,11 +359,7 @@ fn http_host(url: &str) -> Option<&str> {
 /// unit-testable without a URL-crate dependency.
 pub fn is_allowed_navigation(url: &str) -> bool {
     let url = url.trim();
-    if url.is_empty()
-        || url
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
     let Some(scheme) = scheme_of(url) else {
@@ -466,10 +459,7 @@ pub fn is_blocked_ad_or_popup_url(url: &str) -> bool {
 
 fn is_hostlike(segment: &str) -> bool {
     // Segment is the text before the first '/', '?' or '#'.
-    let hostport = segment
-        .rsplit('@')
-        .next()
-        .unwrap_or(segment);
+    let hostport = segment.rsplit('@').next().unwrap_or(segment);
     let host = if hostport.starts_with('[') {
         match hostport.split(']').next() {
             Some(h) if h.len() > 1 => &h[1..],
@@ -559,13 +549,8 @@ pub fn normalize_address(raw: &str) -> Option<String> {
     {
         // Scheme without "//" (javascript:, data:, file:, mailto:, …)
         // unless it is host:port form (localhost:3000, example.com:8080).
-        let portish = after
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default();
-        if is_hostlike(before)
-            && !portish.is_empty()
-            && portish.chars().all(|c| c.is_ascii_digit())
+        let portish = after.split(['/', '?', '#']).next().unwrap_or_default();
+        if is_hostlike(before) && !portish.is_empty() && portish.chars().all(|c| c.is_ascii_digit())
         {
             let scheme = default_scheme_for_host(before);
             let url = format!("{scheme}://{trimmed}");
@@ -585,10 +570,7 @@ pub fn normalize_address(raw: &str) -> Option<String> {
         }
         return is_allowed_navigation(trimmed).then(|| trimmed.to_string());
     }
-    let first_segment = trimmed
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(trimmed);
+    let first_segment = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
     if is_hostlike(first_segment) {
         let host_only = first_segment.split(':').next().unwrap_or(first_segment);
         let scheme = default_scheme_for_host(host_only);
@@ -806,8 +788,8 @@ pub fn pop_geometry_in_work_area(
 fn primary_work_area() -> (i32, i32) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SystemParametersInfoW,
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
     };
     unsafe {
         let mut rect = RECT::default();
@@ -982,8 +964,7 @@ enum HostCmd {
 
 static FRAME: Mutex<Option<Placement>> = Mutex::new(None);
 static LAST_SENT: Mutex<Option<Placement>> = Mutex::new(None);
-static HOST: OnceLock<Mutex<Option<tao::event_loop::EventLoopProxy<HostCmd>>>> =
-    OnceLock::new();
+static HOST: OnceLock<Mutex<Option<tao::event_loop::EventLoopProxy<HostCmd>>>> = OnceLock::new();
 static UI_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<UiNotification>> = OnceLock::new();
 static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static TOKEN: OnceLock<String> = OnceLock::new();
@@ -1001,7 +982,8 @@ static PENDING_RPC: OnceLock<
     Mutex<HashMap<String, oneshot::Sender<Result<serde_json::Value, String>>>>,
 > = OnceLock::new();
 
-fn pending_rpc() -> &'static Mutex<HashMap<String, oneshot::Sender<Result<serde_json::Value, String>>>> {
+fn pending_rpc()
+-> &'static Mutex<HashMap<String, oneshot::Sender<Result<serde_json::Value, String>>>> {
     PENDING_RPC.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1035,9 +1017,7 @@ pub fn open_detached(url: Option<&str>) -> bool {
     SUPPRESSED.store(false, Ordering::SeqCst);
     REPORT_BLOCK_LOGGED.store(false, Ordering::SeqCst);
     if let Some(ref u) = normalized {
-        *current_url_slot()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = u.clone();
+        *current_url_slot().lock().unwrap_or_else(|p| p.into_inner()) = u.clone();
     }
     send_host(HostCmd::AgentEnsureOpen {
         target: BrowserTarget::default(),
@@ -1151,13 +1131,13 @@ fn owner_hwnd(window: &Window) -> Option<isize> {
 pub fn report(bounds: Bounds<Pixels>, window: &Window) {
     if SUPPRESSED.load(Ordering::SeqCst) {
         if !REPORT_BLOCK_LOGGED.swap(true, Ordering::SeqCst) {
-            tracing::info!(
-                "browser_pane report() blocked while suppressed (first this episode)"
-            );
+            tracing::info!("browser_pane report() blocked while suppressed (first this episode)");
         }
         return;
     }
-    let Some(owner) = owner_hwnd(window) else { return };
+    let Some(owner) = owner_hwnd(window) else {
+        return;
+    };
     let scale = window.scale_factor();
     let mask = window.content_mask().bounds;
     let px = |v: Pixels| (f32::from(v) * scale).round() as i32;
@@ -1301,9 +1281,7 @@ pub fn navigate(raw: &str) -> bool {
     SUPPRESSED.store(false, Ordering::SeqCst);
     REPORT_BLOCK_LOGGED.store(false, Ordering::SeqCst);
     tracing::info!(url = %url, "browser_pane navigate");
-    *current_url_slot()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = url.clone();
+    *current_url_slot().lock().unwrap_or_else(|p| p.into_inner()) = url.clone();
     send_host(HostCmd::Navigate(url));
     true
 }
@@ -1687,8 +1665,16 @@ impl Live {
         } else {
             let w = self.rect[2].max(900) as u32;
             let h = self.rect[3].max(600) as u32;
-            let actual_w = if self.rect[2] > 0 { self.rect[2] as u32 } else { w };
-            let actual_h = if self.rect[3] > 0 { self.rect[3] as u32 } else { h };
+            let actual_w = if self.rect[2] > 0 {
+                self.rect[2] as u32
+            } else {
+                w
+            };
+            let actual_h = if self.rect[3] > 0 {
+                self.rect[3] as u32
+            } else {
+                h
+            };
             wry::Rect {
                 position: tao::dpi::PhysicalPosition::new(0, 0).into(),
                 size: tao::dpi::PhysicalSize::new(actual_w.max(1), actual_h.max(1)).into(),
@@ -1804,7 +1790,13 @@ impl Live {
         };
         let (can_back, can_fwd, cur_url) = self
             .active_tab()
-            .map(|t| (t.history.can_go_back(), t.history.can_go_forward(), t.url.clone()))
+            .map(|t| {
+                (
+                    t.history.can_go_back(),
+                    t.history.can_go_forward(),
+                    t.url.clone(),
+                )
+            })
             .unwrap_or((false, false, DEFAULT_START_URL.to_string()));
         let payload = serde_json::json!({
             "active_profile_id": snap.active_profile_id,
@@ -1834,9 +1826,7 @@ impl Live {
         if let Some(tab) = self.active_tab() {
             *cur_global.lock().unwrap_or_else(|p| p.into_inner()) = tab.url.clone();
             *hist_global.lock().unwrap_or_else(|p| p.into_inner()) = tab.history.clone();
-            if emit_url_changed
-                && let Some(tx) = UI_TX.get()
-            {
+            if emit_url_changed && let Some(tx) = UI_TX.get() {
                 let _ = tx.send(UiNotification::BrowserUrlChanged(tab.url.clone()));
             }
         }
@@ -1866,7 +1856,9 @@ impl Live {
             return;
         }
         use tao::platform::windows::WindowExtWindows;
-        let Some(origin) = client_origin(self.owner) else { return };
+        let Some(origin) = client_origin(self.owner) else {
+            return;
+        };
         let state = (self.rect, self.clip, origin);
         if self.applied == Some(state) && self.visible {
             return;
@@ -1874,8 +1866,10 @@ impl Live {
         let [x, y, w, h] = self.rect;
         self.window
             .set_outer_position(tao::dpi::PhysicalPosition::new(origin.0 + x, origin.1 + y));
-        self.window
-            .set_inner_size(tao::dpi::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
+        self.window.set_inner_size(tao::dpi::PhysicalSize::new(
+            w.max(1) as u32,
+            h.max(1) as u32,
+        ));
         self.layout_webviews();
         let [cx, cy, cw, ch] = self.clip;
         set_region(self.window.hwnd(), cx - x, cy - y, cw, ch);
@@ -2109,10 +2103,7 @@ fn build_tab_webview(
         })
         .with_new_window_req_handler(move |url, features| {
             let is_popup_window = features.size.is_some() || features.position.is_some();
-            if !is_allowed_navigation(&url)
-                || is_blocked_ad_or_popup_url(&url)
-                || is_popup_window
-            {
+            if !is_allowed_navigation(&url) || is_blocked_ad_or_popup_url(&url) || is_popup_window {
                 BLOCKED_POPUPS.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(
                     url = %url,
@@ -2175,9 +2166,7 @@ fn build_chrome_webview(
         .with_focused(false)
         .with_bounds(bounds)
         .with_visible(visible)
-        .with_navigation_handler(|url| {
-            url.starts_with("about:") || url.starts_with("data:")
-        })
+        .with_navigation_handler(|url| url.starts_with("about:") || url.starts_with("data:"))
         .with_download_started_handler(|_, _| false)
         .with_ipc_handler(move |req| handle_ipc(&ipc_proxy, req.body()))
         .build_as_child(window)
@@ -2408,7 +2397,9 @@ fn resolve_target_tab_id(
         }
         return Some(existing.id.clone());
     }
-    if target.tab_id.is_some() { return None; }
+    if target.tab_id.is_some() {
+        return None;
+    }
 
     let prof = target
         .profile
@@ -3704,15 +3695,22 @@ fn handle_agent_manage_tabs(
                 .collect();
             let chosen = tab_id
                 .or_else(|| br_target.tab_id.clone())
-                .or_else(|| index.and_then(|i| i.checked_sub(1)).and_then(|i| prof_tabs.get(i).cloned()))
+                .or_else(|| {
+                    index
+                        .and_then(|i| i.checked_sub(1))
+                        .and_then(|i| prof_tabs.get(i).cloned())
+                })
                 .ok_or_else(|| "Provide 'tab_id' or 1-based 'index' to switch tabs.".to_string())?;
             let Some(chosen_prof) = l.tab_by_id(&chosen).map(|t| t.profile_id.clone()) else {
                 return Err(format!("Tab '{chosen}' not found."));
             };
             if !list_all && chosen_prof != prof {
-                return Err(format!("Tab '{chosen}' belongs to profile '{chosen_prof}', not '{prof}'."));
+                return Err(format!(
+                    "Tab '{chosen}' belongs to profile '{chosen_prof}', not '{prof}'."
+                ));
             }
-            l.active_tab_by_profile.insert(chosen_prof.clone(), chosen.clone());
+            l.active_tab_by_profile
+                .insert(chosen_prof.clone(), chosen.clone());
             let activate_ui = chosen_prof == l.active_profile_id || br_target.profile.is_none();
             if activate_ui {
                 l.active_profile_id = chosen_prof.clone();
@@ -3743,7 +3741,11 @@ fn handle_agent_manage_tabs(
                 .collect();
             let chosen = tab_id
                 .or_else(|| br_target.tab_id.clone())
-                .or_else(|| index.and_then(|i| i.checked_sub(1)).and_then(|i| prof_tabs.get(i).cloned()))
+                .or_else(|| {
+                    index
+                        .and_then(|i| i.checked_sub(1))
+                        .and_then(|i| prof_tabs.get(i).cloned())
+                })
                 .or_else(|| l.active_tab_by_profile.get(&prof).cloned())
                 .ok_or_else(|| "No matching tab to close.".to_string())?;
             let Some(pos) = l.tabs.iter().position(|t| t.id == chosen) else {
@@ -3755,7 +3757,11 @@ fn handle_agent_manage_tabs(
             let closed = l.tabs.remove(pos);
             let closed_prof = closed.profile_id.clone();
             drop(closed);
-            if l.active_tab_by_profile.get(&closed_prof).map(String::as_str) == Some(chosen.as_str()) {
+            if l.active_tab_by_profile
+                .get(&closed_prof)
+                .map(String::as_str)
+                == Some(chosen.as_str())
+            {
                 l.active_tab_by_profile.remove(&closed_prof);
             }
             if let Some(next_id) = l
@@ -3764,7 +3770,8 @@ fn handle_agent_manage_tabs(
                 .find(|t| t.profile_id == closed_prof)
                 .map(|t| t.id.clone())
             {
-                l.active_tab_by_profile.insert(closed_prof.clone(), next_id.clone());
+                l.active_tab_by_profile
+                    .insert(closed_prof.clone(), next_id.clone());
                 if l.active_tab_id == chosen {
                     l.active_tab_id = next_id;
                 }
@@ -3783,12 +3790,17 @@ fn handle_agent_manage_tabs(
                 ) {
                     l.tabs.push(tab);
                     l.active_tab_id = fresh_id.clone();
-                    l.active_tab_by_profile.insert(closed_prof.clone(), fresh_id);
+                    l.active_tab_by_profile
+                        .insert(closed_prof.clone(), fresh_id);
                 }
             }
             l.layout_webviews();
             l.sync_shared_state(profiles, hist, cur, true);
-            let remaining = l.tabs.iter().filter(|t| t.profile_id == closed_prof).count();
+            let remaining = l
+                .tabs
+                .iter()
+                .filter(|t| t.profile_id == closed_prof)
+                .count();
             Ok(serde_json::json!({
                 "success": true,
                 "browser_engine": "webview2",
@@ -3917,7 +3929,9 @@ fn handle_agent_manage_profiles(
         "purge_subagents" => {
             let targets: Vec<String> = profiles
                 .iter()
-                .filter(|p| p.id != DEFAULT_PROFILE_ID && (p.is_subagent || p.id.starts_with("sub-")))
+                .filter(|p| {
+                    p.id != DEFAULT_PROFILE_ID && (p.is_subagent || p.id.starts_with("sub-"))
+                })
                 .map(|p| p.id.clone())
                 .collect();
             purge_profiles_on_host(
@@ -4017,11 +4031,15 @@ fn create_pane(
 }
 
 fn handle_ipc(proxy: &tao::event_loop::EventLoopProxy<HostCmd>, body: &str) {
-    let Some((tok, json)) = body.split_once('\n') else { return };
+    let Some((tok, json)) = body.split_once('\n') else {
+        return;
+    };
     if tok != token() {
         return;
     }
-    let Ok(msg) = serde_json::from_str::<serde_json::Value>(json) else { return };
+    let Ok(msg) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
     match msg.get("t").and_then(|t| t.as_str()) {
         Some("esc") => {
             let _ = proxy.send_event(HostCmd::FocusParent);
@@ -4063,12 +4081,17 @@ fn handle_ipc(proxy: &tao::event_loop::EventLoopProxy<HostCmd>, body: &str) {
                         .get("profile")
                         .and_then(|v| v.as_str())
                         .map(|s| ChromeCmd::SwitchProfile(s.to_string())),
-                    "new_profile" => cmd.get("id").and_then(|v| v.as_str()).map(|s| {
-                        ChromeCmd::NewProfile {
-                            id: s.to_string(),
-                            label: cmd.get("label").and_then(|v| v.as_str()).map(str::to_string),
-                        }
-                    }),
+                    "new_profile" => {
+                        cmd.get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|s| ChromeCmd::NewProfile {
+                                id: s.to_string(),
+                                label: cmd
+                                    .get("label")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                            })
+                    }
                     "purge_profile" => cmd
                         .get("profile")
                         .and_then(|v| v.as_str())
@@ -4294,19 +4317,26 @@ post({t:'pick',v:{selector:selectorFor(el),outerHTML:html,text:txt,rect:r}});
 
 // --- Native Browser Automation Bridge (`gestu_tools::browser::BrowserDriver`) ---
 
-fn pin_tab(mut target:BrowserTarget) -> Result<BrowserTarget,String>{
-    if target.tab_id.is_some(){return Ok(target)}
-    let mut info=serde_json::json!({});
-    annotate_snapshot_with_tab_context(&mut info,&target);
-    target.tab_id=info["tab_id"].as_str().map(str::to_owned);
-    target.profile=info["profile_id"].as_str().map(str::to_owned);
-    if target.tab_id.is_none(){return Err("No active tab. Navigate or open a tab first.".into())}
+fn pin_tab(mut target: BrowserTarget) -> Result<BrowserTarget, String> {
+    if target.tab_id.is_some() {
+        return Ok(target);
+    }
+    let mut info = serde_json::json!({});
+    annotate_snapshot_with_tab_context(&mut info, &target);
+    target.tab_id = info["tab_id"].as_str().map(str::to_owned);
+    target.profile = info["profile_id"].as_str().map(str::to_owned);
+    if target.tab_id.is_none() {
+        return Err("No active tab. Navigate or open a tab first.".into());
+    }
     Ok(target)
 }
 
-async fn browser_view(target:&BrowserTarget)->Result<crate::vision::View,String>{
-    let state=eval_rpc_async(target,crate::vision::VIEW.into(),3).await?;
-    crate::vision::View::new(format!("webview2:{:?}:{:?}",target.profile,target.tab_id),state)
+async fn browser_view(target: &BrowserTarget) -> Result<crate::vision::View, String> {
+    let state = eval_rpc_async(target, crate::vision::VIEW.into(), 3).await?;
+    crate::vision::View::new(
+        format!("webview2:{:?}:{:?}", target.profile, target.tab_id),
+        state,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4326,7 +4356,11 @@ pub(crate) fn parse_cdp_key_spec(raw: &str) -> Option<CdpKeySpec> {
         return None;
     }
     let mut modifiers = 0i32;
-    let parts: Vec<&str> = trimmed.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let parts: Vec<&str> = trimmed
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
     if parts.is_empty() {
         return None;
     }
@@ -4371,11 +4405,12 @@ pub(crate) fn parse_cdp_key_spec(raw: &str) -> Option<CdpKeySpec> {
                 } else {
                     (String::new(), ch as i32)
                 };
-                let key_str = if (modifiers & 2) != 0 || (modifiers & 1) != 0 || (modifiers & 4) != 0 {
-                    ch.to_ascii_lowercase().to_string()
-                } else {
-                    ch.to_string()
-                };
+                let key_str =
+                    if (modifiers & 2) != 0 || (modifiers & 1) != 0 || (modifiers & 4) != 0 {
+                        ch.to_ascii_lowercase().to_string()
+                    } else {
+                        ch.to_string()
+                    };
                 let text = if modifiers == 0 || modifiers == 8 {
                     Some(ch.to_string())
                 } else {
@@ -4404,7 +4439,7 @@ async fn cdp_call_async(
     let Some(proxy) = host_proxy() else {
         return Err("Built-in browser host thread is unavailable.".into());
     };
-    if !matches!(params["type"].as_str(),Some("mouseReleased"|"keyUp")){
+    if !matches!(params["type"].as_str(), Some("mouseReleased" | "keyUp")) {
         gestu_tools::control::check()?;
     }
     let params_json = params.to_string();
@@ -4417,12 +4452,18 @@ async fn cdp_call_async(
         })
         .is_err()
     {
-        return Err(format!("Failed to dispatch CDP {method} to built-in browser."));
+        return Err(format!(
+            "Failed to dispatch CDP {method} to built-in browser."
+        ));
     }
     let raw = match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
         Ok(Ok(res)) => res?,
         Ok(Err(_)) => return Err(format!("Browser CDP {method} reply channel closed.")),
-        Err(_) => return Err(format!("Browser CDP {method} timed out after {timeout_secs}s.")),
+        Err(_) => {
+            return Err(format!(
+                "Browser CDP {method} timed out after {timeout_secs}s."
+            ));
+        }
     };
     if raw.trim().is_empty() {
         Ok(serde_json::json!({}))
@@ -4502,7 +4543,9 @@ async fn eval_rpc_async(
         Ok(Err(_)) => Err("Browser RPC channel closed before returning a result.".into()),
         Err(_) => {
             lock_recover(pending_rpc()).remove(&req_id);
-            Err(format!("Built-in browser script timed out after {timeout_secs}s."))
+            Err(format!(
+                "Built-in browser script timed out after {timeout_secs}s."
+            ))
         }
     }
 }
@@ -4869,18 +4912,32 @@ return res;
     format!("{DOM_HELPERS_JS}\n{body}")
 }
 
-pub(crate) fn click_script(index: Option<usize>, selector: Option<&str>, text: Option<&str>) -> String {
+pub(crate) fn click_script(
+    index: Option<usize>,
+    selector: Option<&str>,
+    text: Option<&str>,
+) -> String {
     element_script(index, selector, text, false)
 }
 
-pub(crate) fn hover_params(point: &serde_json::Value) -> Result<serde_json::Value,String> {
+pub(crate) fn hover_params(point: &serde_json::Value) -> Result<serde_json::Value, String> {
     if point["success"] != true || !point["x"].is_number() || !point["y"].is_number() {
-        return Err(point["error"].as_str().unwrap_or("Missing hover target").to_owned());
+        return Err(point["error"]
+            .as_str()
+            .unwrap_or("Missing hover target")
+            .to_owned());
     }
-    Ok(serde_json::json!({"type":"mouseMoved","x":point["x"],"y":point["y"],"buttons":0,"pointerType":"mouse"}))
+    Ok(
+        serde_json::json!({"type":"mouseMoved","x":point["x"],"y":point["y"],"buttons":0,"pointerType":"mouse"}),
+    )
 }
 
-pub(crate) fn element_script(index: Option<usize>, selector: Option<&str>, text: Option<&str>, hover: bool) -> String {
+pub(crate) fn element_script(
+    index: Option<usize>,
+    selector: Option<&str>,
+    text: Option<&str>,
+    hover: bool,
+) -> String {
     let idx_json = serde_json::to_string(&index).unwrap_or_else(|_| "null".into());
     let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".into());
     let txt_json = serde_json::to_string(&text).unwrap_or_else(|_| "null".into());
@@ -5167,7 +5224,12 @@ return res;
     format!("{DOM_HELPERS_JS}\n{body}")
 }
 
-pub(crate) fn scroll_script(direction: &str, amount: i32, index: Option<usize>, selector: Option<&str>) -> String {
+pub(crate) fn scroll_script(
+    direction: &str,
+    amount: i32,
+    index: Option<usize>,
+    selector: Option<&str>,
+) -> String {
     let dir_json = serde_json::to_string(direction).unwrap_or_else(|_| "\"down\"".into());
     let idx_json = serde_json::to_string(&index).unwrap_or_else(|_| "null".into());
     let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".into());
@@ -5263,10 +5325,10 @@ async fn wait_for_settle_after_action(
     likely_navigating: bool,
     _settle_ms: u64,
 ) {
-    if likely_navigating && let Some(rx)=load_rx {
-        let _ = tokio::time::timeout(Duration::from_secs(4),rx).await;
+    if likely_navigating && let Some(rx) = load_rx {
+        let _ = tokio::time::timeout(Duration::from_secs(4), rx).await;
     }
-    let _ = eval_rpc_async(target,crate::vision::SETTLE.into(),2).await;
+    let _ = eval_rpc_async(target, crate::vision::SETTLE.into(), 2).await;
 }
 
 pub(crate) fn eval_user_script(expression: &str) -> String {
@@ -5286,7 +5348,10 @@ pub(crate) fn eval_user_script(expression: &str) -> String {
     }
 }
 
-fn capture_hwnd_jpeg(hwnd_raw: isize, out_dir: &std::path::Path) -> Result<(PathBuf, u32, u32), String> {
+fn capture_hwnd_jpeg(
+    hwnd_raw: isize,
+    out_dir: &std::path::Path,
+) -> Result<(PathBuf, u32, u32), String> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -5435,19 +5500,24 @@ impl DesktopBrowserDriver {
 
 impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
     fn prepare_input(&self) -> gestu_tools::browser::BrowserFuture {
-        if self.use_chrome_cdp(){
-            let settings=self.settings.clone();
-            let dir=self.data_dir.clone();
-            return Box::pin(async move{crate::chrome_cdp::prepare_input(&settings,&dir).await});
+        if self.use_chrome_cdp() {
+            let settings = self.settings.clone();
+            let dir = self.data_dir.clone();
+            return Box::pin(
+                async move { crate::chrome_cdp::prepare_input(&settings, &dir).await },
+            );
         }
-        let target=self.target.clone();
-        Box::pin(async move{
+        let target = self.target.clone();
+        Box::pin(async move {
             browser_view(&pin_tab(target)?).await?.bind()?;
             Ok(serde_json::json!({}))
         })
     }
 
-    fn scoped(&self, target: BrowserTarget) -> Option<Arc<dyn gestu_tools::browser::BrowserDriver>> {
+    fn scoped(
+        &self,
+        target: BrowserTarget,
+    ) -> Option<Arc<dyn gestu_tools::browser::BrowserDriver>> {
         let merged = BrowserTarget {
             profile: target.profile.or_else(|| self.target.profile.clone()),
             tab_id: target.tab_id.or_else(|| self.target.tab_id.clone()),
@@ -5471,7 +5541,9 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
         let target = self.target.clone();
         Box::pin(async move {
             let Some(normalized) = normalize_address(&raw) else {
-                return Err(format!("Blocked or invalid URL '{raw}' (only http/https/localhost/about:blank allowed)."));
+                return Err(format!(
+                    "Blocked or invalid URL '{raw}' (only http/https/localhost/about:blank allowed)."
+                ));
             };
             let is_bg_profile = target
                 .profile
@@ -5584,7 +5656,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
         }
         let target = self.target.clone();
         Box::pin(async move {
-            let target=pin_tab(target)?;
+            let target = pin_tab(target)?;
             browser_view(&target).await?.claim_action("click")?;
             // Register TabPageLoaded waiter BEFORE firing the click so full link/form navigations
             // are awaited cleanly instead of snapshotting the stale outgoing document.
@@ -5642,22 +5714,31 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 }
                 Err(_) => {
                     wait_for_settle_after_action(&target, load_rx, true, 0).await;
-                    let mut out=snapshot_with_retry(&target,2_200,35,None,false).await.unwrap_or_else(|_|serde_json::json!({}));
-                    out["success"]=serde_json::json!(false);
-                    out["error"]=serde_json::json!("Click outcome unknown. Inspect before repeating.");
+                    let mut out = snapshot_with_retry(&target, 2_200, 35, None, false)
+                        .await
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    out["success"] = serde_json::json!(false);
+                    out["error"] =
+                        serde_json::json!("Click outcome unknown. Inspect before repeating.");
                     Ok(out)
                 }
             }
         })
     }
 
-    fn hover(&self, index: Option<usize>, selector: Option<String>, text: Option<String>)
-        -> gestu_tools::browser::BrowserFuture {
+    fn hover(
+        &self,
+        index: Option<usize>,
+        selector: Option<String>,
+        text: Option<String>,
+    ) -> gestu_tools::browser::BrowserFuture {
         let script = element_script(index, selector.as_deref(), text.as_deref(), true);
         if self.use_chrome_cdp() {
             let settings = self.settings.clone();
             let data_dir = self.data_dir.clone();
-            return Box::pin(async move { crate::chrome_cdp::hover(&settings, &data_dir, &script).await });
+            return Box::pin(async move {
+                crate::chrome_cdp::hover(&settings, &data_dir, &script).await
+            });
         }
         let target = self.target.clone();
         Box::pin(async move {
@@ -5684,13 +5765,13 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
         }
         let target = self.target.clone();
         Box::pin(async move {
-            let target=pin_tab(target)?;
-            let view=browser_view(&target).await?;
-            let (mut css_x,mut css_y,drag_end)=view.coords(&action)?;
-            if let Some((lock,params))=view.motion(&action,css_x,css_y)?{
-                let image=cdp_call_async(&target,"Page.captureScreenshot",params,3).await?;
-                let state=eval_rpc_async(&target,crate::vision::VIEW.into(),2).await?;
-                (css_x,css_y)=view.locate(&lock,&image,&state)?;
+            let target = pin_tab(target)?;
+            let view = browser_view(&target).await?;
+            let (mut css_x, mut css_y, drag_end) = view.coords(&action)?;
+            if let Some((lock, params)) = view.motion(&action, css_x, css_y)? {
+                let image = cdp_call_async(&target, "Page.captureScreenshot", params, 3).await?;
+                let state = eval_rpc_async(&target, crate::vision::VIEW.into(), 2).await?;
+                (css_x, css_y) = view.locate(&lock, &image, &state)?;
             }
 
             let load_rx = if !action.hover_only {
@@ -5750,9 +5831,9 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 .await?;
                 const DRAG_STEPS: usize = 10;
                 for step in 1..=DRAG_STEPS {
-                    if let Err(e)=gestu_tools::control::check(){
+                    if let Err(e) = gestu_tools::control::check() {
                         let _=cdp_call_async(&target,"Input.dispatchMouseEvent",serde_json::json!({"type":"mouseReleased","x":css_x,"y":css_y,"button":button,"buttons":0,"clickCount":1}),2).await;
-                        return Err(e)
+                        return Err(e);
                     }
                     let t = (step as f64) / (DRAG_STEPS as f64);
                     let mx = css_x + (end_css_x - css_x) * t;
@@ -5827,7 +5908,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             if !action.hover_only {
                 wait_for_settle_after_action(&target, load_rx, false, 240).await;
             } else {
-                wait_for_settle_after_action(&target,None,false,0).await;
+                wait_for_settle_after_action(&target, None, false, 0).await;
             }
 
             let probe = eval_rpc_async(
@@ -5846,9 +5927,12 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 .await
                 .unwrap_or_else(|_| serde_json::json!({ "success": true, "url": current_url() }));
             if let Some(obj) = snap.as_object_mut() {
-                obj.insert("delivery".into(),serde_json::json!("dispatched"));
-                obj.insert("verification".into(),serde_json::json!("unknown"));
-                obj.insert("input_method".into(), serde_json::Value::String("cdp".into()));
+                obj.insert("delivery".into(), serde_json::json!("dispatched"));
+                obj.insert("verification".into(), serde_json::json!("unknown"));
+                obj.insert(
+                    "input_method".into(),
+                    serde_json::Value::String("cdp".into()),
+                );
                 obj.insert(
                     "pointer".into(),
                     serde_json::json!({
@@ -5870,7 +5954,10 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                     .and_then(|s| s.as_str())
                     .filter(|s| !s.is_empty())
                 {
-                    obj.insert("selected_text".into(), serde_json::Value::String(sel.to_string()));
+                    obj.insert(
+                        "selected_text".into(),
+                        serde_json::Value::String(sel.to_string()),
+                    );
                 }
             }
             Ok(snap)
@@ -5899,9 +5986,12 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
         }
         let target = self.target.clone();
         Box::pin(async move {
-            let target=pin_tab(target)?;
+            let target = pin_tab(target)?;
             browser_view(&target).await?.claim_action("type_text")?;
-            if press_key.as_deref().is_some_and(|s|parse_cdp_key_spec(s).is_none()){
+            if press_key
+                .as_deref()
+                .is_some_and(|s| parse_cdp_key_spec(s).is_none())
+            {
                 return Err("Unsupported shortcut".into());
             }
             let will_submit = submit || press_key.as_deref() == Some("Enter");
@@ -5921,10 +6011,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             let has_explicit_dom_target = index.is_some() || selector.is_some() || label.is_some();
             let wants_cdp_key = press_key.as_deref().is_some_and(|k| {
                 k.contains('+')
-                    || !matches!(
-                        k,
-                        "Enter" | "Escape" | "Tab" | "ArrowDown" | "ArrowUp"
-                    )
+                    || !matches!(k, "Enter" | "Escape" | "Tab" | "ArrowDown" | "ArrowUp")
             });
 
             if !has_explicit_dom_target && wants_cdp_key {
@@ -5932,14 +6019,21 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 if let Some(ref t) = text
                     && !t.is_empty()
                 {
-                    cdp_call_async(&target, "Input.insertText", serde_json::json!({ "text": t }), 5).await?;
+                    cdp_call_async(
+                        &target,
+                        "Input.insertText",
+                        serde_json::json!({ "text": t }),
+                        5,
+                    )
+                    .await?;
                 }
                 if let Some(ref k) = press_key
                     && let Some(spec) = parse_cdp_key_spec(k)
                 {
                     dispatch_cdp_key_spec(&target, &spec).await?;
                 }
-                if submit && press_key.as_deref() != Some("Enter")
+                if submit
+                    && press_key.as_deref() != Some("Enter")
                     && let Some(spec) = parse_cdp_key_spec("Enter")
                 {
                     dispatch_cdp_key_spec(&target, &spec).await?;
@@ -5947,10 +6041,15 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 wait_for_settle_after_action(&target, load_rx, will_submit, 240).await;
                 let mut snap = snapshot_with_retry(&target, 1_800, 30, None, false)
                     .await
-                    .unwrap_or_else(|_| serde_json::json!({ "success": true, "url": current_url() }));
+                    .unwrap_or_else(
+                        |_| serde_json::json!({ "success": true, "url": current_url() }),
+                    );
                 if let Some(obj) = snap.as_object_mut() {
                     obj.insert("typed_ok".into(), serde_json::Value::Bool(true));
-                    obj.insert("input_method".into(), serde_json::Value::String("cdp".into()));
+                    obj.insert(
+                        "input_method".into(),
+                        serde_json::Value::String("cdp".into()),
+                    );
                 }
                 return Ok(snap);
             }
@@ -5973,7 +6072,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
             match type_out {
                 Ok(res) => {
                     if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
-                        if !has_explicit_dom_target && res["protected_field"]!=true {
+                        if !has_explicit_dom_target && res["protected_field"] != true {
                             if let Some(ref t) = text
                                 && !t.is_empty()
                             {
@@ -5990,7 +6089,8 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                             {
                                 dispatch_cdp_key_spec(&target, &spec).await?;
                             }
-                            if submit && press_key.as_deref() != Some("Enter")
+                            if submit
+                                && press_key.as_deref() != Some("Enter")
                                 && let Some(spec) = parse_cdp_key_spec("Enter")
                             {
                                 dispatch_cdp_key_spec(&target, &spec).await?;
@@ -6020,15 +6120,19 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                     }
                     if will_submit {
                         wait_for_settle_after_action(&target, load_rx, true, 400).await;
-                        if let Ok(mut snap) = snapshot_with_retry(&target, 2_200, 35, None, false).await {
+                        if let Ok(mut snap) =
+                            snapshot_with_retry(&target, 2_200, 35, None, false).await
+                        {
                             if let Some(obj) = snap.as_object_mut() {
                                 obj.insert("typed_ok".into(), serde_json::Value::Bool(true));
                             }
                             return Ok(snap);
                         }
                     } else {
-                        wait_for_settle_after_action(&target,None,false,0).await;
-                        if let Ok(mut snap) = snapshot_with_retry(&target, 1_200, 30, None, false).await {
+                        wait_for_settle_after_action(&target, None, false, 0).await;
+                        if let Ok(mut snap) =
+                            snapshot_with_retry(&target, 1_200, 30, None, false).await
+                        {
                             if let Some(obj) = snap.as_object_mut() {
                                 obj.insert("typed_ok".into(), serde_json::Value::Bool(true));
                                 if let Some(opts) = res.get("available_options") {
@@ -6042,9 +6146,12 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 }
                 Err(_) if will_submit => {
                     wait_for_settle_after_action(&target, load_rx, true, 400).await;
-                    let mut out=snapshot_with_retry(&target,2_200,35,None,false).await.unwrap_or_else(|_|serde_json::json!({}));
-                    out["success"]=serde_json::json!(false);
-                    out["error"]=serde_json::json!("Submission outcome unknown. Inspect before repeating.");
+                    let mut out = snapshot_with_retry(&target, 2_200, 35, None, false)
+                        .await
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    out["success"] = serde_json::json!(false);
+                    out["error"] =
+                        serde_json::json!("Submission outcome unknown. Inspect before repeating.");
                     Ok(out)
                 }
                 Err(e) => Err(e),
@@ -6069,7 +6176,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
         }
         let target = self.target.clone();
         Box::pin(async move {
-            let target=pin_tab(target)?;
+            let target = pin_tab(target)?;
             browser_view(&target).await?.claim_action("scroll")?;
             let _ = eval_rpc_async(
                 &target,
@@ -6077,7 +6184,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 10,
             )
             .await?;
-            wait_for_settle_after_action(&target,None,false,0).await;
+            wait_for_settle_after_action(&target, None, false, 0).await;
             let mut snap = snapshot_with_retry(&target, 2_000, 35, None, false).await?;
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert("scrolled".into(), serde_json::Value::String(direction));
@@ -6125,37 +6232,44 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
         let (overview_max_dim, overview_quality) = self.settings.vision_overview_spec();
         let target = self.target.clone();
         Box::pin(async move {
-            let target=pin_tab(target)?;
-            let view=browser_view(&target).await?;
-            let plan=view.plan(region.as_ref(),(overview_max_dim,overview_quality))?;
-            if let Some(mut out)=view.crop(&plan,grid_overlay,&out_dir,"webview2")?{
-                annotate_snapshot_with_tab_context(&mut out,&target);
-                return Ok(out)
+            let target = pin_tab(target)?;
+            let view = browser_view(&target).await?;
+            let plan = view.plan(region.as_ref(), (overview_max_dim, overview_quality))?;
+            if let Some(mut out) = view.crop(&plan, grid_overlay, &out_dir, "webview2")? {
+                annotate_snapshot_with_tab_context(&mut out, &target);
+                return Ok(out);
             }
-            let watch_target=target.clone();
-            let params=plan.params.clone();
-            let hot=view.watch(&plan.params,move ||{
-                let (target,params)=(watch_target.clone(),params.clone());
-                async move{
-                    let state=eval_rpc_async(&target,crate::vision::VIEW.into(),2).await?;
-                    if state["private"]==true || state["visible"]!=true {return Err("Tab paused".into())}
-                    let shot=cdp_call_async(&target,"Page.captureScreenshot",params,2).await?;
-                    Ok((state,shot))
+            let watch_target = target.clone();
+            let params = plan.params.clone();
+            let hot = view.watch(&plan.params, move || {
+                let (target, params) = (watch_target.clone(), params.clone());
+                async move {
+                    let state = eval_rpc_async(&target, crate::vision::VIEW.into(), 2).await?;
+                    if state["private"] == true || state["visible"] != true {
+                        return Err("Tab paused".into());
+                    }
+                    let shot = cdp_call_async(&target, "Page.captureScreenshot", params, 2).await?;
+                    Ok((state, shot))
                 }
             });
-            let data=match hot{
-                Some(data)=>Ok(data),
-                None=>cdp_call_async(&target,"Page.captureScreenshot",plan.params.clone(),8).await,
+            let data = match hot {
+                Some(data) => Ok(data),
+                None => {
+                    cdp_call_async(&target, "Page.captureScreenshot", plan.params.clone(), 8).await
+                }
             };
-            let current=eval_rpc_async(&target,crate::vision::VIEW.into(),3).await?;
-            if !view.same(&current){return Err("Document changed during capture".into())}
-            if let Ok(data)=data{
-                let mut out=view.finish(plan,grid_overlay,&out_dir,"webview2",data)?;
-                annotate_snapshot_with_tab_context(&mut out,&target);
-                return Ok(out)
+            let current = eval_rpc_async(&target, crate::vision::VIEW.into(), 3).await?;
+            if !view.same(&current) {
+                return Err("Document changed during capture".into());
             }
-            if region.is_some() || grid_overlay || gestu_llm::control::TURN.try_with(|_|()).is_ok(){
-                return Err("WebView2 capture unavailable. Refresh the view.".into())
+            if let Ok(data) = data {
+                let mut out = view.finish(plan, grid_overlay, &out_dir, "webview2", data)?;
+                annotate_snapshot_with_tab_context(&mut out, &target);
+                return Ok(out);
+            }
+            if region.is_some() || grid_overlay || gestu_llm::control::TURN.try_with(|_| ()).is_ok()
+            {
+                return Err("WebView2 capture unavailable. Refresh the view.".into());
             }
             // File fallback is limited to diagnostic calls and is never a live input reference.
             let (tx, rx) = oneshot::channel();
@@ -6174,7 +6288,7 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                 Ok(Err(_)) => return Err("Browser screenshot reply channel closed.".into()),
                 Err(_) => return Err("Timed out waiting for browser screenshot.".into()),
             };
-            annotate_snapshot_with_tab_context(&mut val,&target);
+            annotate_snapshot_with_tab_context(&mut val, &target);
             Ok(val)
         })
     }
@@ -6246,12 +6360,18 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
         })
     }
 
-    fn cleanup_profile(&self, profile: &str, delete_data: bool) -> gestu_tools::browser::BrowserFuture {
+    fn cleanup_profile(
+        &self,
+        profile: &str,
+        delete_data: bool,
+    ) -> gestu_tools::browser::BrowserFuture {
         let prof = profile.to_string();
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
             let Some(proxy) = host_proxy() else {
-                return Ok(serde_json::json!({ "success": true, "note": "Browser host not running." }));
+                return Ok(
+                    serde_json::json!({ "success": true, "note": "Browser host not running." }),
+                );
             };
             proxy
                 .send_event(HostCmd::CleanupProfile {
@@ -6259,7 +6379,9 @@ impl gestu_tools::browser::BrowserDriver for DesktopBrowserDriver {
                     delete_data,
                     reply_tx: tx,
                 })
-                .map_err(|_| "Failed to send cleanup_profile command to built-in browser.".to_string())?;
+                .map_err(|_| {
+                    "Failed to send cleanup_profile command to built-in browser.".to_string()
+                })?;
             match tokio::time::timeout(Duration::from_secs(10), rx).await {
                 Ok(Ok(res)) => res,
                 Ok(Err(_)) => Err("Browser cleanup reply channel closed.".into()),
@@ -6303,7 +6425,10 @@ mod tests {
             normalize_address("  https://example.com/a  ").as_deref(),
             Some("https://example.com/a")
         );
-        assert_eq!(normalize_address("about:blank").as_deref(), Some("about:blank"));
+        assert_eq!(
+            normalize_address("about:blank").as_deref(),
+            Some("about:blank")
+        );
     }
 
     #[test]
@@ -6326,8 +6451,8 @@ mod tests {
         assert!(is_allowed_navigation("http://localhost:3000"));
         assert!(is_allowed_navigation("HTTP://127.0.0.1:8080/a"));
         assert!(is_allowed_navigation("about:blank"));
-    assert!(!is_allowed_navigation("about:settings"));
-    assert!(!is_allowed_navigation("about:config"));
+        assert!(!is_allowed_navigation("about:settings"));
+        assert!(!is_allowed_navigation("about:config"));
         assert!(!is_allowed_navigation("file:///C:/boot.ini"));
         assert!(!is_allowed_navigation("javascript:alert(1)"));
         assert!(!is_allowed_navigation("data:text/html;base64,SGVsbG8="));
@@ -6465,10 +6590,7 @@ mod tests {
             pop_geometry((100, 100), (100, 50)),
             ((148, 148), (640, 480))
         );
-        assert_eq!(
-            pop_geometry((0, 0), (-5, -5)),
-            ((48, 48), (640, 480))
-        );
+        assert_eq!(pop_geometry((0, 0), (-5, -5)), ((48, 48), (640, 480)));
     }
 
     #[test]
@@ -6492,19 +6614,39 @@ mod tests {
     #[test]
     fn popup_and_ad_blocker_filters_ad_domains_and_clickouts_without_touching_normal_sites() {
         assert!(is_blocked_ad_or_popup_url("https://doubleclick.net/pixel"));
-        assert!(is_blocked_ad_or_popup_url("https://securepubads.g.doubleclick.net/tag/js/gpt.js"));
-        assert!(is_blocked_ad_or_popup_url("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"));
+        assert!(is_blocked_ad_or_popup_url(
+            "https://securepubads.g.doubleclick.net/tag/js/gpt.js"
+        ));
+        assert!(is_blocked_ad_or_popup_url(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"
+        ));
         assert!(is_blocked_ad_or_popup_url("https://popads.net/pop.js"));
-        assert!(is_blocked_ad_or_popup_url("https://www.hltv.org/out2/EksbCB4oDS~token"));
-        assert!(is_blocked_ad_or_popup_url("https://example.com/clickout/offer-1"));
-        assert!(is_blocked_ad_or_popup_url("https://www.google.com/aclk?sa=L&ai=123"));
+        assert!(is_blocked_ad_or_popup_url(
+            "https://www.hltv.org/out2/EksbCB4oDS~token"
+        ));
+        assert!(is_blocked_ad_or_popup_url(
+            "https://example.com/clickout/offer-1"
+        ));
+        assert!(is_blocked_ad_or_popup_url(
+            "https://www.google.com/aclk?sa=L&ai=123"
+        ));
 
         // Legitimate sites & localhost dev servers must never be blocked.
-        assert!(!is_blocked_ad_or_popup_url("https://www.hltv.org/matches/2400796/natus-vincere-vs-furia"));
-        assert!(!is_blocked_ad_or_popup_url("https://github.com/openai/codex"));
-        assert!(!is_blocked_ad_or_popup_url("https://duckduckgo.com/?q=rust"));
-        assert!(!is_blocked_ad_or_popup_url("http://localhost:3000/out/preview"));
-        assert!(!is_blocked_ad_or_popup_url("http://127.0.0.1:8080/out2/local"));
+        assert!(!is_blocked_ad_or_popup_url(
+            "https://www.hltv.org/matches/2400796/natus-vincere-vs-furia"
+        ));
+        assert!(!is_blocked_ad_or_popup_url(
+            "https://github.com/openai/codex"
+        ));
+        assert!(!is_blocked_ad_or_popup_url(
+            "https://duckduckgo.com/?q=rust"
+        ));
+        assert!(!is_blocked_ad_or_popup_url(
+            "http://localhost:3000/out/preview"
+        ));
+        assert!(!is_blocked_ad_or_popup_url(
+            "http://127.0.0.1:8080/out2/local"
+        ));
     }
 
     #[test]
@@ -6531,9 +6673,14 @@ mod tests {
 
     #[test]
     fn cdp_screenshot_coord_scaling_and_key_parsing() {
-        let frame = gestu_tools::control::Frame::new("tab".into(),"doc".into(),[0.,0.,1000.,562.5],[1280,720]);
-        assert_eq!(frame.map(640.,360.).unwrap(),(500.,281.25));
-        assert!(frame.map(5000.,5000.).is_err());
+        let frame = gestu_tools::control::Frame::new(
+            "tab".into(),
+            "doc".into(),
+            [0., 0., 1000., 562.5],
+            [1280, 720],
+        );
+        assert_eq!(frame.map(640., 360.).unwrap(), (500., 281.25));
+        assert!(frame.map(5000., 5000.).is_err());
 
         let ctrl_a = parse_cdp_key_spec("Ctrl+A").unwrap();
         assert_eq!(ctrl_a.key, "a");
@@ -6558,12 +6705,22 @@ mod tests {
 
     #[test]
     fn browser_profile_paths_persistence_and_model_state_formatting() {
-        let tmp = std::env::temp_dir().join(format!("gestu-prof-test-{}", uuid::Uuid::new_v4().simple()));
+        let tmp =
+            std::env::temp_dir().join(format!("gestu-prof-test-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
 
-        assert_eq!(profile_user_data_dir(&tmp, "default"), tmp.join("browser-webview2"));
-        assert_eq!(profile_user_data_dir(&tmp, "work"), tmp.join("browser-profiles").join("work"));
-        assert_eq!(sanitize_profile_id("  My Work!  ").as_deref(), Some("my-work"));
+        assert_eq!(
+            profile_user_data_dir(&tmp, "default"),
+            tmp.join("browser-webview2")
+        );
+        assert_eq!(
+            profile_user_data_dir(&tmp, "work"),
+            tmp.join("browser-profiles").join("work")
+        );
+        assert_eq!(
+            sanitize_profile_id("  My Work!  ").as_deref(),
+            Some("my-work")
+        );
         assert_eq!(sanitize_profile_id(".."), None);
 
         // Save and reload profiles + auto-discover unindexed subagent directory.
@@ -6581,7 +6738,11 @@ mod tests {
         let loaded = load_persisted_profiles(&tmp);
         assert_eq!(loaded[0].id, "default");
         assert!(loaded.iter().any(|p| p.id == "work" && !p.is_subagent));
-        assert!(loaded.iter().any(|p| p.id == "sub-deadbeef" && p.is_subagent));
+        assert!(
+            loaded
+                .iter()
+                .any(|p| p.id == "sub-deadbeef" && p.is_subagent)
+        );
 
         // Empty unused browser produces None (zero prompt overhead).
         assert!(format_browser_state_for_snapshot(&BrowserStateSnapshot::default()).is_none());

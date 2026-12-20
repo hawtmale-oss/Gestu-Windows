@@ -63,7 +63,9 @@ pub fn split_command_template(template: &str) -> Result<Vec<String>, String> {
                 has_token = true;
             }
             '\\' => match chars.peek() {
-                Some(&next) if next == '"' || next == '\'' || next == '\\' || next.is_whitespace() => {
+                Some(&next)
+                    if next == '"' || next == '\'' || next == '\\' || next.is_whitespace() =>
+                {
                     cur.push(chars.next().unwrap());
                     has_token = true;
                 }
@@ -174,11 +176,11 @@ where
     tracing::info!(template_len = template.len(), "cli_agent turn start");
     if template.is_empty() {
         return Err(LlmError::Generic(
-            "Local CLI agent needs a command. Set it in Settings → Services (Base URL field).".to_string(),
+            "Local CLI agent needs a command. Set it in Settings → Services (Base URL field)."
+                .to_string(),
         ));
     }
-    let mut argv =
-        split_command_template(template).map_err(LlmError::Generic)?;
+    let mut argv = split_command_template(template).map_err(LlmError::Generic)?;
     let transcript = build_transcript(&req);
     let substituted = argv.iter().any(|a| a.contains("{prompt}"));
     if substituted {
@@ -188,10 +190,14 @@ where
     }
     let (program, args) = argv.split_first().expect("non-empty argv");
     let mut cmd = build_cli_command(program, args);
-    cmd.stdin(if substituted { Stdio::null() } else { Stdio::piped() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.stdin(if substituted {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| {
         tracing::warn!(program = %program, error = %e, "cli_agent spawn failed");
         LlmError::Connection(format!("Couldn't start the CLI agent ({program}): {e}"))
@@ -388,7 +394,9 @@ mod tests {
     async fn spawns_pwsh_echo_and_streams_stdout() {
         let Some(pwsh) = pwsh_program() else { return };
         let svc = fake_service();
-        let c = creds(&format!(r#"{pwsh} -NoProfile -Command "Write-Output hello-cli""#));
+        let c = creds(&format!(
+            r#"{pwsh} -NoProfile -Command "Write-Output hello-cli""#
+        ));
         let msgs = vec![msg(ChatRole::User, "say hi")];
         let req = StreamRequest {
             service: &svc,
@@ -417,7 +425,9 @@ mod tests {
     async fn prompt_placeholder_substitutes_transcript() {
         let Some(pwsh) = pwsh_program() else { return };
         let svc = fake_service();
-        let c = creds(&format!(r#"{pwsh} -NoProfile -Command "Write-Output '{{prompt}}'""#));
+        let c = creds(&format!(
+            r#"{pwsh} -NoProfile -Command "Write-Output '{{prompt}}'""#
+        ));
         let msgs = vec![msg(ChatRole::User, "marker-xyz-123")];
         let req = StreamRequest {
             service: &svc,

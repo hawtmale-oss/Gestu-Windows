@@ -47,9 +47,13 @@ fn task(rt: &TurnRuntime, now: Instant) -> Option<Card> {
     // Use only tool names and a few known status categories. Neither tool
     // arguments/output nor private reasoning belong on an always-on-top window.
     let tool = {
-        let tools=read_recover(&rt.active_tools);
-        if let Some(progress)=tools.iter().find_map(|t|t.progress(now)) {
-            return Some(Card{title:"Task in progress".into(),text:progress,follow_tail:false})
+        let tools = read_recover(&rt.active_tools);
+        if let Some(progress) = tools.iter().find_map(|t| t.progress(now)) {
+            return Some(Card {
+                title: "Task in progress".into(),
+                text: progress,
+                follow_tail: false,
+            });
         }
         tools.first().map(|t| humanize_tool_name(&t.name))
     };
@@ -206,11 +210,15 @@ mod tests {
         let card = task(&rt, now).unwrap();
         assert_eq!(card.title, "Task · Running a command");
         assert_eq!(card.text, "Checking two.");
-        let waiting = task(&rt,now+Duration::from_secs(13)).unwrap();
+        let waiting = task(&rt, now + Duration::from_secs(13)).unwrap();
         assert!(waiting.text.contains("waiting for output") && !waiting.text.contains("private"));
-        rt.finish_tool("id","execute_shell_command");
-        rt.start_tool("scan".into(),"execute_shell_command".into(),r#"{"command":"Get-ChildItem -Recurse private"}"#);
-        let scan = task(&rt,now+Duration::from_secs(80)).unwrap();
+        rt.finish_tool("id", "execute_shell_command");
+        rt.start_tool(
+            "scan".into(),
+            "execute_shell_command".into(),
+            r#"{"command":"Get-ChildItem -Recurse private"}"#,
+        );
+        let scan = task(&rt, now + Duration::from_secs(80)).unwrap();
         assert!(scan.text.contains("Scanning files") && !scan.text.contains("private"));
         assert!(task(&TurnRuntime::new("other"), now).is_none());
         *write_recover(&rt.latest_public) = Some(PublicExcerpt {

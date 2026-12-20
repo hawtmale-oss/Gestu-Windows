@@ -135,7 +135,9 @@ pub struct ClaudeImportResult {
 }
 
 /// Discovers MCP servers from `%APPDATA%\Claude\claude_desktop_config.json` (and MSIX Store packages if present).
-pub fn import_claude_desktop_config(custom_claude_dirs: Option<Vec<PathBuf>>) -> ClaudeImportResult {
+pub fn import_claude_desktop_config(
+    custom_claude_dirs: Option<Vec<PathBuf>>,
+) -> ClaudeImportResult {
     let dirs = custom_claude_dirs.unwrap_or_else(default_claude_directories);
     if dirs.is_empty() {
         return ClaudeImportResult {

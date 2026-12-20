@@ -1,9 +1,9 @@
 use windows::Win32::Foundation::HWND;
-use windows::core::BOOL;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
+use windows::core::BOOL;
 
 fn rgb_to_colorref(rgb: u32) -> u32 {
     let r = (rgb >> 16) & 0xFF;

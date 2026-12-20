@@ -14,8 +14,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 
 use crate::catalog::{ServiceDef, service_by_id};
-use crate::{read_recover, write_recover};
 use crate::stream::{FREE_MONTHLY_OUTPUT_TOKENS, QuotaStatus};
+use crate::{read_recover, write_recover};
 
 pub const FREE_MANAGED_INSTANCE_ID: &str = "gestu-free-managed-cloud";
 const TRIAL_OPT_IN: &str = "desktop_cloud_trial_opt_in";
@@ -174,14 +174,18 @@ impl ProPlan {
     pub fn from_product_or_plan(plan: &str, product_id: &str) -> Self {
         let lp = plan.trim().to_ascii_lowercase();
         let lprod = product_id.trim().to_ascii_lowercase();
-        if matches!(lp.as_str(), "gestu_pro_lifetime" | "lifetime" | "pro_lifetime")
-            || lprod == "gestu_pro_lifetime"
+        if matches!(
+            lp.as_str(),
+            "gestu_pro_lifetime" | "lifetime" | "pro_lifetime"
+        ) || lprod == "gestu_pro_lifetime"
         {
             Self::Unlock
         } else if matches!(lp.as_str(), "lite" | "gestu_lite_monthly") || lprod.contains("lite") {
             Self::Lite
-        } else if matches!(lp.as_str(), "pro" | "gestu_pro_monthly" | "gestu_pro_yearly")
-            || lp == "business"
+        } else if matches!(
+            lp.as_str(),
+            "pro" | "gestu_pro_monthly" | "gestu_pro_yearly"
+        ) || lp == "business"
             || lprod.contains("pro")
             || lprod == "gestu_business"
             || lprod == "gestu_pro_licence"
@@ -261,7 +265,9 @@ pub fn is_gestu_activation_code(raw: &str) -> bool {
     let parts: Vec<&str> = up.split('-').collect();
     parts.len() == 5
         && parts[0] == "GESTU"
-        && parts[1..].iter().all(|p| p.len() == 5 && p.chars().all(|c| c.is_ascii_alphanumeric()))
+        && parts[1..]
+            .iter()
+            .all(|p| p.len() == 5 && p.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
 pub fn is_managed_gateway_url(raw: &str) -> bool {
@@ -432,7 +438,10 @@ impl ProKeyProvisioner {
         Self {
             client,
             account_base_url: account_base_url.into().trim_end_matches('/').to_string(),
-            entitlement_base_url: entitlement_base_url.into().trim_end_matches('/').to_string(),
+            entitlement_base_url: entitlement_base_url
+                .into()
+                .trim_end_matches('/')
+                .to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             total_privacy: Arc::new(AtomicBool::new(false)),
         }
@@ -814,8 +823,14 @@ impl ProManager {
     }
 
     pub fn free_virtual_key(&self) -> String {
-        let expiry = self.settings.raw().get_long(KEY_FREE_MANAGED_EXPIRES_AT).unwrap_or(0);
-        if self.is_total_privacy() || (expiry > 0 && expiry <= chrono::Utc::now().timestamp_millis()) {
+        let expiry = self
+            .settings
+            .raw()
+            .get_long(KEY_FREE_MANAGED_EXPIRES_AT)
+            .unwrap_or(0);
+        if self.is_total_privacy()
+            || (expiry > 0 && expiry <= chrono::Utc::now().timestamp_millis())
+        {
             return String::new();
         }
         self.settings
@@ -867,7 +882,8 @@ impl ProManager {
                 }),
                 ProvisionOutcome::Failed(err) => Err(err),
             }
-        } else if trimmed.starts_with("GESTU1.") || trimmed.len() > 40 && !trimmed.starts_with("sk-")
+        } else if trimmed.starts_with("GESTU1.")
+            || trimmed.len() > 40 && !trimmed.starts_with("sk-")
         {
             if self.is_total_privacy() {
                 return Err(
@@ -898,7 +914,10 @@ impl ProManager {
                 .put_long(KEY_PRO_LOCAL_LICENCE_ISSUED_AT, now_epoch_ms);
             Ok("Activated 365-day Sovereign DeepSeek key".to_string())
         } else {
-            Err("Unrecognized key format (expected GESTU-XXXXX-..., GESTU1...., or sk-...)".to_string())
+            Err(
+                "Unrecognized key format (expected GESTU-XXXXX-..., GESTU1...., or sk-...)"
+                    .to_string(),
+            )
         }
     }
 
@@ -995,18 +1014,26 @@ impl ProManager {
     }
 
     pub fn select_paid_cloud(&self) -> bool {
-        if self.is_total_privacy() || self.managed_base_url_for_service(&service_by_id(MANAGED_SERVICE_ID)).is_none() {
+        if self.is_total_privacy()
+            || self
+                .managed_base_url_for_service(&service_by_id(MANAGED_SERVICE_ID))
+                .is_none()
+        {
             return false;
         }
         let mut instances = self.settings.configured_service_instances();
-        if !instances.iter().any(|i| i.instance_id == PAID_MANAGED_INSTANCE_ID) {
+        if !instances
+            .iter()
+            .any(|i| i.instance_id == PAID_MANAGED_INSTANCE_ID)
+        {
             instances.push(ServiceInstance {
                 instance_id: PAID_MANAGED_INSTANCE_ID.into(),
                 service_id: MANAGED_SERVICE_ID.into(),
             });
             self.settings.set_configured_service_instances(&instances);
         }
-        self.settings.set_current_service_id(PAID_MANAGED_INSTANCE_ID);
+        self.settings
+            .set_current_service_id(PAID_MANAGED_INSTANCE_ID);
         true
     }
 
@@ -1088,10 +1115,12 @@ impl ProManager {
             self.settings.remove(KEY_PRO_VIRTUAL_KEY);
             self.settings.remove(KEY_PRO_QUOTA);
         } else if !p.virtual_key.trim().is_empty() {
-            self.settings.put_string(KEY_PRO_VIRTUAL_KEY, &p.virtual_key);
+            self.settings
+                .put_string(KEY_PRO_VIRTUAL_KEY, &p.virtual_key);
         }
         if !p.licence_token.trim().is_empty() {
-            self.settings.put_string(KEY_PRO_LICENCE_KEY, &p.licence_token);
+            self.settings
+                .put_string(KEY_PRO_LICENCE_KEY, &p.licence_token);
         }
         self.settings
             .put_string(KEY_PRO_PROXY_BASE_URL, &p.proxy_base_url);
@@ -1122,7 +1151,9 @@ impl ProManager {
             let q = QuotaStatus {
                 period_id: p.quota_period.clone(),
                 used_tokens: p.quota_used.unwrap_or(0),
-                limit_tokens: p.quota_limit.unwrap_or(crate::stream::PRO_MONTHLY_INCLUDED_TOKENS),
+                limit_tokens: p
+                    .quota_limit
+                    .unwrap_or(crate::stream::PRO_MONTHLY_INCLUDED_TOKENS),
                 renews_at_epoch_ms: p.quota_renews_at_epoch_ms,
                 quota_mode: p.quota_mode.clone(),
                 ..Default::default()
@@ -1138,7 +1169,6 @@ impl ProManager {
         self.settings.remove(KEY_PRO_VIRTUAL_KEY);
     }
 }
-
 
 // -----------------------------------------------------------------------------
 // Free Managed Cloud (`FreeManagedCloud.kt` & `FreeManagedCloudManager.kt`)
@@ -1283,7 +1313,12 @@ impl FreeManagedCloudManager {
             return Err(crate::trial::ENDED.into());
         }
         if !self.is_managed_instance(&self.inner.settings.current_service_id())
-            || !self.inner.settings.raw().get_bool(TRIAL_OPT_IN).unwrap_or(false)
+            || !self
+                .inner
+                .settings
+                .raw()
+                .get_bool(TRIAL_OPT_IN)
+                .unwrap_or(false)
         {
             return Err("Select the one-time cloud trial before sending, or choose a local model or API key.".into());
         }
@@ -1296,14 +1331,17 @@ impl FreeManagedCloudManager {
     }
 
     pub fn select_for_chat(&self) -> bool {
-        if self.is_total_privacy() || !self.inner.is_available.load(Ordering::SeqCst)
-            || self.trial_remaining().unwrap_or(0) == 0 {
+        if self.is_total_privacy()
+            || !self.inner.is_available.load(Ordering::SeqCst)
+            || self.trial_remaining().unwrap_or(0) == 0
+        {
             return false;
         }
         self.ensure_service_configured(false);
         let settings = &self.inner.settings;
         settings.raw().put_bool(TRIAL_OPT_IN, true);
-        let id = settings.get_string(KEY_FREE_MANAGED_INSTANCE_ID)
+        let id = settings
+            .get_string(KEY_FREE_MANAGED_INSTANCE_ID)
             .unwrap_or_else(|| FREE_MANAGED_INSTANCE_ID.into());
         settings.set_current_service_id(&id);
         true
@@ -1341,7 +1379,7 @@ impl FreeManagedCloudManager {
         let trial = crate::trial::Trial::desktop();
         #[cfg(test)]
         let trial = crate::trial::Trial::isolated(
-            std::env::temp_dir().join(format!("gestu-cloud-test-{}", uuid::Uuid::new_v4()))
+            std::env::temp_dir().join(format!("gestu-cloud-test-{}", uuid::Uuid::new_v4())),
         );
         let mgr = Self { inner, trial };
         let phase = mgr.derive_default_phase(chrono::Utc::now().timestamp_millis());
@@ -1495,7 +1533,11 @@ impl FreeManagedCloudManager {
         self.publish_phase(FreeManagedCloudPhase::Provisioning);
 
         let device_id = self.inner.settings.pro_device_id();
-        let outcome = self.inner.provisioner.provision_free_token(&device_id).await;
+        let outcome = self
+            .inner
+            .provisioner
+            .provision_free_token(&device_id)
+            .await;
         self.apply_provision_outcome(outcome, now_epoch_ms)
     }
 
@@ -1513,7 +1555,9 @@ impl FreeManagedCloudManager {
         self.inner
             .last_repair_at_ms
             .store(now_epoch_ms, Ordering::SeqCst);
-        self.inner.settings.put_string(KEY_FREE_MANAGED_VIRTUAL_KEY, "");
+        self.inner
+            .settings
+            .put_string(KEY_FREE_MANAGED_VIRTUAL_KEY, "");
         self.inner
             .settings
             .raw()
@@ -1522,7 +1566,11 @@ impl FreeManagedCloudManager {
         self.publish_phase(FreeManagedCloudPhase::Repairing);
 
         let device_id = self.inner.settings.pro_device_id();
-        let outcome = self.inner.provisioner.provision_free_token(&device_id).await;
+        let outcome = self
+            .inner
+            .provisioner
+            .provision_free_token(&device_id)
+            .await;
         self.apply_provision_outcome(outcome, now_epoch_ms)
     }
 
@@ -1688,10 +1736,10 @@ impl FreeManagedCloudManager {
                     .settings
                     .raw()
                     .put_long(KEY_FREE_MANAGED_PROVISIONED_AT, now_epoch_ms);
-                self.inner
-                    .settings
-                    .raw()
-                    .put_long(KEY_FREE_MANAGED_EXPIRES_AT, p.expires_at_epoch_ms.unwrap_or(0));
+                self.inner.settings.raw().put_long(
+                    KEY_FREE_MANAGED_EXPIRES_AT,
+                    p.expires_at_epoch_ms.unwrap_or(0),
+                );
                 self.inner
                     .settings
                     .put_string(KEY_FREE_MANAGED_LAST_ERROR, "");
@@ -1836,7 +1884,9 @@ impl FreeManagedCloudManager {
 
     fn persist_quota(&self, next: &QuotaStatus) {
         if let Ok(json) = serde_json::to_string(next) {
-            self.inner.settings.put_string(KEY_FREE_MANAGED_QUOTA, &json);
+            self.inner
+                .settings
+                .put_string(KEY_FREE_MANAGED_QUOTA, &json);
         }
         write_recover(&self.inner.state).quota = next.clone();
     }
@@ -1930,9 +1980,15 @@ mod pro_feature_tests {
         let now = 1_700_000_000_000i64;
         assert_eq!(effective_feature_plan(&s, now), ProPlan::Free);
         for f in ALL_FEATURES {
-            assert!(is_feature_locked(f, &s, now), "{f:?} must be locked on Free");
+            assert!(
+                is_feature_locked(f, &s, now),
+                "{f:?} must be locked on Free"
+            );
         }
-        assert_eq!(custom_task_limit_for_settings(&s, now), FREE_CUSTOM_TASK_LIMIT);
+        assert_eq!(
+            custom_task_limit_for_settings(&s, now),
+            FREE_CUSTOM_TASK_LIMIT
+        );
         assert_eq!(effective_heartbeat_interval_minutes(30, &s, now), 180);
         assert_eq!(effective_heartbeat_interval_minutes(240, &s, now), 240);
     }
@@ -1958,7 +2014,11 @@ mod pro_feature_tests {
         assert!(is_feature_locked(ProFeature::McpServers, &s, now));
         assert!(is_feature_locked(ProFeature::CustomSkills, &s, now));
         assert!(is_feature_locked(ProFeature::FullAccessMode, &s, now));
-        assert!(is_feature_locked(ProFeature::HeartbeatCustomization, &s, now));
+        assert!(is_feature_locked(
+            ProFeature::HeartbeatCustomization,
+            &s,
+            now
+        ));
         assert!(is_feature_locked(ProFeature::SettingsExport, &s, now));
         assert!(is_feature_locked(ProFeature::PremiumVoices, &s, now));
         assert_eq!(effective_heartbeat_interval_minutes(30, &s, now), 180);
@@ -1973,14 +2033,18 @@ mod pro_feature_tests {
         s1.raw().put_bool(KEY_PRO_LIFETIME_UNLOCKED, true);
         assert_eq!(effective_feature_plan(&s1, now), ProPlan::Pro);
         for f in ALL_FEATURES {
-            assert!(!is_feature_locked(f, &s1, now), "{f:?} should unlock on Lifetime");
+            assert!(
+                !is_feature_locked(f, &s1, now),
+                "{f:?} should unlock on Lifetime"
+            );
         }
         assert_eq!(effective_heartbeat_interval_minutes(30, &s1, now), 30);
 
         // Active Sovereign DeepSeek local licence
         let s2 = fresh_settings();
         s2.put_string(KEY_PRO_LOCAL_LICENCE_KEY, "sk-1234567890abcdefghij");
-        s2.raw().put_long(KEY_PRO_LOCAL_LICENCE_ISSUED_AT, now - MILLIS_PER_DAY);
+        s2.raw()
+            .put_long(KEY_PRO_LOCAL_LICENCE_ISSUED_AT, now - MILLIS_PER_DAY);
         assert_eq!(effective_feature_plan(&s2, now), ProPlan::Pro);
         for f in ALL_FEATURES {
             assert!(!is_feature_locked(f, &s2, now));

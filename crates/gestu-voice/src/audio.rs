@@ -179,7 +179,11 @@ pub fn capture_with_device(
     } else {
         None
     };
-    let out_rate = if resampler.is_some() { 16_000 } else { raw_rate };
+    let out_rate = if resampler.is_some() {
+        16_000
+    } else {
+        raw_rate
+    };
     let mut high_pass = HighPassFilter::new(out_rate, 80.0);
     let mut agc = StreamingAgc::new();
     // Preserve the first packets during cold recognizer startup. At a typical

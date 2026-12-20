@@ -212,7 +212,10 @@ impl EmailAccountStore {
     }
 
     pub fn list_redacted(&self) -> Vec<EmailAccountSummary> {
-        self.list().iter().map(EmailAccountConfig::to_summary).collect()
+        self.list()
+            .iter()
+            .map(EmailAccountConfig::to_summary)
+            .collect()
     }
 
     pub fn get(&self, id_or_email: &str) -> Option<EmailAccountConfig> {

@@ -301,7 +301,10 @@ impl ToolRegistry {
     }
 
     pub fn builtin_effect(&self, id: &str) -> Option<ToolEffect> {
-        self.builtin.iter().find(|t| t.id() == id).map(|t| t.effect())
+        self.builtin
+            .iter()
+            .find(|t| t.id() == id)
+            .map(|t| t.effect())
     }
 
     pub fn is_tool_enabled(&self, id: &str) -> bool {
@@ -385,7 +388,10 @@ impl ToolRegistry {
                     "Email"
                 } else if id.starts_with("lsp_") {
                     "Code Intelligence (LSP)"
-                } else if id.starts_with("skill_") || id.starts_with("subagent") || id == "submit_plan" {
+                } else if id.starts_with("skill_")
+                    || id.starts_with("subagent")
+                    || id == "submit_plan"
+                {
                     "Agents & Skills"
                 } else {
                     "System & Memory"
@@ -506,7 +512,8 @@ impl ToolRegistry {
             return ToolExecutionOutput {
                 tool_call_id: call_id.to_string(),
                 tool_name: name.to_string(),
-                content: json!({ "success": true, "newly_loaded": count, "requested": names }).to_string(),
+                content: json!({ "success": true, "newly_loaded": count, "requested": names })
+                    .to_string(),
                 succeeded: true,
                 duration_ms: start.elapsed().as_millis() as i64,
             };
@@ -564,18 +571,29 @@ impl ToolRegistry {
                     duration_ms: start.elapsed().as_millis() as i64,
                 };
             }
-            let job=tool.execute(args.clone(), &self.context);
-            let reading = matches!(resolved_name, "desktop_screenshot" | "desktop_ui_tree"
-                | "desktop_active_window" | "browser_snapshot" | "browser_screenshot"
-                | "browser_read" | "desktop_find" | "desktop_observe").then(crate::activity::reading);
+            let job = tool.execute(args.clone(), &self.context);
+            let reading = matches!(
+                resolved_name,
+                "desktop_screenshot"
+                    | "desktop_ui_tree"
+                    | "desktop_active_window"
+                    | "browser_snapshot"
+                    | "browser_screenshot"
+                    | "browser_read"
+                    | "desktop_find"
+                    | "desktop_observe"
+            )
+            .then(crate::activity::reading);
             let mut out_val = if gestu_llm::control::is_control(resolved_name) {
-                crate::control::scope(&self.context,&args,job).await
-            } else if matches!(resolved_name,"fs_search"|"execute_shell_command") {
-                crate::progress::track(call_id,job).await
-            } else { job.await };
+                crate::control::scope(&self.context, &args, job).await
+            } else if matches!(resolved_name, "fs_search" | "execute_shell_command") {
+                crate::progress::track(call_id, job).await
+            } else {
+                job.await
+            };
             drop(reading);
             if resolved_name == "execute_shell_command" {
-                crate::powershell::page_output(&mut out_val,&self.result_store);
+                crate::powershell::page_output(&mut out_val, &self.result_store);
             }
             let mut raw_content = match &out_val {
                 Value::String(s) => s.clone(),
@@ -605,11 +623,14 @@ impl ToolRegistry {
                     TOOL_RESULT_SPILL_THRESHOLD_CHARS,
                 )
             };
-            let succeeded = out_val.get("success").and_then(|v| v.as_bool()).unwrap_or_else(|| {
-                !content.starts_with("Error:")
-                    && !content.starts_with("Error ")
-                    && !content.starts_with("User declined")
-            });
+            let succeeded = out_val
+                .get("success")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    !content.starts_with("Error:")
+                        && !content.starts_with("Error ")
+                        && !content.starts_with("User declined")
+                });
             self.record_trust(resolved_name, succeeded);
             return ToolExecutionOutput {
                 tool_call_id: call_id.to_string(),
@@ -626,11 +647,9 @@ impl ToolRegistry {
         };
 
         if let Some(mcp) = dyn_tool {
-            if let ToolPolicyDecision::Deny(reason) = ToolPolicy::evaluate_mcp(
-                &mcp,
-                &self.context.settings,
-                self.context.unattended,
-            ) {
+            if let ToolPolicyDecision::Deny(reason) =
+                ToolPolicy::evaluate_mcp(&mcp, &self.context.settings, self.context.unattended)
+            {
                 self.record_trust(resolved_name, false);
                 return ToolExecutionOutput {
                     tool_call_id: call_id.to_string(),
@@ -663,7 +682,9 @@ impl ToolRegistry {
                 return ToolExecutionOutput {
                     tool_call_id: call_id.to_string(),
                     tool_name: name.to_string(),
-                    content: json!({ "success": false, "error": "User declined MCP tool execution." }).to_string(),
+                    content:
+                        json!({ "success": false, "error": "User declined MCP tool execution." })
+                            .to_string(),
                     succeeded: false,
                     duration_ms: start.elapsed().as_millis() as i64,
                 };
@@ -679,7 +700,10 @@ impl ToolRegistry {
                 &raw_content,
                 TOOL_RESULT_SPILL_THRESHOLD_CHARS,
             );
-            let succeeded = !val.get("isError").and_then(|v| v.as_bool()).unwrap_or(false)
+            let succeeded = !val
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
                 && val.get("success").and_then(|v| v.as_bool()).unwrap_or(true);
             self.record_trust(resolved_name, succeeded);
             return ToolExecutionOutput {
@@ -694,7 +718,8 @@ impl ToolRegistry {
         ToolExecutionOutput {
             tool_call_id: call_id.to_string(),
             tool_name: name.to_string(),
-            content: json!({ "success": false, "error": format!("Unknown tool: {name}") }).to_string(),
+            content: json!({ "success": false, "error": format!("Unknown tool: {name}") })
+                .to_string(),
             succeeded: false,
             duration_ms: 0,
         }
@@ -706,13 +731,25 @@ impl ToolRegistry {
             timestamp_epoch_ms: chrono::Utc::now().timestamp_millis(),
             event_type: "tool_execution".to_string(),
             family: "tool".to_string(),
-            trigger: if self.context.unattended { "unattended" } else { "interactive" }.to_string(),
+            trigger: if self.context.unattended {
+                "unattended"
+            } else {
+                "interactive"
+            }
+            .to_string(),
             actor: "agent".to_string(),
             authority: "user".to_string(),
-            outcome: if succeeded { "ok".into() } else { "error".into() },
+            outcome: if succeeded {
+                "ok".into()
+            } else {
+                "error".into()
+            },
             label: tool_name.to_string(),
             run_id: self.context.conversation_id.clone(),
-            detail: Some(format!("{tool_name} ({})", if succeeded { "ok" } else { "error" })),
+            detail: Some(format!(
+                "{tool_name} ({})",
+                if succeeded { "ok" } else { "error" }
+            )),
         });
     }
 }
@@ -764,12 +801,8 @@ impl ToolExecutor for ToolRegistry {
             .iter()
             .filter(|t| {
                 self.is_tool_enabled(t.id())
-                    && ToolPolicy::evaluate_builtin_for_context(
-                        t.id(),
-                        t.effect(),
-                        &self.context,
-                    )
-                    .is_allowed()
+                    && ToolPolicy::evaluate_builtin_for_context(t.id(), t.effect(), &self.context)
+                        .is_allowed()
             })
             .filter(|t| {
                 if !is_local {
@@ -792,17 +825,25 @@ impl ToolExecutor for ToolRegistry {
                     && !self.is_tool_enabled(&format!("{surface}_screenshot"))
                     && let Some(props) = schema.parameters["properties"].as_object_mut()
                 {
-                    for key in ["frame_id","observe","coord_space","track"] { props.remove(key); }
+                    for key in ["frame_id", "observe", "coord_space", "track"] {
+                        props.remove(key);
+                    }
                     if surface == "browser" {
                         // Coordinate browser input otherwise defaults to screenshot pixels.
-                        props.insert("coord_space".into(),serde_json::json!({"type":"string","enum":["viewport"]}));
+                        props.insert(
+                            "coord_space".into(),
+                            serde_json::json!({"type":"string","enum":["viewport"]}),
+                        );
                     }
                 }
-                if t.id()=="desktop_click" && !self.is_tool_enabled("desktop_ui_tree") {
-                    if let Some(props)=schema.parameters["properties"].as_object_mut(){
-                        for key in ["window_id","window_title","target","role","expect_text"]{props.remove(key);}
+                if t.id() == "desktop_click" && !self.is_tool_enabled("desktop_ui_tree") {
+                    if let Some(props) = schema.parameters["properties"].as_object_mut() {
+                        for key in ["window_id", "window_title", "target", "role", "expect_text"] {
+                            props.remove(key);
+                        }
                     }
-                    schema.description="Click a Windows point using screen or captured image coordinates.".into();
+                    schema.description =
+                        "Click a Windows point using screen or captured image coordinates.".into();
                 }
                 schema
             })
@@ -901,7 +942,8 @@ impl ToolExecutor for ToolRegistry {
                     }
                 }
             };
-            self.invoke_by_name_with_id(&call.id, &call.name, args).await
+            self.invoke_by_name_with_id(&call.id, &call.name, args)
+                .await
         })
     }
 }
@@ -920,7 +962,10 @@ fn compact_catalog_summary(description: &str, max_chars: usize) -> String {
     if count <= max_chars {
         normalized
     } else {
-        let kept: String = normalized.chars().take(max_chars.saturating_sub(1)).collect();
+        let kept: String = normalized
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
         format!("{}…", kept.trim_end())
     }
 }
@@ -1011,18 +1056,24 @@ mod tests {
             builtin_arc(&base, "fs_list"),
         ));
 
-        let list_a = reg_a.invoke_by_name("fs_list", json!({ "path": "." })).await;
+        let list_a = reg_a
+            .invoke_by_name("fs_list", json!({ "path": "." }))
+            .await;
         assert!(list_a.succeeded, "fs_list A failed: {}", list_a.content);
         assert!(
-            list_a.content.contains("alpha_marker.txt") && !list_a.content.contains("beta_marker.txt"),
+            list_a.content.contains("alpha_marker.txt")
+                && !list_a.content.contains("beta_marker.txt"),
             "A registry listed the wrong root: {}",
             list_a.content
         );
 
-        let list_b = reg_b.invoke_by_name("fs_list", json!({ "path": "." })).await;
+        let list_b = reg_b
+            .invoke_by_name("fs_list", json!({ "path": "." }))
+            .await;
         assert!(list_b.succeeded, "fs_list B failed: {}", list_b.content);
         assert!(
-            list_b.content.contains("beta_marker.txt") && !list_b.content.contains("alpha_marker.txt"),
+            list_b.content.contains("beta_marker.txt")
+                && !list_b.content.contains("alpha_marker.txt"),
             "B registry listed the wrong root: {}",
             list_b.content
         );
@@ -1163,11 +1214,8 @@ mod tests {
         let ctx = test_tool_context(settings.clone(), tmp.clone());
         let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
 
-        let schema_names: HashSet<String> = reg
-            .tool_schemas()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
+        let schema_names: HashSet<String> =
+            reg.tool_schemas().into_iter().map(|s| s.name).collect();
         for blocked in [
             "memory_store",
             "memory_learn",

@@ -7,7 +7,6 @@ use gestu_llm::stream::ToolSchema;
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
@@ -17,8 +16,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_CONTROLTYPE_ID, UIA_DataItemControlTypeId,
+    IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId,
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
     UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_PaneControlTypeId,
     UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
@@ -36,16 +35,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextW,
     IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN, SetCursorPos,
 };
+use windows::core::BOOL;
 
 use crate::gates::DestructiveActionType;
 use crate::registry::{Tool, ToolContext, ToolEffect};
 
 const MAX_TYPED_CHARS: usize = 4000;
-#[path = "desktop_input.rs"] mod input;
-#[path = "capture.rs"] mod capture;
-#[path = "graphics_capture.rs"] mod graphics;
-#[path = "native_action.rs"] mod native;
-#[path = "window_target.rs"] pub(crate) mod target;
+#[path = "capture.rs"]
+mod capture;
+#[path = "graphics_capture.rs"]
+mod graphics;
+#[path = "desktop_input.rs"]
+mod input;
+#[path = "native_action.rs"]
+mod native;
+#[path = "window_target.rs"]
+pub(crate) mod target;
 
 async fn confirm_desktop(ctx: &ToolContext, action_desc: &str, detail: &str) -> bool {
     let Some(gates) = &ctx.gates else {
@@ -66,8 +71,12 @@ async fn confirm_desktop(ctx: &ToolContext, action_desc: &str, detail: &str) -> 
 
 pub struct DesktopActiveWindowTool;
 impl Tool for DesktopActiveWindowTool {
-    fn id(&self) -> &'static str { "desktop_active_window" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "desktop_active_window"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -75,7 +84,11 @@ impl Tool for DesktopActiveWindowTool {
             parameters: json!({ "type": "object", "properties": {} }),
         }
     }
-    fn execute<'a>(&'a self, _args: Value, _ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        _args: Value,
+        _ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move { read_active_window() })
     }
 }
@@ -108,8 +121,12 @@ fn read_active_window() -> Value {
 
 pub struct DesktopMoveMouseTool;
 impl Tool for DesktopMoveMouseTool {
-    fn id(&self) -> &'static str { "desktop_move_mouse" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "desktop_move_mouse"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -130,17 +147,27 @@ impl Tool for DesktopMoveMouseTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            input::run(self.id(), args, ctx).await.unwrap_or_else(|e| json!({"success":false,"error":e}))
+            input::run(self.id(), args, ctx)
+                .await
+                .unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
 
 pub struct DesktopClickTool;
 impl Tool for DesktopClickTool {
-    fn id(&self) -> &'static str { "desktop_click" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "desktop_click"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -172,10 +199,16 @@ impl Tool for DesktopClickTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let result = if ["target", "window_id", "window_title", "expect_text"]
-                .iter().any(|k| args.get(k).is_some()) {
+                .iter()
+                .any(|k| args.get(k).is_some())
+            {
                 target::click(args, ctx).await
             } else {
                 input::run(self.id(), args, ctx).await
@@ -187,8 +220,12 @@ impl Tool for DesktopClickTool {
 
 pub struct DesktopScrollTool;
 impl Tool for DesktopScrollTool {
-    fn id(&self) -> &'static str { "desktop_scroll" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "desktop_scroll"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -210,17 +247,27 @@ impl Tool for DesktopScrollTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            input::run(self.id(), args, ctx).await.unwrap_or_else(|e| json!({"success":false,"error":e}))
+            input::run(self.id(), args, ctx)
+                .await
+                .unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
 
 pub struct DesktopTypeTextTool;
 impl Tool for DesktopTypeTextTool {
-    fn id(&self) -> &'static str { "desktop_type_text" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "desktop_type_text"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -237,21 +284,32 @@ impl Tool for DesktopTypeTextTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            input::run(self.id(), args, ctx).await.unwrap_or_else(|e| json!({"success":false,"error":e}))
+            input::run(self.id(), args, ctx)
+                .await
+                .unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
 
 pub struct DesktopPressKeysTool;
 impl Tool for DesktopPressKeysTool {
-    fn id(&self) -> &'static str { "desktop_press_keys" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "desktop_press_keys"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Press key combinations like 'ctrl+s', 'alt+tab', or comma-separated chords.".into(),
+            description:
+                "Press key combinations like 'ctrl+s', 'alt+tab', or comma-separated chords.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -265,9 +323,15 @@ impl Tool for DesktopPressKeysTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            input::run(self.id(), args, ctx).await.unwrap_or_else(|e| json!({"success":false,"error":e}))
+            input::run(self.id(), args, ctx)
+                .await
+                .unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
@@ -278,7 +342,11 @@ fn vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                dwFlags: if key_up { KEYEVENTF_KEYUP } else { Default::default() },
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
                 ..Default::default()
             },
         },
@@ -286,19 +354,38 @@ fn vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
 }
 
 fn parse_combo(combo: &str) -> Option<(Vec<VIRTUAL_KEY>, VIRTUAL_KEY)> {
-    let parts: Vec<&str> = combo.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = combo
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.is_empty() {
         return None;
     }
     let name = *parts.last()?;
     let mut mods = Vec::new();
-    let key = if let Some(key) = resolve_vk(name) { key } else {
-        let sym = match name { "plus" => "+", "minus" => "-", "comma"=>",", other=>other };
-        if sym.encode_utf16().count()!=1 {return None;}
-        let encoded = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW(sym.encode_utf16().next()?) };
-        if encoded == -1 {return None;}
-        for (bit,modifier) in [(1,VK_SHIFT),(2,VK_CONTROL),(4,VK_MENU)] {
-            if (encoded >> 8) & bit != 0 { mods.push(modifier); }
+    let key = if let Some(key) = resolve_vk(name) {
+        key
+    } else {
+        let sym = match name {
+            "plus" => "+",
+            "minus" => "-",
+            "comma" => ",",
+            other => other,
+        };
+        if sym.encode_utf16().count() != 1 {
+            return None;
+        }
+        let encoded = unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW(sym.encode_utf16().next()?)
+        };
+        if encoded == -1 {
+            return None;
+        }
+        for (bit, modifier) in [(1, VK_SHIFT), (2, VK_CONTROL), (4, VK_MENU)] {
+            if (encoded >> 8) & bit != 0 {
+                mods.push(modifier);
+            }
         }
         VIRTUAL_KEY(encoded as u16 & 255)
     };
@@ -310,7 +397,9 @@ fn parse_combo(combo: &str) -> Option<(Vec<VIRTUAL_KEY>, VIRTUAL_KEY)> {
             "win" | "windows" | "super" | "meta" => VK_LWIN,
             _ => return None,
         };
-        if !mods.contains(&m) { mods.push(m); }
+        if !mods.contains(&m) {
+            mods.push(m);
+        }
     }
     Some((mods, key))
 }
@@ -337,7 +426,9 @@ fn resolve_vk(name: &str) -> Option<VIRTUAL_KEY> {
         "win" | "windows" => Some(VK_LWIN),
         s if s.len() > 1 && s.starts_with('f') => {
             let n: u16 = s[1..].parse().ok()?;
-            (1..=12).contains(&n).then_some(VIRTUAL_KEY(VK_F1.0 + n - 1))
+            (1..=12)
+                .contains(&n)
+                .then_some(VIRTUAL_KEY(VK_F1.0 + n - 1))
         }
         s if s.len() == 1 => {
             let ch = s.chars().next()?;
@@ -354,8 +445,12 @@ fn resolve_vk(name: &str) -> Option<VIRTUAL_KEY> {
 
 pub struct DesktopScreenshotTool;
 impl Tool for DesktopScreenshotTool {
-    fn id(&self) -> &'static str { "desktop_screenshot" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "desktop_screenshot"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -379,13 +474,23 @@ impl Tool for DesktopScreenshotTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let out_dir = ctx.data_dir.join("screenshots");
             let x = args.get("x").and_then(|v| v.as_f64());
             let y = args.get("y").and_then(|v| v.as_f64());
-            let width = args.get("width").and_then(|v| v.as_f64()).filter(|&v| v > 0.0);
-            let height = args.get("height").and_then(|v| v.as_f64()).filter(|&v| v > 0.0);
+            let width = args
+                .get("width")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0);
+            let height = args
+                .get("height")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0);
             let zoom = args
                 .get("zoom")
                 .and_then(|v| v.as_f64())
@@ -418,16 +523,20 @@ impl Tool for DesktopScreenshotTool {
                 };
             }
 
-            let mut r=capture::shot(&args,ctx).await;
-            let wait=args["wait_for_change_ms"].as_u64().unwrap_or(0).min(2500);
-            let start=std::time::Instant::now();
-            let mut poll=args.clone();
-            poll["wait_ms"]=json!(0);poll["fresh"]=json!(true);
-            while x.is_none() && wait>0 && start.elapsed().as_millis()<u128::from(wait)
-                && r.as_ref().is_ok_and(|v|v["visual_change"]==false)
-                && gestu_llm::control::TURN.try_with(|_|()).is_ok() {
+            let mut r = capture::shot(&args, ctx).await;
+            let wait = args["wait_for_change_ms"].as_u64().unwrap_or(0).min(2500);
+            let start = std::time::Instant::now();
+            let mut poll = args.clone();
+            poll["wait_ms"] = json!(0);
+            poll["fresh"] = json!(true);
+            while x.is_none()
+                && wait > 0
+                && start.elapsed().as_millis() < u128::from(wait)
+                && r.as_ref().is_ok_and(|v| v["visual_change"] == false)
+                && gestu_llm::control::TURN.try_with(|_| ()).is_ok()
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(65)).await;
-                r=capture::shot(&poll,ctx).await;
+                r = capture::shot(&poll, ctx).await;
             }
             r.unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
@@ -436,8 +545,12 @@ impl Tool for DesktopScreenshotTool {
 
 pub struct DesktopDragTool;
 impl Tool for DesktopDragTool {
-    fn id(&self) -> &'static str { "desktop_drag" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "desktop_drag"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -462,17 +575,27 @@ impl Tool for DesktopDragTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            input::run(self.id(), args, ctx).await.unwrap_or_else(|e| json!({"success":false,"error":e}))
+            input::run(self.id(), args, ctx)
+                .await
+                .unwrap_or_else(|e| json!({"success":false,"error":e}))
         })
     }
 }
 
 pub struct DesktopUiTreeTool;
 impl Tool for DesktopUiTreeTool {
-    fn id(&self) -> &'static str { "desktop_ui_tree" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "desktop_ui_tree"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -488,12 +611,17 @@ impl Tool for DesktopUiTreeTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        _ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let result = async {
                 let win = target::select(&args, _ctx)?;
                 target::read(&win, &args, true).await
-            }.await;
+            }
+            .await;
             result.unwrap_or_else(|e: String| json!({"success":false,"error":e}))
         })
     }
@@ -523,7 +651,7 @@ fn control_type_name(ct: UIA_CONTROLTYPE_ID) -> &'static str {
 fn find_window_by_title(needle: &str) -> Option<HWND> {
     struct Search {
         needle_lower: String,
-        found: Vec<(HWND,bool)>,
+        found: Vec<(HWND, bool)>,
     }
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
@@ -536,7 +664,9 @@ fn find_window_by_title(needle: &str) -> Option<HWND> {
             if len > 0 {
                 let title = String::from_utf16_lossy(&buf[..len as usize]);
                 if title.to_ascii_lowercase().contains(&state.needle_lower) {
-                    state.found.push((hwnd,title.to_ascii_lowercase()==state.needle_lower));
+                    state
+                        .found
+                        .push((hwnd, title.to_ascii_lowercase() == state.needle_lower));
                 }
             }
             BOOL(1)
@@ -547,11 +677,16 @@ fn find_window_by_title(needle: &str) -> Option<HWND> {
         found: Vec::new(),
     };
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut search as *mut Search) as isize));
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut search as *mut Search) as isize),
+        );
     }
-    if search.found.len()==1{return Some(search.found[0].0)}
-    let mut exact=search.found.into_iter().filter(|(_,exact)|*exact);
-    let h=exact.next()?.0;
+    if search.found.len() == 1 {
+        return Some(search.found[0].0);
+    }
+    let mut exact = search.found.into_iter().filter(|(_, exact)| *exact);
+    let h = exact.next()?.0;
     exact.next().is_none().then_some(h)
 }
 
@@ -569,24 +704,33 @@ fn walk_uia_node(
     }
     unsafe {
         let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
-        let auto_id = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+        let auto_id = el
+            .CurrentAutomationId()
+            .map(|b| b.to_string())
+            .unwrap_or_default();
         let ct = el.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
         let ct_name = control_type_name(ct);
         let enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
         let rect = el.CurrentBoundingRectangle().unwrap_or_default();
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
-        let value = if el.CurrentIsPassword().map_or(true, |p| p.as_bool()) { None } else { el
-            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            .ok()
-            .and_then(|p| p.CurrentValue().ok())
-            .map(|b| b.to_string())
-            .filter(|s| !s.is_empty()) };
+        let value = if el.CurrentIsPassword().map_or(true, |p| p.as_bool()) {
+            None
+        } else {
+            el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .and_then(|p| p.CurrentValue().ok())
+                .map(|b| b.to_string())
+                .filter(|s| !s.is_empty())
+        };
 
         let interesting = !name.trim().is_empty()
             || !auto_id.trim().is_empty()
             || value.is_some()
-            || matches!(ct_name, "Button" | "Edit" | "MenuItem" | "TabItem" | "ComboBox" | "CheckBox" | "Hyperlink");
+            || matches!(
+                ct_name,
+                "Button" | "Edit" | "MenuItem" | "TabItem" | "ComboBox" | "CheckBox" | "Hyperlink"
+            );
         if interesting && w > 0 && h > 0 {
             let mut item = json!({
                 "depth": depth,
@@ -613,7 +757,15 @@ fn walk_uia_node(
         }
         if let Ok(mut child) = walker.GetFirstChildElement(el) {
             loop {
-                walk_uia_node(walker, &child, depth + 1, max_depth, max_elements, out, incomplete);
+                walk_uia_node(
+                    walker,
+                    &child,
+                    depth + 1,
+                    max_depth,
+                    max_elements,
+                    out,
+                    incomplete,
+                );
                 if out.len() >= max_elements {
                     break;
                 }
@@ -628,7 +780,6 @@ fn walk_uia_node(
 
 fn inspect_ui_tree(hwnd: HWND, max_depth: usize, max_elements: usize) -> Value {
     unsafe {
-
         if hwnd.0.is_null() {
             return json!({ "success": false, "error": "No target window handle available." });
         }
@@ -640,8 +791,9 @@ fn inspect_ui_tree(hwnd: HWND, max_depth: usize, max_elements: usize) -> Value {
         let did_init = hr.is_ok();
         let mut incomplete = false;
         let result = (|| -> Result<Vec<Value>, String> {
-            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("UI Automation COM init failed: {e}"))?;
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("UI Automation COM init failed: {e}"))?;
             let root = automation
                 .ElementFromHandle(hwnd)
                 .map_err(|e| format!("ElementFromHandle failed: {e}"))?;
@@ -649,7 +801,15 @@ fn inspect_ui_tree(hwnd: HWND, max_depth: usize, max_elements: usize) -> Value {
                 .ControlViewWalker()
                 .map_err(|e| format!("ControlViewWalker failed: {e}"))?;
             let mut controls = Vec::new();
-            walk_uia_node(&walker, &root, 0, max_depth, max_elements, &mut controls, &mut incomplete);
+            walk_uia_node(
+                &walker,
+                &root,
+                0,
+                max_depth,
+                max_elements,
+                &mut controls,
+                &mut incomplete,
+            );
             Ok(controls)
         })();
         if did_init {
@@ -671,7 +831,8 @@ fn inspect_ui_tree(hwnd: HWND, max_depth: usize, max_elements: usize) -> Value {
 }
 
 #[cfg(test)]
-#[path = "control_bench.rs"] mod control_bench;
+#[path = "control_bench.rs"]
+mod control_bench;
 
 pub fn desktop_control_tools() -> Vec<Arc<dyn Tool>> {
     vec![

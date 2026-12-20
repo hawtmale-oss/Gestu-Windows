@@ -13,9 +13,7 @@ use gestu_llm::catalog::{ServiceDef, all_services, service_by_id};
 use gestu_llm::engine::{
     ChatTurnEngine, ProviderCandidate, TurnEvent, TurnOptions, TurnParams, TurnStats,
 };
-use gestu_llm::local_llama::{
-    KvCacheQuant, LlamaLaunchConfig, LocalLlamaEngine, LocalModelEntry,
-};
+use gestu_llm::local_llama::{KvCacheQuant, LlamaLaunchConfig, LocalLlamaEngine, LocalModelEntry};
 use gestu_llm::local_models::LocalModelFormat;
 use gestu_llm::pricing::estimate_cost_usd;
 use gestu_llm::pro::{FreeManagedCloudManager, ProKeyProvisioner, ProManager};
@@ -26,9 +24,9 @@ use gestu_llm::stream::{LlmError, ServiceCredentials};
 use gestu_storage::email::EmailAccountStore;
 use gestu_storage::models::{
     Attachment, ChatMessage, ChatRole, Conversation, ConversationFolder, CreatedFile,
-    LocalEngineLaunchConfig, McpServerConfig, MemoryCategory, MessagePart, ResponseStat,
-    Project, ReviewAnnotation, SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode,
-    WorkTask, WorkTaskStatus, Worktree, WorktreeStatus,
+    LocalEngineLaunchConfig, McpServerConfig, MemoryCategory, MessagePart, Project, ResponseStat,
+    ReviewAnnotation, SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode, WorkTask,
+    WorkTaskStatus, Worktree, WorktreeStatus,
 };
 use gestu_storage::settings::AppSettings;
 use gestu_storage::{
@@ -40,7 +38,9 @@ use gestu_tools::dispatch::{DispatchScope, ScopedExecutor};
 use gestu_tools::gates::{ConsentGates, DestructiveActionType};
 use gestu_tools::git;
 use gestu_tools::mcp::manager::{McpServerManager, McpServerStatus};
-use gestu_tools::mcp::presets::{PopularMcpServer, import_claude_desktop_config, popular_mcp_servers};
+use gestu_tools::mcp::presets::{
+    PopularMcpServer, import_claude_desktop_config, popular_mcp_servers,
+};
 use gestu_tools::powershell::default_documents_gestu_workspace;
 use gestu_tools::registry::{ToolContext, ToolRegistry};
 use gestu_tools::skills::SkillManager;
@@ -55,19 +55,19 @@ use gestu_win::scheduler::{
 };
 use gestu_win::single_instance::{SingleInstanceGuard, SingleInstanceOutcome, acquire_or_activate};
 use gestu_win::stt::{SttEvent, WindowsStt};
-use gestu_win::tray::{
-    SystemTrayController, TrayAction, show_windows_toast_if_unfocused,
-};
-use gestu_win::updater::UpdateCheckResult;
+use gestu_win::tray::{SystemTrayController, TrayAction, show_windows_toast_if_unfocused};
 use gestu_win::tts::WindowsTts;
+use gestu_win::updater::UpdateCheckResult;
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::theme::{GestuPalette, palette_for};
-use crate::turn_runtime::{ActiveAtomicUsize, ActiveRuntimeRef, ActiveStreamingFlag, ActiveStringSlot, TurnRuntime,
-    TurnRuntimeRegistry, lock_recover, write_recover, read_recover};
+use crate::turn_runtime::{
+    ActiveAtomicUsize, ActiveRuntimeRef, ActiveStreamingFlag, ActiveStringSlot, TurnRuntime,
+    TurnRuntimeRegistry, lock_recover, read_recover, write_recover,
+};
 use crate::ui::dynamic_ui::DynamicUiStore;
 use crate::ui::harness::{HarnessEntryRole, HarnessSandboxMode, HarnessWorkspaceState};
 use crate::ui::onboarding::OnboardingDraft;
@@ -318,11 +318,7 @@ pub fn response_stat_from_turn(
 }
 
 /// Persists the in-memory `pinned_notes` mutex into SQLCipher for `conv_id`.
-pub fn persist_pinned_notes(
-    db: &ConversationStore,
-    conv_id: &str,
-    notes_slot: &Mutex<String>,
-) {
+pub fn persist_pinned_notes(db: &ConversationStore, conv_id: &str, notes_slot: &Mutex<String>) {
     if conv_id.trim().is_empty() {
         return;
     }
@@ -1101,8 +1097,7 @@ pub fn create_project_from_folder_in(
     if !path.is_dir() {
         return Err("Please pick a folder.".to_string());
     }
-    let canonical =
-        std::fs::canonicalize(path).map_err(|_| "Please pick a folder.".to_string())?;
+    let canonical = std::fs::canonicalize(path).map_err(|_| "Please pick a folder.".to_string())?;
     let now = Utc::now().timestamp_millis();
     let project = Project {
         id: Uuid::new_v4().to_string(),
@@ -1132,8 +1127,7 @@ pub fn awaiting_review_count_in(store: &ConversationStore) -> usize {
     let projects = store.list_projects(true).unwrap_or_default();
     let mut total = 0usize;
     for project in &projects {
-        if let Ok(tasks) =
-            store.list_work_tasks(&project.id, Some(WorkTaskStatus::AwaitingReview))
+        if let Ok(tasks) = store.list_work_tasks(&project.id, Some(WorkTaskStatus::AwaitingReview))
         {
             total += tasks.len();
         }
@@ -1158,13 +1152,10 @@ pub const REVIEW_SAFE_COPY_WRONG: &str =
 /// `<root>/.gestu-worktrees/<task>`). Both sides are canonicalized so
 /// junction/symlink ancestors and `\\?\` verbatim prefixes resolve
 /// consistently. Pure path logic + fs metadata only — unit-testable.
-pub fn contained_worktree_path(
-    project_root: &Path,
-    worktree: &Path,
-) -> Result<PathBuf, String> {
-    let root = std::fs::canonicalize(project_root).map_err(|_| REVIEW_SAFE_COPY_WRONG.to_string())?;
-    let wt =
-        std::fs::canonicalize(worktree).map_err(|_| REVIEW_SAFE_COPY_WRONG.to_string())?;
+pub fn contained_worktree_path(project_root: &Path, worktree: &Path) -> Result<PathBuf, String> {
+    let root =
+        std::fs::canonicalize(project_root).map_err(|_| REVIEW_SAFE_COPY_WRONG.to_string())?;
+    let wt = std::fs::canonicalize(worktree).map_err(|_| REVIEW_SAFE_COPY_WRONG.to_string())?;
     if wt == root || !wt.starts_with(&root) {
         return Err(REVIEW_SAFE_COPY_WRONG.to_string());
     }
@@ -1178,12 +1169,10 @@ pub fn contained_worktree_path(
 /// the workspace root.
 pub fn contained_save_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
     const OUTSIDE: &str = "That file is outside the workspace \u{2014} nothing was changed.";
-    let canon_root =
-        std::fs::canonicalize(root).map_err(|_| OUTSIDE.to_string())?;
+    let canon_root = std::fs::canonicalize(root).map_err(|_| OUTSIDE.to_string())?;
     let parent = path.parent().ok_or_else(|| OUTSIDE.to_string())?;
     let file_name = path.file_name().ok_or_else(|| OUTSIDE.to_string())?;
-    let canon_parent =
-        std::fs::canonicalize(parent).map_err(|_| OUTSIDE.to_string())?;
+    let canon_parent = std::fs::canonicalize(parent).map_err(|_| OUTSIDE.to_string())?;
     if !canon_parent.starts_with(&canon_root) {
         return Err(OUTSIDE.to_string());
     }
@@ -1195,8 +1184,7 @@ pub fn contained_save_path(root: &Path, path: &Path) -> Result<PathBuf, String> 
     if let Ok(md) = std::fs::symlink_metadata(&joined) {
         if md.file_type().is_symlink() {
             return Err(
-                "That file is a link to somewhere else \u{2014} nothing was changed."
-                    .to_string(),
+                "That file is a link to somewhere else \u{2014} nothing was changed.".to_string(),
             );
         }
         if md.is_file() {
@@ -1374,12 +1362,7 @@ pub fn request_changes_in(
 /// Recursively collect files under an untracked directory entry
 /// (porcelain reports wholly-untracked dirs once), bounded in depth
 /// and count. Paths are worktree-relative.
-fn expand_untracked_dir(
-    worktree: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<String>,
-) {
+fn expand_untracked_dir(worktree: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
     if depth > 8 || out.len() >= 512 {
         return;
     }
@@ -1535,7 +1518,10 @@ impl AppController {
                 .with_optional_attach_child_pid(attach_job.clone()),
         );
         let provisioner = ProKeyProvisioner::new(http_client.clone());
-        let free_cloud = Arc::new(FreeManagedCloudManager::new(settings.clone(), provisioner.clone()));
+        let free_cloud = Arc::new(FreeManagedCloudManager::new(
+            settings.clone(),
+            provisioner.clone(),
+        ));
         let pro_manager = Arc::new(ProManager::new(settings.clone(), provisioner));
         let stored_local_cfg = settings.local_engine_launch_config();
         let local_cfg = local_llama_config_from_settings(&stored_local_cfg, &data_dir);
@@ -1614,10 +1600,15 @@ impl AppController {
 
         // Load conversations and select or create current
         let saved = conversations_db.list_conversations().unwrap_or_default();
-        let (current_id, current_msgs, all_convs) = if let Some(cid) = settings.current_conversation_id()
+        let (current_id, current_msgs, all_convs) = if let Some(cid) =
+            settings.current_conversation_id()
             && let Some(existing) = saved.iter().find(|c| c.id == cid)
         {
-            let msgs = existing.messages.iter().map(|m| m.to_chat_message()).collect();
+            let msgs = existing
+                .messages
+                .iter()
+                .map(|m| m.to_chat_message())
+                .collect();
             (existing.id.clone(), msgs, saved)
         } else if let Some(first) = saved.first() {
             settings.set_current_conversation_id(&first.id);
@@ -1734,7 +1725,7 @@ impl AppController {
             is_speaking_msg_id: RwLock::new(None),
             speech_epoch: watch::channel(0u64).0,
             last_ui_issues: RwLock::new(None),
-        last_db_issue: RwLock::new(None),
+            last_db_issue: RwLock::new(None),
             last_widget_report: RwLock::new(None),
             tts_voices_cache: Arc::new(RwLock::new(Vec::new())),
             mcp_statuses: Arc::new(RwLock::new(HashMap::new())),
@@ -1765,7 +1756,9 @@ impl AppController {
         let arc_tmp = Arc::new(controller);
         // Note: Start debug server cleanly using Arc<Self> if enabled
         let arc_ctrl = if debug_server_enabled {
-            let mut mutable = Arc::try_unwrap(arc_tmp).ok().expect("unique right after init");
+            let mut mutable = Arc::try_unwrap(arc_tmp)
+                .ok()
+                .expect("unique right after init");
             let weak_slot: Arc<RwLock<Option<std::sync::Weak<Self>>>> = Arc::new(RwLock::new(None));
             let bridge = Arc::new(ControllerDebugBridge {
                 target: weak_slot.clone(),
@@ -1780,11 +1773,13 @@ impl AppController {
 
         // Wire Harness Agent prompt dispatch to ChatTurnEngine + workspace context
         let weak_harness_ctrl = Arc::downgrade(&arc_ctrl);
-        arc_ctrl.harness.set_on_agent_prompt(Arc::new(move |prompt| {
-            if let Some(ctrl) = weak_harness_ctrl.upgrade() {
-                ctrl.run_harness_agent_prompt(prompt);
-            }
-        }));
+        arc_ctrl
+            .harness
+            .set_on_agent_prompt(Arc::new(move |prompt| {
+                if let Some(ctrl) = weak_harness_ctrl.upgrade() {
+                    ctrl.run_harness_agent_prompt(prompt);
+                }
+            }));
 
         // Wire depth-bounded `subagent` tool to real isolated ChatTurnEngine child turns,
         // recover any crash-orphaned subagent records from previous runs, and refresh the UI
@@ -1805,20 +1800,26 @@ impl AppController {
         arc_ctrl.voice_llama.mark_voice();
         arc_ctrl.local_llama.permit_only("");
         arc_ctrl.voice_llama.permit_only("");
-        arc_ctrl.restore_local_slot(!arc_ctrl.start_minimized
-            && std::env::var("GESTU_NO_WARMUP").as_deref() != Ok("1"));
+        arc_ctrl.restore_local_slot(
+            !arc_ctrl.start_minimized && std::env::var("GESTU_NO_WARMUP").as_deref() != Ok("1"),
+        );
         // Spawn scheduler + MCP initial sync + TTS voice discovery + gate/tray/hotkey forwarders inside Tokio runtime
         let weak_sched_ctrl = Arc::downgrade(&arc_ctrl);
-        let sched_dispatch: ScheduledDispatchFn = Arc::new(move |project_id, prompt, preset_id, title| {
-            let weak = weak_sched_ctrl.clone();
-            Box::pin(async move {
-                let ctrl = weak
-                    .upgrade()
-                    .ok_or_else(|| "Gestu is shutting down.".to_string())?;
-                ctrl.run_scheduled_dispatch(&project_id, &title, &prompt, preset_id.as_deref())
-            })
-        });
-        let mut background = tool_context_for_root(&arc_ctrl.registry.context, arc_ctrl.registry.context.workspace_dir.clone(), None);
+        let sched_dispatch: ScheduledDispatchFn =
+            Arc::new(move |project_id, prompt, preset_id, title| {
+                let weak = weak_sched_ctrl.clone();
+                Box::pin(async move {
+                    let ctrl = weak
+                        .upgrade()
+                        .ok_or_else(|| "Gestu is shutting down.".to_string())?;
+                    ctrl.run_scheduled_dispatch(&project_id, &title, &prompt, preset_id.as_deref())
+                })
+            });
+        let mut background = tool_context_for_root(
+            &arc_ctrl.registry.context,
+            arc_ctrl.registry.context.workspace_dir.clone(),
+            None,
+        );
         background.unattended = true;
         let sched_deps = Arc::new(SchedulerDeps {
             settings: arc_ctrl.settings.clone(),
@@ -1828,7 +1829,11 @@ impl AppController {
             heartbeat_store: arc_ctrl.heartbeat_store.clone(),
             memory_store: arc_ctrl.memory_store.clone(),
             engine: arc_ctrl.engine.clone(),
-            registry: Arc::new(arc_ctrl.registry.with_context_keeping_shared_folders(background)),
+            registry: Arc::new(
+                arc_ctrl
+                    .registry
+                    .with_context_keeping_shared_folders(background),
+            ),
             pro: arc_ctrl.pro_manager.clone(),
             dispatch_callback: Some(sched_dispatch),
             webhook_port_file: Some(data_dir.join(WEBHOOK_PORT_FILENAME)),
@@ -1855,7 +1860,10 @@ impl AppController {
 
         let pack = gestu_win::speech::pack::location(&arc_ctrl.data_dir);
         let pack_ready = gestu_win::speech::pack::ready(&pack);
-        arc_ctrl.speech_pack.ready.store(pack_ready, Ordering::Release);
+        arc_ctrl
+            .speech_pack
+            .ready
+            .store(pack_ready, Ordering::Release);
         crate::voice::overlay::start(Arc::downgrade(&arc_ctrl), arc_ctrl.shutdown_tx.subscribe());
         arc_ctrl.refresh_input_devices();
         // Auto-arm local hotword standby at launch when enabled so "Hey Gestu" / "Hey Agent" /
@@ -1908,7 +1916,9 @@ impl AppController {
         arc_ctrl.runtime.spawn(async move {
             while let Some(act) = tray_rx.recv().await {
                 match act {
-                    TrayAction::Open => { let _ = ui_tx_tray.send(UiNotification::WindowActivate); }
+                    TrayAction::Open => {
+                        let _ = ui_tx_tray.send(UiNotification::WindowActivate);
+                    }
                     TrayAction::NewChat => {
                         let _ = ui_tx_tray.send(UiNotification::WindowActivate);
                         let _ = ui_tx_tray.send(UiNotification::NewChat);
@@ -1917,7 +1927,9 @@ impl AppController {
                         let _ = ui_tx_tray.send(UiNotification::WindowActivate);
                         let _ = ui_tx_tray.send(UiNotification::Navigate(AppRoute::Settings));
                     }
-                    TrayAction::Quit => { let _ = ui_tx_tray.send(UiNotification::Quit); }
+                    TrayAction::Quit => {
+                        let _ = ui_tx_tray.send(UiNotification::Quit);
+                    }
                 }
             }
         });
@@ -2124,17 +2136,25 @@ impl AppController {
     /// auto-selected Free row is not consent to spend the new trial.
     pub fn chat_setup_issue(&self) -> Option<String> {
         let Some(active) = self.active_service_instance() else {
-            return Some("Choose a local model, a provider or the cloud trial before chatting.".into());
+            return Some(
+                "Choose a local model, a provider or the cloud trial before chatting.".into(),
+            );
         };
         if self.free_cloud.is_managed_instance(&active.instance_id) {
             return self.free_cloud.check_trial().err();
         }
         if service_by_id(&active.service_id).is_on_device && !self.local_chat_selected() {
-            return Some("Local chat is paused. Load a chat model in Local AI or select a cloud provider.".into());
+            return Some(
+                "Local chat is paused. Load a chat model in Local AI or select a cloud provider."
+                    .into(),
+            );
         }
         if service_by_id(&active.service_id).is_on_device
             && self.selected_local_model().is_empty()
-            && self.settings.instance_effective_model_id(&active.instance_id).is_empty()
+            && self
+                .settings
+                .instance_effective_model_id(&active.instance_id)
+                .is_empty()
         {
             return Some("Choose a model in Local AI to start chatting.".into());
         }
@@ -2146,7 +2166,10 @@ impl AppController {
             self.chat_model_changed();
             let _ = self.ui_tx.send(UiNotification::Refresh);
         } else {
-            let reason = self.free_cloud.check_trial().err()
+            let reason = self
+                .free_cloud
+                .check_trial()
+                .err()
                 .unwrap_or_else(|| "Cloud trial unavailable.".into());
             let _ = self.ui_tx.send(UiNotification::StatusMessage(reason));
         }
@@ -2228,7 +2251,9 @@ impl AppController {
     pub fn select_conversation(&self, id: &str) {
         if let Ok(Some(conv)) = self.conversations_db.get_conversation(id) {
             let prev_id = read_recover(&self.current_conversation_id).clone();
-            if prev_id != id { self.end_voice_session(); }
+            if prev_id != id {
+                self.end_voice_session();
+            }
             sync_pinned_notes_on_switch(
                 &self.conversations_db,
                 &self.pinned_notes,
@@ -2341,7 +2366,10 @@ impl AppController {
 
     pub fn toggle_pin_conversation(&self, id: &str) {
         let cur_pinned = self.is_conversation_pinned(id);
-        if let Err(e) = self.conversations_db.set_conversation_pinned(id, !cur_pinned) {
+        if let Err(e) = self
+            .conversations_db
+            .set_conversation_pinned(id, !cur_pinned)
+        {
             self.report_db_error("toggle conversation pinned", &e);
         }
         self.refresh_saved_conversation(id);
@@ -2349,8 +2377,7 @@ impl AppController {
     }
 
     pub fn is_conversation_pinned(&self, id: &str) -> bool {
-        read_recover(&self.saved_conversations
-            )
+        read_recover(&self.saved_conversations)
             .iter()
             .find(|c| c.id == id)
             .is_some_and(|c| c.pinned)
@@ -2375,9 +2402,7 @@ impl AppController {
 
     pub fn delete_folder(&self, folder_id: &str) {
         // Unassign any conversations in this folder first
-        let to_clear: Vec<String> = read_recover(&self
-            .saved_conversations
-            )
+        let to_clear: Vec<String> = read_recover(&self.saved_conversations)
             .iter()
             .filter(|c| c.folder_id.as_deref() == Some(folder_id))
             .map(|c| c.id.clone())
@@ -2413,7 +2438,8 @@ impl AppController {
             &self.data_dir,
         );
         self.local_llama.update_config(cfg);
-        self.voice_llama.update_config(crate::voice::local::config(self.local_llama.config()));
+        self.voice_llama
+            .update_config(crate::voice::local::config(self.local_llama.config()));
         self.local_llama
             .set_basalt_exe_path(self.settings.basalt_exe_path());
         self.local_llama
@@ -2425,8 +2451,10 @@ impl AppController {
         let progress = msg_id.starts_with(crate::voice::LIVE_PROGRESS_SPEECH_PREFIX);
         if self.capture.waiting.load(Ordering::SeqCst)
             || (self.voice_mode() && self.capture.user_has_floor())
-            || (progress && (!self.is_streaming.load(Ordering::SeqCst)
-                || self.capture.barge_in.load(Ordering::SeqCst))) {
+            || (progress
+                && (!self.is_streaming.load(Ordering::SeqCst)
+                    || self.capture.barge_in.load(Ordering::SeqCst)))
+        {
             return;
         }
         // A manually replayed message outside an active turn must not become a dictated prompt.
@@ -2439,7 +2467,9 @@ impl AppController {
             self.end_voice_session();
         }
         let owner = write_recover(&self.is_speaking_msg_id);
-        if self.capture.waiting.load(Ordering::SeqCst) || (progress && owner.is_some()) { return; }
+        if self.capture.waiting.load(Ordering::SeqCst) || (progress && owner.is_some()) {
+            return;
+        }
         self.speak_with_slot(owner, msg_id, text);
     }
 
@@ -2468,9 +2498,13 @@ impl AppController {
             self.capture.playback_started();
             if self.is_dictating.load(Ordering::SeqCst) {
                 if self.capture.persistent_mic.load(Ordering::SeqCst) {
-                    if !self.stt.enter_commands_mode() && std::env::var("GESTU_FAKE_STT").as_deref() != Ok("1") {
+                    if !self.stt.enter_commands_mode()
+                        && std::env::var("GESTU_FAKE_STT").as_deref() != Ok("1")
+                    {
                         self.end_voice_session();
-                        let _ = self.ui_tx.send(UiNotification::StatusMessage("Voice microphone disconnected.".into()));
+                        let _ = self.ui_tx.send(UiNotification::StatusMessage(
+                            "Voice microphone disconnected.".into(),
+                        ));
                         return;
                     }
                 } else {
@@ -2550,11 +2584,15 @@ impl AppController {
     fn finish_playback(self: &Arc<Self>, msg_id: &str, epoch: u64) {
         {
             let mut owner = write_recover(&self.is_speaking_msg_id);
-            if *self.speech_epoch.borrow() != epoch || owner.as_deref() != Some(msg_id) { return; }
+            if *self.speech_epoch.borrow() != epoch || owner.as_deref() != Some(msg_id) {
+                return;
+            }
             *owner = None;
             write_recover(&self.voice_live_status).clear();
         }
-        if !self.play_waiting_result() { self.hand_back_voice(); }
+        if !self.play_waiting_result() {
+            self.hand_back_voice();
+        }
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
@@ -2593,9 +2631,10 @@ impl AppController {
         } else {
             gestu_win::stt::SttSessionMode::Once
         };
-        self.capture
-            .persistent_mic
-            .store(stt_mode != gestu_win::stt::SttSessionMode::Once, Ordering::SeqCst);
+        self.capture.persistent_mic.store(
+            stt_mode != gestu_win::stt::SttSessionMode::Once,
+            Ordering::SeqCst,
+        );
         self.capture.ready.store(false, Ordering::SeqCst);
         self.capture.processing.store(false, Ordering::SeqCst);
         self.capture.turn_dispatched.store(false, Ordering::SeqCst);
@@ -2615,89 +2654,107 @@ impl AppController {
         let this = Arc::clone(self);
         let _guard = self.runtime.enter();
         let listen_cfg = self.sherpa_listen_config();
-        let res = self.stt.start_session_with_config(Arc::new(move |ev| {
-            if this.dictation_generation.load(Ordering::SeqCst) != generation { return; }
-            match ev {
-            SttEvent::Level(level) => {
-                if this.capture.ready.load(Ordering::Relaxed) && !this.capture.waiting.load(Ordering::Relaxed) {
-                    this.capture.meter.update(level);
-                }
-            }
-            SttEvent::Ready | SttEvent::Awake => {
-                // A delayed RESUME acknowledgement can arrive after a newer reply
-                // already entered command mode. Preserve its pending handoff.
-                if this.voice_mode() && read_recover(&this.is_speaking_msg_id).is_some() {
+        let res = self.stt.start_session_with_config(
+            Arc::new(move |ev| {
+                if this.dictation_generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                let was_waiting = this.capture.waiting.load(Ordering::SeqCst);
-                this.capture.mark_ready(ev == SttEvent::Awake);
-                if ev == SttEvent::Awake && was_waiting {
-                    // User woke Gestu from standby with a hotword: jump straight into Chat view!
-                    this.home.expanded.store(false, Ordering::Relaxed);
-                    *write_recover(&this.active_route) = AppRoute::Chat;
+                match ev {
+                    SttEvent::Level(level) => {
+                        if this.capture.ready.load(Ordering::Relaxed)
+                            && !this.capture.waiting.load(Ordering::Relaxed)
+                        {
+                            this.capture.meter.update(level);
+                        }
+                    }
+                    SttEvent::Ready | SttEvent::Awake => {
+                        // A delayed RESUME acknowledgement can arrive after a newer reply
+                        // already entered command mode. Preserve its pending handoff.
+                        if this.voice_mode() && read_recover(&this.is_speaking_msg_id).is_some() {
+                            return;
+                        }
+                        let was_waiting = this.capture.waiting.load(Ordering::SeqCst);
+                        this.capture.mark_ready(ev == SttEvent::Awake);
+                        if ev == SttEvent::Awake && was_waiting {
+                            // User woke Gestu from standby with a hotword: jump straight into Chat view!
+                            this.home.expanded.store(false, Ordering::Relaxed);
+                            *write_recover(&this.active_route) = AppRoute::Chat;
+                        }
+                        *write_recover(&this.dictation_partial) =
+                            if this.capture.barge_in.load(Ordering::SeqCst) {
+                                "Listening for your next command…".into()
+                            } else {
+                                "Listening...".into()
+                            };
+                        // A noise burst can produce PROCESSING followed by READY with no FINAL.
+                        this.play_waiting_result();
+                        let _ = this.ui_tx.send(UiNotification::Refresh);
+                    }
+                    SttEvent::Processing => {
+                        if this.voice_mode() && read_recover(&this.is_speaking_msg_id).is_some() {
+                            return;
+                        }
+                        this.capture.mark_processing();
+                        *write_recover(&this.dictation_partial) = "Transcribing…".into();
+                        let _ = this.ui_tx.send(UiNotification::Refresh);
+                    }
+                    SttEvent::Idle | SttEvent::Sleep => {
+                        let explicit = ev == SttEvent::Sleep;
+                        {
+                            let owner = write_recover(&this.is_speaking_msg_id);
+                            // COMMANDS might already be on its way to the idle recognizer.
+                            if !explicit && owner.is_some() {
+                                return;
+                            }
+                            this.capture.enter_standby(explicit);
+                        }
+                        write_recover(&this.dictation_partial).clear();
+                        if explicit {
+                            this.dialogue.interrupt();
+                            this.cancel_playback();
+                        } else {
+                            this.play_waiting_result();
+                            let _ = this.ui_tx.send(UiNotification::Refresh);
+                        }
+                    }
+                    SttEvent::Interrupt => {
+                        this.interrupt_and_listen();
+                    }
+                    SttEvent::FollowUp(text) => {
+                        this.take_spoken_interruption(&text);
+                    }
+                    SttEvent::End => this.end_voice_session(),
+                    SttEvent::Partial(text) => {
+                        if this.voice_mode() && read_recover(&this.is_speaking_msg_id).is_some() {
+                            return;
+                        }
+                        this.capture
+                            .hearing_user
+                            .store(!text.trim().is_empty(), Ordering::SeqCst);
+                        *write_recover(&this.dictation_partial) = text;
+                        let _ = this.ui_tx.send(UiNotification::Refresh);
+                    }
+                    SttEvent::Final(text) => {
+                        this.capture.hearing_user.store(false, Ordering::SeqCst);
+                        this.voice_silent_restarts.store(0, Ordering::SeqCst);
+                        this.capture.processing.store(false, Ordering::SeqCst);
+                        *write_recover(&this.dictation_partial) = String::new();
+                        if !text.trim().is_empty() && !this.voice_take_utterance(&text) {
+                            let _ = this.ui_tx.send(UiNotification::DictationText(text));
+                        }
+                        let _ = this.ui_tx.send(UiNotification::Refresh);
+                    }
+                    SttEvent::Error(err) => {
+                        this.handle_stt_error(&err);
+                    }
+                    SttEvent::Stopped => {
+                        this.handle_stt_stopped();
+                    }
                 }
-                *write_recover(&this.dictation_partial) = if this.capture.barge_in.load(Ordering::SeqCst) {
-                    "Listening for your next command…".into()
-                } else {
-                    "Listening...".into()
-                };
-                // A noise burst can produce PROCESSING followed by READY with no FINAL.
-                this.play_waiting_result();
-                let _ = this.ui_tx.send(UiNotification::Refresh);
-            }
-            SttEvent::Processing => {
-                if this.voice_mode() && read_recover(&this.is_speaking_msg_id).is_some() { return; }
-                this.capture.mark_processing();
-                *write_recover(&this.dictation_partial) = "Transcribing…".into();
-                let _ = this.ui_tx.send(UiNotification::Refresh);
-            }
-            SttEvent::Idle | SttEvent::Sleep => {
-                let explicit = ev == SttEvent::Sleep;
-                {
-                    let owner = write_recover(&this.is_speaking_msg_id);
-                    // COMMANDS might already be on its way to the idle recognizer.
-                    if !explicit && owner.is_some() { return; }
-                    this.capture.enter_standby(explicit);
-                }
-                write_recover(&this.dictation_partial).clear();
-                if explicit {
-                    this.dialogue.interrupt();
-                    this.cancel_playback();
-                } else {
-                    this.play_waiting_result();
-                    let _ = this.ui_tx.send(UiNotification::Refresh);
-                }
-            }
-            SttEvent::Interrupt => {
-                this.interrupt_and_listen();
-            }
-            SttEvent::FollowUp(text) => {
-                this.take_spoken_interruption(&text);
-            }
-            SttEvent::End => this.end_voice_session(),
-            SttEvent::Partial(text) => {
-                if this.voice_mode() && read_recover(&this.is_speaking_msg_id).is_some() { return; }
-                this.capture.hearing_user.store(!text.trim().is_empty(), Ordering::SeqCst);
-                *write_recover(&this.dictation_partial) = text;
-                let _ = this.ui_tx.send(UiNotification::Refresh);
-            }
-            SttEvent::Final(text) => {
-                this.capture.hearing_user.store(false, Ordering::SeqCst);
-                this.voice_silent_restarts.store(0, Ordering::SeqCst);
-                this.capture.processing.store(false, Ordering::SeqCst);
-                *write_recover(&this.dictation_partial) = String::new();
-                if !text.trim().is_empty() && !this.voice_take_utterance(&text) {
-                    let _ = this.ui_tx.send(UiNotification::DictationText(text));
-                }
-                let _ = this.ui_tx.send(UiNotification::Refresh);
-            }
-            SttEvent::Error(err) => {
-                this.handle_stt_error(&err);
-            }
-            SttEvent::Stopped => {
-                this.handle_stt_stopped();
-            }
-        }}), listen_cfg.as_ref(), stt_mode);
+            }),
+            listen_cfg.as_ref(),
+            stt_mode,
+        );
 
         if let Err(err) = res {
             self.handle_stt_error(&err);
@@ -2838,7 +2895,10 @@ impl AppController {
             && Instant::now() <= item.expires_at
         {
             let id = item.conversation.id.clone();
-            if let Err(e) = self.conversations_db.upsert_conversation(&item.conversation) {
+            if let Err(e) = self
+                .conversations_db
+                .upsert_conversation(&item.conversation)
+            {
                 self.report_db_error("undo conversation delete", &e);
             }
             match self.conversations_db.list_conversations() {
@@ -2881,7 +2941,10 @@ impl AppController {
             .ok_or_else(|| "Conversation not found".to_string())?;
         let md = ConversationStore::export_markdown(&conv);
         let out_dir = resolved_gestu_workspace();
-        let out_path = out_dir.join(format!("gestu-chat-{}.md", &conv.id[..8.min(conv.id.len())]));
+        let out_path = out_dir.join(format!(
+            "gestu-chat-{}.md",
+            &conv.id[..8.min(conv.id.len())]
+        ));
         std::fs::write(&out_path, md).map_err(|e| e.to_string())?;
         Ok(out_path)
     }
@@ -2971,7 +3034,8 @@ impl AppController {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let (mime, final_bytes) = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+        let (mime, final_bytes) = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp")
+        {
             let img = image::load_from_memory(&bytes).map_err(|e| format!("Invalid image: {e}"))?;
             let resized = if img.width() > 800 || img.height() > 800 {
                 img.resize(800, 800, image::imageops::FilterType::Triangle)
@@ -2988,7 +3052,22 @@ impl AppController {
             (doc_mime.to_string(), bytes)
         } else if matches!(
             ext.as_str(),
-            "txt" | "md" | "rs" | "kt" | "py" | "js" | "ts" | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "csv" | "log"
+            "txt"
+                | "md"
+                | "rs"
+                | "kt"
+                | "py"
+                | "js"
+                | "ts"
+                | "json"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "xml"
+                | "html"
+                | "css"
+                | "csv"
+                | "log"
         ) {
             ("text/plain".to_string(), bytes)
         } else {
@@ -3051,11 +3130,7 @@ impl AppController {
         true
     }
 
-    pub fn submit_ui_callback(
-        self: &Arc<Self>,
-        event: String,
-        fields: HashMap<String, String>,
-    ) {
+    pub fn submit_ui_callback(self: &Arc<Self>, event: String, fields: HashMap<String, String>) {
         let mut pairs: Vec<(&String, &String)> = fields.iter().collect();
         pairs.sort_by(|a, b| a.0.cmp(b.0));
         let summary = if pairs.is_empty() {
@@ -3241,13 +3316,15 @@ impl AppController {
         // S1b: the streaming guard + steering queue live on the ACTIVE
         // conversation's runtime, so another conversation's turn no
         // longer blocks (or receives steering meant for) this one.
-        let conv_id =
-            crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
+        let conv_id = crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
         let turn_rt = self.runtime_for(&conv_id);
         if turn_rt.is_active() {
             if !trimmed.is_empty() {
                 turn_rt.steering_queue.enqueue(trimmed);
-                let count = turn_rt.pending_steering_count.fetch_add(1, Ordering::SeqCst) + 1;
+                let count = turn_rt
+                    .pending_steering_count
+                    .fetch_add(1, Ordering::SeqCst)
+                    + 1;
                 turn_rt.set_status(format!("Steering queued ({count})..."));
                 let _ = self.ui_tx.send(UiNotification::Refresh);
             }
@@ -3341,7 +3418,9 @@ impl AppController {
                     let lsp_names: Vec<String> = gestu_tools::lsp::detect_installed_servers()
                         .into_iter()
                         .filter(|v| v.get("installed").and_then(|b| b.as_bool()) == Some(true))
-                        .filter_map(|v| v.get("server").and_then(|s| s.as_str()).map(str::to_string))
+                        .filter_map(|v| {
+                            v.get("server").and_then(|s| s.as_str()).map(str::to_string)
+                        })
                         .collect();
                     let sub_list = gestu_tools::subagent::SubagentManager::global()
                         .list(&self.registry.context.data_dir);
@@ -3425,7 +3504,9 @@ impl AppController {
                             let status = a.get("status").and_then(|v| v.as_str()).unwrap_or("?");
                             let mode = a.get("mode").and_then(|v| v.as_str()).unwrap_or("?");
                             let turns = a.get("turns").and_then(|v| v.as_u64()).unwrap_or(0);
-                            lines.push(format!("- `{id}` · **{role}** (`{mode}`, `{status}`, {turns} turn(s))"));
+                            lines.push(format!(
+                                "- `{id}` · **{role}** (`{mode}`, `{status}`, {turns} turn(s))"
+                            ));
                         }
                         lines.join("\n")
                     };
@@ -3438,7 +3519,10 @@ impl AppController {
                         .and_then(|repo| gestu_tools::git::diff_text(&repo, None))
                     {
                         Ok(d) if d.trim().is_empty() => {
-                            format!("Working tree in `{}` has no unstaged/tracked diff against HEAD.", ws.display())
+                            format!(
+                                "Working tree in `{}` has no unstaged/tracked diff against HEAD.",
+                                ws.display()
+                            )
                         }
                         Ok(d) => {
                             let clipped: String = d.chars().take(12_000).collect();
@@ -3453,7 +3537,9 @@ impl AppController {
                     let body = gestu_tools::shell_jobs::current_todo_state(&conv_id)
                         .map(|s| s.render_markdown())
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "No active task checklist for this conversation yet.".into());
+                        .unwrap_or_else(|| {
+                            "No active task checklist for this conversation yet.".into()
+                        });
                     self.append_local_system_note(&conv_id, body);
                     return;
                 }
@@ -3486,12 +3572,7 @@ impl AppController {
                             ChatRole::Assistant => "Assistant",
                             ChatRole::Tool => "Tool",
                         };
-                        let line: String = m
-                            .text()
-                            .replace('\n', " ")
-                            .chars()
-                            .take(180)
-                            .collect();
+                        let line: String = m.text().replace('\n', " ").chars().take(180).collect();
                         if !line.trim().is_empty() {
                             bullets.push(format!("- {role}: {line}"));
                         }
@@ -3564,7 +3645,9 @@ impl AppController {
         }
 
         if let Some(issue) = self.chat_setup_issue() {
-            if self.voice_mode() && self.voice_setup_issue().is_some() { self.end_voice_session(); }
+            if self.voice_mode() && self.voice_setup_issue().is_some() {
+                self.end_voice_session();
+            }
             let _ = self.ui_tx.send(UiNotification::StatusMessage(issue));
             return;
         }
@@ -3581,7 +3664,9 @@ impl AppController {
         if turn_rt.begin() {
             if !expanded_text.is_empty() {
                 turn_rt.steering_queue.enqueue(expanded_text);
-                turn_rt.pending_steering_count.fetch_add(1, Ordering::SeqCst);
+                turn_rt
+                    .pending_steering_count
+                    .fetch_add(1, Ordering::SeqCst);
             }
             return;
         }
@@ -3612,9 +3697,9 @@ impl AppController {
         };
 
         let next_idx = (history_snapshot.len() - 1) as i64;
-        if let Err(e) = self
-            .conversations_db
-            .upsert_message(&conv_id, next_idx, &user_msg.to_persisted())
+        if let Err(e) =
+            self.conversations_db
+                .upsert_message(&conv_id, next_idx, &user_msg.to_persisted())
         {
             self.report_db_error("save user message", &e);
         }
@@ -3634,8 +3719,7 @@ impl AppController {
         if trimmed.is_empty() {
             return;
         }
-        let conv_id =
-            crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
+        let conv_id = crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
         let turn_rt = self.runtime_for(&conv_id);
         if turn_rt.begin() {
             return;
@@ -3668,16 +3752,13 @@ impl AppController {
             list.clone()
         };
 
-        write_recover(&self.message_versions
-            )
-            .truncate_from(&conv_id, msg_index);
+        write_recover(&self.message_versions).truncate_from(&conv_id, msg_index);
         self.rewrite_persisted_messages(&conv_id, &history_snapshot);
         self.spawn_turn_from_history(conv_id, history_snapshot, None, None);
     }
 
     pub fn regenerate_assistant_message(self: &Arc<Self>, msg_index: usize) {
-        let conv_id =
-            crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
+        let conv_id = crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
         let turn_rt = self.runtime_for(&conv_id);
         if turn_rt.begin() {
             return;
@@ -3711,8 +3792,7 @@ impl AppController {
     }
 
     pub fn retry_failed_message(self: &Arc<Self>, msg_index: usize) {
-        let conv_id =
-            crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
+        let conv_id = crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
         let turn_rt = self.runtime_for(&conv_id);
         if turn_rt.begin() {
             return;
@@ -3742,10 +3822,7 @@ impl AppController {
             return;
         }
         let conv_id = read_recover(&self.current_conversation_id).clone();
-        let Some(chosen) = write_recover(&self
-            .message_versions
-            )
-            .switch(&conv_id, msg_index, delta)
+        let Some(chosen) = write_recover(&self.message_versions).switch(&conv_id, msg_index, delta)
         else {
             return;
         };
@@ -3758,11 +3835,10 @@ impl AppController {
                 return;
             }
         }
-        if let Err(e) = self.conversations_db.upsert_message(
-            &conv_id,
-            msg_index as i64,
-            &chosen.to_persisted(),
-        ) {
+        if let Err(e) =
+            self.conversations_db
+                .upsert_message(&conv_id, msg_index as i64, &chosen.to_persisted())
+        {
             self.report_db_error("save switched message version", &e);
         }
         self.clear_compaction_checkpoint(&conv_id);
@@ -3771,16 +3847,12 @@ impl AppController {
 
     pub fn message_version_info(&self, msg_index: usize) -> Option<(usize, usize)> {
         let conv_id = read_recover(&self.current_conversation_id).clone();
-        read_recover(&self.message_versions
-            )
-            .info(&conv_id, msg_index)
+        read_recover(&self.message_versions).info(&conv_id, msg_index)
     }
 
     pub fn branch_conversation_from(&self, msg_index: usize) -> Option<String> {
         let cur_id = read_recover(&self.current_conversation_id).clone();
-        let source_title = read_recover(&self
-            .saved_conversations
-            )
+        let source_title = read_recover(&self.saved_conversations)
             .iter()
             .find(|c| c.id == cur_id)
             .map(|c| c.title.clone())
@@ -3870,11 +3942,12 @@ impl AppController {
         // stays with the outer task for the engine call + teardown.
         let turn_rt = self.runtime_for(&conv_id);
         turn_rt.reset_for_turn();
-        let report_session = if self.voice_mode() && *read_recover(&self.current_conversation_id) == conv_id {
-            self.capture.report_session()
-        } else {
-            None
-        };
+        let report_session =
+            if self.voice_mode() && *read_recover(&self.current_conversation_id) == conv_id {
+                self.capture.report_session()
+            } else {
+                None
+            };
         *write_recover(&self.last_telemetry) = None;
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
@@ -4587,8 +4660,10 @@ impl AppController {
 
         ordered
             .into_iter()
-            .filter(|i| i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
-                || self.pro_manager.managed_base_url_for_instance(i).is_some())
+            .filter(|i| {
+                i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
+                    || self.pro_manager.managed_base_url_for_instance(i).is_some()
+            })
             .filter_map(|inst| {
                 let svc = service_by_id(&inst.service_id);
                 let snapshot = self.settings.instance_snapshot(&inst.instance_id);
@@ -4961,11 +5036,8 @@ Fix these in your next widget, and do not repeat them.",
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.harness.workspace_root());
         let ws_opt = active_ws.is_dir().then_some(active_ws);
-        let ws_skills = SkillManager::new(
-            self.settings.clone(),
-            self.data_dir.clone(),
-            ws_opt.clone(),
-        );
+        let ws_skills =
+            SkillManager::new(self.settings.clone(), self.data_dir.clone(), ws_opt.clone());
         let installed_skill_ids = ws_skills.enabled_skill_ids();
         let active_skill_ids = ws_skills.active_skill_ids_for(user_prompt, is_local_target);
         let workspace_hint = ws_opt.as_ref().map(|p| p.display().to_string());
@@ -5143,7 +5215,9 @@ Fix these in your next widget, and do not repeat them.",
 
     pub fn test_tts_speak(&self, sample: &str) {
         if self.voice_mode() || self.is_dictating.load(Ordering::SeqCst) {
-            let _ = self.ui_tx.send(UiNotification::StatusMessage("End the microphone session before testing a voice.".into()));
+            let _ = self.ui_tx.send(UiNotification::StatusMessage(
+                "End the microphone session before testing a voice.".into(),
+            ));
             return;
         }
         let text = if sample.trim().is_empty() {
@@ -5225,11 +5299,15 @@ Fix these in your next widget, and do not repeat them.",
     pub fn apply_onboarding(&self, draft: &OnboardingDraft) {
         let privacy_changed = self.settings.total_privacy_mode() != draft.total_privacy;
         self.settings.set_total_privacy_mode(draft.total_privacy);
-        if privacy_changed { self.relay_control.request(); }
-        self.settings.set_read_replies_aloud(draft.read_replies_aloud);
+        if privacy_changed {
+            self.relay_control.request();
+        }
+        self.settings
+            .set_read_replies_aloud(draft.read_replies_aloud);
         // S50: update checks are an explicit setup choice (opt-in during
         // onboarding); the startup check picks this up on next launch.
-        self.settings.set_update_check_enabled(draft.auto_update_check);
+        self.settings
+            .set_update_check_enabled(draft.auto_update_check);
         self.settings.set_first_night_completed(true);
 
         if (draft.prefer_local || draft.total_privacy)
@@ -5387,16 +5465,22 @@ Fix these in your next widget, and do not repeat them.",
                 let mut got_reply = false;
                 while let Some(ev) = ev_rx.recv().await {
                     match ev {
-                        TurnEvent::ToolCallStarted { name, arguments, .. } => {
+                        TurnEvent::ToolCallStarted {
+                            name, arguments, ..
+                        } => {
                             let arg_preview: String = arguments.chars().take(120).collect();
                             harness_ev.append_transcript(
                                 HarnessEntryRole::System,
                                 format!("Running `{name}` {arg_preview}"),
                             );
                         }
-                        TurnEvent::ToolCallFinished { name, content, succeeded, .. } => {
-                            if succeeded
-                                && matches!(name.as_str(), "skill_create" | "skill_delete")
+                        TurnEvent::ToolCallFinished {
+                            name,
+                            content,
+                            succeeded,
+                            ..
+                        } => {
+                            if succeeded && matches!(name.as_str(), "skill_create" | "skill_delete")
                             {
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
                                     && let Some(p) = val.get("path").and_then(|v| v.as_str())
@@ -5460,8 +5544,7 @@ Fix these in your next widget, and do not repeat them.",
             let turn_opts = TurnOptions {
                 total_privacy: Some(this.settings.total_privacy_mode()),
                 dry_run: Some(
-                    this.settings.dry_run_mode()
-                        || matches!(sandbox, HarnessSandboxMode::ReadOnly),
+                    this.settings.dry_run_mode() || matches!(sandbox, HarnessSandboxMode::ReadOnly),
                 ),
                 wire_tap_agent: Some("main/harness".to_string()),
                 ..Default::default()
@@ -5504,10 +5587,8 @@ Fix these in your next widget, and do not repeat them.",
                     );
                 }
                 Err(err) if !got_reply => {
-                    this.harness.append_transcript(
-                        HarnessEntryRole::System,
-                        format!("Agent error: {err}"),
-                    );
+                    this.harness
+                        .append_transcript(HarnessEntryRole::System, format!("Agent error: {err}"));
                 }
                 _ => {}
             }
@@ -5529,7 +5610,10 @@ Fix these in your next widget, and do not repeat them.",
     /// Preset resolution for a dispatch: the task's own `safety_preset`
     /// when set (parsed via [`SafetyPreset::from_name`], whose documented
     /// fallback for unknown values is Standard), else the settings default.
-    fn dispatch_preset_for(task_preset: Option<&str>, settings_preset: SafetyPreset) -> SafetyPreset {
+    fn dispatch_preset_for(
+        task_preset: Option<&str>,
+        settings_preset: SafetyPreset,
+    ) -> SafetyPreset {
         match task_preset {
             Some(raw) if !raw.trim().is_empty() => SafetyPreset::from_name(raw),
             _ => settings_preset,
@@ -5582,7 +5666,9 @@ Fix these in your next widget, and do not repeat them.",
     /// (then id), exactly as `list_projects(false)` returns — NOT
     /// `updated_at` descending; the UI sorts if it wants recency.
     pub fn projects_snapshot(&self) -> Vec<Project> {
-        self.conversations_db.list_projects(false).unwrap_or_default()
+        self.conversations_db
+            .list_projects(false)
+            .unwrap_or_default()
     }
 
     /// S4: stored browser URL for `project_id`, if any. Poison recovers
@@ -5656,14 +5742,13 @@ Fix these in your next widget, and do not repeat them.",
             Ok(Some(_)) => {}
             Ok(None) => {
                 return Err(
-                    "That project couldn't be found. Pick a project and try again."
-                        .to_string(),
-                )
+                    "That project couldn't be found. Pick a project and try again.".to_string(),
+                );
             }
             Err(e) => {
                 return Err(format!(
                     "Couldn't load your projects. Please try again. ({e})"
-                ))
+                ));
             }
         }
         let task = build_dispatch_work_task(project_id, title, prompt, preset);
@@ -5750,9 +5835,9 @@ Fix these in your next widget, and do not repeat them.",
             preset_id,
         )?;
         let task_id = task.id.clone();
-        self.conversations_db.create_work_task(&task).map_err(|e| {
-            format!("Couldn't save this scheduled job. Please try again. ({e})")
-        })?;
+        self.conversations_db
+            .create_work_task(&task)
+            .map_err(|e| format!("Couldn't save this scheduled job. Please try again. ({e})"))?;
         self.spawn_dispatch_run_inner(&task_id, true);
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(task_id)
@@ -5799,9 +5884,10 @@ Fix these in your next widget, and do not repeat them.",
         task.trigger = gestu_storage::models::TaskTrigger::Cron;
         task.project_id = Some(project_id.to_string());
         task.safety_preset = Some(preset.id().to_string());
-        let updated = self.task_store.update_scheduled_task(&task).map_err(|e| {
-            format!("Couldn't save this scheduled job. Please try again. ({e})")
-        })?;
+        let updated = self
+            .task_store
+            .update_scheduled_task(&task)
+            .map_err(|e| format!("Couldn't save this scheduled job. Please try again. ({e})"))?;
         if updated {
             let _ = self.ui_tx.send(UiNotification::Refresh);
         }
@@ -5866,7 +5952,9 @@ Fix these in your next widget, and do not repeat them.",
     }
 
     pub fn side_chat_is_open(&self) -> bool {
-        self.side_chat.open.load(std::sync::atomic::Ordering::SeqCst)
+        self.side_chat
+            .open
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Borrowed context: newest 12 user/assistant texts from the active
@@ -5887,7 +5975,11 @@ Fix these in your next widget, and do not repeat them.",
                     _ => return None,
                 };
                 let text: String = m.text().trim().chars().take(2000).collect();
-                if text.is_empty() { None } else { Some((role, text)) }
+                if text.is_empty() {
+                    None
+                } else {
+                    Some((role, text))
+                }
             })
             .collect();
         pairs.reverse();
@@ -6036,10 +6128,7 @@ Fix these in your next widget, and do not repeat them.",
             *streaming = String::new();
             drop(streaming);
             if !answer.trim().is_empty() {
-                write_recover(&this.side_chat
-                    .messages
-                    )
-                    .push((false, answer));
+                write_recover(&this.side_chat.messages).push((false, answer));
             }
             this.side_chat
                 .busy
@@ -6080,7 +6169,11 @@ Fix these in your next widget, and do not repeat them.",
     ) -> Result<crate::ui::projects::ReviewDiff, String> {
         let (task, _project, worktree_path) =
             resolve_review_worktree_in(&self.conversations_db, task_id)?;
-        let base = task.base_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let base = task
+            .base_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let raw = git::diff_text(&worktree_path, base)
             .map_err(|_| "Gestu couldn't load the changes for this job.".to_string())?;
         let mut diff = crate::ui::projects::parse_unified_diff(&raw);
@@ -6140,14 +6233,8 @@ Fix these in your next widget, and do not repeat them.",
         side: Option<&str>,
         body: &str,
     ) -> Result<ReviewAnnotation, String> {
-        let ann = add_review_annotation_in(
-            &self.conversations_db,
-            task_id,
-            path,
-            line,
-            side,
-            body,
-        )?;
+        let ann =
+            add_review_annotation_in(&self.conversations_db, task_id, path, line, side, body)?;
         let _ = self.ui_tx.send(UiNotification::Refresh);
         Ok(ann)
     }
@@ -6232,10 +6319,10 @@ Fix these in your next widget, and do not repeat them.",
         }
         git::push(&worktree_path, None, Some(&branch))
             .map_err(|_| "Push failed. Please try again.".to_string())?;
-        if let Err(e) = self.conversations_db.mark_work_task_pushed(
-            task_id,
-            chrono::Utc::now().timestamp_millis(),
-        ) {
+        if let Err(e) = self
+            .conversations_db
+            .mark_work_task_pushed(task_id, chrono::Utc::now().timestamp_millis())
+        {
             self.report_db_error("mark task pushed", &e);
         }
         let _ = self.ui_tx.send(UiNotification::Refresh);
@@ -6301,9 +6388,7 @@ Fix these in your next widget, and do not repeat them.",
         let (task, project, worktree_path) =
             resolve_review_worktree_in(&self.conversations_db, task_id)?;
         let folder = project_name_for_folder(Path::new(&project.root_path));
-        let summary = format!(
-            "Keep changes in {folder}? Gestu will save them to your project."
-        );
+        let summary = format!("Keep changes in {folder}? Gestu will save them to your project.");
         let confirmed = self
             .gates
             .action
@@ -6329,9 +6414,7 @@ Fix these in your next widget, and do not repeat them.",
                 // instead of dead-ending the retry.
             }
             Err(_) => {
-                return Err(
-                    "Gestu couldn't keep those changes. Please try again.".to_string()
-                );
+                return Err("Gestu couldn't keep those changes. Please try again.".to_string());
             }
         }
         // S24: merge the job branch back into the original folder.
@@ -6344,32 +6427,24 @@ Fix these in your next widget, and do not repeat them.",
                 Ok(Some(b)) => b,
                 Ok(None) => return Some("Your original folder has no branch checked out."),
                 Err(_) => {
-                    return Some(
-                        "Your folder moved on since this job started (or has conflicts).",
-                    );
+                    return Some("Your folder moved on since this job started (or has conflicts).");
                 }
             };
             let target_branch = match git::current_branch(original) {
                 Ok(Some(b)) => b,
                 Ok(None) => return Some("Your original folder has no branch checked out."),
                 Err(_) => {
-                    return Some(
-                        "Your folder moved on since this job started (or has conflicts).",
-                    );
+                    return Some("Your folder moved on since this job started (or has conflicts).");
                 }
             };
             if job_branch == target_branch {
-                return Some(
-                    "Your folder moved on since this job started (or has conflicts).",
-                );
+                return Some("Your folder moved on since this job started (or has conflicts).");
             }
             match git::is_dirty(original) {
                 Ok(true) => return Some("Your original folder has unsaved changes."),
                 Ok(false) => {}
                 Err(_) => {
-                    return Some(
-                        "Your folder moved on since this job started (or has conflicts).",
-                    );
+                    return Some("Your folder moved on since this job started (or has conflicts).");
                 }
             }
             match git::merge_ff_only(original, &job_branch) {
@@ -6383,9 +6458,7 @@ Fix these in your next widget, and do not repeat them.",
                         Ok(()) => None,
                         Err(_) => {
                             git::merge_abort(original);
-                            Some(
-                                "Your folder moved on since this job started (or has conflicts).",
-                            )
+                            Some("Your folder moved on since this job started (or has conflicts).")
                         }
                     }
                 }
@@ -6425,9 +6498,7 @@ Fix these in your next widget, and do not repeat them.",
             .list_work_tasks(project_id, None)
             .unwrap_or_default()
             .into_iter()
-            .filter(|t| {
-                matches!(t.status, WorkTaskStatus::Done | WorkTaskStatus::Cancelled)
-            })
+            .filter(|t| matches!(t.status, WorkTaskStatus::Done | WorkTaskStatus::Cancelled))
             .collect();
         if finished.is_empty() {
             return Ok(0);
@@ -6462,9 +6533,7 @@ Fix these in your next widget, and do not repeat them.",
         for task in &finished {
             if let Some(wt_id) = task.worktree_id.as_deref() {
                 if let Some(row) = worktrees.iter().find(|w| w.id == wt_id) {
-                    if let Ok(contained) =
-                        contained_worktree_path(root, Path::new(&row.path))
-                    {
+                    if let Ok(contained) = contained_worktree_path(root, Path::new(&row.path)) {
                         let _ = git::remove_worktree(root, &contained, true);
                     }
                     let _ = git::delete_branch(root, &row.branch);
@@ -6506,9 +6575,8 @@ Fix these in your next widget, and do not repeat them.",
         if !confirmed {
             return Err("Nothing was changed.".to_string());
         }
-        git::restore_worktree(&worktree_path).map_err(|_| {
-            "Gestu couldn't undo those changes. Please try again.".to_string()
-        })?;
+        git::restore_worktree(&worktree_path)
+            .map_err(|_| "Gestu couldn't undo those changes. Please try again.".to_string())?;
         if let Err(e) = self
             .conversations_db
             .update_work_task_status(task_id, WorkTaskStatus::Cancelled)
@@ -6530,8 +6598,7 @@ Fix these in your next widget, and do not repeat them.",
             crate::ui::harness::HarnessSandboxMode::ReadOnly
         ) {
             return Err(
-                "Read-Only sandbox: switch to Workspace or Full Access to edit files."
-                    .to_string(),
+                "Read-Only sandbox: switch to Workspace or Full Access to edit files.".to_string(),
             );
         }
         if content.len() > 256 * 1024 {
@@ -6599,11 +6666,7 @@ Fix these in your next widget, and do not repeat them.",
     ///    `Failed` on error/timeout. Appended messages persist via the
     ///    origin-scoped `upsert_message` indices (S1b pattern). A toast
     ///    announces the outcome. No UI is built here (S3 owns that).
-    pub async fn run_dispatch_inner(
-        &self,
-        task_id: &str,
-        unattended: bool,
-    ) -> Result<(), String> {
+    pub async fn run_dispatch_inner(&self, task_id: &str, unattended: bool) -> Result<(), String> {
         let task = self
             .conversations_db
             .get_work_task(task_id)
@@ -6618,10 +6681,8 @@ Fix these in your next widget, and do not repeat them.",
             msg
         };
 
-        let preset = Self::dispatch_preset_for(
-            task.safety_preset.as_deref(),
-            self.settings.safety_preset(),
-        );
+        let preset =
+            Self::dispatch_preset_for(task.safety_preset.as_deref(), self.settings.safety_preset());
         let project = self
             .conversations_db
             .get_project(&task.project_id)
@@ -6649,7 +6710,11 @@ Fix these in your next widget, and do not repeat them.",
                                 .to_string(),
                         )
                     })?;
-                (PathBuf::from(&row.path), row.id.clone(), task.base_sha.clone())
+                (
+                    PathBuf::from(&row.path),
+                    row.id.clone(),
+                    task.base_sha.clone(),
+                )
             }
             None => {
                 let project_root = PathBuf::from(&project.root_path);
@@ -6714,13 +6779,14 @@ Fix these in your next widget, and do not repeat them.",
                 (cid, history)
             }
             _ => {
-                let mut conv = Conversation::new(Uuid::new_v4().to_string(), task.title.clone(), now);
+                let mut conv =
+                    Conversation::new(Uuid::new_v4().to_string(), task.title.clone(), now);
                 conv.project_id = Some(task.project_id.clone());
                 conv.worktree_id = Some(worktree_id.clone());
                 conv.work_task_id = Some(task.id.clone());
-                store
-                    .upsert_conversation(&conv)
-                    .map_err(|e| fail_early(format!("Couldn't save the dispatch conversation: {e}")))?;
+                store.upsert_conversation(&conv).map_err(|e| {
+                    fail_early(format!("Couldn't save the dispatch conversation: {e}"))
+                })?;
                 store
                     .update_work_task_links(
                         task_id,
@@ -6731,7 +6797,9 @@ Fix these in your next widget, and do not repeat them.",
                         base_sha.as_deref(),
                     )
                     .map_err(|e| {
-                        fail_early(format!("Couldn't link the conversation to this dispatch: {e}"))
+                        fail_early(format!(
+                            "Couldn't link the conversation to this dispatch: {e}"
+                        ))
                     })?;
                 (conv.id, Vec::new())
             }
@@ -6759,7 +6827,11 @@ Fix these in your next widget, and do not repeat them.",
         history.push(user_msg);
 
         // --- Registry + preset scope -------------------------------------------
-        let mut ctx = tool_context_for_root(&self.registry.context, worktree_path.clone(), Some(conv_id.clone()));
+        let mut ctx = tool_context_for_root(
+            &self.registry.context,
+            worktree_path.clone(),
+            Some(conv_id.clone()),
+        );
         ctx.unattended = unattended;
         let registry = self.registry.with_context(ctx);
         let scope = DispatchScope {
@@ -6939,7 +7011,10 @@ Fix these in your next widget, and do not repeat them.",
                 Self::DISPATCH_MAX_WALLCLOCK_S / 60
             ))
         } else if saw_failure.load(Ordering::SeqCst) {
-            Err("The dispatch turn reported a failure. See the conversation for details.".to_string())
+            Err(
+                "The dispatch turn reported a failure. See the conversation for details."
+                    .to_string(),
+            )
         } else {
             match turn_res {
                 Ok(_) => Ok(()),
@@ -6954,7 +7029,9 @@ Fix these in your next widget, and do not repeat them.",
                         resets_at,
                         message: message.clone(),
                     });
-                    Err(format!("The dispatch stopped: provider quota exceeded — {message}"))
+                    Err(format!(
+                        "The dispatch stopped: provider quota exceeded — {message}"
+                    ))
                 }
                 Err(err) => Err(format!("The dispatch failed: {err}")),
             }
@@ -7111,7 +7188,8 @@ Fix these in your next widget, and do not repeat them.",
         self.block_on_runtime(async move {
             let _ = tokio::time::timeout(Duration::from_secs(3), async {
                 tokio::join!(llama.shutdown(), voice.shutdown());
-            }).await;
+            })
+            .await;
         });
         let _ = self.shutdown_tx.send(true);
         if let Some(srv) = &self.debug_server {
@@ -7190,9 +7268,7 @@ impl DebugBridge for ControllerDebugBridge {
 
     fn list_conversations(&self) -> Value {
         self.with_ctrl(|c| {
-            let list: Vec<Value> = read_recover(&c
-                .saved_conversations
-                )
+            let list: Vec<Value> = read_recover(&c.saved_conversations)
                 .iter()
                 .map(|conv| {
                     json!({
@@ -7212,8 +7288,7 @@ impl DebugBridge for ControllerDebugBridge {
         self.with_ctrl(|c| {
             let reg = c.registry.clone();
             let tool_name = name.to_string();
-            let out = c
-                .block_on_runtime(async move { reg.invoke_by_name(&tool_name, args).await });
+            let out = c.block_on_runtime(async move { reg.invoke_by_name(&tool_name, args).await });
             json!({
                 "ok": out.succeeded,
                 "tool": out.tool_name,
@@ -7373,13 +7448,13 @@ impl DebugBridge for ControllerDebugBridge {
 pub fn needs_you_value(ctrl: &AppController) -> Value {
     // S54: plan entries carry title + steps so phone/desktop editors can
     // prefill the real plan (additive fields; older clients ignore them).
-    let plan_by_id: std::collections::HashMap<u64, gestu_tools::gates::PlanApprovalRequest> =
-        ctrl.gates
-            .plan
-            .pending_requests()
-            .into_iter()
-            .map(|r| (r.id, r))
-            .collect();
+    let plan_by_id: std::collections::HashMap<u64, gestu_tools::gates::PlanApprovalRequest> = ctrl
+        .gates
+        .plan
+        .pending_requests()
+        .into_iter()
+        .map(|r| (r.id, r))
+        .collect();
     json!({
         "approvals": ctrl.pending_approvals_count(),
         "awaiting_review": ctrl.awaiting_review_count(),
@@ -7508,11 +7583,7 @@ pub fn pm_snapshot_value(ctrl: &AppController) -> Value {
         })
         .collect();
     conversations.sort_by(|a, b| b.0.cmp(&a.0));
-    let conversations: Vec<Value> = conversations
-        .into_iter()
-        .take(30)
-        .map(|(_, v)| v)
-        .collect();
+    let conversations: Vec<Value> = conversations.into_iter().take(30).map(|(_, v)| v).collect();
     json!({
         "turbo": ctrl.is_full_access_effective(),
         "safety_preset": ctrl.settings.safety_preset().id(),
@@ -7606,12 +7677,12 @@ pub fn start_pm_task(
         Ok(None) => {
             return Err(
                 "That project couldn't be found. Pick a project and try again.".to_string(),
-            )
+            );
         }
         Err(e) => {
             return Err(format!(
                 "Couldn't load your projects. Please try again. ({e})"
-            ))
+            ));
         }
     }
     let mut task = build_dispatch_work_task(project_id, title, prompt, preset);
@@ -7695,11 +7766,12 @@ pub fn pm_task_action(
             let this = ctrl.clone();
             let id = task_id.to_string();
             let keep = action == "keep";
-            let verb = if keep { "Keep changes" } else { "Discard changes" };
-            record_phone_pm_event(
-                ctrl,
-                format!("[Phone] {verb} requested for job '{title}'."),
-            );
+            let verb = if keep {
+                "Keep changes"
+            } else {
+                "Discard changes"
+            };
+            record_phone_pm_event(ctrl, format!("[Phone] {verb} requested for job '{title}'."));
             ctrl.runtime.spawn(async move {
                 let res = if keep {
                     this.keep_changes(&id).await
@@ -7901,12 +7973,10 @@ pub fn send_pm_chat_message(
         .filter(|s| !s.is_empty());
     let pm_existing = pm_existing_conversation_id(ctrl);
     let conv_id = match requested {
-        Some(id) => {
-            match store.get_conversation(id) {
-                Ok(Some(conv)) if !conv.archived => id.to_string(),
-                _ => return Err("That conversation couldn't be found.".to_string()),
-            }
-        }
+        Some(id) => match store.get_conversation(id) {
+            Ok(Some(conv)) if !conv.archived => id.to_string(),
+            _ => return Err("That conversation couldn't be found.".to_string()),
+        },
         None => pm_chat_conversation_id(ctrl)?,
     };
     let is_pm_thread = requested.is_none() || pm_existing.as_deref() == Some(conv_id.as_str());
@@ -7924,8 +7994,7 @@ pub fn send_pm_chat_message(
         .get_conversation(&conv_id)
         .map_err(|e| format!("Couldn't load the PM conversation. Please try again. ({e})"))?
         .ok_or_else(|| "The PM conversation couldn't be found.".to_string())?;
-    let mut history: Vec<ChatMessage> =
-        conv.messages.iter().map(|m| m.to_chat_message()).collect();
+    let mut history: Vec<ChatMessage> = conv.messages.iter().map(|m| m.to_chat_message()).collect();
     let user_msg = ChatMessage {
         id: Uuid::new_v4().to_string(),
         role: ChatRole::User,
@@ -8077,10 +8146,10 @@ pub fn approve_on_ctrl(
     let resolved = match kind {
         ApproveGateKind::Action => ctrl.gates.action.resolve(id, approved),
         ApproveGateKind::Root => ctrl.gates.root.resolve(id, approved),
-        ApproveGateKind::Memory => ctrl
-            .gates
-            .memory
-            .resolve(id, crate::ui::approvals::memory_outcome(approved, is_forget)),
+        ApproveGateKind::Memory => ctrl.gates.memory.resolve(
+            id,
+            crate::ui::approvals::memory_outcome(approved, is_forget),
+        ),
         ApproveGateKind::Plan => ctrl
             .gates
             .plan
@@ -8149,22 +8218,37 @@ pub fn expand_at_mentions_in_prompt(raw: &str, workspace_root: &Path) -> String 
         let Some(after_at) = token.strip_prefix('@') else {
             continue;
         };
-        let clean = after_at.trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ')' | ']' | '?' | '!'));
-        if clean.is_empty() || clean.contains("..") || clean.starts_with('/') || clean.starts_with('\\') {
+        let clean = after_at
+            .trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ')' | ']' | '?' | '!'));
+        if clean.is_empty()
+            || clean.contains("..")
+            || clean.starts_with('/')
+            || clean.starts_with('\\')
+        {
             continue;
         }
         // Optional `:start` or `:start-end` line range.
         let (rel_path, line_range) = match clean.rsplit_once(':') {
-            Some((p, range)) if !p.is_empty() && range.chars().all(|c| c.is_ascii_digit() || c == '-') => {
+            Some((p, range))
+                if !p.is_empty() && range.chars().all(|c| c.is_ascii_digit() || c == '-') =>
+            {
                 let parsed = if let Some((a, b)) = range.split_once('-') {
                     match (a.parse::<usize>(), b.parse::<usize>()) {
                         (Ok(s), Ok(e)) if s >= 1 && e >= s => Some((s, e)),
                         _ => None,
                     }
                 } else {
-                    range.parse::<usize>().ok().filter(|&s| s >= 1).map(|s| (s, s + 80))
+                    range
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&s| s >= 1)
+                        .map(|s| (s, s + 80))
                 };
-                if parsed.is_some() { (p, parsed) } else { (clean, None) }
+                if parsed.is_some() {
+                    (p, parsed)
+                } else {
+                    (clean, None)
+                }
             }
             _ => (clean, None),
         };
@@ -8187,7 +8271,10 @@ pub fn expand_at_mentions_in_prompt(raw: &str, workspace_root: &Path) -> String 
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let (start, end) = match line_range {
-            Some((s, e)) => (s.saturating_sub(1), e.min(lines.len()).min(s.saturating_sub(1) + 400)),
+            Some((s, e)) => (
+                s.saturating_sub(1),
+                e.min(lines.len()).min(s.saturating_sub(1) + 400),
+            ),
             None => (0, lines.len().min(400)),
         };
         let mut snippet = String::new();
@@ -8204,7 +8291,10 @@ pub fn expand_at_mentions_in_prompt(raw: &str, workspace_root: &Path) -> String 
     if blocks.is_empty() {
         raw.to_string()
     } else {
-        format!("{raw}\n\n<referenced_files>\n{}\n</referenced_files>", blocks.join("\n\n"))
+        format!(
+            "{raw}\n\n<referenced_files>\n{}\n</referenced_files>",
+            blocks.join("\n\n")
+        )
     }
 }
 
@@ -8213,7 +8303,10 @@ struct AppSubagentRunner {
 }
 
 impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
-    fn run(&self, req: gestu_tools::subagent::SubagentRequest) -> gestu_tools::subagent::SubagentFuture {
+    fn run(
+        &self,
+        req: gestu_tools::subagent::SubagentRequest,
+    ) -> gestu_tools::subagent::SubagentFuture {
         let weak = self.ctrl.clone();
         Box::pin(async move {
             let Some(ctrl) = weak.upgrade() else {
@@ -8262,9 +8355,7 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
                     .collect();
                 let short_id = &Uuid::new_v4().simple().to_string()[..6];
                 let branch = format!("gestu/sub-{}-{short_id}", slug.trim_matches('-'));
-                let wt_dir = top
-                    .join(".gestu-worktrees")
-                    .join(format!("sub-{short_id}"));
+                let wt_dir = top.join(".gestu-worktrees").join(format!("sub-{short_id}"));
                 let top_clone = top.clone();
                 let wt_clone = wt_dir.clone();
                 let br_clone = branch.clone();
@@ -8299,7 +8390,8 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
 
             // Preserve configured Shared Folders for normal-Chat readonly/shell subagents using
             // the default workspace, while confining worktree / explicit workspace subagents strictly.
-            let child_registry = if !is_worktree && run_root == ctrl.registry.context.workspace_dir {
+            let child_registry = if !is_worktree && run_root == ctrl.registry.context.workspace_dir
+            {
                 ctrl.registry.with_context_keeping_shared_folders(ctx)
             } else {
                 ctrl.registry.with_context(ctx)
@@ -8312,7 +8404,11 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
             } else {
                 SafetyPreset::Safe
             };
-            let budget_secs = if is_worktree || is_shell_mode { 300 } else { 180 };
+            let budget_secs = if is_worktree || is_shell_mode {
+                300
+            } else {
+                180
+            };
             // Depth 1 strictly prevents recursive subagent spawning (DispatchScope invariant).
             let scope = DispatchScope {
                 preset,
@@ -8332,7 +8428,10 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
             // An approved interactive worker also runs without prompts. Only jobs
             // delegated by the scheduler inherit the background permission switches.
             let worker: Arc<dyn gestu_llm::engine::ToolExecutor> = if req.background_parent {
-                Arc::new(gestu_win::scheduler::UnattendedToolPolicy::new(scoped, ctrl.settings.clone()))
+                Arc::new(gestu_win::scheduler::UnattendedToolPolicy::new(
+                    scoped,
+                    ctrl.settings.clone(),
+                ))
             } else {
                 scoped
             };
@@ -8347,15 +8446,16 @@ impl gestu_tools::subagent::SubagentRunner for AppSubagentRunner {
             } else {
                 SystemPromptVariant::ChatRemote
             };
-            let shared_dirs: Vec<String> = if !is_worktree && run_root == ctrl.registry.context.workspace_dir {
-                let mut dirs = vec![run_root.display().to_string()];
-                for sf in ctrl.settings.shared_folders() {
-                    dirs.push(sf.path);
-                }
-                dirs
-            } else {
-                vec![run_root.display().to_string()]
-            };
+            let shared_dirs: Vec<String> =
+                if !is_worktree && run_root == ctrl.registry.context.workspace_dir {
+                    let mut dirs = vec![run_root.display().to_string()];
+                    for sf in ctrl.settings.shared_folders() {
+                        dirs.push(sf.path);
+                    }
+                    dirs
+                } else {
+                    vec![run_root.display().to_string()]
+                };
             let mut sys_prompt = build_chat_system_prompt(&ChatSystemPromptParams {
                 variant: Some(variant),
                 soul: "You are an isolated child subagent working on behalf of Gestu's parent agent. Be thorough, cite exact file paths and line numbers, never fabricate outputs, and return a dense, concrete summary.",
@@ -8657,11 +8757,20 @@ mod tests {
     #[test]
     fn parse_preset_arg_is_strict() {
         assert_eq!(parse_preset_arg("safe").unwrap(), SafetyPreset::Safe);
-        assert_eq!(parse_preset_arg("standard").unwrap(), SafetyPreset::Standard);
-        assert_eq!(parse_preset_arg("full_access").unwrap(), SafetyPreset::FullAccess);
+        assert_eq!(
+            parse_preset_arg("standard").unwrap(),
+            SafetyPreset::Standard
+        );
+        assert_eq!(
+            parse_preset_arg("full_access").unwrap(),
+            SafetyPreset::FullAccess
+        );
         assert_eq!(parse_preset_arg(" safe ").unwrap(), SafetyPreset::Safe);
         let err = parse_preset_arg("yolo").unwrap_err();
-        assert_eq!(err, "Unknown preset 'yolo'. Use safe, standard or full_access.");
+        assert_eq!(
+            err,
+            "Unknown preset 'yolo'. Use safe, standard or full_access."
+        );
         assert!(parse_preset_arg("").is_err());
         assert!(parse_preset_arg("FULL_ACCESS").is_err());
     }
@@ -8719,12 +8828,21 @@ mod tests {
 
     #[test]
     fn approve_gate_kind_is_strict_but_forgiving_on_case_and_space() {
-        assert_eq!(approve_gate_kind("action").unwrap(), ApproveGateKind::Action);
+        assert_eq!(
+            approve_gate_kind("action").unwrap(),
+            ApproveGateKind::Action
+        );
         assert_eq!(approve_gate_kind("root").unwrap(), ApproveGateKind::Root);
-        assert_eq!(approve_gate_kind("memory").unwrap(), ApproveGateKind::Memory);
+        assert_eq!(
+            approve_gate_kind("memory").unwrap(),
+            ApproveGateKind::Memory
+        );
         assert_eq!(approve_gate_kind("plan").unwrap(), ApproveGateKind::Plan);
         assert_eq!(approve_gate_kind("soul").unwrap(), ApproveGateKind::Soul);
-        assert_eq!(approve_gate_kind(" Action ").unwrap(), ApproveGateKind::Action);
+        assert_eq!(
+            approve_gate_kind(" Action ").unwrap(),
+            ApproveGateKind::Action
+        );
         let err = approve_gate_kind("bogus").unwrap_err();
         assert_eq!(
             err,
@@ -8752,8 +8870,12 @@ mod tests {
         assert_eq!(deb.record(initial), None);
 
         // Rapid resize burst supersedes earlier revisions
-        let r1 = deb.record(geom(100.0, 100.0, 1050.0, 700.0)).expect("rev 1");
-        let r2 = deb.record(geom(100.0, 100.0, 1100.0, 720.0)).expect("rev 2");
+        let r1 = deb
+            .record(geom(100.0, 100.0, 1050.0, 700.0))
+            .expect("rev 1");
+        let r2 = deb
+            .record(geom(100.0, 100.0, 1100.0, 720.0))
+            .expect("rev 2");
         assert_ne!(r1, r2);
         // Duplicate of pending geometry is ignored
         assert_eq!(deb.record(geom(100.0, 100.0, 1100.0, 720.0)), None);
@@ -8761,7 +8883,10 @@ mod tests {
         // Stale timer revision is a no-op
         assert_eq!(deb.take_if_revision(r1), None);
         // Matching timer revision commits and clears pending
-        assert_eq!(deb.take_if_revision(r2), Some(geom(100.0, 100.0, 1100.0, 720.0)));
+        assert_eq!(
+            deb.take_if_revision(r2),
+            Some(geom(100.0, 100.0, 1100.0, 720.0))
+        );
         assert_eq!(deb.take_if_revision(r2), None);
         assert_eq!(deb.flush(), None);
 
@@ -8911,7 +9036,10 @@ mod tests {
         assert!(mapped.flash_attention);
         assert!(mapped.vision_projector_enabled);
         assert_eq!(mapped.kv_cache_quant, KvCacheQuant::Q8_0);
-        assert_eq!(mapped.models_dir, Some(PathBuf::from("C:\\GestuData\\models")));
+        assert_eq!(
+            mapped.models_dir,
+            Some(PathBuf::from("C:\\GestuData\\models"))
+        );
     }
 
     #[test]
@@ -8939,8 +9067,10 @@ mod tests {
             worktree_id: None,
             work_task_id: None,
         };
-        db.upsert_conversation(&make_conv("conv-a", "Alpha initial")).expect("upsert a");
-        db.upsert_conversation(&make_conv("conv-b", "Beta initial")).expect("upsert b");
+        db.upsert_conversation(&make_conv("conv-a", "Alpha initial"))
+            .expect("upsert a");
+        db.upsert_conversation(&make_conv("conv-b", "Beta initial"))
+            .expect("upsert b");
 
         let slot = Mutex::new(db.get_pinned_notes("conv-a").expect("load a"));
         assert_eq!(*slot.lock().unwrap(), "Alpha initial");
@@ -8949,17 +9079,29 @@ mod tests {
         *slot.lock().unwrap() = "Alpha updated".into();
         sync_pinned_notes_on_switch(&db, &slot, Some("conv-a"), "conv-b");
         assert_eq!(*slot.lock().unwrap(), "Beta initial");
-        assert_eq!(db.get_pinned_notes("conv-a").expect("a persisted"), "Alpha updated");
+        assert_eq!(
+            db.get_pinned_notes("conv-a").expect("a persisted"),
+            "Alpha updated"
+        );
 
         // Mutate conv-b and switch back to conv-a
         *slot.lock().unwrap() = "Beta scratchpad".into();
         sync_pinned_notes_on_switch(&db, &slot, Some("conv-b"), "conv-a");
         assert_eq!(*slot.lock().unwrap(), "Alpha updated");
-        assert_eq!(db.get_pinned_notes("conv-b").expect("b persisted"), "Beta scratchpad");
+        assert_eq!(
+            db.get_pinned_notes("conv-b").expect("b persisted"),
+            "Beta scratchpad"
+        );
 
         // Archive toggle also persists cleanly
-        db.set_conversation_archived("conv-b", true).expect("archive b");
-        assert!(db.get_conversation("conv-b").expect("get b").unwrap().archived);
+        db.set_conversation_archived("conv-b", true)
+            .expect("archive b");
+        assert!(
+            db.get_conversation("conv-b")
+                .expect("get b")
+                .unwrap()
+                .archived
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&tmp);
@@ -9080,7 +9222,10 @@ mod tests {
             AppController::dispatch_worktree_path(root, "abc-123"),
             PathBuf::from("C:\\proj\\.gestu-worktrees\\abc-123")
         );
-        assert_eq!(AppController::dispatch_branch_name("abc-123"), "gestu/abc-123");
+        assert_eq!(
+            AppController::dispatch_branch_name("abc-123"),
+            "gestu/abc-123"
+        );
         assert_eq!(
             AppController::dispatch_branch_name("a/b c:d"),
             "gestu/a-b-c-d"
@@ -9190,7 +9335,11 @@ mod tests {
                     .to_string_lossy()
             )
         );
-        assert!(!project.root_path.starts_with(r"\\?\"), "got {:?}", project.root_path);
+        assert!(
+            !project.root_path.starts_with(r"\\?\"),
+            "got {:?}",
+            project.root_path
+        );
         assert_eq!(project.remote_url, None);
         // Not a git repo: branch detection degrades to None, never errors.
         assert_eq!(project.default_branch, None);
@@ -9230,9 +9379,13 @@ mod tests {
             validate_dispatch_prompt("   \n\t ").unwrap_err(),
             "Tell Gestu what you'd like done."
         );
-        assert_eq!(validate_dispatch_prompt("  fix the bug  "), Ok("fix the bug"));
+        assert_eq!(
+            validate_dispatch_prompt("  fix the bug  "),
+            Ok("fix the bug")
+        );
 
-        let task = build_dispatch_work_task("p1", "  Fix login  ", "  do it  ", Some(SafetyPreset::Safe));
+        let task =
+            build_dispatch_work_task("p1", "  Fix login  ", "  do it  ", Some(SafetyPreset::Safe));
         assert_eq!(task.project_id, "p1");
         assert_eq!(task.title, "Fix login");
         assert_eq!(task.prompt, "do it");
@@ -9315,7 +9468,8 @@ mod tests {
                 archived: false,
             })
             .expect("seed project");
-        let mut prev = build_dispatch_work_task("p1", "Original job", "do it", Some(SafetyPreset::Safe));
+        let mut prev =
+            build_dispatch_work_task("p1", "Original job", "do it", Some(SafetyPreset::Safe));
         prev.status = WorkTaskStatus::AwaitingReview;
         prev.worktree_id = Some("w1".into());
         prev.conversation_id = Some("c1".into());
@@ -9397,7 +9551,10 @@ mod tests {
         std::fs::create_dir_all(&outside).expect("create outside dir");
 
         let ok = contained_worktree_path(&root, &inside).expect("inside path contained");
-        assert_eq!(ok, std::fs::canonicalize(&inside).expect("canonicalize inside"));
+        assert_eq!(
+            ok,
+            std::fs::canonicalize(&inside).expect("canonicalize inside")
+        );
 
         assert_eq!(
             contained_worktree_path(&root, &outside).unwrap_err(),
@@ -9427,14 +9584,25 @@ mod tests {
         std::fs::write(&victim, "keep me").unwrap();
         let link = root.join("innocent.txt");
         let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", link.to_str().unwrap(), victim.to_str().unwrap()])
+            .args([
+                "/C",
+                "mklink",
+                link.to_str().unwrap(),
+                victim.to_str().unwrap(),
+            ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        if !made || std::fs::symlink_metadata(&link).map(|m| !m.file_type().is_symlink()).unwrap_or(true) {
-            eprintln!("SKIPPED contained_save_path_rejects_leaf_symlink (cannot create file symlink here)");
+        if !made
+            || std::fs::symlink_metadata(&link)
+                .map(|m| !m.file_type().is_symlink())
+                .unwrap_or(true)
+        {
+            eprintln!(
+                "SKIPPED contained_save_path_rejects_leaf_symlink (cannot create file symlink here)"
+            );
             let _ = std::fs::remove_dir_all(&base);
             return;
         }
@@ -9462,7 +9630,8 @@ mod tests {
         );
         // A not-yet-existing file directly under the root is contained
         // (parent exists) — the save creates it.
-        let created = contained_save_path(&root, &root.join("new.txt")).expect("root file contained");
+        let created =
+            contained_save_path(&root, &root.join("new.txt")).expect("root file contained");
         assert!(created.ends_with("new.txt"));
 
         let outside_msg = "That file is outside the workspace \u{2014} nothing was changed.";

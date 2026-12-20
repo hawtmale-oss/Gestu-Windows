@@ -101,7 +101,8 @@ impl AppController {
     pub(crate) fn warm_voice_model(&self) {
         if self.local_voice_selected() && self.local_load_elapsed().is_none() {
             if self.voice_llama.status_snapshot().state == LocalEngineState::Ready
-                && self.voice_llama.permits(&self.settings.local_voice_model()) {
+                && self.voice_llama.permits(&self.settings.local_voice_model())
+            {
                 return;
             }
             self.resume_local_voice();

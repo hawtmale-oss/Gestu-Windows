@@ -155,10 +155,7 @@ pub fn render_skill_markdown(
         }
     }
 
-    let mut md = format!(
-        "---\nname: {id}\ndescription: {}\n",
-        yaml_scalar(&desc)
-    );
+    let mut md = format!("---\nname: {id}\ndescription: {}\n", yaml_scalar(&desc));
     if !clean_triggers.is_empty() {
         md.push_str("triggers:\n");
         for t in &clean_triggers {
@@ -274,8 +271,7 @@ pub fn parse_skill_frontmatter(source: &str) -> Result<SkillFrontmatter, String>
                         .unwrap_or(raw_val);
                     for part in inner.split(',') {
                         let val = strip_quotes(part.trim());
-                        if !val.is_empty()
-                            && !triggers.iter().any(|t| t.eq_ignore_ascii_case(&val))
+                        if !val.is_empty() && !triggers.iter().any(|t| t.eq_ignore_ascii_case(&val))
                         {
                             triggers.push(val);
                         }
@@ -331,10 +327,7 @@ fn parse_yaml_block_scalar_header(raw_val: &str) -> Option<YamlBlockStyle> {
     };
     let rest: String = chars.collect();
     // Valid YAML block scalar modifiers are optional digits (1..9) and chomp indicator ('-' or '+').
-    if rest
-        .chars()
-        .all(|c| matches!(c, '-' | '+' | '1'..='9'))
-    {
+    if rest.chars().all(|c| matches!(c, '-' | '+' | '1'..='9')) {
         Some(style)
     } else {
         None
@@ -478,7 +471,10 @@ impl SkillManager {
         if let Some(ws) = &self.workspace_dir {
             scan_roots.push((ws.join(".claude").join("skills"), SkillSource::Workspace));
             scan_roots.push((ws.join(".claude").join("commands"), SkillSource::Workspace));
-            scan_roots.push((ws.join(".gestu-harness").join("skills"), SkillSource::Workspace));
+            scan_roots.push((
+                ws.join(".gestu-harness").join("skills"),
+                SkillSource::Workspace,
+            ));
             scan_roots.push((ws.join(".agents").join("skills"), SkillSource::Workspace));
         }
 
@@ -677,9 +673,9 @@ impl SkillManager {
         ) {
             return Err(gestu_llm::pro::ProFeature::CustomSkills.locked_message());
         }
-        let ws_skills = self
-            .workspace_skills_dir()
-            .ok_or_else(|| "No active workspace directory configured for workspace skill.".to_string())?;
+        let ws_skills = self.workspace_skills_dir().ok_or_else(|| {
+            "No active workspace directory configured for workspace skill.".to_string()
+        })?;
         let fm = parse_skill_frontmatter(raw_skill_md)?;
         let skill_dir = ws_skills.join(&fm.id);
         fs::create_dir_all(&skill_dir)
@@ -760,7 +756,11 @@ impl SkillManager {
                 best_trigger_len.map(|len| (1, len, skill))
             })
             .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.id.cmp(&b.2.id)));
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.id.cmp(&b.2.id))
+        });
         ranked.into_iter().map(|(_, _, skill)| skill).collect()
     }
 }
@@ -805,12 +805,18 @@ fn scan_skill_dir(root: &Path) -> Vec<(PathBuf, SkillFrontmatter)> {
 
 pub struct SkillListTool;
 impl Tool for SkillListTool {
-    fn id(&self) -> &'static str { "skill_list" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "skill_list"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "List available Gestu skills (bundled, local, and workspace SKILL.md entries).".into(),
+            description:
+                "List available Gestu skills (bundled, local, and workspace SKILL.md entries)."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -860,8 +866,12 @@ impl Tool for SkillListTool {
 
 pub struct SkillLoadTool;
 impl Tool for SkillLoadTool {
-    fn id(&self) -> &'static str { "skill_load" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "skill_load"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -920,8 +930,12 @@ impl Tool for SkillLoadTool {
 
 pub struct SkillCreateTool;
 impl Tool for SkillCreateTool {
-    fn id(&self) -> &'static str { "skill_create" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "skill_create"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1093,8 +1107,12 @@ impl Tool for SkillCreateTool {
 
 pub struct SkillDeleteTool;
 impl Tool for SkillDeleteTool {
-    fn id(&self) -> &'static str { "skill_delete" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "skill_delete"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1170,7 +1188,9 @@ impl Tool for SkillDeleteTool {
                 mgr.delete_skill(id)
             };
             match res {
-                Ok(deleted) => json!({ "success": true, "id": id, "scope": scope, "deleted": deleted }),
+                Ok(deleted) => {
+                    json!({ "success": true, "id": id, "scope": scope, "deleted": deleted })
+                }
                 Err(e) => json!({ "success": false, "error": e }),
             }
         })
@@ -1226,7 +1246,8 @@ mod tests {
         let mgr = SkillManager::new(ctx.settings.clone(), data.clone(), Some(ws.clone()));
         let all = mgr.list_skills();
         assert!(
-            all.iter().any(|s| s.id == "subagents" && s.source == SkillSource::Bundled),
+            all.iter()
+                .any(|s| s.id == "subagents" && s.source == SkillSource::Bundled),
             "bundled `subagents` skill must be present"
         );
         let prompt_sec = mgr
@@ -1240,14 +1261,17 @@ mod tests {
 
     #[tokio::test]
     async fn skill_create_slugifies_writes_global_and_workspace_and_auto_triggers_creator() {
-        let root = std::env::temp_dir().join(format!("gestu-skill-create-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("gestu-skill-create-{}", uuid::Uuid::new_v4()));
         let data = root.join("data");
         let ws = root.join("workspace");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&ws).unwrap();
         let ctx = make_ctx(data.clone(), ws.clone());
         // Unlock Pro for custom skill creation assertions; Free-tier lock is tested separately.
-        ctx.settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        ctx.settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
 
         // Bundled `skill-creator` auto-triggers even when shorter generic triggers ("plan", "review")
         // also appear in the prompt.
@@ -1276,14 +1300,25 @@ mod tests {
         assert_eq!(created_ws["success"], true, "got {created_ws}");
         assert_eq!(created_ws["id"], "blackjack-strategy");
         assert_eq!(created_ws["slash_command"], "/blackjack-strategy");
-        assert!(ws.join(".gestu-harness").join("skills").join("blackjack-strategy").join("SKILL.md").is_file());
+        assert!(
+            ws.join(".gestu-harness")
+                .join("skills")
+                .join("blackjack-strategy")
+                .join("SKILL.md")
+                .is_file()
+        );
 
         // Immediately loadable via `skill_load`.
         let loaded = SkillLoadTool
             .execute(json!({ "id": "blackjack-strategy" }), &ctx)
             .await;
         assert_eq!(loaded["success"], true);
-        assert!(loaded["instructions"].as_str().unwrap().contains("basic strategy"));
+        assert!(
+            loaded["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("basic strategy")
+        );
 
         // Global creation works too and can be deleted cleanly.
         let created_global = SkillCreateTool
@@ -1298,7 +1333,12 @@ mod tests {
             .await;
         assert_eq!(created_global["success"], true);
         assert_eq!(created_global["id"], "daily-standup");
-        assert!(data.join("skills").join("daily-standup").join("SKILL.md").is_file());
+        assert!(
+            data.join("skills")
+                .join("daily-standup")
+                .join("SKILL.md")
+                .is_file()
+        );
 
         let del = SkillDeleteTool
             .execute(json!({ "id": "daily-standup", "scope": "global" }), &ctx)
@@ -1321,7 +1361,8 @@ mod tests {
         assert_eq!(fm.triggers, vec!["blackjack", "power pairs"]);
         assert!(fm.body.contains("Step 1: Read cards."));
 
-        let literal = "---\nname: release-check\ndescription: |\n  Line one.\n  Line two.\n---\nBody.\n";
+        let literal =
+            "---\nname: release-check\ndescription: |\n  Line one.\n  Line two.\n---\nBody.\n";
         let fm2 = parse_skill_frontmatter(literal).expect("literal YAML should parse");
         assert_eq!(fm2.description, "Line one.\nLine two.");
     }
@@ -1335,7 +1376,9 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&ws).unwrap();
         let ctx = make_ctx(data.clone(), ws.clone());
-        ctx.settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        ctx.settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
 
         // Create a skill first so overlap detection triggers.
         let created = SkillCreateTool
@@ -1399,7 +1442,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn free_tier_locks_custom_skills_scheduling_over_two_heartbeat_tasks_and_soul_promotion() {
+    async fn free_tier_locks_custom_skills_scheduling_over_two_heartbeat_tasks_and_soul_promotion()
+    {
         use crate::common::{MemoryStoreTool, PromoteLearningTool, ScheduleTaskTool};
 
         let root = std::env::temp_dir().join(format!("gestu-free-gates-{}", uuid::Uuid::new_v4()));

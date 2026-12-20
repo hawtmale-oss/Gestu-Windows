@@ -128,11 +128,7 @@ fn match_tier(label_lower: &str, needle: &str) -> Option<u8> {
             return Some(1);
         }
     }
-    if tier2 {
-        Some(2)
-    } else {
-        None
-    }
+    if tier2 { Some(2) } else { None }
 }
 
 /// Rank `entries` for `query`, capped at [`MAX_ENTRIES`].
@@ -276,7 +272,12 @@ pub fn render_palette_overlay(
         .flex_col()
         .gap(px(2.0));
     for (idx, entry) in entries.iter().enumerate() {
-        list = list.child(palette_row(entry, idx == selected, palette, &callbacks.on_activate));
+        list = list.child(palette_row(
+            entry,
+            idx == selected,
+            palette,
+            &callbacks.on_activate,
+        ));
     }
 
     Some(
@@ -317,11 +318,7 @@ pub fn render_palette_overlay(
                                     .border_color(line)
                                     .px(px(10.0))
                                     .py(px(6.0))
-                                    .child(
-                                        Input::new(search)
-                                            .appearance(false)
-                                            .bordered(false),
-                                    ),
+                                    .child(Input::new(search).appearance(false).bordered(false)),
                             ),
                     )
                     .child(list),
@@ -409,7 +406,10 @@ mod tests {
                 entry("Review jobs", true),
             ],
         );
-        assert_eq!(labels(&ranked), vec!["Fix bug", "Review jobs", "Chat", "Today"]);
+        assert_eq!(
+            labels(&ranked),
+            vec!["Fix bug", "Review jobs", "Chat", "Today"]
+        );
     }
 
     #[test]
@@ -423,16 +423,21 @@ mod tests {
         let ranked = rank_entries(
             "rev",
             vec![
-                entry("Preview pane", false),       // substring only
-                entry("Review jobs", false),        // prefix
-                entry("Open review", false),        // word boundary (space)
-                entry("src/review.rs", false),      // word boundary (/)
-                entry("Unrelated", false),          // no match
+                entry("Preview pane", false),  // substring only
+                entry("Review jobs", false),   // prefix
+                entry("Open review", false),   // word boundary (space)
+                entry("src/review.rs", false), // word boundary (/)
+                entry("Unrelated", false),     // no match
             ],
         );
         assert_eq!(
             labels(&ranked),
-            vec!["Review jobs", "Open review", "src/review.rs", "Preview pane"]
+            vec![
+                "Review jobs",
+                "Open review",
+                "src/review.rs",
+                "Preview pane"
+            ]
         );
     }
 
@@ -454,10 +459,7 @@ mod tests {
 
     #[test]
     fn boost_does_not_beat_a_better_tier() {
-        let ranked = rank_entries(
-            "rev",
-            vec![entry("Preview", true), entry("Review", false)],
-        );
+        let ranked = rank_entries("rev", vec![entry("Preview", true), entry("Review", false)]);
         assert_eq!(labels(&ranked), vec!["Review", "Preview"]);
     }
 
@@ -508,7 +510,9 @@ mod tests {
         let labels: Vec<&str> = ROUTE_ENTRIES.iter().map(|(_, l, _)| *l).collect();
         assert_eq!(
             labels,
-            vec!["Chat", "Today", "Studio", "Harness", "Projects", "Ledger", "Settings"]
+            vec![
+                "Chat", "Today", "Studio", "Harness", "Projects", "Ledger", "Settings"
+            ]
         );
     }
 
@@ -570,8 +574,15 @@ mod tests {
             !files.contains(&"a/b/c/d/e/f/g.rs".to_string()),
             "depth 7 must be excluded: {files:?}"
         );
-        for skipped in [".git/config", "target/debug/build.rs", "node_modules/pkg/index.js"] {
-            assert!(!files.iter().any(|f| f == skipped), "{skipped} in {files:?}");
+        for skipped in [
+            ".git/config",
+            "target/debug/build.rs",
+            "node_modules/pkg/index.js",
+        ] {
+            assert!(
+                !files.iter().any(|f| f == skipped),
+                "{skipped} in {files:?}"
+            );
         }
         assert!(
             !files.iter().any(|f| f.contains(".gestu-worktrees")),
@@ -581,7 +592,10 @@ mod tests {
             !files.iter().any(|f| f.contains("src/target")),
             "got {files:?}"
         );
-        assert!(files.iter().all(|f| !f.contains('\\')), "slash only: {files:?}");
+        assert!(
+            files.iter().all(|f| !f.contains('\\')),
+            "slash only: {files:?}"
+        );
 
         // Cap honored.
         assert_eq!(walk_project_files(&root, 2).len(), 2);

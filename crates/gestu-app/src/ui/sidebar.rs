@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use crate::turn_runtime::{read_recover, write_recover};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Local};
@@ -64,13 +64,28 @@ pub fn render_collapsed_sidebar(
 
     let geom = ctrl.current_geometry();
     if super::chat::compact_nav(geom.width, geom.height) {
-        return div().w(px(48.)).h_full().flex_shrink_0().pt(px(9.)).flex().flex_col().items_center()
-            .bg(argb_to_hsla(palette.surface_container_low)).border_r_1().border_color(line)
+        return div()
+            .w(px(48.))
+            .h_full()
+            .flex_shrink_0()
+            .pt(px(9.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .bg(argb_to_hsla(palette.surface_container_low))
+            .border_r_1()
+            .border_color(line)
             .child(super::composer::navigation_button(ctrl, palette))
-            .child(super::composer::icon_button("compact-chat", IconName::MessageSquare, palette, false, move |_,cx| {
-                *write_recover(&ctrl_expand.active_route) = AppRoute::Chat;
-                cx.refresh_windows();
-            }));
+            .child(super::composer::icon_button(
+                "compact-chat",
+                IconName::MessageSquare,
+                palette,
+                false,
+                move |_, cx| {
+                    *write_recover(&ctrl_expand.active_route) = AppRoute::Chat;
+                    cx.refresh_windows();
+                },
+            ));
     }
     let mut rail = div()
         .w(px(52.0))
@@ -259,7 +274,9 @@ pub fn render_sidebar(
     // The app creates a draft database row before the first send. Keep it
     // out of history until there is a message or a user-supplied title.
     let in_history = |c: &Conversation| {
-        c.pinned || c.folder_id.is_some() || !c.messages.is_empty()
+        c.pinned
+            || c.folder_id.is_some()
+            || !c.messages.is_empty()
             || c.r#type != Conversation::TYPE_CHAT
             || (!c.title.trim().is_empty() && c.title != "New Chat")
     };
@@ -284,7 +301,14 @@ pub fn render_sidebar(
         })
         .unwrap_or_else(|| {
             let n = all_cached.iter().filter(|c| in_history(c)).count();
-            (if n == 0 { "All chats".into() } else { format!("All chats ({n})") }, None)
+            (
+                if n == 0 {
+                    "All chats".into()
+                } else {
+                    format!("All chats ({n})")
+                },
+                None,
+            )
         });
 
     let ctrl_new = ctrl.clone();
@@ -348,19 +372,14 @@ pub fn render_sidebar(
                         .justify_between()
                         .gap(px(6.0))
                         .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(17.0))
-                                        .font_family("Cinzel")
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(argb_to_hsla(palette.primary))
-                                        .child("GESTU"),
-                                ),
+                            div().flex().flex_row().items_center().gap(px(6.0)).child(
+                                div()
+                                    .text_size(px(17.0))
+                                    .font_family("Cinzel")
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(argb_to_hsla(palette.primary))
+                                    .child("GESTU"),
+                            ),
                         )
                         .child(
                             div()
@@ -766,9 +785,7 @@ pub fn render_sidebar(
                     let is_renaming = renaming.is_some_and(|(rid, _)| rid == &conv.id);
                     let is_pinned = conv.pinned;
 
-                    if is_renaming
-                        && let Some((_, rename_input)) = renaming
-                    {
+                    if is_renaming && let Some((_, rename_input)) = renaming {
                         let on_commit = callbacks.on_commit_rename.clone();
                         let on_cancel = callbacks.on_cancel_rename.clone();
                         return div()
@@ -810,10 +827,7 @@ pub fn render_sidebar(
                                     )
                                     .child(
                                         div()
-                                            .id(SharedString::from(format!(
-                                                "ren-save-{}",
-                                                conv.id
-                                            )))
+                                            .id(SharedString::from(format!("ren-save-{}", conv.id)))
                                             .cursor_pointer()
                                             .px(px(8.0))
                                             .py(px(3.0))
@@ -964,7 +978,8 @@ pub fn render_sidebar(
                                                 .flex_shrink_0()
                                                 .text_size(px(9.0))
                                                 .text_color(argb_to_hsla(
-                                                    GestuSemantics::for_palette(palette).status_info,
+                                                    GestuSemantics::for_palette(palette)
+                                                        .status_info,
                                                 ))
                                                 .child(glyph),
                                         )
@@ -1135,20 +1150,14 @@ pub fn render_sidebar(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(settings_footer_button(
-                            active_route == AppRoute::Settings,
-                            ctrl_nav_set.update_available().is_some(),
-                            palette,
-                            move || {
-                                *write_recover(&ctrl_nav_set.active_route) =
-                                    AppRoute::Settings;
-                            },
-                        )),
-                )
+                .child(div().flex_1().min_w_0().child(settings_footer_button(
+                    active_route == AppRoute::Settings,
+                    ctrl_nav_set.update_available().is_some(),
+                    palette,
+                    move || {
+                        *write_recover(&ctrl_nav_set.active_route) = AppRoute::Settings;
+                    },
+                )))
                 .child({
                     let on_side = callbacks.on_toggle_side_chat.clone();
                     div()
@@ -1166,7 +1175,11 @@ pub fn render_sidebar(
                         .items_center()
                         .justify_center()
                         .on_click(move |_, window, cx| on_side(window, cx))
-                        .child(icon(IconName::MessageCircle, px(16.0), argb_to_hsla(palette.on_background)))
+                        .child(icon(
+                            IconName::MessageCircle,
+                            px(16.0),
+                            argb_to_hsla(palette.on_background),
+                        ))
                 })
                 .child({
                     let on_help = callbacks.on_open_help.clone();
@@ -1494,12 +1507,6 @@ mod tests {
     #[test]
     fn workspace_panels_belong_to_chat() {
         let routes: Vec<AppRoute> = WORKSPACE_ROUTES.iter().map(|(r, _, _)| *r).collect();
-        assert_eq!(
-            routes,
-            vec![
-                AppRoute::Chat,
-                AppRoute::Ledger,
-            ]
-        );
+        assert_eq!(routes, vec![AppRoute::Chat, AppRoute::Ledger,]);
     }
 }

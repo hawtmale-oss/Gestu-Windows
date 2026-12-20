@@ -192,9 +192,7 @@ impl ChatMessage {
     }
 
     #[allow(clippy::type_complexity)]
-    pub fn tool_result(
-        &self,
-    ) -> Option<(&Option<String>, &Option<String>, &str, Option<i64>)> {
+    pub fn tool_result(&self) -> Option<(&Option<String>, &Option<String>, &str, Option<i64>)> {
         for part in &self.parts {
             if let MessagePart::ToolResult {
                 tool_call_id,
@@ -689,8 +687,19 @@ impl LocalEngineLaunchConfig {
                 let mut seen = std::collections::HashSet::new();
                 self.model_folders
                     .iter()
-                    .map(|p| p.trim().replace('/', "\\").trim_end_matches('\\').to_string())
-                    .map(|p| if p.ends_with(':') { format!("{p}\\") } else { p })
+                    .map(|p| {
+                        p.trim()
+                            .replace('/', "\\")
+                            .trim_end_matches('\\')
+                            .to_string()
+                    })
+                    .map(|p| {
+                        if p.ends_with(':') {
+                            format!("{p}\\")
+                        } else {
+                            p
+                        }
+                    })
                     .filter(|p| !p.is_empty() && seen.insert(p.to_ascii_lowercase()))
                     .collect()
             },
@@ -996,7 +1005,9 @@ impl SafetyPreset {
     pub fn layman_summary(self) -> &'static str {
         match self {
             Self::Safe => "Look and suggest only — never changes your files.",
-            Self::Standard => "Edits only in the folder you picked, and asks before running commands, using the internet, or spending more.",
+            Self::Standard => {
+                "Edits only in the folder you picked, and asks before running commands, using the internet, or spending more."
+            }
             Self::FullAccess => "Can do anything — only pick this if you understand the risks.",
         }
     }
@@ -1428,7 +1439,10 @@ mod tests {
         assert_eq!(SafetyPreset::Safe.id(), "safe");
         assert_eq!(SafetyPreset::Standard.id(), "standard");
         assert_eq!(SafetyPreset::FullAccess.id(), "full_access");
-        assert_eq!(serde_json::to_string(&SafetyPreset::Safe).unwrap(), "\"safe\"");
+        assert_eq!(
+            serde_json::to_string(&SafetyPreset::Safe).unwrap(),
+            "\"safe\""
+        );
         assert_eq!(
             serde_json::to_string(&SafetyPreset::Standard).unwrap(),
             "\"standard\""
@@ -1498,7 +1512,8 @@ mod tests {
         // Old stored JSON has no expiresAtEpochMs key -> None
         // (never expires; pre-S23 tokens stay valid) and the field
         // is omitted again on serialize.
-        let old_json = r#"{"id":"d1","name":"Pixel","tokenHash":"h","createdAtEpochMs":5,"transport":"lan"}"#;
+        let old_json =
+            r#"{"id":"d1","name":"Pixel","tokenHash":"h","createdAtEpochMs":5,"transport":"lan"}"#;
         let old: PairedDevice = serde_json::from_str(old_json).expect("old JSON parses");
         assert_eq!(old.expires_at_epoch_ms, None);
         let old_out = serde_json::to_string(&old).expect("serialize");
@@ -1517,7 +1532,10 @@ mod tests {
             expires_at_epoch_ms: Some(5 + TOKEN_LIFETIME_MS),
         };
         let json = serde_json::to_string(&device).expect("serialize");
-        assert!(json.contains(r#""expiresAtEpochMs":7776000005"#), "got {json}");
+        assert!(
+            json.contains(r#""expiresAtEpochMs":7776000005"#),
+            "got {json}"
+        );
         let back: PairedDevice = serde_json::from_str(&json).expect("round-trip parses");
         assert_eq!(back, device);
         assert_eq!(TOKEN_LIFETIME_MS, 90 * 24 * 3600 * 1000);

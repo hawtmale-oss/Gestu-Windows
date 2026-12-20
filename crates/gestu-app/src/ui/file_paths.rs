@@ -260,13 +260,9 @@ pub fn expand_user_path(raw: &str) -> Option<PathBuf> {
     {
         return user_home_dir().map(|h| h.join(rest));
     }
-    if trimmed
-        .as_bytes()
-        .get(..14)
-        .is_some_and(|b| {
-            b[..13].eq_ignore_ascii_case(b"%USERPROFILE%") && (b[13] == b'\\' || b[13] == b'/')
-        })
-    {
+    if trimmed.as_bytes().get(..14).is_some_and(|b| {
+        b[..13].eq_ignore_ascii_case(b"%USERPROFILE%") && (b[13] == b'\\' || b[13] == b'/')
+    }) {
         return user_home_dir().map(|h| h.join(&trimmed[14..]));
     }
     if trimmed.eq_ignore_ascii_case("%USERPROFILE%") || trimmed == "~" {
@@ -465,11 +461,7 @@ pub fn extract_context_dirs_from_conversation(
     dirs
 }
 
-fn extract_dirs_from_json_str(
-    raw: &str,
-    dirs: &mut Vec<PathBuf>,
-    seen: &mut HashSet<String>,
-) {
+fn extract_dirs_from_json_str(raw: &str, dirs: &mut Vec<PathBuf>, seen: &mut HashSet<String>) {
     let trimmed = raw.trim();
     if !trimmed.starts_with('{') {
         return;
@@ -576,7 +568,9 @@ pub fn resolve_candidate_path(
     // Relative path or bare filename: must NOT look like a URL or pure number/punctuation.
     if trimmed.contains("://")
         || trimmed.starts_with('-')
-        || trimmed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '/' || c == '\\')
+        || trimmed
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == '/' || c == '\\')
     {
         return None;
     }
@@ -839,7 +833,11 @@ fn detect_local_paths_uncached(
         let sub_range = (cr.start + ts)..(cr.start + te);
         let sub_text = &text[sub_range.clone()];
         // Avoid linking tiny 1-2 char code tokens like `a`, `i`, `rs` unless they have a dot/slash.
-        if sub_text.len() < 3 && !sub_text.contains('.') && !sub_text.contains('\\') && !sub_text.contains('/') {
+        if sub_text.len() < 3
+            && !sub_text.contains('.')
+            && !sub_text.contains('\\')
+            && !sub_text.contains('/')
+        {
             continue;
         }
         if let Some(resolved) = resolve_candidate_path(sub_text, &effective_dirs, true) {
@@ -883,8 +881,7 @@ fn detect_local_paths_uncached(
                         continue;
                     }
                     // Only treat multi-word bare strings as files if they actually exist on disk.
-                    if let Some(resolved) =
-                        resolve_candidate_path(cand_str, &effective_dirs, false)
+                    if let Some(resolved) = resolve_candidate_path(cand_str, &effective_dirs, false)
                     {
                         used.push(cand_range.clone());
                         out.push(DetectedFileSpan {
@@ -1010,10 +1007,8 @@ mod tests {
 
     #[test]
     fn detect_local_paths_finds_absolute_relative_and_bare_listed_files() {
-        let tmp = std::env::temp_dir().join(format!(
-            "gestu_file_paths_test_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("gestu_file_paths_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("Sub Folder")).unwrap();
         let spaced = tmp.join("Q4 Budget Report.docx");
@@ -1027,14 +1022,24 @@ mod tests {
         // 1. Absolute path with spaces in plain text
         let line1 = format!("Saved to {} successfully.", spaced.display());
         let spans1 = detect_local_paths_in_text(&line1, &[], &[], &[], false);
-        assert_eq!(spans1.len(), 1, "expected 1 span in {line1:?}, got {spans1:?}");
-        assert_eq!(&line1[spans1[0].range.clone()], spaced.display().to_string());
+        assert_eq!(
+            spans1.len(),
+            1,
+            "expected 1 span in {line1:?}, got {spans1:?}"
+        );
+        assert_eq!(
+            &line1[spans1[0].range.clone()],
+            spaced.display().to_string()
+        );
 
         // 2. Bare filename with spaces in a bullet list item resolved via base_dirs
         let line2 = "Q4 Budget Report.docx (42 KB)";
-        let spans2 =
-            detect_local_paths_in_text(line2, &[], &[], std::slice::from_ref(&tmp), true);
-        assert_eq!(spans2.len(), 1, "expected 1 span in {line2:?}, got {spans2:?}");
+        let spans2 = detect_local_paths_in_text(line2, &[], &[], std::slice::from_ref(&tmp), true);
+        assert_eq!(
+            spans2.len(),
+            1,
+            "expected 1 span in {line2:?}, got {spans2:?}"
+        );
         assert_eq!(&line2[spans2[0].range.clone()], "Q4 Budget Report.docx");
         assert_eq!(spans2[0].resolved, spaced);
 
@@ -1055,8 +1060,7 @@ mod tests {
 
         // 4. Relative path with separator in plain text
         let line4 = "Open Sub Folder/readme.txt? No, check notes.md here.";
-        let spans4 =
-            detect_local_paths_in_text(line4, &[], &[], std::slice::from_ref(&tmp), false);
+        let spans4 = detect_local_paths_in_text(line4, &[], &[], std::slice::from_ref(&tmp), false);
         assert!(
             spans4.iter().any(|s| s.resolved == simple),
             "expected notes.md in {spans4:?}"
@@ -1064,9 +1068,11 @@ mod tests {
 
         // 5. Non-existent bare word never falsely links
         let line5 = "This is just normal prose with hello.world and nothing real.";
-        let spans5 =
-            detect_local_paths_in_text(line5, &[], &[], std::slice::from_ref(&tmp), true);
-        assert!(spans5.is_empty(), "expected no false positives, got {spans5:?}");
+        let spans5 = detect_local_paths_in_text(line5, &[], &[], std::slice::from_ref(&tmp), true);
+        assert!(
+            spans5.is_empty(),
+            "expected no false positives, got {spans5:?}"
+        );
 
         // 6. Folder with balanced parentheses like `Projects (2026)` stays intact
         let paren_dir = tmp.join("Projects (2026)");
@@ -1074,7 +1080,11 @@ mod tests {
         invalidate_path_cache();
         let line6 = format!("Folder at {} is ready.", paren_dir.display());
         let spans6 = detect_local_paths_in_text(&line6, &[], &[], &[], false);
-        assert_eq!(spans6.len(), 1, "expected 1 span in {line6:?}, got {spans6:?}");
+        assert_eq!(
+            spans6.len(),
+            1,
+            "expected 1 span in {line6:?}, got {spans6:?}"
+        );
         assert_eq!(spans6[0].resolved, paren_dir);
 
         // 7. Multi-byte UTF-8 prose (em-dash `—`, arrows `→`, quotes `“”`, emoji `🚀`) must never panic
@@ -1091,10 +1101,8 @@ mod tests {
 
     #[test]
     fn resolve_reveal_target_falls_back_to_existing_parent_dir() {
-        let tmp = std::env::temp_dir().join(format!(
-            "gestu_reveal_fallback_test_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("gestu_reveal_fallback_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let missing = tmp.join("deleted_file.txt");
         let (target, exact) = resolve_reveal_target(&missing);

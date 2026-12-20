@@ -144,7 +144,8 @@ pub async fn run_hooks(
             }
             if !shell_allowed {
                 return HookOutcome::Block {
-                    reason: "Background PowerShell is off. A matching workspace hook cannot run.".into(),
+                    reason: "Background PowerShell is off. A matching workspace hook cannot run."
+                        .into(),
                 };
             }
             let timeout = hook
@@ -269,11 +270,16 @@ mod tests {
         std::fs::write(ws.join(".gestu/hooks.json"), cfg.to_string()).unwrap();
 
         let denied = run_hooks(&ws, false, HookEvent::PreToolUse, "fs_delete", &json!({})).await;
-        assert!(matches!(denied, HookOutcome::Block { ref reason } if reason.contains("PowerShell is off")));
-        let post_denied = run_hooks(&ws, false, HookEvent::PostToolUse, "fs_edit", &json!({})).await;
+        assert!(
+            matches!(denied, HookOutcome::Block { ref reason } if reason.contains("PowerShell is off"))
+        );
+        let post_denied =
+            run_hooks(&ws, false, HookEvent::PostToolUse, "fs_edit", &json!({})).await;
         assert!(matches!(post_denied, HookOutcome::Block { .. }));
         let pre = run_hooks(&ws, true, HookEvent::PreToolUse, "fs_delete", &json!({})).await;
-        assert!(matches!(pre, HookOutcome::Block { ref reason } if reason.contains("protected path")));
+        assert!(
+            matches!(pre, HookOutcome::Block { ref reason } if reason.contains("protected path"))
+        );
 
         let post = run_hooks(&ws, true, HookEvent::PostToolUse, "fs_edit", &json!({})).await;
         assert_eq!(

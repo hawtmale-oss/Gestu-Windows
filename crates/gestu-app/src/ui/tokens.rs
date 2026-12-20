@@ -286,12 +286,7 @@ pub fn accent_rule(palette: &GestuPalette, width_px: f32) -> Div {
         .overflow_hidden()
         .flex()
         .flex_row()
-        .child(
-            div()
-                .w(px(seg1))
-                .h_full()
-                .bg(argb_to_hsla(palette.primary)),
-        )
+        .child(div().w(px(seg1)).h_full().bg(argb_to_hsla(palette.primary)))
         .child(
             div()
                 .w(px(seg2))
@@ -434,7 +429,11 @@ pub fn page_header(
                     .child(subtitle_str),
             )
         })
-        .child(div().pt(px(GestuSpacing::XS)).child(accent_rule(palette, 56.0)))
+        .child(
+            div()
+                .pt(px(GestuSpacing::XS))
+                .child(accent_rule(palette, 56.0)),
+        )
 }
 
 /// Styled 16 px raised card container (`surface_container_low` + `1px` `outline_variant`;
@@ -456,8 +455,14 @@ pub fn pro_glow_card_plate(palette: &GestuPalette) -> Div {
     let base = div()
         .rounded(px(GestuRadius::CARD))
         .border_1()
-        .border_color(argb_alpha(palette.primary, if palette.is_oled() { 0.55 } else { 0.40 }))
-        .bg(argb_alpha(palette.primary, if palette.is_oled() { 0.07 } else { 0.05 }));
+        .border_color(argb_alpha(
+            palette.primary,
+            if palette.is_oled() { 0.55 } else { 0.40 },
+        ))
+        .bg(argb_alpha(
+            palette.primary,
+            if palette.is_oled() { 0.07 } else { 0.05 },
+        ));
     base
 }
 
@@ -586,8 +591,14 @@ mod tests {
             assert!(ratio(sem.on_status_info_container, sem.status_info_container) >= 4.5);
             assert!(ratio(sem.disabled_content, sem.disabled_container) >= 4.5);
         }
-        assert_eq!(GestuSemantics::for_palette(&DARK_PALETTE), GestuSemantics::DARK);
-        assert_eq!(GestuSemantics::for_palette(&LIGHT_PALETTE), GestuSemantics::LIGHT);
+        assert_eq!(
+            GestuSemantics::for_palette(&DARK_PALETTE),
+            GestuSemantics::DARK
+        );
+        assert_eq!(
+            GestuSemantics::for_palette(&LIGHT_PALETTE),
+            GestuSemantics::LIGHT
+        );
     }
 
     #[test]
@@ -600,8 +611,7 @@ mod tests {
         // Spec alias resolves to the same scale.
         assert_eq!(TypeScale::BODY, GestuTypeScale::BODY);
         assert!(
-            GestuTypeScale::CAPTION
-                < GestuTypeScale::SMALL
+            GestuTypeScale::CAPTION < GestuTypeScale::SMALL
                 && GestuTypeScale::SMALL < GestuTypeScale::BODY
                 && GestuTypeScale::BODY < GestuTypeScale::TITLE
                 && GestuTypeScale::TITLE < GestuTypeScale::HEADLINE
@@ -618,12 +628,18 @@ mod tests {
 
         for (i, role) in GestuFolderColor::ALL.iter().enumerate() {
             assert_eq!(GestuFolderColor::from_index(i), *role);
-            assert_eq!(GestuFolderColor::from_storage(role.storage_key()), Some(*role));
+            assert_eq!(
+                GestuFolderColor::from_storage(role.storage_key()),
+                Some(*role)
+            );
             assert_ne!(role.resolve_argb(&DARK_PALETTE), 0);
             assert_ne!(role.resolve_argb(&LIGHT_PALETTE), 0);
         }
         // Legacy hex compatibility
-        assert_eq!(GestuFolderColor::from_storage("#64B2FF"), Some(GestuFolderColor::Secondary));
+        assert_eq!(
+            GestuFolderColor::from_storage("#64B2FF"),
+            Some(GestuFolderColor::Secondary)
+        );
         assert_eq!(
             GestuFolderColor::resolve_for_stored("#64B2FF", &LIGHT_PALETTE),
             LIGHT_PALETTE.secondary

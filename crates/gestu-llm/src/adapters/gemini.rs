@@ -81,16 +81,17 @@ where
         ));
     }
     let raw_model = req.credentials.model_id.trim();
-    let model_id = raw_model
-        .strip_prefix("models/")
-        .unwrap_or(raw_model);
+    let model_id = raw_model.strip_prefix("models/").unwrap_or(raw_model);
     let model_id = if model_id.is_empty() {
         req.service.default_model.unwrap_or("gemini-4-hydrogen")
     } else {
         model_id
     };
 
-    let prepped = with_current_time(&cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS), None);
+    let prepped = with_current_time(
+        &cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS),
+        None,
+    );
     let contents = build_gemini_contents(&prepped);
 
     let mut body = json!({
@@ -140,10 +141,7 @@ where
     };
     let url = format!("{base_prefix}{model_id}:streamGenerateContent?alt=sse");
 
-    let http_req = client
-        .post(&url)
-        .header("x-goog-api-key", key)
-        .json(&body);
+    let http_req = client.post(&url).header("x-goog-api-key", key).json(&body);
 
     let first_byte_timeout = crate::adapters::effective_first_byte_timeout(
         req.service.is_on_device,
@@ -160,7 +158,11 @@ where
     if !status.is_success() {
         let code = status.as_u16();
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(LlmError::from_status_with_retry_after(code, err_body, retry_after));
+        return Err(LlmError::from_status_with_retry_after(
+            code,
+            err_body,
+            retry_after,
+        ));
     }
 
     let mut accumulator = StreamAccumulator::new();

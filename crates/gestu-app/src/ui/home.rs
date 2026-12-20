@@ -478,29 +478,96 @@ fn stamp(ms: i64) -> String {
 pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
     let private = ctrl.settings.total_privacy_mode();
     let mut panel = div()
-        .w_full().max_w(px(548.0)).pt(px(22.0)).flex().flex_col().gap(px(10.0));
-    let choice = |id: &'static str, glyph: IconName, title: &'static str, detail: String,
-                  recommended: bool, action: Box<dyn Fn() + 'static>| {
+        .w_full()
+        .max_w(px(548.0))
+        .pt(px(22.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0));
+    let choice = |id: &'static str,
+                  glyph: IconName,
+                  title: &'static str,
+                  detail: String,
+                  recommended: bool,
+                  action: Box<dyn Fn() + 'static>| {
         let accent = argb_to_hsla(p.primary);
         let hover = argb_to_hsla(p.surface_container_highest);
-        div().id(id).cursor_pointer().flex().items_center().gap(px(14.))
-            .px(px(17.)).py(px(15.)).w_full().rounded(px(17.))
-            .border_1().border_color(if recommended { argb_alpha(p.primary, 0.56) } else { hairline(p) })
-            .bg(if recommended { argb_alpha(p.primary, 0.07) } else { argb_to_hsla(p.surface_container_low) })
+        div()
+            .id(id)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .px(px(17.))
+            .py(px(15.))
+            .w_full()
+            .rounded(px(17.))
+            .border_1()
+            .border_color(if recommended {
+                argb_alpha(p.primary, 0.56)
+            } else {
+                hairline(p)
+            })
+            .bg(if recommended {
+                argb_alpha(p.primary, 0.07)
+            } else {
+                argb_to_hsla(p.surface_container_low)
+            })
             .hover(move |s| s.bg(hover))
-            .child(div().size(px(38.)).flex_shrink_0().rounded(px(12.)).flex().items_center()
-                .justify_center().bg(argb_alpha(p.primary, 0.11)).child(icon(glyph, px(19.), accent)))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.))
-                .child(div().flex().flex_wrap().items_center().gap(px(9.))
-                    .text_size(px(15.)).font_weight(FontWeight::SEMIBOLD)
-                    .text_color(argb_to_hsla(p.on_background)).child(title)
-                    .when(recommended, |row| row.child(div().rounded(px(10.)).px(px(8.)).py(px(2.))
-                        .bg(argb_alpha(p.primary, 0.14)).text_color(accent).text_size(px(11.))
-                        .child("Recommended"))))
-                .child(div().text_size(px(13.)).line_height(px(18.))
-                    .text_color(argb_to_hsla(p.on_surface_variant)).child(detail)))
+            .child(
+                div()
+                    .size(px(38.))
+                    .flex_shrink_0()
+                    .rounded(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(argb_alpha(p.primary, 0.11))
+                    .child(icon(glyph, px(19.), accent)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(9.))
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(argb_to_hsla(p.on_background))
+                            .child(title)
+                            .when(recommended, |row| {
+                                row.child(
+                                    div()
+                                        .rounded(px(10.))
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .bg(argb_alpha(p.primary, 0.14))
+                                        .text_color(accent)
+                                        .text_size(px(11.))
+                                        .child("Recommended"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .text_color(argb_to_hsla(p.on_surface_variant))
+                            .child(detail),
+                    ),
+            )
             .child(icon(IconName::ChevronRight, px(16.), accent))
-            .on_click(move |_, _, cx| { action(); cx.refresh_windows(); })
+            .on_click(move |_, _, cx| {
+                action();
+                cx.refresh_windows();
+            })
     };
     let local = ctrl.clone();
     panel = panel.child(choice(
@@ -514,8 +581,12 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
         }),
     ));
     if private {
-        return panel.child(div().text_size(px(13.)).text_color(argb_to_hsla(p.on_surface_variant))
-            .child("Total Privacy is on. Remote providers and the cloud trial are off."));
+        return panel.child(
+            div()
+                .text_size(px(13.))
+                .text_color(argb_to_hsla(p.on_surface_variant))
+                .child("Total Privacy is on. Remote providers and the cloud trial are off."),
+        );
     }
     let api = ctrl.clone();
     panel = panel.child(choice("setup-api", IconName::Key, "Use my API key",
@@ -523,13 +594,24 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
         Box::new(move || { let _ = api.ui_tx.send(UiNotification::AddApiProvider); })));
     let cloud = ctrl.clone();
     if let Ok(n @ 1..) = ctrl.free_cloud.trial_remaining() {
-        let detail = if n == 1 { "1 reply left".into() } else { format!("{n} replies left") };
+        let detail = if n == 1 {
+            "1 reply left".into()
+        } else {
+            format!("{n} replies left")
+        };
         panel = panel.child(choice("setup-cloud", IconName::Cloud, "Try Gestu Cloud",
             format!("One-time trial · {detail} · No monthly reset. Gestu Cloud receives your messages, relevant chat history, attachments and tool results."), false,
             Box::new(move || cloud.select_trial())));
     } else {
-        panel = panel.child(div().text_size(px(13.)).text_color(argb_to_hsla(p.on_surface_variant))
-            .child(format!("{} · Continue with local AI, your API key or monthly Pro.", ctrl.free_cloud.trial_label())));
+        panel = panel.child(
+            div()
+                .text_size(px(13.))
+                .text_color(argb_to_hsla(p.on_surface_variant))
+                .child(format!(
+                    "{} · Continue with local AI, your API key or monthly Pro.",
+                    ctrl.free_cloud.trial_label()
+                )),
+        );
     }
     let plans = ctrl.clone();
     panel.child(
@@ -562,7 +644,11 @@ pub fn content(
         .free_cloud
         .is_managed_instance(&ctrl.settings.current_service_id())
     {
-        if ctrl.voice_mode() { "Text sent to Gestu Cloud trial".into() } else { "Gestu Cloud trial · No monthly reset".into() }
+        if ctrl.voice_mode() {
+            "Text sent to Gestu Cloud trial".into()
+        } else {
+            "Gestu Cloud trial · No monthly reset".into()
+        }
     } else if ctrl.active_is_local() {
         "On this PC".into()
     } else {

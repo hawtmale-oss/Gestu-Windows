@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
+use crate::runtime_memory::{self, MemoryEvents, Monitor};
 use futures::StreamExt;
 use gestu_storage::models::{ChatMessage, ToolCallRecord};
 use reqwest::Client;
@@ -22,7 +23,6 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
-use crate::runtime_memory::{self, MemoryEvents, Monitor};
 
 use crate::adapters::{
     DEFAULT_SSE_CHUNK_IDLE_TIMEOUT, StreamRequest, effective_first_byte_timeout,
@@ -131,7 +131,9 @@ pub fn apply_basalt_thinking(body: &mut Value, thinking: ThinkingDepth) {
 
 /// Best-effort NVIDIA total VRAM detection in bytes via `nvidia-smi`.
 pub fn detect_nvidia_vram_bytes() -> Option<u64> {
-    gestu_model_fit::hardware::gpu_memory()?.total.checked_mul(gestu_model_fit::MIB)
+    gestu_model_fit::hardware::gpu_memory()?
+        .total
+        .checked_mul(gestu_model_fit::MIB)
 }
 
 #[derive(Debug, Deserialize)]
@@ -631,7 +633,11 @@ async fn terminate_managed_child(
     }
 }
 
-fn drain_lines_to_debug<R>(reader: R, target_name: &'static str, tail: Arc<std::sync::Mutex<Vec<String>>>) -> JoinHandle<()>
+fn drain_lines_to_debug<R>(
+    reader: R,
+    target_name: &'static str,
+    tail: Arc<std::sync::Mutex<Vec<String>>>,
+) -> JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -868,7 +874,12 @@ pub fn discover_cuda_runtime_bin_dirs(extra_roots: &[PathBuf]) -> Vec<PathBuf> {
         push_if_dir(root.join("bin"));
     }
 
-    for env_key in ["GESTU_CUDA_BIN", "CUDA_PATH", "CUDA_PATH_V13_0", "CUDA_PATH_V12_8"] {
+    for env_key in [
+        "GESTU_CUDA_BIN",
+        "CUDA_PATH",
+        "CUDA_PATH_V13_0",
+        "CUDA_PATH_V12_8",
+    ] {
         if let Ok(val) = std::env::var(env_key) {
             let p = PathBuf::from(val.trim());
             push_if_dir(p.join("bin").join("x64"));
@@ -879,9 +890,7 @@ pub fn discover_cuda_runtime_bin_dirs(extra_roots: &[PathBuf]) -> Vec<PathBuf> {
 
     #[cfg(windows)]
     {
-        let known_roots = [
-            r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA",
-        ];
+        let known_roots = [r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"];
         for known in known_roots {
             let root = PathBuf::from(known);
             push_if_dir(root.join("bin").join("x64"));
@@ -1249,11 +1258,17 @@ impl ManagedExternalChild {
         monitor: Arc<Monitor>,
         sample: gestu_model_fit::pressure::Reading,
     ) {
-        let Ok(mut state) = lifecycle.try_lock() else { return };
+        let Ok(mut state) = lifecycle.try_lock() else {
+            return;
+        };
         if state.child.is_none() || !monitor.current(&state.monitor) {
             return;
         }
-        if state.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_)))) {
+        if state
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+        {
             state.shutdown().await;
             *write_recover(status) = LocalEngineStatusSnapshot {
                 state: LocalEngineState::Error,
@@ -1379,8 +1394,7 @@ impl LocalBasaltEngine {
     }
 
     pub fn set_basalt_exe_path(&self, path: String) {
-        write_recover(&self.inner.config)
-            .basalt_exe_path = path.trim().to_string();
+        write_recover(&self.inner.config).basalt_exe_path = path.trim().to_string();
     }
 
     pub fn set_launch_overrides(&self, context_tokens: u32, kv_cache_mode: String) {
@@ -1443,14 +1457,14 @@ impl LocalBasaltEngine {
             snap.last_error = None;
         }
 
-        let extra_dirs = read_recover(&self.inner.extra_search_dirs)
-            .clone();
+        let extra_dirs = read_recover(&self.inner.extra_search_dirs).clone();
         let basalt_exe = find_basalt_executable(
             (!cfg.basalt_exe_path.trim().is_empty()).then_some(cfg.basalt_exe_path.as_str()),
             &extra_dirs,
         )
         .ok_or_else(|| {
-            let msg = "Choose the installed basalt.exe in Settings → Local AI, or add it to PATH.".to_string();
+            let msg = "Choose the installed basalt.exe in Settings → Local AI, or add it to PATH."
+                .to_string();
             let mut snap = write_recover(&self.inner.status);
             snap.state = LocalEngineState::Error;
             snap.last_error = Some(msg.clone());
@@ -1522,7 +1536,8 @@ impl LocalBasaltEngine {
             .take()
             .map(|r| drain_lines_to_debug(r, "basalt_server", tail.clone()));
 
-        let timeout = Duration::from_millis(self.inner.health_timeout_ms.load(Ordering::SeqCst) as u64);
+        let timeout =
+            Duration::from_millis(self.inner.health_timeout_ms.load(Ordering::SeqCst) as u64);
         let health = wait_for_basalt_healthy(
             &self.inner.client,
             &mut child,
@@ -1541,13 +1556,26 @@ impl LocalBasaltEngine {
                     .and_then(|s| s.to_str())
                     .unwrap_or("basalt")
                     .to_string();
-                let resolved_name = if model_name.is_empty() { stem.clone() } else { model_name };
+                let resolved_name = if model_name.is_empty() {
+                    stem.clone()
+                } else {
+                    model_name
+                };
                 st.child = Some(child);
-                st.monitor = Some(Monitor::spawn(&self.inner, true, |inner, session, sample| async move {
-                    ManagedExternalChild::memory_tick(
-                        &inner.lifecycle, &inner.status, &inner.memory_events, session, sample,
-                    ).await;
-                }));
+                st.monitor = Some(Monitor::spawn(
+                    &self.inner,
+                    true,
+                    |inner, session, sample| async move {
+                        ManagedExternalChild::memory_tick(
+                            &inner.lifecycle,
+                            &inner.status,
+                            &inner.memory_events,
+                            session,
+                            sample,
+                        )
+                        .await;
+                    },
+                ));
                 st.stdout_task = stdout_task;
                 st.stderr_task = stderr_task;
                 st.base_url = Some(base_url.clone());
@@ -1642,7 +1670,10 @@ fn format_basalt_startup_error(
     logs_tail: &str,
 ) -> String {
     let lower = logs_tail.to_ascii_lowercase();
-    if lower.contains("sm_120") || lower.contains("compute capability") || lower.contains("blackwell") {
+    if lower.contains("sm_120")
+        || lower.contains("compute capability")
+        || lower.contains("blackwell")
+    {
         return format!(
             "Basalt binary rejected this GPU architecture ({logs_tail}). Choose a Basalt build compatible with your GPU in Settings → Local AI."
         );
@@ -1692,7 +1723,10 @@ async fn wait_for_basalt_healthy(
             && let Ok(val) = resp.json::<Value>().await
         {
             let loaded = val.get("loaded").and_then(|v| v.as_bool()).unwrap_or(true);
-            let loading = val.get("loading").and_then(|v| v.as_bool()).unwrap_or(false);
+            let loading = val
+                .get("loading")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if loaded && !loading {
                 let model = val
                     .get("model")
@@ -2061,9 +2095,15 @@ impl LocalSafeTensorsEngine {
 
     pub fn status_snapshot(&self) -> LocalEngineStatusSnapshot {
         if let Some((path, owner)) = read_recover(&self.inner.delegated_to_basalt).as_ref() {
-            let Some(owner) = owner.upgrade() else { return LocalEngineStatusSnapshot::default() };
+            let Some(owner) = owner.upgrade() else {
+                return LocalEngineStatusSnapshot::default();
+            };
             let live = read_recover(&owner.status).clone();
-            if live.active_model_path.as_ref().is_some_and(|active| active != path) {
+            if live
+                .active_model_path
+                .as_ref()
+                .is_some_and(|active| active != path)
+            {
                 return LocalEngineStatusSnapshot::default();
             }
             return live;
@@ -2073,7 +2113,8 @@ impl LocalSafeTensorsEngine {
 
     pub fn delegated_basalt_path(&self) -> Option<PathBuf> {
         read_recover(&self.inner.delegated_to_basalt)
-            .as_ref().map(|(path, _)| path.clone())
+            .as_ref()
+            .map(|(path, _)| path.clone())
     }
 
     pub async fn shutdown(&self) {
@@ -2159,8 +2200,7 @@ impl LocalSafeTensorsEngine {
             snap.last_error = None;
         }
 
-        let extra_dirs = read_recover(&self.inner.extra_search_dirs)
-            .clone();
+        let extra_dirs = read_recover(&self.inner.extra_search_dirs).clone();
         let runtime = discover_safetensors_runtime(
             (!cfg.runtime_cmd.trim().is_empty()).then_some(cfg.runtime_cmd.as_str()),
             &extra_dirs,
@@ -2212,7 +2252,10 @@ impl LocalSafeTensorsEngine {
         }
 
         let mut child = cmd.spawn().map_err(|e| {
-            let msg = format!("Failed to spawn SafeTensors runtime {}: {e}", program.display());
+            let msg = format!(
+                "Failed to spawn SafeTensors runtime {}: {e}",
+                program.display()
+            );
             let mut snap = write_recover(&self.inner.status);
             snap.state = LocalEngineState::Error;
             snap.last_error = Some(msg.clone());
@@ -2235,7 +2278,8 @@ impl LocalSafeTensorsEngine {
             .take()
             .map(|r| drain_lines_to_debug(r, "safetensors_server", tail.clone()));
 
-        let timeout = Duration::from_millis(self.inner.health_timeout_ms.load(Ordering::SeqCst) as u64);
+        let timeout =
+            Duration::from_millis(self.inner.health_timeout_ms.load(Ordering::SeqCst) as u64);
         let ready = wait_for_openai_models_ready(
             &self.inner.client,
             &mut child,
@@ -2259,11 +2303,20 @@ impl LocalSafeTensorsEngine {
                 };
                 let ctx_tokens = meta.context_length.unwrap_or(32_768).min(1_048_576);
                 st.child = Some(child);
-                st.monitor = Some(Monitor::spawn(&self.inner, true, |inner, session, sample| async move {
-                    ManagedExternalChild::memory_tick(
-                        &inner.lifecycle, &inner.status, &inner.memory_events, session, sample,
-                    ).await;
-                }));
+                st.monitor = Some(Monitor::spawn(
+                    &self.inner,
+                    true,
+                    |inner, session, sample| async move {
+                        ManagedExternalChild::memory_tick(
+                            &inner.lifecycle,
+                            &inner.status,
+                            &inner.memory_events,
+                            session,
+                            sample,
+                        )
+                        .await;
+                    },
+                ));
                 st.stdout_task = stdout_task;
                 st.stderr_task = stderr_task;
                 st.base_url = Some(base_url.clone());
@@ -2540,7 +2593,9 @@ impl LocalModelManager {
 
         let snap = match target_format {
             LocalModelFormat::Gguf => {
-                self.llama.ensure_started(model_id_or_path, cancel_rx).await?
+                self.llama
+                    .ensure_started(model_id_or_path, cancel_rx)
+                    .await?
             }
             LocalModelFormat::Basalt => {
                 let path = resolved
@@ -2584,15 +2639,16 @@ impl LocalModelManager {
                     self.llama.shutdown().await;
                 }
                 *write_recover(&self.active_format) = Some(LocalModelFormat::Basalt);
-                self.basalt.stream_chat(path, req, cancel_rx, on_event).await
+                self.basalt
+                    .stream_chat(path, req, cancel_rx, on_event)
+                    .await
             }
             Some(LocalModelFormat::SafeTensors) => {
                 let path = &resolved.as_ref().unwrap().file_path;
                 if self.active_format() == Some(LocalModelFormat::Gguf) {
                     self.llama.shutdown().await;
                 }
-                *write_recover(&self.active_format) =
-                    Some(LocalModelFormat::SafeTensors);
+                *write_recover(&self.active_format) = Some(LocalModelFormat::SafeTensors);
                 self.safetensors
                     .stream_chat(path, Some(&self.basalt), req, cancel_rx, on_event)
                     .await
@@ -2635,9 +2691,17 @@ mod tests {
             let (lifecycle, status, events) = if delegated {
                 *write_recover(&hf.inner.delegated_to_basalt) =
                     Some((PathBuf::from("dummy.basalt"), Arc::downgrade(&basalt.inner)));
-                (&basalt.inner.lifecycle, &basalt.inner.status, &basalt.inner.memory_events)
+                (
+                    &basalt.inner.lifecycle,
+                    &basalt.inner.status,
+                    &basalt.inner.memory_events,
+                )
             } else {
-                (&hf.inner.lifecycle, &hf.inner.status, &hf.inner.memory_events)
+                (
+                    &hf.inner.lifecycle,
+                    &hf.inner.status,
+                    &hf.inner.memory_events,
+                )
             };
             let session = Monitor::new(true);
             {
@@ -2646,13 +2710,19 @@ mod tests {
                 state.monitor = Some(session.clone());
                 write_recover(status).state = LocalEngineState::Ready;
             }
-            ManagedExternalChild::memory_tick(lifecycle, status, events, session.clone(), low()).await;
+            ManagedExternalChild::memory_tick(lifecycle, status, events, session.clone(), low())
+                .await;
             assert_eq!(hf.status_snapshot().state, LocalEngineState::Ready);
             assert!(lifecycle.lock().await.is_alive());
             ManagedExternalChild::memory_tick(lifecycle, status, events, session, critical()).await;
             assert!(lifecycle.lock().await.is_alive());
             assert_eq!(hf.status_snapshot().state, LocalEngineState::Ready);
-            assert!(hf.status_snapshot().memory_status.unwrap().contains("advisory"));
+            assert!(
+                hf.status_snapshot()
+                    .memory_status
+                    .unwrap()
+                    .contains("advisory")
+            );
             lifecycle.lock().await.shutdown().await;
         }
     }
@@ -2670,7 +2740,11 @@ mod tests {
         let serve_dir = root.join("serve");
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&serve_dir).unwrap();
-        let exe = bin_dir.join(if cfg!(windows) { "basalt.exe" } else { "basalt" });
+        let exe = bin_dir.join(if cfg!(windows) {
+            "basalt.exe"
+        } else {
+            "basalt"
+        });
         std::fs::write(&exe, b"stub").unwrap();
         std::fs::write(serve_dir.join("server.py"), b"# stub").unwrap();
 
@@ -2771,7 +2845,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn safetensors_inkling_without_basalt_gives_actionable_hint_and_generic_without_runtime_explains_setup() {
+    async fn safetensors_inkling_without_basalt_gives_actionable_hint_and_generic_without_runtime_explains_setup()
+     {
         let root = make_temp_dir("gestu-st-hints");
         let inkling_dir = root.join("Inkling-2-Mini");
         std::fs::create_dir_all(&inkling_dir).unwrap();

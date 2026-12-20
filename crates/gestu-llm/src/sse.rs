@@ -266,7 +266,9 @@ impl ResponsesStreamState {
         }
     }
 
-    pub fn take_unpublished_reasoning(&mut self) -> Option<(usize, Vec<serde_json::Map<String, serde_json::Value>>)> {
+    pub fn take_unpublished_reasoning(
+        &mut self,
+    ) -> Option<(usize, Vec<serde_json::Map<String, serde_json::Value>>)> {
         let index = self.first_call_index?;
         if self.reasoning_items.is_empty() || self.reasoning_items.len() == self.published_count {
             return None;
@@ -274,7 +276,10 @@ impl ResponsesStreamState {
         self.published_count = self.reasoning_items.len();
         Some((
             index,
-            self.reasoning_items.iter().map(|(_, v)| v.clone()).collect(),
+            self.reasoning_items
+                .iter()
+                .map(|(_, v)| v.clone())
+                .collect(),
         ))
     }
 }

@@ -231,8 +231,14 @@ mod tests {
 
         // Claude Sonnet: $3/M uncached, $0.30/M cached, $15/M output.
         // 1M input (500k cached, 500k uncached) + 100k output = 0.15 + 1.50 + 1.50 = $3.15.
-        let sonnet = estimate_cost_usd("anthropic", "claude-sonnet-5-5", 1_000_000, 100_000, 500_000)
-            .expect("sonnet price");
+        let sonnet = estimate_cost_usd(
+            "anthropic",
+            "claude-sonnet-5-5",
+            1_000_000,
+            100_000,
+            500_000,
+        )
+        .expect("sonnet price");
         assert!((sonnet - 3.15).abs() < 1e-6);
 
         let savings = estimate_cache_savings_usd("anthropic", "claude-sonnet-5-5", 500_000);
@@ -257,7 +263,9 @@ mod tests {
         assert_eq!(display_model_name("meta", "gestu-free-flash"), "Gestu Free");
         assert_eq!(display_model_name("meta", "gestu-pro-flash"), "Gestu Pro");
         assert_eq!(
-            short_model_label("openai", "very-long-model-name-that-exceeds-24-chars").chars().count(),
+            short_model_label("openai", "very-long-model-name-that-exceeds-24-chars")
+                .chars()
+                .count(),
             24
         );
     }

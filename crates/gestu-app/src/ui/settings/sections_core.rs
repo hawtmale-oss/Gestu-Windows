@@ -1,8 +1,8 @@
 //! Settings Sections: General, Theme & Canvas, Agent/Soul/Memory, and Voice & Audio.
 
-use std::sync::{Arc, RwLock};
 use crate::turn_runtime::{read_recover, write_recover};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
 
 use gestu_storage::import_export::{ImportSection, export_to_json, merge_from_json};
 use gestu_storage::memory::{DailyMemoryLogStore, MemoryConsentQueueStore};
@@ -20,9 +20,9 @@ use crate::ui::tokens::{GestuRadius, GestuSemantics, page_header, pill_switch};
 
 use super::backup_crypto::{decrypt_backup_bytes, encrypt_backup_gss1, encrypt_portable_backup};
 use super::components::{
-    BadgeTone, DropdownOption, action_pill, action_pill_icon, card_header, chip_pill,
-    field_label, settings_card_with, settings_dropdown, settings_slider, slider_drag_state,
-    status_badge, themed_input_box, themed_textarea_box, toggle_row,
+    BadgeTone, DropdownOption, action_pill, action_pill_icon, card_header, chip_pill, field_label,
+    settings_card_with, settings_dropdown, settings_slider, slider_drag_state, status_badge,
+    themed_input_box, themed_textarea_box, toggle_row,
 };
 use super::rail::section_meta;
 use super::search::card_ids;
@@ -999,12 +999,12 @@ pub fn render_theme(
     let s_in = inputs.custom_secondary.clone();
     let b_in = inputs.custom_bg.clone();
 
-    let p_swatch = parse_hex_argb(&ctrl.settings.custom_theme_primary_hex())
-        .unwrap_or(palette.primary);
-    let s_swatch = parse_hex_argb(&ctrl.settings.custom_theme_secondary_hex())
-        .unwrap_or(palette.secondary);
-    let b_swatch = parse_hex_argb(&ctrl.settings.custom_theme_background_hex())
-        .unwrap_or(palette.background);
+    let p_swatch =
+        parse_hex_argb(&ctrl.settings.custom_theme_primary_hex()).unwrap_or(palette.primary);
+    let s_swatch =
+        parse_hex_argb(&ctrl.settings.custom_theme_secondary_hex()).unwrap_or(palette.secondary);
+    let b_swatch =
+        parse_hex_argb(&ctrl.settings.custom_theme_background_hex()).unwrap_or(palette.background);
 
     let scale_presets: &[(f32, &str)] = &[
         (0.85, "85%"),
@@ -1686,7 +1686,11 @@ pub fn render_voice(
             0
         };
         let label = if sv.is_multi_speaker() {
-            format!("{} ({}) · Sherpa-ONNX", sv.display_name, sv.speaker_name(sid))
+            format!(
+                "{} ({}) · Sherpa-ONNX",
+                sv.display_name,
+                sv.speaker_name(sid)
+            )
         } else {
             format!("{} · Sherpa-ONNX", sv.display_name)
         };

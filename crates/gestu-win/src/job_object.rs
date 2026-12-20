@@ -18,7 +18,8 @@ unsafe impl Sync for WindowsJobObject {}
 impl WindowsJobObject {
     pub fn create() -> Result<Self, String> {
         unsafe {
-            let handle = CreateJobObjectW(None, None).map_err(|e| format!("CreateJobObjectW: {e}"))?;
+            let handle =
+                CreateJobObjectW(None, None).map_err(|e| format!("CreateJobObjectW: {e}"))?;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             SetInformationJobObject(

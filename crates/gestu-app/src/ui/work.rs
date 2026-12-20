@@ -25,7 +25,7 @@ pub fn show(ctrl: &AppController, open: bool) {
     ctrl.set_composer_menu(None);
     if open {
         if super::workspace::panel(*read_recover(&ctrl.active_route)) {
-            super::workspace::open(ctrl,crate::state::AppRoute::Chat);
+            super::workspace::open(ctrl, crate::state::AppRoute::Chat);
         }
         ctrl.today_drawer_open.store(false, Ordering::SeqCst);
         ctrl.side_chat_set_open(false);

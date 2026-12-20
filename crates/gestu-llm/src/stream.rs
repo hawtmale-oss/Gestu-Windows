@@ -115,7 +115,8 @@ impl QuotaStatus {
             .unwrap_or_default()
             .trim()
             .to_string();
-        let used_tokens = header_fn("X-Gestu-Quota-Used").and_then(|s| s.trim().parse::<i64>().ok());
+        let used_tokens =
+            header_fn("X-Gestu-Quota-Used").and_then(|s| s.trim().parse::<i64>().ok());
         let limit_tokens = header_fn("X-Gestu-Quota-Limit")
             .and_then(|s| s.trim().parse::<i64>().ok())
             .filter(|&v| v > 0);
@@ -211,7 +212,8 @@ impl LlmError {
         body: String,
         retry_after_secs: Option<u64>,
     ) -> Self {
-        if let Some(siwc_msg) = crate::subscription_auth::friendly_openai_siwc_error(status, &body) {
+        if let Some(siwc_msg) = crate::subscription_auth::friendly_openai_siwc_error(status, &body)
+        {
             return if status == 429 {
                 Self::RateLimited(siwc_msg)
             } else {
@@ -275,7 +277,10 @@ impl LlmError {
     }
 
     pub fn is_fallback_eligible(&self) -> bool {
-        !matches!(self, Self::Cancelled | Self::TotalPrivacyBlocked(_) | Self::MemoryPressure(_))
+        !matches!(
+            self,
+            Self::Cancelled | Self::TotalPrivacyBlocked(_) | Self::MemoryPressure(_)
+        )
     }
 
     pub fn rejected_previous_response_id(&self) -> bool {
@@ -665,7 +670,8 @@ impl ThinkTagExtractor {
                     break;
                 }
 
-                if let Some((tag_pos, open_tag, close_tag)) = find_earliest_open_tag(&self.pending) {
+                if let Some((tag_pos, open_tag, close_tag)) = find_earliest_open_tag(&self.pending)
+                {
                     if tag_pos > 0 {
                         out.push(StreamEvent::Text(self.pending[..tag_pos].to_string()));
                     }
@@ -732,7 +738,14 @@ mod think_tag_tests {
         let mut ex = ThinkTagExtractor::new();
         let mut text = String::new();
         let mut reasoning = String::new();
-        for piece in ["<thi", "nk>step ", "1</th", "ink>\n\nHello ", "[THI", "NK]more[/THINK]\nworld!"] {
+        for piece in [
+            "<thi",
+            "nk>step ",
+            "1</th",
+            "ink>\n\nHello ",
+            "[THI",
+            "NK]more[/THINK]\nworld!",
+        ] {
             for ev in ex.push(piece) {
                 match ev {
                     StreamEvent::Text(t) => text.push_str(&t),

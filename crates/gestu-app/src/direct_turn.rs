@@ -14,21 +14,35 @@ pub(super) fn select(text: &str, voice: bool) -> Option<DirectTurn> {
     let text = text.trim();
     // Only a spoken approval for a self-contained short draft. Keep the
     // normal tool path for research, files, delivery and multi-step work.
-    if voice && let Some((brief, receipt)) = text.split_once("\n\nThe user just approved this step in the voice conversation.") {
-        static DRAFT: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    if voice
+        && let Some((brief, receipt)) =
+            text.split_once("\n\nThe user just approved this step in the voice conversation.")
+    {
+        static DRAFT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
             r"(?i)^(?:draft|write|compose|create|prepare)\b.*\b(?:notice|announcement|message|reminder|invitation|greeting|caption|blurb|paragraph|note)\b"
-        ).unwrap());
-        static SHORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        ).unwrap()
+        });
+        static SHORT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
             r"(?i)\b(?:short|brief|one[ -]sentence|single[ -]sentence|1[ -]sentence|two[ -]sentences?)\b"
-        ).unwrap());
-        static EXTERNAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        ).unwrap()
+        });
+        static EXTERNAL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
             r"(?i)(?:[/\\@]|\b(?:from|based on|using|search|research|find|check|look up|latest|current|verify|read|open|update|edit|save|export|create a file|print|copy|file|folder|document|calendar|website|inbox|screen|browser|clipboard|send|post|publish|share|email|forward|submit|upload|schedule|then)\b)"
-        ).unwrap());
-        if brief.len() <= 360 && !brief.contains(['\n', ';', '\u{60}'])
-            && DRAFT.is_match(brief) && (SHORT.is_match(brief) || SHORT.is_match(receipt))
+        ).unwrap()
+        });
+        if brief.len() <= 360
+            && !brief.contains(['\n', ';', '\u{60}'])
+            && DRAFT.is_match(brief)
+            && (SHORT.is_match(brief) || SHORT.is_match(receipt))
             && !EXTERNAL.is_match(brief)
         {
-            return Some(DirectTurn { route: Route::BriefVoice, acknowledgement: String::new() });
+            return Some(DirectTurn {
+                route: Route::BriefVoice,
+                acknowledgement: String::new(),
+            });
         }
     }
     if text.is_empty() || text.len() > 400 || text.contains(['\n', ';', '\u{60}']) {
@@ -157,7 +171,11 @@ mod tests {
     }
     #[test]
     fn voice_drafts_skip_tools_only_for_standalone_writing() {
-        let handoff = |s: &str| format!("{s}\n\nThe user just approved this step in the voice conversation. Preserve the agreed restrictions.");
+        let handoff = |s: &str| {
+            format!(
+                "{s}\n\nThe user just approved this step in the voice conversation. Preserve the agreed restrictions."
+            )
+        };
         let simple = handoff("Draft a one-sentence notice for Thursday at 7 in the library.");
         assert_eq!(select(&simple, true).unwrap().route, Route::BriefVoice);
         assert!(select(&simple, false).is_none());
@@ -166,7 +184,7 @@ mod tests {
             "Draft a short reminder from my calendar.",
             "Write a one-sentence announcement after checking the website.",
             "Create a brief note and save it in the folder.",
-            "Draft a technical report."
+            "Draft a technical report.",
         ] {
             assert!(select(&handoff(task), true).is_none());
         }

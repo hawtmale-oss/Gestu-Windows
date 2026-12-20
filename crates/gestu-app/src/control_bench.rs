@@ -176,21 +176,32 @@ async fn local_control_benchmark() {
         for (const k of ['pointermove','pointerdown','click']) document.getElementById('green').addEventListener(k,()=>window.log.push(k));
         return true;
     "#.into()).await.unwrap();
-    for target in [(Some(1),None,None),(None,Some("#green".to_string()),None),
-                   (None,None,Some("Green 147".to_string()))] {
-        driver.snapshot(500,10,None,false).await.unwrap();
-        driver.eval_js("window.log=[];return true;".into()).await.unwrap();
-        let (idx,sel,txt)=target;
-        let hovered=driver.hover(idx,sel.clone(),txt.clone()).await.unwrap();
-        assert_eq!(hovered["hovered"],true);
-        let after=driver.eval_js("return window.log;".into()).await.unwrap();
-        let events=after["result"].as_array().unwrap();
-        assert!(events.iter().all(|e|e=="pointermove"),"{after}");
-        if idx.is_some() { assert!(!events.is_empty(),"{engine} {after}"); }
-        let click=driver.click(idx,sel,txt).await.unwrap();
-        assert_eq!(click["success"],true,"{click}");
-        let result=driver.eval_js("return window.log.filter(e=>e==='click').length;".into()).await.unwrap();
-        assert_eq!(result["result"],1,"{engine} {result}");
+    for target in [
+        (Some(1), None, None),
+        (None, Some("#green".to_string()), None),
+        (None, None, Some("Green 147".to_string())),
+    ] {
+        driver.snapshot(500, 10, None, false).await.unwrap();
+        driver
+            .eval_js("window.log=[];return true;".into())
+            .await
+            .unwrap();
+        let (idx, sel, txt) = target;
+        let hovered = driver.hover(idx, sel.clone(), txt.clone()).await.unwrap();
+        assert_eq!(hovered["hovered"], true);
+        let after = driver.eval_js("return window.log;".into()).await.unwrap();
+        let events = after["result"].as_array().unwrap();
+        assert!(events.iter().all(|e| e == "pointermove"), "{after}");
+        if idx.is_some() {
+            assert!(!events.is_empty(), "{engine} {after}");
+        }
+        let click = driver.click(idx, sel, txt).await.unwrap();
+        assert_eq!(click["success"], true, "{click}");
+        let result = driver
+            .eval_js("return window.log.filter(e=>e==='click').length;".into())
+            .await
+            .unwrap();
+        assert_eq!(result["result"], 1, "{engine} {result}");
     }
     println!("Verified one click per hover/click pair for {engine}");
     drop(process);

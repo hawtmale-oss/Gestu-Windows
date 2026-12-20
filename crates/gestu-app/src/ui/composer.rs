@@ -4,9 +4,9 @@
 //! Both pickers open cleanly above the composer (clearing the textarea) or below the header pill,
 //! and close on a click anywhere else; the shell draws the click-away layer while one is open.
 
+use crate::turn_runtime::{read_recover, write_recover};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use crate::turn_runtime::{read_recover, write_recover};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{
@@ -178,7 +178,6 @@ fn chip(
 fn popover_panel(palette: &GestuPalette, width: f32) -> gpui_kit::Div {
     div()
         .w(px(width))
-
         .p(px(GestuSpacing::COMPACT))
         .rounded(px(GestuRadius::CARD))
         .border_1()
@@ -322,8 +321,7 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
 
     let row_for = |choice: ModelChoice, idx: usize| -> AnyElement {
         let c = ctrl.clone();
-        let busy =
-            choice.active && loading && matches!(choice.kind, ModelChoiceKind::LocalFile(_));
+        let busy = choice.active && loading && matches!(choice.kind, ModelChoiceKind::LocalFile(_));
         let lead = match &choice.kind {
             ModelChoiceKind::Instance(_) => IconName::Cloud,
             ModelChoiceKind::LocalFile(_) => IconName::Cpu,
@@ -362,8 +360,7 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
                 .line_height(px(17.0))
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(if folders.is_empty() {
-                    "Add a folder of local models to run them in place."
-                        .to_string()
+                    "Add a folder of local models to run them in place.".to_string()
                 } else {
                     format!("No models found in {}.", folders.join(", "))
                 }),
@@ -439,20 +436,22 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
                 cx.refresh_windows();
             },
         ))
-        .when(!ctrl.settings.total_privacy_mode(), |panel| panel.child(menu_row(
-            "model-api".into(),
-            IconName::Key,
-            "Use my API key…".into(),
-            None,
-            false,
-            false,
-            palette,
-            move |_, cx| {
-                api.set_composer_menu(None);
-                let _ = api.ui_tx.send(UiNotification::AddApiProvider);
-                cx.refresh_windows();
-            },
-        )))
+        .when(!ctrl.settings.total_privacy_mode(), |panel| {
+            panel.child(menu_row(
+                "model-api".into(),
+                IconName::Key,
+                "Use my API key…".into(),
+                None,
+                false,
+                false,
+                palette,
+                move |_, cx| {
+                    api.set_composer_menu(None);
+                    let _ = api.ui_tx.send(UiNotification::AddApiProvider);
+                    cx.refresh_windows();
+                },
+            ))
+        })
         .child(menu_row(
             "model-local-settings".into(),
             IconName::Cpu,
@@ -524,7 +523,12 @@ fn float_from_chip(ctrl: &AppController, body: gpui_kit::Div, upward: bool) -> A
     float_from_chip_aligned(ctrl, body, upward, false)
 }
 
-fn float_from_chip_aligned(ctrl: &AppController, body: gpui_kit::Div, upward: bool, align_right: bool) -> AnyElement {
+fn float_from_chip_aligned(
+    ctrl: &AppController,
+    body: gpui_kit::Div,
+    upward: bool,
+    align_right: bool,
+) -> AnyElement {
     let geom = ctrl.current_geometry();
     let max_w = (geom.width - 28.).max(160.);
     let max_h = (geom.height - 74.).clamp(120., 420.);
@@ -544,10 +548,17 @@ fn float_from_chip_aligned(ctrl: &AppController, body: gpui_kit::Div, upward: bo
                     .anchor(anchor)
                     .offset(offset)
                     .snap_to_window_with_margin(px(12.0))
-                    .child(div().id("composer-popover").occlude()
-                        .max_w(px(max_w)).max_h(px(max_h)).overflow_y_scroll()
-                        .rounded(px(GestuRadius::CARD)).shadow_lg()
-                        .child(body.max_w(px(max_w)).flex_shrink_0())),
+                    .child(
+                        div()
+                            .id("composer-popover")
+                            .occlude()
+                            .max_w(px(max_w))
+                            .max_h(px(max_h))
+                            .overflow_y_scroll()
+                            .rounded(px(GestuRadius::CARD))
+                            .shadow_lg()
+                            .child(body.max_w(px(max_w)).flex_shrink_0()),
+                    ),
             )
             .with_priority(2),
         )
@@ -628,12 +639,18 @@ pub fn model_chip_sized(
         .min_w_0()
         .flex_shrink_1()
         .child(
-            chip("composer-model-chip", lead, model, palette, open, max_label_w).on_click(
-                move |_, _, cx| {
-                    c.toggle_composer_menu(ComposerMenu::Model);
-                    cx.refresh_windows();
-                },
-            ),
+            chip(
+                "composer-model-chip",
+                lead,
+                model,
+                palette,
+                open,
+                max_label_w,
+            )
+            .on_click(move |_, _, cx| {
+                c.toggle_composer_menu(ComposerMenu::Model);
+                cx.refresh_windows();
+            }),
         )
         .when(open, |el| {
             el.child(float_from_chip(ctrl, model_menu_body(ctrl, palette), true))
@@ -665,18 +682,12 @@ pub fn header_model_pill_sized(
         .min_w_0()
         .flex_shrink_1()
         .child(
-            chip(
-                "header-model-pill",
-                lead,
-                label,
-                palette,
-                open,
-                max_label_w,
-            )
-            .on_click(move |_, _, cx| {
-                c.toggle_composer_menu(ComposerMenu::HeaderModel);
-                cx.refresh_windows();
-            }),
+            chip("header-model-pill", lead, label, palette, open, max_label_w).on_click(
+                move |_, _, cx| {
+                    c.toggle_composer_menu(ComposerMenu::HeaderModel);
+                    cx.refresh_windows();
+                },
+            ),
         )
         .when(open, |el| {
             el.child(float_from_chip(ctrl, model_menu_body(ctrl, palette), false))
@@ -712,7 +723,11 @@ pub fn thinking_chip(ctrl: &Arc<AppController>, palette: &GestuPalette) -> Optio
                 ),
             )
             .when(open, |el| {
-                el.child(float_from_chip(ctrl, thinking_menu_body(ctrl, palette), true))
+                el.child(float_from_chip(
+                    ctrl,
+                    thinking_menu_body(ctrl, palette),
+                    true,
+                ))
             })
             .into_any_element(),
     )
@@ -792,14 +807,22 @@ pub fn memory_writes_chip(
             argb_to_hsla(palette.surface_container),
             argb_to_hsla(palette.on_surface_variant),
             IconName::Bookmark,
-            if compact { "Mem · On" } else { "Memories · On" },
+            if compact {
+                "Mem · On"
+            } else {
+                "Memories · On"
+            },
         )
     } else {
         (
             argb_to_hsla(sem.status_warn_container),
             argb_to_hsla(sem.on_status_warn_container),
             IconName::Pause,
-            if compact { "Mem · Off" } else { "Memories · Off" },
+            if compact {
+                "Mem · Off"
+            } else {
+                "Memories · Off"
+            },
         )
     };
     div()
@@ -867,12 +890,32 @@ pub fn header_overflow_button(
     let agent_ctrl = ctrl.clone();
     let panel_enabled = super::agents::enabled(ctrl);
     let body = popover_panel(palette, panel_w)
-        .child(menu_row("header-work".into(), IconName::ListChecks, "Work".into(),
-            Some("Tasks, artifacts and files created".into()), work_enabled, false, palette,
-            move |_,cx| { super::work::show(&work_ctrl, !work_enabled); cx.refresh_windows(); }))
-        .child(menu_row("header-agents".into(), IconName::Bot, "Subagents".into(),
-            Some("Show progress and results on the right".into()), panel_enabled, false, palette,
-            move |_,cx| { super::agents::show(&agent_ctrl, !panel_enabled); cx.refresh_windows(); }))
+        .child(menu_row(
+            "header-work".into(),
+            IconName::ListChecks,
+            "Work".into(),
+            Some("Tasks, artifacts and files created".into()),
+            work_enabled,
+            false,
+            palette,
+            move |_, cx| {
+                super::work::show(&work_ctrl, !work_enabled);
+                cx.refresh_windows();
+            },
+        ))
+        .child(menu_row(
+            "header-agents".into(),
+            IconName::Bot,
+            "Subagents".into(),
+            Some("Show progress and results on the right".into()),
+            panel_enabled,
+            false,
+            palette,
+            move |_, cx| {
+                super::agents::show(&agent_ctrl, !panel_enabled);
+                cx.refresh_windows();
+            },
+        ))
         .child(section_label("Session Controls", palette))
         .child(menu_row(
             "hdr-ovf-memory-writes".into(),
@@ -1046,7 +1089,8 @@ pub fn composer_overflow_button(
     };
 
     let panel_w = (win_width_px - 24.0).clamp(240.0, 290.0);
-    let mut body = popover_panel(palette, panel_w).child(section_label("Composer Options", palette));
+    let mut body =
+        popover_panel(palette, panel_w).child(section_label("Composer Options", palette));
 
     if include_memory {
         let c_mem = ctrl.clone();
@@ -1143,11 +1187,9 @@ pub fn composer_overflow_button(
                 Some("Click to warm up local model".to_string()),
                 true,
             ),
-            LocalEngineBadge::Loading(secs) => (
-                format!("Loading local model · {secs}s"),
-                None,
-                false,
-            ),
+            LocalEngineBadge::Loading(secs) => {
+                (format!("Loading local model · {secs}s"), None, false)
+            }
             LocalEngineBadge::Ready(tps) => (
                 match tps {
                     Some(t) => format!("Local engine · Ready ({t:.0} tok/s)"),
@@ -1316,7 +1358,11 @@ pub fn harness_overflow_button(
         .child(menu_row(
             "har-ovf-plan".into(),
             IconName::Compass,
-            if plan_mode { "Plan Mode: On".into() } else { "Plan Mode".into() },
+            if plan_mode {
+                "Plan Mode: On".into()
+            } else {
+                "Plan Mode".into()
+            },
             None,
             plan_mode,
             false,
@@ -1329,7 +1375,11 @@ pub fn harness_overflow_button(
         .child(menu_row(
             "har-ovf-follow".into(),
             IconName::Eye,
-            if follow_enabled { "Follow: On".into() } else { "Follow".into() },
+            if follow_enabled {
+                "Follow: On".into()
+            } else {
+                "Follow".into()
+            },
             None,
             follow_enabled,
             false,
@@ -1342,7 +1392,11 @@ pub fn harness_overflow_button(
         .child(menu_row(
             "har-ovf-split".into(),
             IconName::Layers,
-            if split_on { "Split Preview: On".into() } else { "Split Preview".into() },
+            if split_on {
+                "Split Preview: On".into()
+            } else {
+                "Split Preview".into()
+            },
             None,
             split_on,
             false,
@@ -1359,7 +1413,11 @@ pub fn harness_overflow_button(
             } else {
                 IconName::PanelRightOpen
             },
-            if inspector_open { "Hide Inspector".into() } else { "Show Inspector".into() },
+            if inspector_open {
+                "Hide Inspector".into()
+            } else {
+                "Show Inspector".into()
+            },
             None,
             inspector_open,
             false,
@@ -1464,22 +1522,45 @@ pub fn local_engine_pill(ctrl: &Arc<AppController>, palette: &GestuPalette) -> O
 }
 
 pub fn reply_actions(
-    ctrl: &Arc<AppController>, palette: &GestuPalette, index: usize, compact: bool,
-    regenerate: impl IntoElement, branch: impl IntoElement,
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    index: usize,
+    compact: bool,
+    regenerate: impl IntoElement,
+    branch: impl IntoElement,
 ) -> AnyElement {
     if !compact {
-        return div().flex().items_center().gap(px(2.)).child(regenerate).child(branch).into_any_element();
+        return div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(regenerate)
+            .child(branch)
+            .into_any_element();
     }
     let which = ComposerMenu::ReplyActions(index);
     let open = ctrl.composer_menu() == Some(which);
     let c = ctrl.clone();
-    div().relative().flex_shrink_0()
-        .child(dot_menu_trigger(SharedString::from(format!("reply-options-{index}")), open, None, palette, move |_,cx| {
-            c.toggle_composer_menu(which);
-            cx.refresh_windows();
-        }))
-        .when(open, |el| el.child(float_from_chip(ctrl,
-            popover_panel(palette, 166.).child(regenerate).child(branch), false)))
+    div()
+        .relative()
+        .flex_shrink_0()
+        .child(dot_menu_trigger(
+            SharedString::from(format!("reply-options-{index}")),
+            open,
+            None,
+            palette,
+            move |_, cx| {
+                c.toggle_composer_menu(which);
+                cx.refresh_windows();
+            },
+        ))
+        .when(open, |el| {
+            el.child(float_from_chip(
+                ctrl,
+                popover_panel(palette, 166.).child(regenerate).child(branch),
+                false,
+            ))
+        })
         .into_any_element()
 }
 
@@ -1487,16 +1568,34 @@ pub fn reply_actions(
 pub fn navigation_button(ctrl: &Arc<AppController>, palette: &GestuPalette) -> AnyElement {
     let open = ctrl.composer_menu() == Some(ComposerMenu::Navigation);
     let c = ctrl.clone();
-    let trigger = icon_button("chat-navigation", IconName::List, palette, open, move |_,cx| {
-        c.toggle_composer_menu(ComposerMenu::Navigation);
-        cx.refresh_windows();
-    });
+    let trigger = icon_button(
+        "chat-navigation",
+        IconName::List,
+        palette,
+        open,
+        move |_, cx| {
+            c.toggle_composer_menu(ComposerMenu::Navigation);
+            cx.refresh_windows();
+        },
+    );
     let el = div().relative().flex_shrink_0().child(trigger);
-    if !open { return el.into_any_element(); }
+    if !open {
+        return el.into_any_element();
+    }
     let c = ctrl.clone();
     let mut menu = popover_panel(palette, 284.).child(menu_row(
-        "nav-new".into(), IconName::MessageSquarePlus, "New chat".into(), None, false, false, palette,
-        move |_,cx| { c.set_composer_menu(None); c.new_conversation(); cx.refresh_windows(); },
+        "nav-new".into(),
+        IconName::MessageSquarePlus,
+        "New chat".into(),
+        None,
+        false,
+        false,
+        palette,
+        move |_, cx| {
+            c.set_composer_menu(None);
+            c.new_conversation();
+            cx.refresh_windows();
+        },
     ));
     for (target, label, glyph) in [
         (AppRoute::Chat, "Chat", IconName::MessageSquare),
@@ -1506,27 +1605,50 @@ pub fn navigation_button(ctrl: &Arc<AppController>, palette: &GestuPalette) -> A
         (AppRoute::Settings, "Settings", IconName::Settings),
     ] {
         let c = ctrl.clone();
-        menu = menu.child(menu_row(SharedString::from(format!("nav-{label}")), glyph, label.into(),
-            None, false, false, palette, move |_,cx| {
+        menu = menu.child(menu_row(
+            SharedString::from(format!("nav-{label}")),
+            glyph,
+            label.into(),
+            None,
+            false,
+            false,
+            palette,
+            move |_, cx| {
                 c.set_composer_menu(None);
                 *write_recover(&c.active_route) = target;
                 cx.refresh_windows();
-            }));
+            },
+        ));
     }
-    menu = menu.child(divider(palette)).child(section_label("Chats", palette));
+    menu = menu
+        .child(divider(palette))
+        .child(section_label("Chats", palette));
     let current = read_recover(&ctrl.current_conversation_id).clone();
     let chats = Arc::clone(&*read_recover(&ctrl.saved_conversations));
     for chat in chats.iter() {
         let c = ctrl.clone();
         let id = chat.id.clone();
-        let name = if chat.title.trim().is_empty() { "New chat".to_string() } else { chat.title.clone() };
-        menu = menu.child(menu_row(SharedString::from(format!("nav-chat-{id}")), IconName::MessageSquare,
-            name, None, current == id, false, palette, move |_,cx| {
+        let name = if chat.title.trim().is_empty() {
+            "New chat".to_string()
+        } else {
+            chat.title.clone()
+        };
+        menu = menu.child(menu_row(
+            SharedString::from(format!("nav-chat-{id}")),
+            IconName::MessageSquare,
+            name,
+            None,
+            current == id,
+            false,
+            palette,
+            move |_, cx| {
                 c.set_composer_menu(None);
                 *write_recover(&c.active_route) = AppRoute::Chat;
                 c.select_conversation(&id);
                 cx.refresh_windows();
-            }));
+            },
+        ));
     }
-    el.child(float_from_chip(ctrl, menu, false)).into_any_element()
+    el.child(float_from_chip(ctrl, menu, false))
+        .into_any_element()
 }

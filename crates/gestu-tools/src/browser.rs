@@ -231,25 +231,39 @@ pub fn zoom_image_file(
     zoom: f64,
     grid_overlay: bool,
 ) -> Result<Value, String> {
-    let dyn_img = if let Some(id)=src_path.to_str().filter(|p|p.starts_with("gestu-frame:")) {
-        let data=gestu_llm::control::TURN.try_with(|s|s.saved_image(id)).ok().flatten().ok_or("Frame expired or outside this turn")?;
+    let dyn_img = if let Some(id) = src_path.to_str().filter(|p| p.starts_with("gestu-frame:")) {
+        let data = gestu_llm::control::TURN
+            .try_with(|s| s.saved_image(id))
+            .ok()
+            .flatten()
+            .ok_or("Frame expired or outside this turn")?;
         image::load_from_memory(&data)
     } else {
-        if !src_path.is_file(){return Err(format!("Image file not found: {}",src_path.display()))}
+        if !src_path.is_file() {
+            return Err(format!("Image file not found: {}", src_path.display()));
+        }
         image::open(src_path)
     }
-        .map_err(|e| format!("Failed opening image '{}': {e}", src_path.display()))?;
+    .map_err(|e| format!("Failed opening image '{}': {e}", src_path.display()))?;
     let src_w = dyn_img.width().max(1);
     let src_h = dyn_img.height().max(1);
     let centered = width.is_none() && height.is_none();
-    let req_w = width.unwrap_or((src_w as f64 * 0.35).clamp(120.0, 400.0)).max(24.0);
-    let req_h = height.unwrap_or((src_h as f64 * 0.35).clamp(90.0, 300.0)).max(24.0);
+    let req_w = width
+        .unwrap_or((src_w as f64 * 0.35).clamp(120.0, 400.0))
+        .max(24.0);
+    let req_h = height
+        .unwrap_or((src_h as f64 * 0.35).clamp(90.0, 300.0))
+        .max(24.0);
     let raw_x = if centered { x - req_w * 0.5 } else { x };
     let raw_y = if centered { y - req_h * 0.5 } else { y };
     let cx = raw_x.clamp(0.0, (src_w.saturating_sub(1)) as f64).round() as u32;
     let cy = raw_y.clamp(0.0, (src_h.saturating_sub(1)) as f64).round() as u32;
-    let cw = (req_w.round() as u32).max(16).min(src_w.saturating_sub(cx).max(1));
-    let ch = (req_h.round() as u32).max(16).min(src_h.saturating_sub(cy).max(1));
+    let cw = (req_w.round() as u32)
+        .max(16)
+        .min(src_w.saturating_sub(cx).max(1));
+    let ch = (req_h.round() as u32)
+        .max(16)
+        .min(src_h.saturating_sub(cy).max(1));
 
     let cropped = dyn_img.crop_imm(cx, cy, cw, ch);
     let scale = zoom.clamp(1.0, 4.0);
@@ -269,10 +283,11 @@ pub fn zoom_image_file(
     if grid_overlay {
         draw_coordinate_grid(&mut rgb, cx as f64, cy as f64, cw as f64, ch as f64);
     }
-    let mut bytes=Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes,90)
-        .encode_image(&rgb).map_err(|e|e.to_string())?;
-    let out_path=crate::control::put_image(out_dir,"zoom",bytes)?;
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
+        .encode_image(&rgb)
+        .map_err(|e| e.to_string())?;
+    let out_path = crate::control::put_image(out_dir, "zoom", bytes)?;
     Ok(json!({
         "success": true,
         "zoomed": true,
@@ -295,7 +310,9 @@ pub fn zoom_image_file(
 /// Host-supplied controller for Gestu Desktop's built-in persistent WebView2 browser.
 pub trait BrowserDriver: Send + Sync {
     /// Pin the document across any interactive approval delay.
-    fn prepare_input(&self)->BrowserFuture{Box::pin(async{Ok(json!({}))})}
+    fn prepare_input(&self) -> BrowserFuture {
+        Box::pin(async { Ok(json!({})) })
+    }
 
     /// Ensure the built-in browser window exists (visible in Projects or popped beside Chat),
     /// navigate to `url` (or perform `"back"` / `"forward"` / `"reload"`), wait for page load,
@@ -327,8 +344,15 @@ pub trait BrowserDriver: Send + Sync {
     ) -> BrowserFuture;
 
     /// Hover is never implemented by falling back to a click.
-    fn hover(&self, _index: Option<usize>, _selector: Option<String>, _text: Option<String>) -> BrowserFuture {
-        Box::pin(async { Err("Element hover is unavailable in this driver. No input sent.".into()) })
+    fn hover(
+        &self,
+        _index: Option<usize>,
+        _selector: Option<String>,
+        _text: Option<String>,
+    ) -> BrowserFuture {
+        Box::pin(async {
+            Err("Element hover is unavailable in this driver. No input sent.".into())
+        })
     }
 
     /// Dispatch a real in-browser pointer click, double-click, right-click, hover, or drag/select
@@ -450,13 +474,12 @@ pub fn install_browser_driver(driver: Arc<dyn BrowserDriver>) {
 
 /// Returns the currently installed global [`BrowserDriver`], if running inside Gestu Desktop GUI.
 pub fn global_browser_driver() -> Option<Arc<dyn BrowserDriver>> {
-    driver_slot()
-        .read()
-        .ok()
-        .and_then(|g| g.clone())
+    driver_slot().read().ok().and_then(|g| g.clone())
 }
 
-fn resolve_driver(override_driver: &Option<Arc<dyn BrowserDriver>>) -> Result<Arc<dyn BrowserDriver>, Value> {
+fn resolve_driver(
+    override_driver: &Option<Arc<dyn BrowserDriver>>,
+) -> Result<Arc<dyn BrowserDriver>, Value> {
     override_driver
         .clone()
         .or_else(global_browser_driver)
@@ -550,40 +573,78 @@ async fn confirm_browser_action(
             "error": format!("User declined {title}.")
         }));
     }
-    crate::control::check().map_err(|e|json!({"success":false,"error":e}))
+    crate::control::check().map_err(|e| json!({"success":false,"error":e}))
 }
 
-async fn observe_action(driver:&dyn BrowserDriver,ctx:&ToolContext,args:&Value,mut out:Value,wait_ms:u64)->Value{
-    if out["success"]!=true{return out}
+async fn observe_action(
+    driver: &dyn BrowserDriver,
+    ctx: &ToolContext,
+    args: &Value,
+    mut out: Value,
+    wait_ms: u64,
+) -> Value {
+    if out["success"] != true {
+        return out;
+    }
     crate::control::reset_pixels();
-    out["delivery"]=json!("dispatched");
-    if out["verification"].is_null(){out["verification"]=json!("unknown");}
-    if wait_ms>0 {
+    out["delivery"] = json!("dispatched");
+    if out["verification"].is_null() {
+        out["verification"] = json!("unknown");
+    }
+    if wait_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-        if crate::control::check().is_ok() && let Ok(fresh)=driver.snapshot(2200,35,None,false).await{
-            merge_settled_snapshot(&mut out,&fresh);
+        if crate::control::check().is_ok()
+            && let Ok(fresh) = driver.snapshot(2200, 35, None, false).await
+        {
+            merge_settled_snapshot(&mut out, &fresh);
         }
     }
-    if let Some(expected)=args["expect_text"].as_str().filter(|s|!s.trim().is_empty()){
-        let until=tokio::time::Instant::now()+std::time::Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(1500).min(10000));
+    if let Some(expected) = args["expect_text"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let until = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(
+                args["timeout_ms"].as_u64().unwrap_or(1500).min(10000),
+            );
         loop {
-            if ["text","title","url","body_text","view"].iter().any(|k|out[*k].as_str().is_some_and(|s|s.contains(expected))){
-                out["verification"]=json!("expected_text_found");break
+            if ["text", "title", "url", "body_text", "view"]
+                .iter()
+                .any(|k| out[*k].as_str().is_some_and(|s| s.contains(expected)))
+            {
+                out["verification"] = json!("expected_text_found");
+                break;
             }
-            if tokio::time::Instant::now()>=until || crate::control::check().is_err(){
-                out["verification"]=json!("condition_unconfirmed");
-                out["success"]=json!(false);
-                out["error"]=json!("Input dispatched. Expected text unconfirmed. Inspect before repeating.");
-                break
+            if tokio::time::Instant::now() >= until || crate::control::check().is_err() {
+                out["verification"] = json!("condition_unconfirmed");
+                out["success"] = json!(false);
+                out["error"] =
+                    json!("Input dispatched. Expected text unconfirmed. Inspect before repeating.");
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(65)).await;
-            if let Ok(Ok(fresh))=tokio::time::timeout_at(until,driver.snapshot(5000,35,None,false)).await{merge_settled_snapshot(&mut out,&fresh);}
+            if let Ok(Ok(fresh)) =
+                tokio::time::timeout_at(until, driver.snapshot(5000, 35, None, false)).await
+            {
+                merge_settled_snapshot(&mut out, &fresh);
+            }
         }
     }
-    if args["observe"]==true && crate::control::check().is_ok() && ctx.settings.is_tool_enabled("browser_screenshot",true){
-        match driver.screenshot(ctx.data_dir.join("screenshots")).await{
-            Ok(view)=>if let Some(obj)=view.as_object(){for (k,v) in obj{if k!="success"{out[k]=v.clone();}}},
-            Err(e)=>out["observation_error"]=json!(e)
+    if args["observe"] == true
+        && crate::control::check().is_ok()
+        && ctx.settings.is_tool_enabled("browser_screenshot", true)
+    {
+        match driver.screenshot(ctx.data_dir.join("screenshots")).await {
+            Ok(view) => {
+                if let Some(obj) = view.as_object() {
+                    for (k, v) in obj {
+                        if k != "success" {
+                            out[k] = v.clone();
+                        }
+                    }
+                }
+            }
+            Err(e) => out["observation_error"] = json!(e),
         }
     }
     out
@@ -624,7 +685,11 @@ impl Tool for BrowserNavigateTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
@@ -727,7 +792,11 @@ impl Tool for BrowserSnapshotTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
@@ -830,13 +899,20 @@ impl Tool for BrowserClickTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
-            if ctx.gates.is_some() && !ctx.unattended && let Err(e)=driver.prepare_input().await{
+            if ctx.gates.is_some()
+                && !ctx.unattended
+                && let Err(e) = driver.prepare_input().await
+            {
                 return json!({"success":false,"error":e});
             }
             let wait_ms = args
@@ -844,27 +920,49 @@ impl Tool for BrowserClickTool {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 .min(10_000);
-            let x = args.get("x").and_then(|v| v.as_f64()).filter(|n| n.is_finite());
-            let y = args.get("y").and_then(|v| v.as_f64()).filter(|n| n.is_finite());
-            if args["track"]==true && !ctx.settings.is_tool_enabled("browser_screenshot",true){
+            let x = args
+                .get("x")
+                .and_then(|v| v.as_f64())
+                .filter(|n| n.is_finite());
+            let y = args
+                .get("y")
+                .and_then(|v| v.as_f64())
+                .filter(|n| n.is_finite());
+            if args["track"] == true && !ctx.settings.is_tool_enabled("browser_screenshot", true) {
                 return json!({"success":false,"error":"Tracking needs browser screenshots"});
             }
-            let ends=args.get("end_x").is_some() || args.get("end_y").is_some();
+            let ends = args.get("end_x").is_some() || args.get("end_y").is_some();
             let hover = args["hover_only"] == true;
-            if ["hover_only", "double"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_boolean()))
+            if ["hover_only", "double"]
+                .iter()
+                .any(|k| args.get(*k).is_some_and(|v| !v.is_boolean()))
                 || (hover && (ends || args["double"] == true || args["finish"] == true))
-                || (x.is_none() && (args["double"] == true || args.get("button").is_some_and(|b|b!="left"))) {
+                || (x.is_none()
+                    && (args["double"] == true || args.get("button").is_some_and(|b| b != "left")))
+            {
                 return json!({"success":false,"error":"Invalid pointer options. Use a boolean hover_only alone for hovering. Use coordinates for double or non-left clicks."});
             }
-            if ((args.get("x").is_some()||args.get("y").is_some()||ends) && (x.is_none()||y.is_none())) ||
-                (ends && (args["end_x"].as_f64().is_none()||args["end_y"].as_f64().is_none())) ||
-                args["coord_space"].as_str().is_some_and(|s|!matches!(s,"viewport"|"screenshot")) ||
-                args["button"].as_str().is_some_and(|s|!matches!(s,"left"|"middle"|"right")){
+            if ((args.get("x").is_some() || args.get("y").is_some() || ends)
+                && (x.is_none() || y.is_none()))
+                || (ends && (args["end_x"].as_f64().is_none() || args["end_y"].as_f64().is_none()))
+                || args["coord_space"]
+                    .as_str()
+                    .is_some_and(|s| !matches!(s, "viewport" | "screenshot"))
+                || args["button"]
+                    .as_str()
+                    .is_some_and(|s| !matches!(s, "left" | "middle" | "right"))
+            {
                 return json!({"success":false,"error":"Invalid pointer input. Use complete x/y and end_x/end_y pairs."});
             }
             if let (Some(x), Some(y)) = (x, y) {
-                let end_x = args.get("end_x").and_then(|v| v.as_f64()).filter(|n| n.is_finite());
-                let end_y = args.get("end_y").and_then(|v| v.as_f64()).filter(|n| n.is_finite());
+                let end_x = args
+                    .get("end_x")
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite());
+                let end_y = args
+                    .get("end_y")
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite());
                 let coord_space = args
                     .get("coord_space")
                     .and_then(|v| v.as_str())
@@ -877,8 +975,14 @@ impl Tool for BrowserClickTool {
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| matches!(s.as_str(), "left" | "right" | "middle"))
                     .unwrap_or_else(|| "left".to_string());
-                let double = args.get("double").and_then(|v| v.as_bool()).unwrap_or(false);
-                let hover_only = args.get("hover_only").and_then(|v| v.as_bool()).unwrap_or(false);
+                let double = args
+                    .get("double")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let hover_only = args
+                    .get("hover_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let action_desc = if let (Some(ex), Some(ey)) = (end_x, end_y) {
                     format!("Drag ({x:.0}, {y:.0}) -> ({ex:.0}, {ey:.0}) [{coord_space}]")
                 } else if hover_only {
@@ -886,7 +990,14 @@ impl Tool for BrowserClickTool {
                 } else if double {
                     format!("Double-click ({x:.0}, {y:.0}) [{coord_space}]")
                 } else {
-                    format!("{} ({x:.0}, {y:.0}) [{coord_space}]",if args["track"]==true{"Track and click near"}else{"Click"})
+                    format!(
+                        "{} ({x:.0}, {y:.0}) [{coord_space}]",
+                        if args["track"] == true {
+                            "Track and click near"
+                        } else {
+                            "Click"
+                        }
+                    )
                 };
                 if let Err(e) = confirm_browser_action(
                     ctx,
@@ -910,12 +1021,15 @@ impl Tool for BrowserClickTool {
                     hover_only,
                 };
                 return match crate::activity::during_input(driver.click_at(req)).await {
-                    Ok(v) => observe_action(driver.as_ref(),ctx,&args,v,wait_ms).await,
+                    Ok(v) => observe_action(driver.as_ref(), ctx, &args, v, wait_ms).await,
                     Err(e) => json!({ "success": false, "error": e }),
                 };
             }
 
-            let index = args.get("index").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let index = args
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
             let selector = args
                 .get("selector")
                 .and_then(|v| v.as_str())
@@ -938,8 +1052,15 @@ impl Tool for BrowserClickTool {
                 .unwrap_or_default();
             if let Err(e) = confirm_browser_action(
                 ctx,
-                if hover { "Hover in built-in browser" } else { "Click in built-in browser" },
-                &format!("{} {target_desc}", if hover { "Hover over" } else { "Click" }),
+                if hover {
+                    "Hover in built-in browser"
+                } else {
+                    "Click in built-in browser"
+                },
+                &format!(
+                    "{} {target_desc}",
+                    if hover { "Hover over" } else { "Click" }
+                ),
                 vec![("Target".into(), target_desc.clone())],
                 &target_desc,
             )
@@ -947,16 +1068,21 @@ impl Tool for BrowserClickTool {
             {
                 return e;
             }
-            let direct = args["unique_text"] == true && text.is_some() && !hover
-                && index.is_none() && selector.is_none() && args["finish"] == true
-                && args.get("expect_text").is_none() && args["observe"] != true;
+            let direct = args["unique_text"] == true
+                && text.is_some()
+                && !hover
+                && index.is_none()
+                && selector.is_none()
+                && args["finish"] == true
+                && args.get("expect_text").is_none()
+                && args["observe"] != true;
             let action = if hover {
                 driver.hover(index, selector, text)
             } else {
                 driver.click(index, selector, text)
             };
             match crate::activity::during_input(DIRECT_LABEL.scope(direct, action)).await {
-                Ok(v) => observe_action(driver.as_ref(),ctx,&args,v,wait_ms).await,
+                Ok(v) => observe_action(driver.as_ref(), ctx, &args, v, wait_ms).await,
                 Err(e) => json!({ "success": false, "error": e }),
             }
         })
@@ -1008,13 +1134,20 @@ impl Tool for BrowserTypeTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
-            if ctx.gates.is_some() && !ctx.unattended && let Err(e)=driver.prepare_input().await{
+            if ctx.gates.is_some()
+                && !ctx.unattended
+                && let Err(e) = driver.prepare_input().await
+            {
                 return json!({"success":false,"error":e});
             }
             let text = args
@@ -1030,7 +1163,10 @@ impl Tool for BrowserTypeTool {
             if text.is_none() && press_key.is_none() {
                 return json!({ "success": false, "error": "Provide 'text' to enter or 'press_key' (e.g. Enter, Space, Escape, ArrowRight, Ctrl+A)." });
             }
-            let index = args.get("index").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let index = args
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
             let selector = args
                 .get("selector")
                 .and_then(|v| v.as_str())
@@ -1044,7 +1180,10 @@ impl Tool for BrowserTypeTool {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(true);
-            let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+            let submit = args
+                .get("submit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let target_desc = index
                 .map(|i| format!("element #{i}"))
                 .or_else(|| label.clone())
@@ -1074,11 +1213,12 @@ impl Tool for BrowserTypeTool {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 .min(10_000);
-            match crate::activity::during_input(driver
-                .type_text(index, selector, label, text, clear, submit, press_key))
-                .await
+            match crate::activity::during_input(
+                driver.type_text(index, selector, label, text, clear, submit, press_key),
+            )
+            .await
             {
-                Ok(v) => observe_action(driver.as_ref(),ctx,&args,v,wait_ms).await,
+                Ok(v) => observe_action(driver.as_ref(), ctx, &args, v, wait_ms).await,
                 Err(e) => json!({ "success": false, "error": e }),
             }
         })
@@ -1127,7 +1267,11 @@ impl Tool for BrowserScrollTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
@@ -1144,7 +1288,10 @@ impl Tool for BrowserScrollTool {
                 .and_then(|v| v.as_i64())
                 .map(|n| n.clamp(50, 10_000) as i32)
                 .unwrap_or(700);
-            let index = args.get("index").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let index = args
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
             let selector = args
                 .get("selector")
                 .and_then(|v| v.as_str())
@@ -1156,8 +1303,10 @@ impl Tool for BrowserScrollTool {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 .min(10_000);
-            match crate::activity::during_input(driver.scroll(direction, amount, index, selector)).await {
-                Ok(v) => observe_action(driver.as_ref(),ctx,&args,v,wait_ms).await,
+            match crate::activity::during_input(driver.scroll(direction, amount, index, selector))
+                .await
+            {
+                Ok(v) => observe_action(driver.as_ref(), ctx, &args, v, wait_ms).await,
                 Err(e) => json!({ "success": false, "error": e }),
             }
         })
@@ -1198,7 +1347,11 @@ impl Tool for BrowserEvalTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let driver = match resolve_driver_for(&self.driver, &args, ctx) {
                 Ok(d) => d,
@@ -1276,13 +1429,23 @@ impl Tool for BrowserScreenshotTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let out_dir = ctx.data_dir.join("screenshots");
             let x = args.get("x").and_then(|v| v.as_f64());
             let y = args.get("y").and_then(|v| v.as_f64());
-            let width = args.get("width").and_then(|v| v.as_f64()).filter(|&v| v > 0.0);
-            let height = args.get("height").and_then(|v| v.as_f64()).filter(|&v| v > 0.0);
+            let width = args
+                .get("width")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0);
+            let height = args
+                .get("height")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0);
             let zoom = args
                 .get("zoom")
                 .and_then(|v| v.as_f64())
@@ -1320,7 +1483,8 @@ impl Tool for BrowserScreenshotTool {
             if wait_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
             }
-            if (args.get("x").is_some()||args.get("y").is_some()) && (x.is_none()||y.is_none()) {
+            if (args.get("x").is_some() || args.get("y").is_some()) && (x.is_none() || y.is_none())
+            {
                 return json!({"success":false,"error":"Supply both crop coordinates."});
             }
             let region = match (x, y) {
@@ -1356,14 +1520,20 @@ impl Tool for BrowserScreenshotTool {
             } else {
                 driver.screenshot(out_dir.clone()).await
             };
-            let wait=args["wait_for_change_ms"].as_u64().unwrap_or(0).min(2500);
-            let start=std::time::Instant::now();
-            while x.is_none() && !grid_overlay && wait>0 && start.elapsed().as_millis()<u128::from(wait)
-                && res.as_ref().is_ok_and(|v|v["visual_change"]==false)
-                && gestu_llm::control::TURN.try_with(|_|()).is_ok() {
+            let wait = args["wait_for_change_ms"].as_u64().unwrap_or(0).min(2500);
+            let start = std::time::Instant::now();
+            while x.is_none()
+                && !grid_overlay
+                && wait > 0
+                && start.elapsed().as_millis() < u128::from(wait)
+                && res.as_ref().is_ok_and(|v| v["visual_change"] == false)
+                && gestu_llm::control::TURN.try_with(|_| ()).is_ok()
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                if let Err(e)=crate::control::check(){return json!({"success":false,"error":e})}
-                res=driver.screenshot(out_dir.clone()).await;
+                if let Err(e) = crate::control::check() {
+                    return json!({"success":false,"error":e});
+                }
+                res = driver.screenshot(out_dir.clone()).await;
             }
             match res {
                 Ok(v) => v,
@@ -1409,7 +1579,8 @@ impl Tool for BrowserTabsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Manage browser tabs and isolated user profiles (separate cookies/storage).".into(),
+            description:
+                "Manage browser tabs and isolated user profiles (separate cookies/storage).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1522,7 +1693,9 @@ impl Tool for BrowserTabsTool {
                             "error": "Cannot purge the 'default' browser profile."
                         });
                     }
-                    format!("Browser profile '{p}' (permanently deletes cookies, logins, and WebView2 data)")
+                    format!(
+                        "Browser profile '{p}' (permanently deletes cookies, logins, and WebView2 data)"
+                    )
                 };
                 if let Some(gates) = &ctx.gates {
                     let approved = gates
@@ -1662,7 +1835,9 @@ mod tests {
         fn navigate(&self, url: &str, _wait_ms: u64) -> BrowserFuture {
             self.log.lock().unwrap().push(format!("navigate:{url}"));
             let url = url.to_string();
-            Box::pin(async move { Ok(json!({ "success": true, "url": url, "title": "Test Page" })) })
+            Box::pin(
+                async move { Ok(json!({ "success": true, "url": url, "title": "Test Page" })) },
+            )
         }
         fn history_action(&self, action: &str, _wait_ms: u64) -> BrowserFuture {
             self.log.lock().unwrap().push(format!("history:{action}"));
@@ -1701,8 +1876,16 @@ mod tests {
                 .push(format!("click:{index:?}:{selector:?}:{text:?}"));
             Box::pin(async move { Ok(json!({ "success": true, "clicked": true })) })
         }
-        fn hover(&self,index:Option<usize>,selector:Option<String>,text:Option<String>) -> BrowserFuture {
-            self.log.lock().unwrap().push(format!("hover:{index:?}:{selector:?}:{text:?}"));
+        fn hover(
+            &self,
+            index: Option<usize>,
+            selector: Option<String>,
+            text: Option<String>,
+        ) -> BrowserFuture {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("hover:{index:?}:{selector:?}:{text:?}"));
             Box::pin(async { Ok(json!({"success":true,"hovered":true})) })
         }
         fn click_at(&self, action: BrowserPointerAction) -> BrowserFuture {
@@ -1747,10 +1930,9 @@ mod tests {
             index: Option<usize>,
             selector: Option<String>,
         ) -> BrowserFuture {
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("scroll:{direction}:{amount}:{index:?}:{selector:?}"));
+            self.log.lock().unwrap().push(format!(
+                "scroll:{direction}:{amount}:{index:?}:{selector:?}"
+            ));
             Box::pin(async move { Ok(json!({ "success": true, "direction": direction })) })
         }
         fn eval_js(&self, expression: String) -> BrowserFuture {
@@ -1759,7 +1941,10 @@ mod tests {
         }
         fn screenshot(&self, out_dir: PathBuf) -> BrowserFuture {
             let p = out_dir.join("browser_test.jpg");
-            self.log.lock().unwrap().push(format!("screenshot:{}", p.display()));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("screenshot:{}", p.display()));
             Box::pin(async move {
                 Ok(json!({
                     "success": true,
@@ -1769,10 +1954,10 @@ mod tests {
             })
         }
         fn scoped(&self, target: BrowserTarget) -> Option<Arc<dyn BrowserDriver>> {
-            self.log.lock().unwrap().push(format!(
-                "scoped:{:?}:{:?}",
-                target.profile, target.tab_id
-            ));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("scoped:{:?}:{:?}", target.profile, target.tab_id));
             None
         }
         fn manage_tabs(
@@ -1840,20 +2025,42 @@ mod tests {
 
     #[tokio::test]
     async fn action_observes_once_and_stops_on_timeout() {
-        let fake=FakeBrowser::new();
-        let ctx=make_ctx();
-        let tool=BrowserClickTool::new(Some(fake.clone()));
-        for invalid in [json!({"x":3}),json!({"y":4,"index":1}),json!({"x":1,"y":1,"end_y":2})] {
-            assert_eq!(tool.execute(invalid,&ctx).await["success"],false);
+        let fake = FakeBrowser::new();
+        let ctx = make_ctx();
+        let tool = BrowserClickTool::new(Some(fake.clone()));
+        for invalid in [
+            json!({"x":3}),
+            json!({"y":4,"index":1}),
+            json!({"x":1,"y":1,"end_y":2}),
+        ] {
+            assert_eq!(tool.execute(invalid, &ctx).await["success"], false);
         }
         assert!(fake.log.lock().unwrap().is_empty());
-        let observed=tool.execute(json!({"index":1,"expect_text":"Submit","observe":true}),&ctx).await;
-        assert_eq!(observed["verification"],"expected_text_found");
+        let observed = tool
+            .execute(
+                json!({"index":1,"expect_text":"Submit","observe":true}),
+                &ctx,
+            )
+            .await;
+        assert_eq!(observed["verification"], "expected_text_found");
         assert!(observed["_inline_image_path"].is_string());
-        let timeout=tool.execute(json!({"index":1,"expect_text":"absent","timeout_ms":0}),&ctx).await;
-        assert_eq!(timeout["verification"],"condition_unconfirmed");
-        assert_eq!(timeout["success"],false);
-        assert_eq!(fake.log.lock().unwrap().iter().filter(|s|s.starts_with("click:")).count(),2);
+        let timeout = tool
+            .execute(
+                json!({"index":1,"expect_text":"absent","timeout_ms":0}),
+                &ctx,
+            )
+            .await;
+        assert_eq!(timeout["verification"], "condition_unconfirmed");
+        assert_eq!(timeout["success"], false);
+        assert_eq!(
+            fake.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.starts_with("click:"))
+                .count(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -1915,13 +2122,31 @@ mod tests {
         let shot = BrowserScreenshotTool::new(Some(fake.clone()))
             .execute(json!({}), &ctx)
             .await;
-        assert!(shot["_inline_image_path"].as_str().unwrap().contains("browser_test.jpg"));
+        assert!(
+            shot["_inline_image_path"]
+                .as_str()
+                .unwrap()
+                .contains("browser_test.jpg")
+        );
 
         let calls = fake.log.lock().unwrap();
         assert_eq!(calls.len(), 8);
-        assert!(calls.iter().any(|c| c.contains("snapshot:2200:35:Some(\"Submit\"):false")));
-        assert!(calls.iter().any(|c| c.contains("type:None:None:Some(\"Search\"):Some(\"hello\"):true:true:None")));
-        assert!(calls.iter().any(|c| c.contains("type:None:None:None:None:true:false:Some(\"Escape\")")));
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("snapshot:2200:35:Some(\"Submit\"):false"))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c
+                    .contains("type:None:None:Some(\"Search\"):Some(\"hello\"):true:true:None"))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("type:None:None:None:None:true:false:Some(\"Escape\")"))
+        );
     }
 
     #[tokio::test]
@@ -1955,23 +2180,35 @@ mod tests {
         let fake = FakeBrowser::new();
         let ctx = make_ctx();
         let tool = BrowserClickTool::new(Some(fake.clone()));
-        for target in [json!({"index":6}),json!({"text":"Green"}),json!({"selector":"#green"})] {
+        for target in [
+            json!({"index":6}),
+            json!({"text":"Green"}),
+            json!({"selector":"#green"}),
+        ] {
             let mut args = target.clone();
             args["hover_only"] = json!(true);
             args["observe"] = json!(true);
-            let result = tool.execute(args,&ctx).await;
-            assert_eq!(result["hovered"],true);
-            assert_eq!(tool.execute(target,&ctx).await["success"],true);
+            let result = tool.execute(args, &ctx).await;
+            assert_eq!(result["hovered"], true);
+            assert_eq!(tool.execute(target, &ctx).await["success"], true);
         }
-        for args in [json!({"index":6,"hover_only":"true"}),
+        for args in [
+            json!({"index":6,"hover_only":"true"}),
             json!({"index":6,"hover_only":true,"double":true}),
-            json!({"x":4,"y":5,"end_x":8,"end_y":9,"hover_only":true})] {
-            assert_eq!(tool.execute(args,&ctx).await["success"],false);
+            json!({"x":4,"y":5,"end_x":8,"end_y":9,"hover_only":true}),
+        ] {
+            assert_eq!(tool.execute(args, &ctx).await["success"], false);
         }
-        let log=fake.log.lock().unwrap();
-        let dispatched:Vec<_>=log.iter().filter_map(|s|s.split_once(':').map(|x|x.0))
-            .filter(|kind| matches!(*kind,"hover"|"click"|"click_at")).collect();
-        assert_eq!(dispatched,["hover","click","hover","click","hover","click"]);
+        let log = fake.log.lock().unwrap();
+        let dispatched: Vec<_> = log
+            .iter()
+            .filter_map(|s| s.split_once(':').map(|x| x.0))
+            .filter(|kind| matches!(*kind, "hover" | "click" | "click_at"))
+            .collect();
+        assert_eq!(
+            dispatched,
+            ["hover", "click", "hover", "click", "hover", "click"]
+        );
     }
 
     #[tokio::test]
@@ -2000,8 +2237,14 @@ mod tests {
         assert_eq!(shortcut["success"], true);
 
         let log = fake.log.lock().unwrap();
-        assert!(log.iter().any(|e| e == "click_at:420.0,510.0->None,None:screenshot:left:d=false:h=false"));
-        assert!(log.iter().any(|e| e == "click_at:100.0,200.0->Some(350.0),Some(200.0):viewport:left:d=false:h=false"));
+        assert!(
+            log.iter()
+                .any(|e| e == "click_at:420.0,510.0->None,None:screenshot:left:d=false:h=false")
+        );
+        assert!(
+            log.iter().any(|e| e
+                == "click_at:100.0,200.0->Some(350.0),Some(200.0):viewport:left:d=false:h=false")
+        );
         assert!(log.iter().any(|e| e.contains("Some(\"Ctrl+A\")")));
     }
 
@@ -2013,8 +2256,17 @@ mod tests {
         let base = image::RgbImage::from_pixel(640, 480, image::Rgb([30, 50, 70]));
         base.save(&src_path).unwrap();
 
-        let out = zoom_image_file(&src_path, &dir, 100.0, 80.0, Some(200.0), Some(150.0), 2.5, true)
-            .expect("zoom_image_file");
+        let out = zoom_image_file(
+            &src_path,
+            &dir,
+            100.0,
+            80.0,
+            Some(200.0),
+            Some(150.0),
+            2.5,
+            true,
+        )
+        .expect("zoom_image_file");
         assert_eq!(out["success"], true);
         assert_eq!(out["zoomed"], true);
         assert_eq!(out["clip_x"], 100);
@@ -2024,9 +2276,19 @@ mod tests {
         assert_eq!(out["width"], 500);
         assert_eq!(out["height"], 375);
         assert_eq!(out["grid_overlay"], true);
-        let edge=zoom_image_file(&src_path,&dir,639.,479.,Some(100.),Some(100.),2.,false).unwrap();
-        assert_eq!(edge["clip_width"],1);
-        assert_eq!(edge["clip_height"],1);
+        let edge = zoom_image_file(
+            &src_path,
+            &dir,
+            639.,
+            479.,
+            Some(100.),
+            Some(100.),
+            2.,
+            false,
+        )
+        .unwrap();
+        assert_eq!(edge["clip_width"], 1);
+        assert_eq!(edge["clip_height"], 1);
         let out_file = PathBuf::from(out["_inline_image_path"].as_str().unwrap());
         assert!(out_file.is_file());
 
@@ -2034,7 +2296,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_profile_purge_requires_mandatory_approval_even_in_full_access_and_isolates_subagents() {
+    async fn browser_profile_purge_requires_mandatory_approval_even_in_full_access_and_isolates_subagents()
+     {
         use crate::gates::ConsentGates;
         use std::time::Duration;
 
@@ -2045,7 +2308,10 @@ mod tests {
         // 1. Fails closed without an interactive gate.
         let ctx_no_gate = make_ctx();
         let no_gate = tabs_tool
-            .execute(json!({ "action": "purge_profile", "profile": "work" }), &ctx_no_gate)
+            .execute(
+                json!({ "action": "purge_profile", "profile": "work" }),
+                &ctx_no_gate,
+            )
             .await;
         assert_eq!(no_gate["success"], false);
         assert_eq!(no_gate["policy_denied"], true);
@@ -2058,7 +2324,10 @@ mod tests {
         let ctx_full = Arc::new(ctx_full);
 
         let def_err = tabs_tool
-            .execute(json!({ "action": "purge_profile", "profile": "default" }), &ctx_full)
+            .execute(
+                json!({ "action": "purge_profile", "profile": "default" }),
+                &ctx_full,
+            )
             .await;
         assert_eq!(def_err["success"], false);
         assert!(def_err["error"].as_str().unwrap().contains("default"));
@@ -2068,7 +2337,10 @@ mod tests {
         let ctx_decline = Arc::clone(&ctx_full);
         let h_decline = tokio::spawn(async move {
             tabs_ref
-                .execute(json!({ "action": "purge_profile", "profile": "work" }), &ctx_decline)
+                .execute(
+                    json!({ "action": "purge_profile", "profile": "work" }),
+                    &ctx_decline,
+                )
                 .await
         });
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -2082,7 +2354,12 @@ mod tests {
         assert_eq!(declined_out["success"], false);
         assert!(declined_out["error"].as_str().unwrap().contains("declined"));
         assert!(
-            !fake.log.lock().unwrap().iter().any(|l| l.starts_with("profiles:purge")),
+            !fake
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("profiles:purge")),
             "declined purge must never invoke driver"
         );
 
@@ -2103,7 +2380,11 @@ mod tests {
         let approved_out = h_approve.await.unwrap();
         assert_eq!(approved_out["success"], true);
         assert!(
-            fake.log.lock().unwrap().iter().any(|l| l.starts_with("profiles:purge_subagents")),
+            fake.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("profiles:purge_subagents")),
             "approved purge must invoke driver"
         );
 
@@ -2114,17 +2395,26 @@ mod tests {
         sub_ctx.browser_profile = Some("sub-aabbccdd".into());
 
         let sub_purge = tabs_tool
-            .execute(json!({ "action": "purge_profile", "profile": "sub-aabbccdd" }), &sub_ctx)
+            .execute(
+                json!({ "action": "purge_profile", "profile": "sub-aabbccdd" }),
+                &sub_ctx,
+            )
             .await;
         assert_eq!(sub_purge["policy_denied"], true);
 
         let sub_switch_prof = tabs_tool
-            .execute(json!({ "action": "switch_profile", "profile": "default" }), &sub_ctx)
+            .execute(
+                json!({ "action": "switch_profile", "profile": "default" }),
+                &sub_ctx,
+            )
             .await;
         assert_eq!(sub_switch_prof["policy_denied"], true);
 
         let sub_escape = nav_tool
-            .execute(json!({ "url": "https://example.com", "profile": "default" }), &sub_ctx)
+            .execute(
+                json!({ "url": "https://example.com", "profile": "default" }),
+                &sub_ctx,
+            )
             .await;
         assert_eq!(sub_escape["policy_denied"], true);
 

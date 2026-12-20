@@ -106,10 +106,7 @@ pub struct DiscoveredLocalModel {
 
 /// True when `file_name` ends with `.basalt` (case-insensitive) and has a non-empty stem.
 pub fn is_basalt_extension(file_name: &str) -> bool {
-    let base = file_name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(file_name);
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let Some((stem, ext)) = base.rsplit_once('.') else {
         return false;
     };
@@ -119,10 +116,7 @@ pub fn is_basalt_extension(file_name: &str) -> bool {
 /// True when `file_name` is a model weight `.safetensors` file (excluding hidden files,
 /// auxiliary `mtp.safetensors` drafters, and `mmproj` vision projectors).
 pub fn is_safetensors_weight_file(file_name: &str) -> bool {
-    let base = file_name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(file_name);
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     if base.starts_with('.') {
         return false;
     }
@@ -507,7 +501,8 @@ pub fn discover_all_local_models_in(
                     }
                     let size_bytes: u64 = (1..=count)
                         .filter_map(|i| {
-                            let part = path.with_file_name(format!("{base}-{i:05}-of-{count:05}.{ext}"));
+                            let part =
+                                path.with_file_name(format!("{base}-{i:05}-of-{count:05}.{ext}"));
                             std::fs::metadata(part).ok().map(|m| m.len())
                         })
                         .sum();
@@ -772,7 +767,10 @@ mod tests {
         }
         let parsed: Legacy = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed.format, LocalModelFormat::Gguf);
-        assert_eq!(LocalModelFormat::from_str_lossy("basalt"), LocalModelFormat::Basalt);
+        assert_eq!(
+            LocalModelFormat::from_str_lossy("basalt"),
+            LocalModelFormat::Basalt
+        );
         assert_eq!(
             LocalModelFormat::from_str_lossy("SafeTensors"),
             LocalModelFormat::SafeTensors
@@ -790,7 +788,11 @@ mod tests {
         std::fs::create_dir_all(&library).unwrap();
 
         // 1. GGUF model + mmproj projector (mmproj must not appear as standalone model)
-        std::fs::write(library.join("Ternary-Bonsai-2.5-27B-Q2_0.gguf"), vec![1u8; 4096]).unwrap();
+        std::fs::write(
+            library.join("Ternary-Bonsai-2.5-27B-Q2_0.gguf"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
         std::fs::write(library.join("mmproj-Bonsai-BF16.gguf"), vec![2u8; 512]).unwrap();
 
         // 2. Basalt pack with vision header marker
@@ -812,7 +814,11 @@ mod tests {
             }"#,
         )
         .unwrap();
-        std::fs::write(st_dir.join("model-00001-of-00001.safetensors"), vec![3u8; 8192]).unwrap();
+        std::fs::write(
+            st_dir.join("model-00001-of-00001.safetensors"),
+            vec![3u8; 8192],
+        )
+        .unwrap();
         std::fs::write(st_dir.join("mtp.safetensors"), vec![4u8; 2048]).unwrap();
 
         // 4. Directory with ONLY mtp.safetensors (must be excluded!)
@@ -830,20 +836,33 @@ mod tests {
         }
 
         let found = discover_all_local_models_in(&managed, std::slice::from_ref(&library));
-        assert_eq!(found.len(), 3, "expected exactly GGUF + Basalt + SafeTensors: {found:#?}");
+        assert_eq!(
+            found.len(),
+            3,
+            "expected exactly GGUF + Basalt + SafeTensors: {found:#?}"
+        );
 
-        let gguf = found.iter().find(|m| m.format == LocalModelFormat::Gguf).unwrap();
+        let gguf = found
+            .iter()
+            .find(|m| m.format == LocalModelFormat::Gguf)
+            .unwrap();
         assert_eq!(gguf.display_name, "Ternary-Bonsai-2.5-27B-Q2_0");
         assert_eq!(gguf.quantization.as_deref(), Some("Q2_0"));
         assert!(gguf.supports_vision);
         assert!(gguf.mmproj_path.is_some());
 
-        let basalt = found.iter().find(|m| m.format == LocalModelFormat::Basalt).unwrap();
+        let basalt = found
+            .iter()
+            .find(|m| m.format == LocalModelFormat::Basalt)
+            .unwrap();
         assert_eq!(basalt.display_name, "Inkling-2-Mini-NVFP4-q8");
         assert_eq!(basalt.quantization.as_deref(), Some("NVFP4-Q8"));
         assert!(basalt.supports_vision);
 
-        let st = found.iter().find(|m| m.format == LocalModelFormat::SafeTensors).unwrap();
+        let st = found
+            .iter()
+            .find(|m| m.format == LocalModelFormat::SafeTensors)
+            .unwrap();
         assert_eq!(st.display_name, "Inkling-2-Mini");
         assert_eq!(st.model_type.as_deref(), Some("inkling2_loop"));
         assert_eq!(
@@ -854,14 +873,30 @@ mod tests {
         assert!(st.supports_vision);
         assert_eq!(st.context_length, Some(1_048_576));
         assert_eq!(st.size_bytes, 8192 + 2048);
-        assert_eq!(st.sibling_basalt_path.as_deref(), Some(basalt_path.as_path()));
+        assert_eq!(
+            st.sibling_basalt_path.as_deref(),
+            Some(basalt_path.as_path())
+        );
 
         // Unified LocalModelEntry conversion exposes all three with proper formats.
-        let entries = discover_unified_local_model_entries_in(&managed, std::slice::from_ref(&library));
+        let entries =
+            discover_unified_local_model_entries_in(&managed, std::slice::from_ref(&library));
         assert_eq!(entries.len(), 3);
-        assert!(entries.iter().any(|e| e.model_format() == LocalModelFormat::Gguf));
-        assert!(entries.iter().any(|e| e.model_format() == LocalModelFormat::Basalt));
-        assert!(entries.iter().any(|e| e.model_format() == LocalModelFormat::SafeTensors));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.model_format() == LocalModelFormat::Gguf)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.model_format() == LocalModelFormat::Basalt)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.model_format() == LocalModelFormat::SafeTensors)
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -874,12 +909,28 @@ mod tests {
         std::fs::create_dir_all(&managed).unwrap();
         std::fs::create_dir_all(&library).unwrap();
 
-        std::fs::write(library.join("BigModel-Q4_K_M-00001-of-00003.gguf"), vec![1u8; 4096]).unwrap();
-        std::fs::write(library.join("BigModel-Q4_K_M-00002-of-00003.gguf"), vec![2u8; 4096]).unwrap();
-        std::fs::write(library.join("BigModel-Q4_K_M-00003-of-00003.gguf"), vec![3u8; 2048]).unwrap();
+        std::fs::write(
+            library.join("BigModel-Q4_K_M-00001-of-00003.gguf"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+        std::fs::write(
+            library.join("BigModel-Q4_K_M-00002-of-00003.gguf"),
+            vec![2u8; 4096],
+        )
+        .unwrap();
+        std::fs::write(
+            library.join("BigModel-Q4_K_M-00003-of-00003.gguf"),
+            vec![3u8; 2048],
+        )
+        .unwrap();
 
         let found = discover_all_local_models_in(&managed, std::slice::from_ref(&library));
-        assert_eq!(found.len(), 1, "expected 1 combined shard entry, got {found:#?}");
+        assert_eq!(
+            found.len(),
+            1,
+            "expected 1 combined shard entry, got {found:#?}"
+        );
         assert_eq!(found[0].file_name, "BigModel-Q4_K_M-00001-of-00003.gguf");
         assert_eq!(found[0].size_bytes, 4096 + 4096 + 2048);
 

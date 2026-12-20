@@ -15,12 +15,12 @@ use gestu_tools::gates::{
     ConsentGates, MemoryConsentOutcome, PendingQueueEntry, PlanApprovalDecision,
     PlanApprovalRequest,
 };
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use gpui_kit::component::input::{Textarea, TextareaState};
 
 use crate::icons::{IconName, icon};
 use crate::state::AppController;
@@ -105,10 +105,7 @@ pub fn flatten_pending(queues: &[Vec<PendingQueueEntry>]) -> Vec<Row> {
 }
 
 /// Attach plan steps to plan rows by request id (S12 plan artifact).
-pub fn attach_plan_steps(
-    rows: &mut [Row],
-    plan_reqs: &[gestu_tools::gates::PlanApprovalRequest],
-) {
+pub fn attach_plan_steps(rows: &mut [Row], plan_reqs: &[gestu_tools::gates::PlanApprovalRequest]) {
     for row in rows.iter_mut() {
         if row.kind == "plan" {
             if let Some(req) = plan_reqs.iter().find(|r| r.id == row.id) {
@@ -157,16 +154,13 @@ pub fn plan_decision(approved: bool) -> PlanApprovalDecision {
 /// Resolve one queued entry by id on its owning gate. Works for non-head
 /// entries: every gate's `resolve`/`respond` takes any queued id.
 /// `is_forget` only matters for the memory gate.
-pub fn resolve_entry(
-    gates: &ConsentGates,
-    row: &Row,
-    approved: bool,
-    is_forget: bool,
-) -> bool {
+pub fn resolve_entry(gates: &ConsentGates, row: &Row, approved: bool, is_forget: bool) -> bool {
     match row.kind {
         "action" => gates.action.resolve(row.id, approved),
         "root" => gates.root.resolve(row.id, approved),
-        "memory" => gates.memory.resolve(row.id, memory_outcome(approved, is_forget)),
+        "memory" => gates
+            .memory
+            .resolve(row.id, memory_outcome(approved, is_forget)),
         "plan" => gates.plan.resolve(row.id, plan_decision(approved)),
         "soul" => gates.soul.resolve(row.id, approved),
         _ => false,
@@ -276,7 +270,8 @@ pub fn render_plan_edit_fields(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb_to_hsla(palette.on_primary))
                         .on_click(move |_, _, app| {
-                            let steps = clean_edited_steps(&steps_ent.read(app).value().to_string());
+                            let steps =
+                                clean_edited_steps(&steps_ent.read(app).value().to_string());
                             if steps.is_empty() {
                                 return;
                             }
@@ -343,7 +338,9 @@ pub fn render_plan_edit_card(
                         .text_color(argb_to_hsla(palette.on_primary_container))
                         .child(format!("Approve plan: {}", req.title)),
                 )
-                .child(render_plan_edit_fields(ctrl, palette, editor, req, id_prefix)),
+                .child(render_plan_edit_fields(
+                    ctrl, palette, editor, req, id_prefix,
+                )),
         )
         .into_any_element()
 }
@@ -511,11 +508,7 @@ fn approve_card(
                 )
                 // S12: plan artifact — numbered steps under the summary.
                 .when(!row.steps.is_empty(), |col| {
-                    let mut steps_col = col
-                        .mt(px(4.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0));
+                    let mut steps_col = col.mt(px(4.0)).flex().flex_col().gap(px(2.0));
                     for (i, step) in row.steps.iter().take(8).enumerate() {
                         let one_line: String =
                             step.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -555,59 +548,59 @@ fn approve_card(
                     .flex_row()
                     .gap(px(8.0))
                     .child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-allow")))
-                        .cursor_pointer()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .bg(argb_to_hsla(palette.primary))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_primary))
-                        .on_click(move |_, _, app| {
-                            resolve_entry(&gates_allow, &row_allow, true, is_forget);
-                            app.refresh_windows();
-                        })
-                        .child("Approve"),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-deny")))
-                        .cursor_pointer()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .bg(argb_to_hsla(palette.error_container))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(argb_to_hsla(palette.on_error_container))
-                        .on_click(move |_, _, app| {
-                            resolve_entry(&gates_deny, &row_deny, false, is_forget);
-                            app.refresh_windows();
-                        })
-                        .child("Deny"),
-                )
-                .when(row.kind == "plan" && plan_req.is_some(), |btns| {
-                    btns.child(
                         div()
-                            .id(SharedString::from(format!("{id_prefix}-edit")))
+                            .id(SharedString::from(format!("{id_prefix}-allow")))
                             .cursor_pointer()
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(GestuRadius::SMALL))
-                            .bg(argb_to_hsla(palette.surface_container_high))
+                            .bg(argb_to_hsla(palette.primary))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(argb_to_hsla(palette.on_primary))
+                            .on_click(move |_, _, app| {
+                                resolve_entry(&gates_allow, &row_allow, true, is_forget);
+                                app.refresh_windows();
+                            })
+                            .child("Approve"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-deny")))
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .bg(argb_to_hsla(palette.error_container))
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(argb_to_hsla(palette.on_background))
-                            .on_click(move |_, window, app| {
-                                if let Some(req) = &req_edit {
-                                    editor_edit.begin(window, app, req);
-                                }
+                            .text_color(argb_to_hsla(palette.on_error_container))
+                            .on_click(move |_, _, app| {
+                                resolve_entry(&gates_deny, &row_deny, false, is_forget);
+                                app.refresh_windows();
                             })
-                            .child("Edit"),
+                            .child("Deny"),
                     )
-                }),
+                    .when(row.kind == "plan" && plan_req.is_some(), |btns| {
+                        btns.child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-edit")))
+                                .cursor_pointer()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .bg(argb_to_hsla(palette.surface_container_high))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(argb_to_hsla(palette.on_background))
+                                .on_click(move |_, window, app| {
+                                    if let Some(req) = &req_edit {
+                                        editor_edit.begin(window, app, req);
+                                    }
+                                })
+                                .child("Edit"),
+                        )
+                    }),
             )
         })
         .into_any_element()
@@ -715,10 +708,7 @@ mod tests {
             vec![entry(3, "soul", "be terse")],
         ];
         let rows = flatten_pending(&queues);
-        let got: Vec<(u64, &str, &str)> = rows
-            .iter()
-            .map(|r| (r.id, r.kind, r.label))
-            .collect();
+        let got: Vec<(u64, &str, &str)> = rows.iter().map(|r| (r.id, r.kind, r.label)).collect();
         assert_eq!(
             got,
             vec![

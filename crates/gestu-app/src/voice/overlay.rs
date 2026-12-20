@@ -104,10 +104,11 @@ fn snapshot(
 ) -> View {
     let s = c.settings.raw();
     let rt = c.active_runtime();
-    let allow = !pinned && reveal.allowed(
-        s.get_bool(PRIVATE).unwrap_or(false),
-        s.get_bool(COMPACT).unwrap_or(false),
-    );
+    let allow = !pinned
+        && reveal.allowed(
+            s.get_bool(PRIVATE).unwrap_or(false),
+            s.get_bool(COMPACT).unwrap_or(false),
+        );
     let mut card = if allow {
         feed::current(c, &rt, signal, reveal.over)
     } else {

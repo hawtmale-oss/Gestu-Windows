@@ -245,7 +245,11 @@ impl ActionConfirmationGate {
         }
     }
 
-    pub fn is_session_allowed(&self, action_type: DestructiveActionType, command_hint: Option<&str>) -> bool {
+    pub fn is_session_allowed(
+        &self,
+        action_type: DestructiveActionType,
+        command_hint: Option<&str>,
+    ) -> bool {
         if action_type == DestructiveActionType::ShellCommand {
             if let Some(cmd) = command_hint
                 && let Some(prefix) = safe_shell_session_prefix(cmd)
@@ -575,7 +579,10 @@ impl RootAccessGate {
         // A click may authorize only this request, including when others are queued.
         let slot = {
             let mut guard = lock_queue(&self.pending);
-            guard.iter().position(|s| s.request.id == request_id).and_then(|pos| guard.remove(pos))
+            guard
+                .iter()
+                .position(|s| s.request.id == request_id)
+                .and_then(|pos| guard.remove(pos))
         };
         match slot {
             Some(slot) => {
@@ -769,7 +776,10 @@ pub enum PlanApprovalDecision {
     ApproveOnce,
     ApproveWorkspaceForTurn,
     /// S54: approved with user-edited title/steps (phone/desktop edit).
-    ApprovedEdited { title: String, steps: Vec<String> },
+    ApprovedEdited {
+        title: String,
+        steps: Vec<String>,
+    },
     Cancel,
 }
 
@@ -1111,7 +1121,9 @@ mod tests {
     async fn unattended_is_separate_from_full_access_and_interactive_grants() {
         let settings = root_settings();
         settings.set_full_access_mode(true);
-        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         settings.set_root_always_allowed_until(5000);
         let gate = RootAccessGate::new(settings.clone(), None);
         assert!(gate.authorize("pwd", false, 1000).await);
@@ -1310,9 +1322,8 @@ mod tests {
         let gate =
             Arc::new(PlanApprovalGate::new(test_settings()).with_timeout(Duration::from_secs(10)));
         let g = gate.clone();
-        let mut h = tokio::spawn(async move {
-            g.request_plan("original", vec!["a".to_string()]).await
-        });
+        let mut h =
+            tokio::spawn(async move { g.request_plan("original", vec!["a".to_string()]).await });
         wait_for_count(|| gate.pending_count(), 1, "plan queued").await;
         let id = gate.pending_requests()[0].id;
         // Empty steps never resolve (stays queued for a real answer).
@@ -1354,11 +1365,15 @@ mod tests {
 
     #[tokio::test]
     async fn root_allowance_is_limited_to_the_selected_command() {
-        let gate = Arc::new(RootAccessGate::new(root_settings(), None).with_timeout(Duration::from_secs(10)));
+        let gate = Arc::new(
+            RootAccessGate::new(root_settings(), None).with_timeout(Duration::from_secs(10)),
+        );
         let mut handles = Vec::new();
         for i in 0..3 {
             let g = gate.clone();
-            handles.push(tokio::spawn(async move { g.authorize(&format!("cmd-{i}"), false, 1_000).await }));
+            handles.push(tokio::spawn(async move {
+                g.authorize(&format!("cmd-{i}"), false, 1_000).await
+            }));
         }
         wait_for_count(|| gate.pending_count(), 3, "root prompts").await;
         for (index, entry) in gate.pending_queue().iter().enumerate() {
@@ -1379,8 +1394,14 @@ mod tests {
 
     #[tokio::test]
     async fn session_allowance_permits_safe_prefix_and_blocks_chained_commands() {
-        assert_eq!(safe_shell_session_prefix("cargo test -p gestu-llm"), Some("cargo test".into()));
-        assert_eq!(safe_shell_session_prefix("pytest tests/"), Some("pytest".into()));
+        assert_eq!(
+            safe_shell_session_prefix("cargo test -p gestu-llm"),
+            Some("cargo test".into())
+        );
+        assert_eq!(
+            safe_shell_session_prefix("pytest tests/"),
+            Some("pytest".into())
+        );
         assert_eq!(safe_shell_session_prefix("cargo test; rm -rf /"), None);
         assert_eq!(safe_shell_session_prefix("git status | head"), None);
 

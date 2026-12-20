@@ -41,9 +41,13 @@ impl SteeringQueue {
         if text.trim().is_empty() {
             return;
         }
-        lock_recover(&self.inner)
-            .queued
-            .push_back((Uuid::new_v4(), Note { text, acknowledgement }));
+        lock_recover(&self.inner).queued.push_back((
+            Uuid::new_v4(),
+            Note {
+                text,
+                acknowledgement,
+            },
+        ));
         self.changed.notify_one();
     }
 
@@ -65,10 +69,17 @@ impl SteeringQueue {
         inbox.queued.remove(i).map(|m| m.1.text)
     }
     pub fn remove_at(&self, index: usize) -> Option<String> {
-        lock_recover(&self.inner).queued.remove(index).map(|m| m.1.text)
+        lock_recover(&self.inner)
+            .queued
+            .remove(index)
+            .map(|m| m.1.text)
     }
     pub fn entries(&self) -> Vec<(Uuid, String)> {
-        lock_recover(&self.inner).queued.iter().map(|(id, n)| (*id, n.text.clone())).collect()
+        lock_recover(&self.inner)
+            .queued
+            .iter()
+            .map(|(id, n)| (*id, n.text.clone()))
+            .collect()
     }
     pub fn snapshot(&self) -> Vec<String> {
         self.entries().into_iter().map(|m| m.1).collect()
@@ -118,7 +129,10 @@ impl SteeringQueue {
                     }
                 });
                 if let Some(msg) = msg {
-                    inbox.preview.push((msg.text.clone(), msg.acknowledgement.clone().unwrap_or_default()));
+                    inbox.preview.push((
+                        msg.text.clone(),
+                        msg.acknowledgement.clone().unwrap_or_default(),
+                    ));
                     return msg;
                 }
             }
@@ -182,7 +196,10 @@ impl ChatTurnEngine {
                 // The receipt is already visible in preview and spoken locally.
                 // Appending it as a worker reply would play it a second time.
                 exchanges.push(turn);
-                emit(events, TurnEvent::Status("Instruction received. Waiting for the tool…".into()));
+                emit(
+                    events,
+                    TurnEvent::Status("Instruction received. Waiting for the tool…".into()),
+                );
                 continue;
             }
             let label = if shell {
@@ -474,7 +491,10 @@ async fn send_now_interrupts_a_stalled_stream_before_any_dispatch() {
     let server = tokio::spawn(async move {
         let (mut stalled, _) = listener.accept().await.unwrap();
         let mut buf = [0u8; 8192];
-        assert!(stalled.read(&mut buf).await.unwrap() > 0, "missing initial request");
+        assert!(
+            stalled.read(&mut buf).await.unwrap() > 0,
+            "missing initial request"
+        );
         q.enqueue("Updated priority");
         assert!(q.send_now(q.entries()[0].0));
         let (mut retry, _) = listener.accept().await.unwrap();

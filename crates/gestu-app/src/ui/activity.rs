@@ -1,5 +1,5 @@
+use crate::turn_runtime::lock_recover;
 use std::collections::HashSet;
-use crate::turn_runtime::{lock_recover};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Local, Utc};
@@ -53,21 +53,42 @@ impl ActivityFilter {
 fn incident(summary: &str, kind: Option<&str>, status: RunStatus) -> (&'static str, &'static str) {
     let text = summary.to_ascii_lowercase();
     if kind == Some("interrupted") {
-        ("Interrupted", "Check for partial changes before starting over.")
+        (
+            "Interrupted",
+            "Check for partial changes before starting over.",
+        )
     } else if kind == Some("no_service") {
-        ("No eligible model", "Review the selected model and privacy settings.")
+        (
+            "No eligible model",
+            "Review the selected model and privacy settings.",
+        )
     } else if text.contains("cuda") || text.contains("gpu driver") {
-        ("Local engine interruption", "Check Local AI logs. Safe Mode alone cannot identify the cause.")
+        (
+            "Local engine interruption",
+            "Check Local AI logs. Safe Mode alone cannot identify the cause.",
+        )
     } else if text.contains("context") && (text.contains("exceed") || text.contains("too long")) {
-        ("Context limit", "Shorten the input or choose a model with more context.")
+        (
+            "Context limit",
+            "Shorten the input or choose a model with more context.",
+        )
     } else if text.contains("402") && (text.contains("credit") || text.contains("billing")) {
-        ("Provider credit", "Check the provider balance or select another service.")
+        (
+            "Provider credit",
+            "Check the provider balance or select another service.",
+        )
     } else if text.contains("llama") && text.contains("server") {
-        ("Local server error", "Check model readiness and the Local AI log.")
+        (
+            "Local server error",
+            "Check model readiness and the Local AI log.",
+        )
     } else if status == RunStatus::Timeout || text.contains("timed out") {
         ("Timed out", "Check whether any actions completed.")
     } else if text.contains("connection") || text.contains("offline") {
-        ("Connection issue", "Check the service connection before retrying.")
+        (
+            "Connection issue",
+            "Check the service connection before retrying.",
+        )
     } else {
         ("Run failed", "Review the error and action history.")
     }
@@ -85,8 +106,7 @@ fn set_filter(filter: ActivityFilter) {
 }
 
 fn is_receipt_reverted(id: &str) -> bool {
-    lock_recover(&REVERTED_RECEIPTS
-        )
+    lock_recover(&REVERTED_RECEIPTS)
         .as_ref()
         .is_some_and(|s| s.contains(id))
 }
@@ -137,12 +157,22 @@ pub fn render_activity(
     let runs = ctrl.run_ledger.records();
     let tasks = ctrl.task_store.list_tasks();
     let now = Utc::now().timestamp_millis();
-    let overdue = tasks.iter().filter(|t| t.status == gestu_storage::models::TaskStatus::Pending
-        && t.trigger != gestu_storage::models::TaskTrigger::Heartbeat && !t.is_hidden
-        && t.scheduled_at_epoch_ms > 0 && t.scheduled_at_epoch_ms < now - 60_000
-        && t.running_since_epoch_ms == 0).count();
+    let overdue = tasks
+        .iter()
+        .filter(|t| {
+            t.status == gestu_storage::models::TaskStatus::Pending
+                && t.trigger != gestu_storage::models::TaskTrigger::Heartbeat
+                && !t.is_hidden
+                && t.scheduled_at_epoch_ms > 0
+                && t.scheduled_at_epoch_ms < now - 60_000
+                && t.running_since_epoch_ms == 0
+        })
+        .count();
     let mut incidents = std::collections::BTreeMap::new();
-    for r in runs.iter().filter(|r| matches!(r.status, RunStatus::Failed | RunStatus::Timeout)) {
+    for r in runs
+        .iter()
+        .filter(|r| matches!(r.status, RunStatus::Failed | RunStatus::Timeout))
+    {
         let (category, _) = incident(&r.summary, r.error_kind.as_deref(), r.status);
         *incidents.entry(category).or_insert(0usize) += 1;
     }
@@ -1333,10 +1363,22 @@ mod tests {
     #[test]
     fn classifies_legacy_scheduled_errors_without_claiming_a_cause() {
         let category = |text| incident(text, Some("turn_error"), RunStatus::Failed).0;
-        assert_eq!(category("Connection failed, CUDA Safe Mode"), "Local engine interruption");
-        assert_eq!(category("Provider error, llama-server"), "Local server error");
-        assert_eq!(category("Bad request 400, exceeded context"), "Context limit");
-        assert_eq!(category("HTTP 402 provider credit exhausted"), "Provider credit");
+        assert_eq!(
+            category("Connection failed, CUDA Safe Mode"),
+            "Local engine interruption"
+        );
+        assert_eq!(
+            category("Provider error, llama-server"),
+            "Local server error"
+        );
+        assert_eq!(
+            category("Bad request 400, exceeded context"),
+            "Context limit"
+        );
+        assert_eq!(
+            category("HTTP 402 provider credit exhausted"),
+            "Provider credit"
+        );
         assert_eq!(category("unknown"), "Run failed");
     }
 

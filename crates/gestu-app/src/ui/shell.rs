@@ -1,5 +1,5 @@
+use crate::turn_runtime::{lock_recover, read_recover, write_recover};
 use std::collections::{HashMap, HashSet};
-use crate::turn_runtime::{lock_recover, write_recover, read_recover};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -24,6 +24,7 @@ use crate::ui::approvals::render_approve_center;
 use crate::ui::chat::{ChatCallbacks, StartEditFn, render_chat};
 use crate::ui::harness::render_harness;
 use crate::ui::help::{HELP_SEARCH_PLACEHOLDER, HelpCallbacks, HelpState, render_help_overlay};
+use crate::ui::ledger::render_ledger;
 use crate::ui::onboarding::{
     OnboardingCallbacks, OnboardingDraft, OnboardingStep, render_onboarding,
 };
@@ -33,17 +34,16 @@ use crate::ui::palette::{
     step_selection, walk_project_files,
 };
 use crate::ui::projects::{
-    AnnotationTarget, PROMPT_PLACEHOLDER, ProjectsCallbacks, ProjectsUiState, REVIEW_NOTE_PLACEHOLDER,
-    ReviewUiAction, SCHEDULED_PROMPT_PLACEHOLDER, SCHEDULE_TIME_PLACEHOLDER, ScheduleKind,
-    browser_width_for_drag, effective_selected_id, render_projects, scheduled_edit_prefill,
-    scheduled_form_cron, title_from_prompt,
+    AnnotationTarget, PROMPT_PLACEHOLDER, ProjectsCallbacks, ProjectsUiState,
+    REVIEW_NOTE_PLACEHOLDER, ReviewUiAction, SCHEDULE_TIME_PLACEHOLDER,
+    SCHEDULED_PROMPT_PLACEHOLDER, ScheduleKind, browser_width_for_drag, effective_selected_id,
+    render_projects, scheduled_edit_prefill, scheduled_form_cron, title_from_prompt,
 };
 use crate::ui::settings::{SettingsInputs, render_settings};
 use crate::ui::sidebar::{
     SidebarCallbacks, StartRenameFn, export_conversation_with_dialog, render_collapsed_sidebar,
     render_sidebar,
 };
-use crate::ui::ledger::render_ledger;
 use crate::ui::studio::render_studio;
 use crate::ui::today::{render_today, render_today_drawer};
 use crate::ui::tokens::{GestuRadius, GestuSpacing, bar_hairline};
@@ -267,7 +267,7 @@ impl GestuShell {
         // auto_grow, no placeholder) — value synced from the preview
         // content in `render_harness`.
         let preview_editor = cx.new(|cx| TextareaState::new(window, cx));
-let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
+        let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
         let harness_terminal = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("PowerShell command (Enter to run in workspace)...")
@@ -278,19 +278,18 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                 .placeholder(PROMPT_PLACEHOLDER)
         });
         let browser_address = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::ui::projects::BROWSER_ADDRESS_PLACEHOLDER)
+            InputState::new(window, cx)
+                .placeholder(crate::ui::projects::BROWSER_ADDRESS_PLACEHOLDER)
         });
-        let browser_profile_name = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Profile name...")
-        });
+        let browser_profile_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Profile name..."));
         let scheduled_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 5)
                 .placeholder(SCHEDULED_PROMPT_PLACEHOLDER)
         });
-        let scheduled_time = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(SCHEDULE_TIME_PLACEHOLDER)
-        });
+        let scheduled_time =
+            cx.new(|cx| InputState::new(window, cx).placeholder(SCHEDULE_TIME_PLACEHOLDER));
         let projects_state = Arc::new(Mutex::new(ProjectsUiState::new(
             projects_prompt.clone(),
             browser_address.clone(),
@@ -396,12 +395,15 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
             },
         );
 
-        let search_sub =
-            cx.subscribe_in(&sidebar_search, window, |_this, _, ev: &InputEvent, _, cx| {
+        let search_sub = cx.subscribe_in(
+            &sidebar_search,
+            window,
+            |_this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
                 }
-            });
+            },
+        );
 
         let help_search_sub =
             cx.subscribe_in(&help_search, window, |_this, _, ev: &InputEvent, _, cx| {
@@ -413,13 +415,16 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
         // S6b: palette typing re-ranks the list and resets the selection
         // to the first row.
         let palette_sub_state = palette_state.clone();
-        let palette_search_sub =
-            cx.subscribe_in(&palette_search, window, move |_this, _, ev: &InputEvent, _, cx| {
+        let palette_search_sub = cx.subscribe_in(
+            &palette_search,
+            window,
+            move |_this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     lock_recover(&palette_sub_state).selected = 0;
                     cx.notify();
                 }
-            });
+            },
+        );
 
         let pj_state_change = projects_state.clone();
         let pj_sub = cx.subscribe_in(
@@ -561,38 +566,40 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                     this.ctrl.new_conversation();
                                 }
                                 UiNotification::ShowOnboarding => {
-                                    *lock_recover(&this.onboarding_step) =
-                                        OnboardingStep::Welcome;
-                                    *lock_recover(&this.onboarding_draft) =
-                                        OnboardingDraft {
-                                            total_privacy: this.ctrl.settings.total_privacy_mode(),
-                                            read_replies_aloud: this
-                                                .ctrl
-                                                .settings
-                                                .read_replies_aloud(),
-                                            auto_update_check: this
-                                                .ctrl
-                                                .settings
-                                                .update_check_enabled(),
-                                            prefer_local: true,
-                                            api_key_provider: None,
-                                        };
+                                    *lock_recover(&this.onboarding_step) = OnboardingStep::Welcome;
+                                    *lock_recover(&this.onboarding_draft) = OnboardingDraft {
+                                        total_privacy: this.ctrl.settings.total_privacy_mode(),
+                                        read_replies_aloud: this.ctrl.settings.read_replies_aloud(),
+                                        auto_update_check: this
+                                            .ctrl
+                                            .settings
+                                            .update_check_enabled(),
+                                        prefer_local: true,
+                                        api_key_provider: None,
+                                    };
                                     *lock_recover(&this.show_onboarding) = true;
                                 }
                                 UiNotification::StatusMessage(msg) => {
                                     this.status_banner = Some(msg.clone());
                                 }
-                                UiNotification::OpenLocalModels | UiNotification::OpenPlans
-                                | UiNotification::AddApiProvider | UiNotification::EditApiProvider(_) => {
+                                UiNotification::OpenLocalModels
+                                | UiNotification::OpenPlans
+                                | UiNotification::AddApiProvider
+                                | UiNotification::EditApiProvider(_) => {
                                     use crate::ui::settings::search::card_ids;
                                     let local = matches!(notif, UiNotification::OpenLocalModels);
                                     let inputs = &this.settings_inputs;
-                                    let target = if local { card_ids::LOCAL_HUB }
-                                        else if matches!(notif, UiNotification::OpenPlans) { card_ids::SERVICES_PRO }
-                                        else { card_ids::SERVICES_PROVIDERS };
+                                    let target = if local {
+                                        card_ids::LOCAL_HUB
+                                    } else if matches!(notif, UiNotification::OpenPlans) {
+                                        card_ids::SERVICES_PRO
+                                    } else {
+                                        card_ids::SERVICES_PROVIDERS
+                                    };
                                     inputs.open_card(target);
                                     *write_recover(&inputs.local_models_open) = true;
-                                    *write_recover(&inputs.provider_add_open) = matches!(notif, UiNotification::AddApiProvider);
+                                    *write_recover(&inputs.provider_add_open) =
+                                        matches!(notif, UiNotification::AddApiProvider);
                                     *write_recover(&this.ctrl.active_settings_section) = if local {
                                         SettingsSection::LocalAi
                                     } else {
@@ -610,7 +617,11 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                 UiNotification::FreeSetupFinished(result) => {
                                     let _ = cx_view.update_window(win_handle, |_, win, app| {
                                         this.status_banner = crate::ui::home::finish_setup(
-                                            &this.ctrl, &this.composer, result, win, app,
+                                            &this.ctrl,
+                                            &this.composer,
+                                            result,
+                                            win,
+                                            app,
                                         );
                                     });
                                 }
@@ -662,9 +673,7 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                     // view to reveal the prompt it fills,
                                     // and append/replace with pick context
                                     // (empty prompt -> replace, else append).
-                                    this.ctrl
-                                        .browser_design_mode
-                                        .store(false, Ordering::SeqCst);
+                                    this.ctrl.browser_design_mode.store(false, Ordering::SeqCst);
                                     crate::browser_pane::set_design_mode(false);
                                     // Explicit hide (S4 fix): the view
                                     // closes below, but do not rely on an
@@ -677,8 +686,7 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                     // view — dock first if popped (then
                                     // hide), and reset the UI flag.
                                     let was_popped = {
-                                        let mut g =
-                                            lock_recover(&this.projects_state);
+                                        let mut g = lock_recover(&this.projects_state);
                                         let was = g.browser_popped;
                                         g.browser_popped = false;
                                         was
@@ -687,12 +695,9 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                         crate::browser_pane::dock();
                                     }
                                     crate::browser_pane::hide();
-                                    if let Some(pick) =
-                                        crate::browser_pane::parse_pick(payload)
-                                    {
+                                    if let Some(pick) = crate::browser_pane::parse_pick(payload) {
                                         let prompt_ent = {
-                                            let mut g =
-                                                lock_recover(&this.projects_state);
+                                            let mut g = lock_recover(&this.projects_state);
                                             g.browser_open = false;
                                             g.browser_popped = false;
                                             g.show_new_job_form = true;
@@ -700,19 +705,14 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                         };
                                         *write_recover(&this.ctrl.active_route) =
                                             AppRoute::Projects;
-                                        let _ = cx_view.update_window(
-                                            win_handle,
-                                            |_, win, app| {
-                                                let cur =
-                                                    prompt_ent.read(app).value().to_string();
-                                                let next = crate::browser_pane::format_pick_prompt(
-                                                    &cur, &pick,
-                                                );
-                                                prompt_ent.update(app, |st, c| {
-                                                    st.set_value(next, win, c)
-                                                });
-                                            },
-                                        );
+                                        let _ = cx_view.update_window(win_handle, |_, win, app| {
+                                            let cur = prompt_ent.read(app).value().to_string();
+                                            let next = crate::browser_pane::format_pick_prompt(
+                                                &cur, &pick,
+                                            );
+                                            prompt_ent
+                                                .update(app, |st, c| st.set_value(next, win, c));
+                                        });
                                     }
                                 }
                                 UiNotification::BrowserUrlChanged(url) => {
@@ -722,9 +722,7 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                     // after the user switched projects.
                                     if url == &crate::browser_pane::current_url() {
                                         let (pid, addr_ent) = {
-                                            let g = lock_recover(&this
-                                                .projects_state
-                                                );
+                                            let g = lock_recover(&this.projects_state);
                                             (
                                                 effective_selected_id(
                                                     &this.ctrl.projects_snapshot(),
@@ -737,20 +735,17 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                             this.ctrl.set_browser_url(&pid, url);
                                         }
                                         let url_owned = url.clone();
-                                        let _ = cx_view.update_window(
-                                            win_handle,
-                                            |_, win, app| {
-                                                let focused = addr_ent
-                                                    .read(app)
-                                                    .focus_handle(app)
-                                                    .is_focused(win);
-                                                if !focused {
-                                                    addr_ent.update(app, |st, c| {
-                                                        st.set_value(url_owned, win, c)
-                                                    });
-                                                }
-                                            },
-                                        );
+                                        let _ = cx_view.update_window(win_handle, |_, win, app| {
+                                            let focused = addr_ent
+                                                .read(app)
+                                                .focus_handle(app)
+                                                .is_focused(win);
+                                            if !focused {
+                                                addr_ent.update(app, |st, c| {
+                                                    st.set_value(url_owned, win, c)
+                                                });
+                                            }
+                                        });
                                     }
                                 }
                                 UiNotification::BrowserClosed => {
@@ -763,20 +758,14 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                         let g = lock_recover(&this.projects_state);
                                         g.browser_address.clone()
                                     };
-                                    let _ = cx_view.update_window(
-                                        win_handle,
-                                        |_, win, app| {
-                                            let focused = addr_ent
-                                                .read(app)
-                                                .focus_handle(app)
-                                                .is_focused(win);
-                                            if !focused {
-                                                addr_ent.update(app, |st, c| {
-                                                    st.set_value(url_now, win, c)
-                                                });
-                                            }
-                                        },
-                                    );
+                                    let _ = cx_view.update_window(win_handle, |_, win, app| {
+                                        let focused =
+                                            addr_ent.read(app).focus_handle(app).is_focused(win);
+                                        if !focused {
+                                            addr_ent
+                                                .update(app, |st, c| st.set_value(url_now, win, c));
+                                        }
+                                    });
                                 }
                                 UiNotification::DebugOpenDialog => {
                                     crate::dialogs::run(
@@ -877,16 +866,22 @@ fn build_palette_entries(ctrl: &AppController) -> Vec<PaletteEntry> {
     let mut out: Vec<PaletteEntry> = Vec::new();
     let projects_unlocked = !ctrl.is_feature_locked(gestu_llm::pro::ProFeature::GestuBuild);
     for &(route, label, chip) in &ROUTE_ENTRIES {
-        let label = if route == AppRoute::Projects && !projects_unlocked { "Projects · Pro" } else { label };
-        out.push(
-            PaletteEntry::new(label, PaletteAction::GotoRoute(route)).with_chip(chip),
-        );
+        let label = if route == AppRoute::Projects && !projects_unlocked {
+            "Projects · Pro"
+        } else {
+            label
+        };
+        out.push(PaletteEntry::new(label, PaletteAction::GotoRoute(route)).with_chip(chip));
     }
-    out.push(PaletteEntry::new(if projects_unlocked { "New project" } else { "New project · Pro" }, PaletteAction::NewProject));
     out.push(PaletteEntry::new(
-        "New job\u{2026}",
-        PaletteAction::NewJob,
+        if projects_unlocked {
+            "New project"
+        } else {
+            "New project · Pro"
+        },
+        PaletteAction::NewProject,
     ));
+    out.push(PaletteEntry::new("New job\u{2026}", PaletteAction::NewJob));
     out.push(PaletteEntry::new("Help", PaletteAction::OpenHelp));
 
     let projects = ctrl.projects_snapshot();
@@ -909,11 +904,8 @@ fn build_palette_entries(ctrl: &AppController) -> Vec<PaletteEntry> {
     // "Review jobs" boosts to the top of the empty-query list only while
     // something is actually awaiting review.
     out.push(
-        PaletteEntry::new(
-            "Review jobs",
-            PaletteAction::GotoRoute(AppRoute::Projects),
-        )
-        .with_boost(!awaiting_review.is_empty()),
+        PaletteEntry::new("Review jobs", PaletteAction::GotoRoute(AppRoute::Projects))
+            .with_boost(!awaiting_review.is_empty()),
     );
 
     for project in &projects {
@@ -1246,7 +1238,9 @@ impl Render for GestuShell {
                     // S4 singleton pane: swap to the newly selected
                     // project's page (stored URL or the start page);
                     // BrowserUrlChanged syncs the address bar back.
-                    ctrl_pj_select.browser_design_mode.store(false, Ordering::SeqCst);
+                    ctrl_pj_select
+                        .browser_design_mode
+                        .store(false, Ordering::SeqCst);
                     crate::browser_pane::set_design_mode(false);
                     let url = ctrl_pj_select
                         .browser_url_for(&pid)
@@ -1277,11 +1271,14 @@ impl Render for GestuShell {
                     };
                     let (url, addr_ent) = {
                         let g = lock_recover(&pj_slot_toggle);
-                        (pid.as_deref().and_then(|p| ctrl_pj_toggle.browser_url_for(p)), g.browser_address.clone())
+                        (
+                            pid.as_deref()
+                                .and_then(|p| ctrl_pj_toggle.browser_url_for(p)),
+                            g.browser_address.clone(),
+                        )
                     };
-                    let url = url.unwrap_or_else(|| {
-                        crate::browser_pane::DEFAULT_START_URL.to_string()
-                    });
+                    let url =
+                        url.unwrap_or_else(|| crate::browser_pane::DEFAULT_START_URL.to_string());
                     if let Some(pid) = pid.as_deref() {
                         ctrl_pj_toggle.set_browser_url(pid, &url);
                     }
@@ -1302,7 +1299,9 @@ impl Render for GestuShell {
                     if was_popped {
                         crate::browser_pane::dock();
                     }
-                    ctrl_pj_toggle.browser_design_mode.store(false, Ordering::SeqCst);
+                    ctrl_pj_toggle
+                        .browser_design_mode
+                        .store(false, Ordering::SeqCst);
                     crate::browser_pane::set_design_mode(false);
                     crate::browser_pane::hide();
                 }
@@ -1442,8 +1441,7 @@ impl Render for GestuShell {
                     ScheduleKind::Weekly => Some(weekday),
                     _ => None,
                 };
-                let validated =
-                    scheduled_form_cron(&prompt_text, &time_text, kind, weekday_opt);
+                let validated = scheduled_form_cron(&prompt_text, &time_text, kind, weekday_opt);
                 match validated {
                     Err(e) => {
                         let mut g = lock_recover(&pj_slot_sched_create);
@@ -1618,8 +1616,7 @@ impl Render for GestuShell {
                 let Some(pid) = pid else { return };
                 let text = prompt_ent.read(app).value().to_string();
                 let title = title_from_prompt(&text);
-                let result =
-                    ctrl_pj_start.start_dispatch(&pid, &title, &text, Some(preset));
+                let result = ctrl_pj_start.start_dispatch(&pid, &title, &text, Some(preset));
                 let mut g = lock_recover(&pj_slot_start);
                 match result {
                     Ok(_) => {
@@ -1705,19 +1702,14 @@ impl Render for GestuShell {
                                         InputState::new(window, cx_in)
                                             .placeholder(REVIEW_NOTE_PLACEHOLDER)
                                     });
-                                    lock_recover(&slot_r).annotation_input =
-                                        Some(e.clone());
+                                    lock_recover(&slot_r).annotation_input = Some(e.clone());
                                     e
                                 }
                             };
                             ent.update(app, |st, c| st.set_value("", window, c));
                             {
                                 let mut g = lock_recover(&slot_r);
-                                g.annotation_target = Some(AnnotationTarget {
-                                    path,
-                                    line,
-                                    side,
-                                });
+                                g.annotation_target = Some(AnnotationTarget { path, line, side });
                                 g.review_error = None;
                             }
                             let fh = ent.read(app).focus_handle(app);
@@ -1759,19 +1751,17 @@ impl Render for GestuShell {
                                 Err(e) => g.review_error = Some(e),
                             }
                         }
-                        ReviewUiAction::Ask { task_id } => {
-                            match ctrl_r.request_changes(&task_id) {
-                                Ok(_) => {
-                                    let mut g = lock_recover(&slot_r);
-                                    g.review_task_id = None;
-                                    g.annotation_target = None;
-                                    g.review_error = None;
-                                }
-                                Err(e) => {
-                                    lock_recover(&slot_r).review_error = Some(e);
-                                }
+                        ReviewUiAction::Ask { task_id } => match ctrl_r.request_changes(&task_id) {
+                            Ok(_) => {
+                                let mut g = lock_recover(&slot_r);
+                                g.review_task_id = None;
+                                g.annotation_target = None;
+                                g.review_error = None;
                             }
-                        }
+                            Err(e) => {
+                                lock_recover(&slot_r).review_error = Some(e);
+                            }
+                        },
                         ReviewUiAction::Keep { task_id } => {
                             let ctrl_k = ctrl_r.clone();
                             let slot_k = slot_r.clone();
@@ -1846,9 +1836,7 @@ impl Render for GestuShell {
         // S6b: palette activation — every action closes the palette
         // first, then runs through the same callbacks/state the screens
         // themselves use (ProjectsCallbacks for new/select project).
-        let palette_on_activate: Arc<
-            dyn Fn(PaletteAction, &mut Window, &mut App) + 'static,
-        > = {
+        let palette_on_activate: Arc<dyn Fn(PaletteAction, &mut Window, &mut App) + 'static> = {
             let slot_a = self.palette_state.clone();
             let ctrl_a = ctrl.clone();
             let pj_slot_a = self.projects_state.clone();
@@ -1921,11 +1909,7 @@ impl Render for GestuShell {
         let ctrl_kb = ctrl.clone();
         let search_kb = sidebar_search.clone();
         let projects_prompt_kb = lock_recover(&self.projects_state).prompt.clone();
-        let browser_address_kb = lock_recover(&self
-            .projects_state
-            )
-            .browser_address
-            .clone();
+        let browser_address_kb = lock_recover(&self.projects_state).browser_address.clone();
         let lb_kb = self.lightbox_image.clone();
         let pj_slot_esc = self.projects_state.clone();
         let ctx_kb = self.context_menu.clone();
@@ -1952,7 +1936,9 @@ impl Render for GestuShell {
         let settings_session = self.settings_inputs.search_session.clone();
 
         let win_width_px = f32::from(bounds.size.width);
-        if win_width_px < 760.0 && (self.last_win_width_px == 0.0 || self.last_win_width_px >= 760.0) {
+        if win_width_px < 760.0
+            && (self.last_win_width_px == 0.0 || self.last_win_width_px >= 760.0)
+        {
             if win_width_px < 760.0 && !self.ctrl.sidebar_collapsed.load(Ordering::SeqCst) {
                 self.ctrl.sidebar_collapsed.store(true, Ordering::SeqCst);
                 self.sidebar_auto_collapsed = true;
@@ -1968,25 +1954,34 @@ impl Render for GestuShell {
             ctrl.set_composer_menu(None);
         }
         self.last_win_width_px = win_width_px;
-        let compact_nav = active_route == AppRoute::Chat && crate::ui::chat::compact_nav(win_width_px, cur_geom.height);
-        let agents_visible = active_route == AppRoute::Chat && super::agents::visible(&ctrl, win_width_px);
-        let agents_panel = agents_visible.then(|| super::agents::panel(&ctrl, &palette, win_width_px));
+        let compact_nav = active_route == AppRoute::Chat
+            && crate::ui::chat::compact_nav(win_width_px, cur_geom.height);
+        let agents_visible =
+            active_route == AppRoute::Chat && super::agents::visible(&ctrl, win_width_px);
+        let agents_panel =
+            agents_visible.then(|| super::agents::panel(&ctrl, &palette, win_width_px));
 
         let sidebar_collapsed = self.ctrl.sidebar_collapsed.load(Ordering::SeqCst);
         let today_drawer_open = self.ctrl.today_drawer_open.load(Ordering::SeqCst);
 
-        let inspecting=super::workspace::panel(active_route);
-        let files_open=active_route==AppRoute::Harness && ctrl.harness.active_tab()==super::harness::HarnessTab::Files;
-        if !files_open { ctrl.harness.exit_file_focus(window); }
-        let file_focus=files_open && ctrl.harness.file_focus();
-        let panel_width=if files_open {
-            ctrl.harness.file_panel_width(win_width_px, self.workspace.expanded.load(Ordering::SeqCst))
+        let inspecting = super::workspace::panel(active_route);
+        let files_open = active_route == AppRoute::Harness
+            && ctrl.harness.active_tab() == super::harness::HarnessTab::Files;
+        if !files_open {
+            ctrl.harness.exit_file_focus(window);
+        }
+        let file_focus = files_open && ctrl.harness.file_focus();
+        let panel_width = if files_open {
+            ctrl.harness
+                .file_panel_width(win_width_px, self.workspace.expanded.load(Ordering::SeqCst))
         } else if inspecting {
             super::workspace::width(win_width_px, self.workspace.expanded.load(Ordering::SeqCst))
-        } else { 0. };
-        let chat_visible=super::workspace::chat(active_route) && panel_width<win_width_px;
-        let workspace_keys=self.workspace.clone();
-        let sidebar_el = if compact_nav || inspecting || active_route==AppRoute::Settings {
+        } else {
+            0.
+        };
+        let chat_visible = super::workspace::chat(active_route) && panel_width < win_width_px;
+        let workspace_keys = self.workspace.clone();
+        let sidebar_el = if compact_nav || inspecting || active_route == AppRoute::Settings {
             None
         } else if sidebar_collapsed || win_width_px < 600. || cur_geom.height < 480. {
             Some(render_collapsed_sidebar(&ctrl, &palette).into_any_element())
@@ -2006,20 +2001,26 @@ impl Render for GestuShell {
             )
         };
 
-        let chat_el = if chat_visible {Some(render_chat(
-                &ctrl,
-                &palette,
-                &composer,
-                &expanded,
-                editing_snapshot.as_ref(),
-                &self.dynamic_ui_inputs,
-                &mut self.reply_review,
-                &chat_callbacks,
-                panel_width,
-                window,
-                cx,
+        let chat_el = if chat_visible {
+            Some(
+                render_chat(
+                    &ctrl,
+                    &palette,
+                    &composer,
+                    &expanded,
+                    editing_snapshot.as_ref(),
+                    &self.dynamic_ui_inputs,
+                    &mut self.reply_review,
+                    &chat_callbacks,
+                    panel_width,
+                    window,
+                    cx,
+                )
+                .into_any_element(),
             )
-            .into_any_element())}else{None};
+        } else {
+            None
+        };
         let main_el = match active_route {
             AppRoute::Chat => div().into_any_element(),
             AppRoute::Today => render_today(&ctrl, &palette, cx).into_any_element(),
@@ -2034,22 +2035,19 @@ impl Render for GestuShell {
                 // `push_terminal_line` triggers a refresh).
                 let ctrl_save = ctrl.clone();
                 let harness_save = ctrl.harness.clone();
-                let on_save_preview: Arc<
-                    dyn Fn(String, String, &mut Window, &mut App) + 'static,
-                > = Arc::new(move |path, content, _window, _app| {
-                    let ctrl_s = ctrl_save.clone();
-                    let harness_s = harness_save.clone();
-                    let path_buf = std::path::PathBuf::from(&path);
-                    let rt_handle = ctrl_s.runtime.handle().clone();
-                    rt_handle.spawn(async move {
-                        match ctrl_s.save_harness_file(&path_buf, &content).await {
-                            Ok(()) => {
-                                harness_s.reload_preview_after_save(&path_buf, &content)
+                let on_save_preview: Arc<dyn Fn(String, String, &mut Window, &mut App) + 'static> =
+                    Arc::new(move |path, content, _window, _app| {
+                        let ctrl_s = ctrl_save.clone();
+                        let harness_s = harness_save.clone();
+                        let path_buf = std::path::PathBuf::from(&path);
+                        let rt_handle = ctrl_s.runtime.handle().clone();
+                        rt_handle.spawn(async move {
+                            match ctrl_s.save_harness_file(&path_buf, &content).await {
+                                Ok(()) => harness_s.reload_preview_after_save(&path_buf, &content),
+                                Err(e) => harness_s.push_terminal_line(e, true),
                             }
-                            Err(e) => harness_s.push_terminal_line(e, true),
-                        }
+                        });
                     });
-                });
                 render_harness(
                     &ctrl,
                     &ctrl.harness,
@@ -2134,8 +2132,7 @@ impl Render for GestuShell {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(argb_to_hsla(palette.on_secondary_container))
                                     .on_click(move |_, _, app| {
-                                        *write_recover(&ctrl_back.active_route) =
-                                            AppRoute::Chat;
+                                        *write_recover(&ctrl_back.active_route) = AppRoute::Chat;
                                         app.refresh_windows();
                                     })
                                     .child(icon(
@@ -2191,41 +2188,101 @@ impl Render for GestuShell {
                     )
                     .child(bar_hairline(&palette))
                     .child(
-                        div().flex_1().min_h_0().w_full().flex().child(render_settings(
-                            &ctrl,
-                            &palette,
-                            &self.settings_inputs,
-                            status_banner.as_deref(),
-                            win_width_px,
-                            window,
-                            cx,
-                        )),
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .child(render_settings(
+                                &ctrl,
+                                &palette,
+                                &self.settings_inputs,
+                                status_banner.as_deref(),
+                                win_width_px,
+                                window,
+                                cx,
+                            )),
                     )
                     .into_any_element()
             }
         };
 
         let main_el = if super::workspace::chat(active_route) {
-            let available = if sidebar_el.is_none(){win_width_px}
-                else if sidebar_collapsed || win_width_px < 600. || cur_geom.height < 480. {win_width_px-52.}
-                else {win_width_px-264.};
-            let selection = lock_recover(&self.projects_state).selected_project_id.clone();
-            let bar=self.workspace.bar(&ctrl,active_route,&palette,available,selection,&projects_callbacks);
-            let mut row=div().w_full().min_h_0().min_w_0().flex_1().flex().flex_row().overflow_hidden();
-            if let Some(chat)=chat_el{
-                row=row.child(div().flex().flex_col().flex_1().h_full().min_w_0().overflow_hidden().child(chat));
+            let available = if sidebar_el.is_none() {
+                win_width_px
+            } else if sidebar_collapsed || win_width_px < 600. || cur_geom.height < 480. {
+                win_width_px - 52.
+            } else {
+                win_width_px - 264.
+            };
+            let selection = lock_recover(&self.projects_state)
+                .selected_project_id
+                .clone();
+            let bar = self.workspace.bar(
+                &ctrl,
+                active_route,
+                &palette,
+                available,
+                selection,
+                &projects_callbacks,
+            );
+            let mut row = div()
+                .w_full()
+                .min_h_0()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .overflow_hidden();
+            if let Some(chat) = chat_el {
+                row = row.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(chat),
+                );
             }
-            if inspecting{
-                let panel=div().flex().flex_col().h_full().min_h_0().min_w_0().flex_shrink_0()
-                    .w(px(panel_width)).border_l_1().border_color(hairline(&palette)).overflow_hidden().child(main_el);
+            if inspecting {
+                let panel = div()
+                    .flex()
+                    .flex_col()
+                    .h_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .w(px(panel_width))
+                    .border_l_1()
+                    .border_color(hairline(&palette))
+                    .overflow_hidden()
+                    .child(main_el);
                 if files_open {
-                    use gpui_kit::{Animation,AnimationExt};
-                    row=row.child(panel.with_animation("files-slide", Animation::new(std::time::Duration::from_millis(190)),
-                        move |panel,t| panel.relative().left(px(panel_width*(1.-t).powi(3)))));
-                } else { row=row.child(panel); }
+                    use gpui_kit::{Animation, AnimationExt};
+                    row = row.child(panel.with_animation(
+                        "files-slide",
+                        Animation::new(std::time::Duration::from_millis(190)),
+                        move |panel, t| panel.relative().left(px(panel_width * (1. - t).powi(3))),
+                    ));
+                } else {
+                    row = row.child(panel);
+                }
             }
-            div().flex().flex_col().min_h_0().min_w_0().flex_1().w_full().when(!file_focus, |el| el.child(bar)).child(row).into_any_element()
-        }else{main_el};
+            div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .min_w_0()
+                .flex_1()
+                .w_full()
+                .when(!file_focus, |el| el.child(bar))
+                .child(row)
+                .into_any_element()
+        } else {
+            main_el
+        };
 
         // Side Chat drawer requires >= 960px; Today right-side drawer requires >= 1180px
         let side_chat_el = if active_route == AppRoute::Chat && win_width_px >= 960.0 {
@@ -2233,14 +2290,12 @@ impl Render for GestuShell {
         } else {
             None
         };
-        let today_drawer_el = if active_route == AppRoute::Chat
-            && today_drawer_open
-            && win_width_px >= 1180.0
-        {
-            Some(render_today_drawer(&ctrl, &palette, cx))
-        } else {
-            None
-        };
+        let today_drawer_el =
+            if active_route == AppRoute::Chat && today_drawer_open && win_width_px >= 1180.0 {
+                Some(render_today_drawer(&ctrl, &palette, cx))
+            } else {
+                None
+            };
 
         // FirstNight Onboarding Overlay
         let show_onboarding = *lock_recover(&self.show_onboarding);
@@ -2298,7 +2353,8 @@ impl Render for GestuShell {
         });
 
         // Quota Lockout Dialog Overlay
-        let quota_modal_el = quota_lockout.map(|info| render_quota_lockout_modal(info, &palette, &ctrl));
+        let quota_modal_el =
+            quota_lockout.map(|info| render_quota_lockout_modal(info, &palette, &ctrl));
 
         // Full-size Image Lightbox Modal Overlay
         let lb_slot_close = self.lightbox_image.clone();
@@ -2432,7 +2488,8 @@ impl Render for GestuShell {
 
         // Inline widgets are separate windows over the transcript: hide them while anything is
         // drawn over the chat (a menu, drawer or modal) so they never cover it.
-        let widgets_covered = (agents_visible && !super::agents::docked(win_width_px)) || ctx_menu_el.is_some()
+        let widgets_covered = (agents_visible && !super::agents::docked(win_width_px))
+            || ctx_menu_el.is_some()
             || quota_modal_el.is_some()
             || lightbox_el.is_some()
             || help_el.is_some()
@@ -2511,7 +2568,8 @@ impl Render for GestuShell {
                     st.cursor = ev.position;
                     let dx = f32::from(st.cursor.x) - f32::from(st.anchor.x);
                     let dy = f32::from(st.cursor.y) - f32::from(st.anchor.y);
-                    if st.middle_held && (dx * dx + dy * dy).sqrt() > AUTO_SCROLL_DEADZONE_PX + 2.0 {
+                    if st.middle_held && (dx * dx + dy * dy).sqrt() > AUTO_SCROLL_DEADZONE_PX + 2.0
+                    {
                         st.dragged_while_held = true;
                     }
                     let next_dir = (dy.abs() > AUTO_SCROLL_DEADZONE_PX, dy.signum() as i8);
@@ -2527,7 +2585,8 @@ impl Render for GestuShell {
                 let alt_mod = ev.keystroke.modifiers.alt;
 
                 if *read_recover(&ctrl_kb.active_route) == AppRoute::Settings
-                    && !lock_recover(&palette_kb).open && !lock_recover(&help_kb).open
+                    && !lock_recover(&palette_kb).open
+                    && !lock_recover(&help_kb).open
                 {
                     let focus = settings_search_kb.read(app).focus_handle(app);
                     if ctrl_mod && key == "f" && !alt_mod {
@@ -2547,9 +2606,18 @@ impl Render for GestuShell {
                             let query = settings_search_kb.read(app).value().to_string();
                             let entries = search::build_settings_search_index(&ctrl_kb);
                             if let Some(hit) = search::search_settings(&entries, &query)
-                                .into_iter().flat_map(|group| group.hits).next()
+                                .into_iter()
+                                .flat_map(|group| group.hits)
+                                .next()
                             {
-                                search::choose(&ctrl_kb, &settings_session, &settings_search_kb, &hit, window, app);
+                                search::choose(
+                                    &ctrl_kb,
+                                    &settings_session,
+                                    &settings_search_kb,
+                                    &hit,
+                                    window,
+                                    app,
+                                );
                             }
                             app.stop_propagation();
                         }
@@ -2564,38 +2632,39 @@ impl Render for GestuShell {
                 // Same `is_focused` precedent as the Projects prompt guard
                 // on the Ctrl+digit chords below.
                 if key == "?" && !ctrl_mod && !alt_mod {
-                    let any_input_focused = composer_kb
-                        .read(app)
-                        .focus_handle(app)
-                        .is_focused(window)
-                        || search_kb.read(app).focus_handle(app).is_focused(window)
-                        || help_search_kb.read(app).focus_handle(app).is_focused(window)
-                        || palette_search_kb
-                            .read(app)
-                            .focus_handle(app)
-                            .is_focused(window)
-                        || harness_prompt_kb
-                            .read(app)
-                            .focus_handle(app)
-                            .is_focused(window)
-                        || harness_terminal_kb
-                            .read(app)
-                            .focus_handle(app)
-                            .is_focused(window)
-                        || projects_prompt_kb
-                            .read(app)
-                            .focus_handle(app)
-                            .is_focused(window)
-                        || browser_address_kb
-                            .read(app)
-                            .focus_handle(app)
-                            .is_focused(window)
-                        || new_folder_kb.read(app).focus_handle(app).is_focused(window)
-                        || side_input_kb.read(app).focus_handle(app).is_focused(window)
-                        || settings_search_kb
-                            .read(app)
-                            .focus_handle(app)
-                            .is_focused(window);
+                    let any_input_focused =
+                        composer_kb.read(app).focus_handle(app).is_focused(window)
+                            || search_kb.read(app).focus_handle(app).is_focused(window)
+                            || help_search_kb
+                                .read(app)
+                                .focus_handle(app)
+                                .is_focused(window)
+                            || palette_search_kb
+                                .read(app)
+                                .focus_handle(app)
+                                .is_focused(window)
+                            || harness_prompt_kb
+                                .read(app)
+                                .focus_handle(app)
+                                .is_focused(window)
+                            || harness_terminal_kb
+                                .read(app)
+                                .focus_handle(app)
+                                .is_focused(window)
+                            || projects_prompt_kb
+                                .read(app)
+                                .focus_handle(app)
+                                .is_focused(window)
+                            || browser_address_kb
+                                .read(app)
+                                .focus_handle(app)
+                                .is_focused(window)
+                            || new_folder_kb.read(app).focus_handle(app).is_focused(window)
+                            || side_input_kb.read(app).focus_handle(app).is_focused(window)
+                            || settings_search_kb
+                                .read(app)
+                                .focus_handle(app)
+                                .is_focused(window);
                     if !any_input_focused {
                         lock_recover(&help_kb).open = true;
                         let fh = help_search_kb.read(app).focus_handle(app);
@@ -2624,11 +2693,7 @@ impl Render for GestuShell {
                 if lock_recover(&palette_kb).open {
                     let palette_len = {
                         let q = palette_search_kb.read(app).value().to_string();
-                        rank_entries(
-                            &q,
-                            lock_recover(&palette_kb).entries.clone(),
-                        )
-                        .len()
+                        rank_entries(&q, lock_recover(&palette_kb).entries.clone()).len()
                     };
                     match key {
                         "up" | "arrowup" => {
@@ -2649,15 +2714,10 @@ impl Render for GestuShell {
                         }
                         "enter" if !shift_mod && !ctrl_mod && !alt_mod => {
                             let q = palette_search_kb.read(app).value().to_string();
-                            let ranked = rank_entries(
-                                &q,
-                                lock_recover(&palette_kb).entries.clone(),
-                            );
+                            let ranked =
+                                rank_entries(&q, lock_recover(&palette_kb).entries.clone());
                             if !ranked.is_empty() {
-                                let idx = lock_recover(&palette_kb
-                                    )
-                                    .selected
-                                    .min(ranked.len() - 1);
+                                let idx = lock_recover(&palette_kb).selected.min(ranked.len() - 1);
                                 let action = ranked[idx].action.clone();
                                 palette_activate_kb(action, window, app);
                             }
@@ -2809,8 +2869,7 @@ impl Render for GestuShell {
                                     g.open = true;
                                     g.selected = 0;
                                 }
-                                palette_search_kb
-                                    .update(app, |st, c| st.set_value("", window, c));
+                                palette_search_kb.update(app, |st, c| st.set_value("", window, c));
                                 let fh = palette_search_kb.read(app).focus_handle(app);
                                 fh.focus(window, app);
                             }
@@ -2908,7 +2967,8 @@ impl Render for GestuShell {
                         app.refresh_windows();
                         app.stop_propagation();
                     } else if *read_recover(&ctrl_kb.active_route) == AppRoute::Chat
-                        && ctrl_kb.home.expanded.swap(false, Ordering::Relaxed) {
+                        && ctrl_kb.home.expanded.swap(false, Ordering::Relaxed)
+                    {
                         app.refresh_windows();
                         app.stop_propagation();
                     } else if ctrl_kb.composer_menu().is_some() {
@@ -2970,8 +3030,8 @@ impl Render for GestuShell {
                         app.refresh_windows();
                         app.stop_propagation();
                     } else if super::workspace::panel(*read_recover(&ctrl_kb.active_route)) {
-                        *write_recover(&ctrl_kb.active_route)=AppRoute::Chat;
-                        workspace_keys.expanded.store(false,Ordering::SeqCst);
+                        *write_recover(&ctrl_kb.active_route) = AppRoute::Chat;
+                        workspace_keys.expanded.store(false, Ordering::SeqCst);
                         app.refresh_windows();
                         app.stop_propagation();
                     } else if ctrl_kb.is_streaming.load(Ordering::SeqCst) {
@@ -3002,7 +3062,7 @@ impl Render for GestuShell {
             )
             .when_some(agents_panel, |el, panel| el.child(panel))
             .when_some(today_drawer_el, |el, drawer| el.child(drawer))
-        .when_some(side_chat_el, |el, side| el.child(side))
+            .when_some(side_chat_el, |el, side| el.child(side))
             // Click-away layer for the composer pickers; the picker itself floats above it.
             .when(ctrl.composer_menu().is_some(), |el| {
                 let c_close = ctrl.clone();
@@ -3060,13 +3120,20 @@ fn render_quota_lockout_modal(
     ctrl: &Arc<AppController>,
 ) -> impl IntoElement {
     let line = hairline(palette);
-    let title = if info.is_free_tier { "Cloud trial limit reached" } else { "Monthly Pro allowance reached" };
-    let reset_text = info.resets_at.filter(|_| !info.is_free_tier).and_then(|ms| {
-        DateTime::from_timestamp_millis(ms).map(|dt| {
-            let local: DateTime<Local> = dt.into();
-            format!("Resets around {}", local.format("%Y-%m-%d %H:%M"))
-        })
-    });
+    let title = if info.is_free_tier {
+        "Cloud trial limit reached"
+    } else {
+        "Monthly Pro allowance reached"
+    };
+    let reset_text = info
+        .resets_at
+        .filter(|_| !info.is_free_tier)
+        .and_then(|ms| {
+            DateTime::from_timestamp_millis(ms).map(|dt| {
+                let local: DateTime<Local> = dt.into();
+                format!("Resets around {}", local.format("%Y-%m-%d %H:%M"))
+            })
+        });
     let ctrl_dismiss_bg = ctrl.clone();
     let ctrl_dismiss_btn = ctrl.clone();
     let ctrl_settings = ctrl.clone();

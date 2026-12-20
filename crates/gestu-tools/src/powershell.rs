@@ -82,7 +82,7 @@ pub(crate) async fn read_head_tail_stream<R: AsyncRead + Unpin>(
     let mut buf = [0u8; 8192];
     let mut total_bytes = 0usize;
     let mut truncated = false;
-    let count=crate::progress::current();
+    let count = crate::progress::current();
 
     loop {
         match reader.read(&mut buf).await {
@@ -148,17 +148,16 @@ fn cap_head_tail_chars(text: &str, max_chars: usize) -> (String, bool) {
     if total <= max_chars {
         return (text.to_string(), false);
     }
-    let marker_est = "\n... [0000000 chars omitted; tail preserved] ...\n".chars().count();
+    let marker_est = "\n... [0000000 chars omitted; tail preserved] ...\n"
+        .chars()
+        .count();
     let usable = max_chars.saturating_sub(marker_est);
     let head_n = (usable / 4).min(usable);
     let tail_n = usable.saturating_sub(head_n);
     let omitted = total.saturating_sub(head_n + tail_n);
     let marker = format!("\n... [{omitted} chars omitted; tail preserved] ...\n");
     let head: String = text.chars().take(head_n).collect();
-    let tail: String = text
-        .chars()
-        .skip(total.saturating_sub(tail_n))
-        .collect();
+    let tail: String = text.chars().skip(total.saturating_sub(tail_n)).collect();
     (format!("{head}{marker}{tail}"), true)
 }
 
@@ -177,7 +176,10 @@ pub(crate) fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
 
 /// Resolves an optional `cwd` relative to `workspace_dir` (or inside an allowed root) without
 /// allowing `..` traversal outside the workspace.
-pub(crate) fn resolve_shell_cwd(workspace_dir: &std::path::Path, raw: Option<&str>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_shell_cwd(
+    workspace_dir: &std::path::Path,
+    raw: Option<&str>,
+) -> Result<PathBuf, String> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         let _ = std::fs::create_dir_all(workspace_dir);
         return Ok(strip_windows_verbatim(workspace_dir.to_path_buf()));
@@ -188,10 +190,11 @@ pub(crate) fn resolve_shell_cwd(workspace_dir: &std::path::Path, raw: Option<&st
     } else {
         workspace_dir.join(candidate)
     };
-    let canon_ws = std::fs::canonicalize(workspace_dir)
-        .unwrap_or_else(|_| workspace_dir.to_path_buf());
-    let canon_target = std::fs::canonicalize(&joined)
-        .map_err(|e| format!("Working directory '{raw}' does not exist or cannot be accessed: {e}"))?;
+    let canon_ws =
+        std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let canon_target = std::fs::canonicalize(&joined).map_err(|e| {
+        format!("Working directory '{raw}' does not exist or cannot be accessed: {e}")
+    })?;
     if !canon_target.is_dir() {
         return Err(format!("Working directory '{raw}' is not a directory."));
     }
@@ -206,7 +209,10 @@ pub(crate) fn resolve_shell_cwd(workspace_dir: &std::path::Path, raw: Option<&st
 
 /// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand`.
 pub fn encode_powershell_utf16le(script: &str) -> String {
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
     BASE64.encode(utf16)
 }
 
@@ -224,35 +230,43 @@ pub fn default_documents_gestu_workspace() -> PathBuf {
 /// Keep valid JSON and both ends of each stream in the model's context.
 /// Include page handles before the generic registry truncation step can
 /// sever the JSON or discard the contents a user actually asked to read.
-pub(crate) fn page_output(output:&mut Value,store:&crate::tool_results::ToolResultStore) {
-    let mut paged=false;
-    for (field, max) in [("stdout", MAX_OUTPUT_CHARS),("stderr",MAX_STDERR_CHARS)] {
-        if !output[field].is_string(){continue}
-        let value=output[field].take();
-        let raw=value.as_str().unwrap();
-        let field_truncated=format!("{field}_truncated");
-        let capped=output[&field_truncated]==true;
-        let mut budget=max;
-        let mut preview=cap_head_tail_chars(raw,budget).0;
+pub(crate) fn page_output(output: &mut Value, store: &crate::tool_results::ToolResultStore) {
+    let mut paged = false;
+    for (field, max) in [("stdout", MAX_OUTPUT_CHARS), ("stderr", MAX_STDERR_CHARS)] {
+        if !output[field].is_string() {
+            continue;
+        }
+        let value = output[field].take();
+        let raw = value.as_str().unwrap();
+        let field_truncated = format!("{field}_truncated");
+        let capped = output[&field_truncated] == true;
+        let mut budget = max;
+        let mut preview = cap_head_tail_chars(raw, budget).0;
         // JSON escapes, especially in Windows paths and control characters,
         // can otherwise push a valid preview over the registry limit.
-        let limit=budget+100;
-        while serde_json::to_string(&preview).unwrap_or_default().chars().count()>limit {
-            budget=budget*3/4;
-            preview=cap_head_tail_chars(raw,budget).0;
+        let limit = budget + 100;
+        while serde_json::to_string(&preview)
+            .unwrap_or_default()
+            .chars()
+            .count()
+            > limit
+        {
+            budget = budget * 3 / 4;
+            preview = cap_head_tail_chars(raw, budget).0;
         }
-        if preview!=raw || capped {
-            output[&field_truncated]=true.into();
-            output[format!("{field}_capture_capped")]=capped.into();
-            if let Some(entry)=store.record_shell(raw) {
-                output[format!("{field}_id")]=entry.id.into();
-                output[format!("{field}_chars")]=entry.original_chars.into();
-                paged=true;
+        if preview != raw || capped {
+            output[&field_truncated] = true.into();
+            output[format!("{field}_capture_capped")] = capped.into();
+            if let Some(entry) = store.record_shell(raw) {
+                output[format!("{field}_id")] = entry.id.into();
+                output[format!("{field}_chars")] = entry.original_chars.into();
+                paged = true;
             } else {
-                output[format!("{field}_storage_error")]="Could not store the full stream. Request a smaller range.".into();
+                output[format!("{field}_storage_error")] =
+                    "Could not store the full stream. Request a smaller range.".into();
             }
         }
-        output[field]=preview.into();
+        output[field] = preview.into();
     }
     if paged {
         output["paging"]="Use read_result with stdout_id or stderr_id as id and offset/length or grep. If capture_capped, the middle exceeds the capture limit. Read a narrower source range.".into();
@@ -262,8 +276,12 @@ pub(crate) fn page_output(output:&mut Value,store:&crate::tool_results::ToolResu
 pub struct WindowsShellCommandTool;
 
 impl Tool for WindowsShellCommandTool {
-    fn id(&self) -> &'static str { "execute_shell_command" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "execute_shell_command"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
 
     fn schema(&self) -> ToolSchema {
         ToolSchema {
@@ -308,14 +326,23 @@ impl Tool for WindowsShellCommandTool {
                 Err(e) => return json!({ "success": false, "error": e }),
             };
 
-            let as_root = args.get("as_root").and_then(|v| v.as_bool()).unwrap_or(false);
+            let as_root = args
+                .get("as_root")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if as_root {
                 let allowed = match &ctx.gates {
-                    Some(g) => {
-                        g.root
-                            .authorize(&format!("Administrator · once · {}\n{cmd_str}\nAudit in Settings → Tools", run_cwd.display()), ctx.unattended, Utc::now().timestamp_millis())
-                            .await
-                    }
+                    Some(g) => g
+                        .root
+                        .authorize(
+                            &format!(
+                                "Administrator · once · {}\n{cmd_str}\nAudit in Settings → Tools",
+                                run_cwd.display()
+                            ),
+                            ctx.unattended,
+                            Utc::now().timestamp_millis(),
+                        )
+                        .await,
                     None => false,
                 };
                 if !allowed {
@@ -401,20 +428,22 @@ impl Tool for WindowsShellCommandTool {
                 let cwd_clone = run_cwd.clone();
                 let env_clone = extra_env.clone();
                 let attach_clone = ctx.attach_child_pid.clone();
-                let count=crate::progress::current();
-                let sb_res = tokio::task::spawn_blocking(move || count.run(|| {
-                    crate::win_sandbox::imp::run_sandboxed_powershell_sync(
-                        &enc_clone,
-                        &cwd_clone,
-                        &env_clone,
-                        sandbox_mode,
-                        allow_network,
-                        timeout,
-                        MAX_STDOUT_BYTES,
-                        MAX_STDERR_BYTES,
-                        attach_clone.as_ref(),
-                    )
-                }))
+                let count = crate::progress::current();
+                let sb_res = tokio::task::spawn_blocking(move || {
+                    count.run(|| {
+                        crate::win_sandbox::imp::run_sandboxed_powershell_sync(
+                            &enc_clone,
+                            &cwd_clone,
+                            &env_clone,
+                            sandbox_mode,
+                            allow_network,
+                            timeout,
+                            MAX_STDOUT_BYTES,
+                            MAX_STDERR_BYTES,
+                            attach_clone.as_ref(),
+                        )
+                    })
+                })
                 .await;
 
                 match sb_res {
@@ -512,7 +541,11 @@ impl Tool for WindowsShellCommandTool {
             .await;
 
             match wait_res {
-                Ok((Ok(status), (out_bytes, out_byte_trunc, _), (err_bytes, err_byte_trunc, _))) => {
+                Ok((
+                    Ok(status),
+                    (out_bytes, out_byte_trunc, _),
+                    (err_bytes, err_byte_trunc, _),
+                )) => {
                     let stdout = String::from_utf8_lossy(&out_bytes);
                     let stderr = String::from_utf8_lossy(&err_bytes);
 
@@ -558,14 +591,20 @@ mod tests {
 
     #[tokio::test]
     async fn large_json_stays_parseable_and_flags_the_outer_bound() {
-        let dir = std::env::temp_dir().join(format!("ps-escape-{}",uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("ps-escape-{}", uuid::Uuid::new_v4()));
         let store = crate::tool_results::ToolResultStore::for_data_dir(&dir);
-        let mut data=json!({"stdout":"\"\\\n".repeat(10000),"stderr":"\u{1}".repeat(8000),"stderr_truncated":true});
-        page_output(&mut data,&store);
-        assert!(data.to_string().len()<crate::tool_results::TOOL_RESULT_SPILL_THRESHOLD_CHARS);
-        assert_eq!(data["stderr_capture_capped"],true);
-        assert_eq!(data["stdout_capture_capped"],false);
-        assert_eq!(store.get(data["stdout_id"].as_str().unwrap()).unwrap().content,"\"\\\n".repeat(10000));
+        let mut data = json!({"stdout":"\"\\\n".repeat(10000),"stderr":"\u{1}".repeat(8000),"stderr_truncated":true});
+        page_output(&mut data, &store);
+        assert!(data.to_string().len() < crate::tool_results::TOOL_RESULT_SPILL_THRESHOLD_CHARS);
+        assert_eq!(data["stderr_capture_capped"], true);
+        assert_eq!(data["stdout_capture_capped"], false);
+        assert_eq!(
+            store
+                .get(data["stdout_id"].as_str().unwrap())
+                .unwrap()
+                .content,
+            "\"\\\n".repeat(10000)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -151,7 +151,11 @@ fn valid_id(id: &str) -> bool {
 
 /// Turns a spec formula into a JavaScript expression over `s.<id>` and `x`, or explains why it
 /// is not allowed.
-pub fn compile_formula(formula: &str, ids: &HashSet<String>, allow_x: bool) -> Result<String, String> {
+pub fn compile_formula(
+    formula: &str,
+    ids: &HashSet<String>,
+    allow_x: bool,
+) -> Result<String, String> {
     compile_formula_with(formula, ids, allow_x, &HashSet::new())
 }
 
@@ -296,7 +300,9 @@ fn compile_formula_with(
                     || chars[i] == '.'
                     || ((chars[i] == 'e' || chars[i] == 'E')
                         && i + 1 < chars.len()
-                        && (chars[i + 1].is_ascii_digit() || chars[i + 1] == '-' || chars[i + 1] == '+')))
+                        && (chars[i + 1].is_ascii_digit()
+                            || chars[i + 1] == '-'
+                            || chars[i + 1] == '+')))
             {
                 if (chars[i] == 'e' || chars[i] == 'E') && i + 1 < chars.len() {
                     out.push(chars[i]);
@@ -376,7 +382,11 @@ fn compile_formula_with(
     Ok(out)
 }
 
-fn format_attrs(format: Option<&serde_json::Value>, prefix: Option<&str>, suffix: Option<&str>) -> String {
+fn format_attrs(
+    format: Option<&serde_json::Value>,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+) -> String {
     let mut prefix = prefix.unwrap_or("").to_string();
     let mut suffix = suffix.unwrap_or("").to_string();
     let fmt = match format {
@@ -559,7 +569,9 @@ pub fn expand(source: &str) -> Result<String, String> {
     for inp in &inputs {
         let min = inp.min.unwrap_or(0.0);
         let max = inp.max.unwrap_or(100.0).max(min + f64::EPSILON);
-        let step = inp.step.unwrap_or(if max - min <= 2.0 { 0.01 } else { 1.0 });
+        let step = inp
+            .step
+            .unwrap_or(if max - min <= 2.0 { 0.01 } else { 1.0 });
         let label = inp.label.clone().unwrap_or_else(|| inp.id.clone());
         html.push_str(&format!(
             "<label>{} <span data-text=\"{}\"{}></span></label><input type=\"range\" data-bind=\"{}\" min=\"{}\" max=\"{}\" step=\"{}\">\n",
@@ -578,13 +590,15 @@ pub fn expand(source: &str) -> Result<String, String> {
     if let Some(ch) = &spec.chart {
         let mut series: Vec<(String, String)> = Vec::new();
         for (i, se) in ch.series.iter().take(MAX_SERIES).enumerate() {
-            let expr = compile_formula_with(&se.y, &ids, true, &pct).map_err(|e| format!("chart series {}: {e}", i + 1))?;
+            let expr = compile_formula_with(&se.y, &ids, true, &pct)
+                .map_err(|e| format!("chart series {}: {e}", i + 1))?;
             series.push((se.label.clone().unwrap_or_default(), expr));
         }
         if series.is_empty()
             && let Some(y) = &ch.y
         {
-            let expr = compile_formula_with(y, &ids, true, &pct).map_err(|e| format!("chart: {e}"))?;
+            let expr =
+                compile_formula_with(y, &ids, true, &pct).map_err(|e| format!("chart: {e}"))?;
             series.push((ch.label.clone().unwrap_or_default(), expr));
         }
         if !series.is_empty() {
@@ -592,14 +606,20 @@ pub fn expand(source: &str) -> Result<String, String> {
                 match v {
                     None => Ok(num(default)),
                     Some(serde_json::Value::Number(n)) => Ok(num(n.as_f64().unwrap_or(default))),
-                    Some(serde_json::Value::String(s)) if ids.contains(s.as_str()) => Ok(format!("s.{s}")),
+                    Some(serde_json::Value::String(s)) if ids.contains(s.as_str()) => {
+                        Ok(format!("s.{s}"))
+                    }
                     Some(serde_json::Value::String(s)) => compile_formula(s, &ids, false),
                     Some(other) => Err(format!("chart range `{other}` is not a number or input")),
                 }
             };
             let from = bound(ch.x_from.as_ref(), 0.0)?;
             let to = bound(ch.x_to.as_ref(), 10.0)?;
-            let step = ch.x_step.filter(|v| *v > 0.0).map(num).unwrap_or_else(|| "0".into());
+            let step = ch
+                .x_step
+                .filter(|v| *v > 0.0)
+                .map(num)
+                .unwrap_or_else(|| "0".into());
             let kind = match ch.kind.as_deref() {
                 Some("bar") => "bar",
                 _ => "line",
@@ -610,7 +630,13 @@ pub fn expand(source: &str) -> Result<String, String> {
             html.push_str("<canvas id=\"gestu-chart\"></canvas>\n");
             let datasets: Vec<String> = series
                 .iter()
-                .map(|(label, _)| format!("{{label: {}, data: [], fill: {}}}", serde_json::to_string(label).unwrap_or_default(), series.len() == 1))
+                .map(|(label, _)| {
+                    format!(
+                        "{{label: {}, data: [], fill: {}}}",
+                        serde_json::to_string(label).unwrap_or_default(),
+                        series.len() == 1
+                    )
+                })
                 .collect();
             let fns: Vec<String> = series
                 .iter()
@@ -644,7 +670,10 @@ pub fn expand(source: &str) -> Result<String, String> {
         .map(|i| {
             let min = i.min.unwrap_or(0.0);
             let max = i.max.unwrap_or(100.0);
-            let v = i.value.unwrap_or((min + max) / 2.0).clamp(min.min(max), max.max(min));
+            let v = i
+                .value
+                .unwrap_or((min + max) / 2.0)
+                .clamp(min.min(max), max.max(min));
             format!("{}: {}", i.id, num(v))
         })
         .chain(output_keys.iter().map(|k| format!("{k}: 0")))
@@ -656,7 +685,11 @@ pub fn expand(source: &str) -> Result<String, String> {
         "Gestu.state({{{}}}, function(s){{\n  {}\n  {}\n}});\n",
         initial.join(", "),
         output_js.join("\n  "),
-        if chart_js.is_empty() { "" } else { "__plot(s);" }
+        if chart_js.is_empty() {
+            ""
+        } else {
+            "__plot(s);"
+        }
     ));
     html.push_str("</script>\n");
     Ok(html)
@@ -705,9 +738,18 @@ mod tests {
         assert!(compile_formula("constructor", &ids, false).is_err());
         assert!(compile_formula("a; alert(1)", &ids, false).is_err());
         assert!(compile_formula("'x'", &ids, false).is_err());
-        assert!(compile_formula("x * 2", &ids, false).is_err(), "x only inside charts");
-        assert_eq!(compile_formula("a >= 2 ? 1 : 0", &ids, false).unwrap(), "s.a >= 2 ? 1 : 0");
-        assert_eq!(compile_formula("1.5e3 * PI", &ids, false).unwrap(), "1.5e3 * Math.PI");
+        assert!(
+            compile_formula("x * 2", &ids, false).is_err(),
+            "x only inside charts"
+        );
+        assert_eq!(
+            compile_formula("a >= 2 ? 1 : 0", &ids, false).unwrap(),
+            "s.a >= 2 ? 1 : 0"
+        );
+        assert_eq!(
+            compile_formula("1.5e3 * PI", &ids, false).unwrap(),
+            "1.5e3 * Math.PI"
+        );
     }
 
     #[test]
@@ -725,7 +767,10 @@ mod tests {
         // Bonsai's real reply: `r/12` on a "Interest rate %" slider at 4 charted $6 billion.
         let bonsai = r#"{"title":"Savings Calculator","inputs":[{"id":"p","label":"Monthly deposit $","min":50,"max":1000,"step":50,"value":200},{"id":"r","label":"Interest rate %","min":0,"max":10,"step":0.5,"value":4},{"id":"y","label":"Years","min":1,"max":40,"step":1,"value":10}],"outputs":[{"label":"Future balance","formula":"p*((1+r/12)^(12*y)-1)/(r/12)","prefix":"$","format":"compact"}],"chart":{"x_to":"y","series":[{"label":"Balance","y":"p*((1+r/12)^(12*x)-1)/(r/12)"}]}}"#;
         let html = expand(bonsai).unwrap();
-        assert!(html.contains("s.p*((1+(s.r/100)/12)**(12*s.y)-1)/((s.r/100)/12)"), "{html}");
+        assert!(
+            html.contains("s.p*((1+(s.r/100)/12)**(12*s.y)-1)/((s.r/100)/12)"),
+            "{html}"
+        );
 
         // Already converted anywhere → left exactly as written.
         let html = expand(COMPOUND).unwrap();
@@ -744,14 +789,20 @@ mod tests {
 
     #[test]
     fn html_wins_over_json_detection() {
-        assert!(!is_spec("<title>T</title><script>const a = {b:1};</script>"));
+        assert!(!is_spec(
+            "<title>T</title><script>const a = {b:1};</script>"
+        ));
         assert!(!is_spec("{\"title\":\"x\"}<script>evil()</script>"));
     }
 
     #[test]
     fn bad_descriptions_explain_themselves() {
         assert!(expand("{not json").unwrap_err().contains("not valid JSON"));
-        assert!(expand("{\"title\":\"empty\"}").unwrap_err().contains("no inputs"));
+        assert!(
+            expand("{\"title\":\"empty\"}")
+                .unwrap_err()
+                .contains("no inputs")
+        );
         let bad = r#"{"inputs":[{"id":"a"}],"outputs":[{"formula":"window.open()"}]}"#;
         assert!(expand(bad).unwrap_err().contains("unknown name"));
     }

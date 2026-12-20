@@ -12,10 +12,9 @@ use gestu_llm::subscription_auth::{
     OPENAI_SIWC_DEFAULT_MODEL, OPENAI_SIWC_INSTANCE_ID, OPENAI_SIWC_TOKEN_URL,
     SubscriptionCliPreset, SubscriptionCliStatus, build_openai_siwc_authorize_url,
     ensure_subscription_instance_configured, exchange_openai_siwc_code, generate_pkce_pair,
-    generate_random_token, load_openai_siwc_session, openai_siwc_host_id,
-    probe_subscription_clis, refresh_openai_siwc_token, resolve_cli_binary,
-    save_openai_siwc_session, set_experimental_subscription_auth_enabled, sign_out_openai_siwc,
-    subscription_cli_preset,
+    generate_random_token, load_openai_siwc_session, openai_siwc_host_id, probe_subscription_clis,
+    refresh_openai_siwc_token, resolve_cli_binary, save_openai_siwc_session,
+    set_experimental_subscription_auth_enabled, sign_out_openai_siwc, subscription_cli_preset,
 };
 use gestu_storage::settings::AppSettings;
 use reqwest::Client;
@@ -201,9 +200,7 @@ fn parse_oauth_callback_request(raw: &str, expected_state: &str) -> CallbackPars
             "state" if !v.trim().is_empty() => state = Some(v.into_owned()),
             "client_id" if !v.trim().is_empty() => callback_client_id = Some(v.into_owned()),
             "error" if !v.trim().is_empty() => error = Some(v.into_owned()),
-            "error_description" if !v.trim().is_empty() => {
-                error_description = Some(v.into_owned())
-            }
+            "error_description" if !v.trim().is_empty() => error_description = Some(v.into_owned()),
             _ => {}
         }
     }
@@ -229,7 +226,9 @@ fn parse_oauth_callback_request(raw: &str, expected_state: &str) -> CallbackPars
     }
 
     let Some(code) = code else {
-        return CallbackParse::Failed("OAuth callback did not include an authorization code.".into());
+        return CallbackParse::Failed(
+            "OAuth callback did not include an authorization code.".into(),
+        );
     };
 
     CallbackParse::Ready(LoopbackCallbackResult {
@@ -344,7 +343,8 @@ pub async fn run_openai_siwc_signin_flow(
     ui_tx: mpsc::UnboundedSender<UiNotification>,
 ) {
     if settings.total_privacy_mode() {
-        let msg = "Total Privacy Mode is enabled — disable it before signing in to OpenAI.".to_string();
+        let msg =
+            "Total Privacy Mode is enabled — disable it before signing in to OpenAI.".to_string();
         *write_recover(&auth_state.siwc_status) = SiwcFlowStatus::LastError(msg.clone());
         let _ = ui_tx.send(UiNotification::StatusMessage(msg));
         let _ = ui_tx.send(UiNotification::Refresh);
@@ -559,10 +559,7 @@ pub fn launch_cli_login_terminal(preset_id: &str) -> Result<String, String> {
         } else {
             format!(
                 "title Install {} && echo {} is not on PATH yet. && echo Install it with: && echo   {} && echo. && echo After installing, run: {} && echo.",
-                preset.display_name,
-                preset.display_name,
-                preset.install_hint,
-                preset.login_command
+                preset.display_name, preset.display_name, preset.install_hint, preset.login_command
             )
         };
         std::process::Command::new("cmd.exe")
@@ -572,7 +569,10 @@ pub fn launch_cli_login_terminal(preset_id: &str) -> Result<String, String> {
             .map_err(|e| format!("Failed opening login terminal: {e}"))?;
 
         if installed.is_some() {
-            Ok(format!("Opened terminal running `{}`.", preset.login_command))
+            Ok(format!(
+                "Opened terminal running `{}`.",
+                preset.login_command
+            ))
         } else {
             Ok(format!(
                 "{} is not installed yet — opened terminal with install command.",
@@ -597,7 +597,10 @@ mod tests {
     #[test]
     fn parses_valid_callback_ignores_favicon_and_rejects_bad_state() {
         assert_eq!(
-            parse_oauth_callback_request("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "st1"),
+            parse_oauth_callback_request(
+                "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                "st1"
+            ),
             CallbackParse::Ignore
         );
 
@@ -632,8 +635,13 @@ mod tests {
         let (_cancel_tx, cancel_rx) = watch::channel(false);
 
         let server = tokio::spawn(async move {
-            await_loopback_callback(listener, "expected_state_xyz", cancel_rx, Duration::from_secs(5))
-                .await
+            await_loopback_callback(
+                listener,
+                "expected_state_xyz",
+                cancel_rx,
+                Duration::from_secs(5),
+            )
+            .await
         });
 
         // 1. Browser fetches /favicon.ico first — server must return 404 and keep waiting

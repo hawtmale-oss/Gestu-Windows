@@ -54,7 +54,8 @@ pub(crate) fn read_recover<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 }
 
 pub(crate) fn write_recover<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Registry mapping conversation id -> that conversation's turn runtime.
@@ -63,10 +64,7 @@ pub type TurnRuntimeRegistry = RwLock<HashMap<String, Arc<TurnRuntime>>>;
 /// Get the runtime for `conversation_id`, creating it on first use.
 /// The same id always yields the same `Arc` (stable identity is what
 /// lets stream callbacks capture their runtime up front).
-pub fn runtime_for(
-    registry: &TurnRuntimeRegistry,
-    conversation_id: &str,
-) -> Arc<TurnRuntime> {
+pub fn runtime_for(registry: &TurnRuntimeRegistry, conversation_id: &str) -> Arc<TurnRuntime> {
     if let Some(existing) = read_recover(registry).get(conversation_id) {
         return Arc::clone(existing);
     }
@@ -91,28 +89,47 @@ pub struct LiveToolCall {
 
 impl LiveToolCall {
     /// Only aggregate counts reach the desktop. The command may contain secrets.
-    pub fn progress(&self, now:Instant)->Option<String>{
-        let secs=now.saturating_duration_since(self.started_at).as_secs();
-        if secs<2 {return None}
-        let amount=gestu_tools::progress::amount(&self.id).unwrap_or(0);
-        let time=format!("{}:{:02}",secs/60,secs%60);
-        let label=match self.name.as_str(){
-            "fs_search" if amount>0 => format!("Scanning files · {amount} checked"),
-            "fs_search"|"fs_list" => "Scanning files".into(),
+    pub fn progress(&self, now: Instant) -> Option<String> {
+        let secs = now.saturating_duration_since(self.started_at).as_secs();
+        if secs < 2 {
+            return None;
+        }
+        let amount = gestu_tools::progress::amount(&self.id).unwrap_or(0);
+        let time = format!("{}:{:02}", secs / 60, secs % 60);
+        let label = match self.name.as_str() {
+            "fs_search" if amount > 0 => format!("Scanning files · {amount} checked"),
+            "fs_search" | "fs_list" => "Scanning files".into(),
             "fs_read" => "Reading a file".into(),
             "execute_shell_command" => {
-                let cmd=self.detail.to_ascii_lowercase();
-                let action=if ["get-childitem","select-string","-recurse","rg ","dir /s","enumeratefiles"].iter().any(|p|cmd.contains(p)){
+                let cmd = self.detail.to_ascii_lowercase();
+                let action = if [
+                    "get-childitem",
+                    "select-string",
+                    "-recurse",
+                    "rg ",
+                    "dir /s",
+                    "enumeratefiles",
+                ]
+                .iter()
+                .any(|p| cmd.contains(p))
+                {
                     "Scanning files"
-                }else if cmd.contains("get-content") || cmd.contains("readalltext") {
+                } else if cmd.contains("get-content") || cmd.contains("readalltext") {
                     "Reading files"
-                }else{"PowerShell"};
-                if amount==0 {format!("{action} · waiting for output")}
-                else if amount>=1048576 {format!("{action} · {:.1} MB received",amount as f64/1048576.)}
-                else if amount>=1024 {format!("{action} · {} KB received",amount/1024)}
-                else {format!("{action} · {amount} B received")}
+                } else {
+                    "PowerShell"
+                };
+                if amount == 0 {
+                    format!("{action} · waiting for output")
+                } else if amount >= 1048576 {
+                    format!("{action} · {:.1} MB received", amount as f64 / 1048576.)
+                } else if amount >= 1024 {
+                    format!("{action} · {} KB received", amount / 1024)
+                } else {
+                    format!("{action} · {amount} B received")
+                }
             }
-            _=>return None
+            _ => return None,
         };
         Some(format!("{time} · {label}"))
     }
@@ -169,8 +186,10 @@ pub fn summarize_live_tool_call(name: &str, arguments: &str) -> (String, Option<
         }
     }
 
-    if matches!(lower.as_str(), "browser_navigate" | "web_fetch" | "open_url")
-        && let Some(url) = str_field("url")
+    if matches!(
+        lower.as_str(),
+        "browser_navigate" | "web_fetch" | "open_url"
+    ) && let Some(url) = str_field("url")
     {
         return (truncate_chars(&url, 220), None, false);
     }
@@ -192,13 +211,23 @@ pub fn summarize_live_tool_call(name: &str, arguments: &str) -> (String, Option<
             return (truncate_chars(&sel, 160), None, false);
         }
         if let (Some(x), Some(y)) = (
-            parsed.as_ref().and_then(|v| v.get("x")).and_then(|v| v.as_f64()),
-            parsed.as_ref().and_then(|v| v.get("y")).and_then(|v| v.as_f64()),
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("x"))
+                .and_then(|v| v.as_f64()),
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("y"))
+                .and_then(|v| v.as_f64()),
         ) {
             let cs = str_field("coord_space").unwrap_or_else(|| "screenshot".into());
             return (format!("click ({x:.0}, {y:.0}) [{cs}]"), None, false);
         }
-        if let Some(idx) = parsed.as_ref().and_then(|v| v.get("index")).and_then(|v| v.as_u64()) {
+        if let Some(idx) = parsed
+            .as_ref()
+            .and_then(|v| v.get("index"))
+            .and_then(|v| v.as_u64())
+        {
             return (format!("click element [{idx}]"), None, false);
         }
     }
@@ -221,12 +250,21 @@ pub fn summarize_live_tool_call(name: &str, arguments: &str) -> (String, Option<
 
     if lower == "browser_screenshot" {
         if let (Some(x), Some(y)) = (
-            parsed.as_ref().and_then(|v| v.get("x")).and_then(|v| v.as_f64()),
-            parsed.as_ref().and_then(|v| v.get("y")).and_then(|v| v.as_f64()),
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("x"))
+                .and_then(|v| v.as_f64()),
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("y"))
+                .and_then(|v| v.as_f64()),
         ) {
             return (format!("region crop at ({x:.0}, {y:.0})"), None, false);
         }
-        if let Some(wait) = parsed.as_ref().and_then(|v| v.get("wait_ms")).and_then(|v| v.as_u64())
+        if let Some(wait) = parsed
+            .as_ref()
+            .and_then(|v| v.get("wait_ms"))
+            .and_then(|v| v.as_u64())
             && wait > 0
         {
             return (format!("viewport capture (wait {wait}ms)"), None, false);
@@ -343,7 +381,9 @@ impl TurnRuntime {
     pub fn remove_queued_steering(&self, index: usize) -> Option<String> {
         let removed = self.steering_queue.remove_at(index)?;
         self.pending_steering_count
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(1)))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            })
             .ok();
         Some(removed)
     }
@@ -469,7 +509,9 @@ impl TurnRuntime {
             Self::public_tail(&text).to_owned()
         };
         *write_recover(&self.latest_public) = Some(PublicExcerpt {
-            text: excerpt, at: Instant::now(), final_reply,
+            text: excerpt,
+            at: Instant::now(),
+            final_reply,
         });
     }
 
@@ -521,8 +563,7 @@ impl TurnRuntime {
     }
 
     pub fn stream_elapsed_secs(&self) -> Option<f32> {
-        lock_recover(&self.stream_started_at)
-            .map(|started| started.elapsed().as_secs_f32())
+        lock_recover(&self.stream_started_at).map(|started| started.elapsed().as_secs_f32())
     }
 }
 
@@ -595,10 +636,7 @@ impl ActiveAtomicUsize {
     }
 
     pub fn load(&self, ordering: Ordering) -> usize {
-        self.active
-            .resolve()
-            .pending_steering_count
-            .load(ordering)
+        self.active.resolve().pending_steering_count.load(ordering)
     }
 
     pub fn store(&self, value: usize, ordering: Ordering) {
@@ -888,10 +926,7 @@ mod tests {
                     b.append_text("b1");
                     // Yield so A's cancel lands while B is mid-turn.
                     tokio::task::yield_now().await;
-                    assert!(
-                        !*cancel_rx_b.borrow(),
-                        "B must not observe A's cancel"
-                    );
+                    assert!(!*cancel_rx_b.borrow(), "B must not observe A's cancel");
                     b.append_text("b2");
                     b.end();
                 })

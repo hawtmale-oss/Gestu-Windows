@@ -19,12 +19,10 @@ use crate::adapters::{StreamRequest, stream_chat_with_local_llama};
 use crate::catalog::ServiceDef;
 use crate::compaction::{PromptBudgetArbitrator, ToolResultPruner};
 use crate::local_llama::LocalLlamaEngine;
+use crate::lock_recover;
 use crate::pricing::estimate_cost_usd;
 use crate::pro::{FreeManagedCloudManager, ProManager};
-use crate::lock_recover;
-use crate::stream::{
-    LlmError, ServiceCredentials, StreamEvent, StreamingChatResponse, ToolSchema,
-};
+use crate::stream::{LlmError, ServiceCredentials, StreamEvent, StreamingChatResponse, ToolSchema};
 
 pub const MAX_TOOL_ITERATIONS: usize = 60;
 pub const FULL_ACCESS_MAX_TOOL_ITERATIONS: usize = 150;
@@ -671,8 +669,14 @@ impl ChatTurnEngine {
         events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
         cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<Vec<ChatMessage>, LlmError> {
-        self.run_turn_with_options(params, executor, events_tx, cancel_rx, TurnOptions::default())
-            .await
+        self.run_turn_with_options(
+            params,
+            executor,
+            events_tx,
+            cancel_rx,
+            TurnOptions::default(),
+        )
+        .await
     }
 
     pub async fn run_turn_with_options(
@@ -689,7 +693,12 @@ impl ChatTurnEngine {
 
         let effective_total_privacy = options.total_privacy.unwrap_or(self.total_privacy);
         let effective_dry_run = options.dry_run.unwrap_or(self.dry_run);
-        let turn_id: String = Uuid::new_v4().simple().to_string().chars().take(12).collect();
+        let turn_id: String = Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(12)
+            .collect();
         let trace_agent = options
             .wire_tap_agent
             .as_deref()
@@ -710,8 +719,11 @@ impl ChatTurnEngine {
             for c in params.candidates.iter().skip(1) {
                 // Local requests stay on the PC. A trial is never a fallback,
                 // and a failed trial request must not charge a personal key.
-                if !primary.service.is_on_device && !primary.credentials.is_free_managed_route
-                    && !c.service.is_on_device && !c.credentials.is_free_managed_route {
+                if !primary.service.is_on_device
+                    && !primary.credentials.is_free_managed_route
+                    && !c.service.is_on_device
+                    && !c.credentials.is_free_managed_route
+                {
                     filtered.push(c.clone());
                 }
             }
@@ -723,9 +735,8 @@ impl ChatTurnEngine {
         if effective_total_privacy {
             let original_len = remote_candidates.len();
             let local_ref = self.local_llama.as_deref();
-            remote_candidates.retain(|c| {
-                is_candidate_allowed_in_total_privacy_with_local_llama(c, local_ref)
-            });
+            remote_candidates
+                .retain(|c| is_candidate_allowed_in_total_privacy_with_local_llama(c, local_ref));
             if remote_candidates.is_empty() && original_len > 0 {
                 let err = LlmError::TotalPrivacyBlocked(
                     "All configured providers are remote cloud endpoints; select a local GGUF or loopback server while Total Privacy Mode is active."
@@ -745,31 +756,43 @@ impl ChatTurnEngine {
         // All entry points (including voice and cached credentials) share this gate.
         let first = &mut remote_candidates[0];
         let trial = if first.credentials.is_free_managed_route {
-            Some(self.free_cloud.as_ref().ok_or_else(|| {
-                LlmError::Generic("Cloud trial is unavailable.".into())
-            })?)
+            Some(
+                self.free_cloud
+                    .as_ref()
+                    .ok_or_else(|| LlmError::Generic("Cloud trial is unavailable.".into()))?,
+            )
         } else {
             None
         };
         let reserve = || -> Result<Option<crate::trial::Reply>, LlmError> {
-            trial.map(|manager| manager.reserve_reply()).transpose().map_err(|message| {
-                emit(events_tx, TurnEvent::Failed(message.clone()));
-                if message == crate::trial::ENDED {
-                    LlmError::QuotaExceeded {
-                        is_free_tier: true, resets_at: None, message, quota: None,
+            trial
+                .map(|manager| manager.reserve_reply())
+                .transpose()
+                .map_err(|message| {
+                    emit(events_tx, TurnEvent::Failed(message.clone()));
+                    if message == crate::trial::ENDED {
+                        LlmError::QuotaExceeded {
+                            is_free_tier: true,
+                            resets_at: None,
+                            message,
+                            quota: None,
+                        }
+                    } else {
+                        LlmError::Generic(message)
                     }
-                } else {
-                    LlmError::Generic(message)
-                }
-            })
+                })
         };
         let mut reply = reserve()?;
         if let Some(manager) = trial {
             if first.credentials.api_key.is_empty() {
-                let key = match manager.ensure_free_token(false, Utc::now().timestamp_millis()).await {
+                let key = match manager
+                    .ensure_free_token(false, Utc::now().timestamp_millis())
+                    .await
+                {
                     Ok(key) => key,
                     Err(message) => {
-                        let err = LlmError::Generic(format!("Cloud trial could not connect. {message}"));
+                        let err =
+                            LlmError::Generic(format!("Cloud trial could not connect. {message}"));
                         emit(events_tx, TurnEvent::Failed(err.to_string()));
                         return Err(err);
                     }
@@ -846,8 +869,13 @@ impl ChatTurnEngine {
                 && !crate::pro::is_feature_locked_now(crate::pro::ProFeature::FullAccessMode, s)
         });
         let max_tool_iterations = max_tool_iterations_for(effective_full_access);
-        let mut control_session = crate::control::Session::new(cancel_rx.cloned(), options.steering_queue.cloned());
-        if let Some(user) = working_history.iter().rev().find(|m|m.role==ChatRole::User && !m.status_note) {
+        let mut control_session =
+            crate::control::Session::new(cancel_rx.cloned(), options.steering_queue.cloned());
+        if let Some(user) = working_history
+            .iter()
+            .rev()
+            .find(|m| m.role == ChatRole::User && !m.status_note)
+        {
             control_session.user_instruction(&user.text());
         }
 
@@ -886,7 +914,11 @@ impl ChatTurnEngine {
             if steered > 0 {
                 control_session.lifetime = std::sync::Arc::new(());
                 control_session.id = Uuid::new_v4().to_string();
-                if let Some(user)=working_history.iter().rev().find(|m|m.role==ChatRole::User && !m.status_note){
+                if let Some(user) = working_history
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == ChatRole::User && !m.status_note)
+                {
                     control_session.user_instruction(&user.text());
                 }
             }
@@ -918,23 +950,28 @@ impl ChatTurnEngine {
             } else {
                 Vec::new()
             };
-            let direct = options.direct.as_ref().filter(|plan| {
-                iteration == 0 && steered == 0 && !effective_dry_run && params.allow_tools
-                    && plan.reduce(&mut schemas)
-            }).cloned();
-            let focused_prompt = direct.as_ref().map(|plan|
-                plan.prompt(params.system_prompt.as_deref().unwrap_or_default()));
-            let local_ctx = self
-                .local_llama
+            let direct = options
+                .direct
                 .as_ref()
-                .map(|l| {
-                    let live = l.status_snapshot().context_window_tokens;
-                    if live > 0 {
-                        live
-                    } else {
-                        l.config().context_tokens
-                    }
-                });
+                .filter(|plan| {
+                    iteration == 0
+                        && steered == 0
+                        && !effective_dry_run
+                        && params.allow_tools
+                        && plan.reduce(&mut schemas)
+                })
+                .cloned();
+            let focused_prompt = direct
+                .as_ref()
+                .map(|plan| plan.prompt(params.system_prompt.as_deref().unwrap_or_default()));
+            let local_ctx = self.local_llama.as_ref().map(|l| {
+                let live = l.status_snapshot().context_window_tokens;
+                if live > 0 {
+                    live
+                } else {
+                    l.config().context_tokens
+                }
+            });
             let ctx_window = options.context_window_override.unwrap_or_else(|| {
                 PromptBudgetArbitrator::resolve_context_window(
                     &target_cand.service,
@@ -948,7 +985,9 @@ impl ChatTurnEngine {
             );
             let compaction = PromptBudgetArbitrator::compact_history_if_needed(
                 &request_history,
-                focused_prompt.as_deref().or(params.system_prompt.as_deref()),
+                focused_prompt
+                    .as_deref()
+                    .or(params.system_prompt.as_deref()),
                 &schemas,
                 ctx_window,
                 threshold,
@@ -982,7 +1021,10 @@ impl ChatTurnEngine {
                         }),
                     );
                 }
-                emit(events_tx, TurnEvent::Status("Compacting context...".to_string()));
+                emit(
+                    events_tx,
+                    TurnEvent::Status("Compacting context...".to_string()),
+                );
                 if let Some(cp) = compaction.checkpoint {
                     emit(events_tx, TurnEvent::Compacted(Box::new(cp)));
                 }
@@ -993,9 +1035,7 @@ impl ChatTurnEngine {
             // Transparently refresh an active Experimental OpenAI "Sign in with ChatGPT"
             // Bearer token before dispatching the provider request (fails closed under
             // Total Privacy Mode or when Experimental Subscription Sign-Ins are disabled).
-            if !effective_total_privacy
-                && let Some(settings) = self.settings.as_ref()
-            {
+            if !effective_total_privacy && let Some(settings) = self.settings.as_ref() {
                 for (idx, cand) in remote_candidates.iter_mut().enumerate() {
                     if cand.instance_id != crate::subscription_auth::OPENAI_SIWC_INSTANCE_ID {
                         continue;
@@ -1029,19 +1069,18 @@ impl ChatTurnEngine {
                 let prev_response_id = last_assistant_response_id(&request_history);
                 let allow_overflow_return =
                     overflow_recovery_attempts < MAX_OVERFLOW_RECOVERY_RETRIES;
-                let stream = self
-                    .call_with_fallback(
-                        &remote_candidates,
-                        &mut active_candidate_idx,
-                        &request_history,
-                        effective_system_prompt.as_deref(),
-                        &schemas,
-                        prev_response_id.as_deref(),
-                        params.request_timeout,
-                        allow_overflow_return,
-                        events_tx,
-                        cancel_rx,
-                    );
+                let stream = self.call_with_fallback(
+                    &remote_candidates,
+                    &mut active_candidate_idx,
+                    &request_history,
+                    effective_system_prompt.as_deref(),
+                    &schemas,
+                    prev_response_id.as_deref(),
+                    params.request_timeout,
+                    allow_overflow_return,
+                    events_tx,
+                    cancel_rx,
+                );
                 let stream_resp = tokio::select! {
                     biased;
                     _ = SteeringQueue::wait_for_priority(options.steering_queue) => {
@@ -1158,9 +1197,7 @@ impl ChatTurnEngine {
                             ..
                         } = e
                         {
-                            if is_free_tier
-                                && let Some(free) = &self.free_cloud
-                            {
+                            if is_free_tier && let Some(free) = &self.free_cloud {
                                 free.note_quota_exhausted(
                                     quota.as_deref(),
                                     Some(message.as_str()),
@@ -1179,7 +1216,9 @@ impl ChatTurnEngine {
                 }
             };
 
-            let Some((mut resp, iter_decode_elapsed)) = completed_stream else { continue };
+            let Some((mut resp, iter_decode_elapsed)) = completed_stream else {
+                continue;
+            };
             // The stream records the interval from its first non-empty text, reasoning
             // or tool delta until completion. Keep provider wait and generation separate.
             let response_elapsed = iter_start.elapsed();
@@ -1265,7 +1304,11 @@ impl ChatTurnEngine {
                         schemas: &schemas,
                         request_messages: &request_history,
                         response_text: &resp.text,
-                        reasoning_chars: resp.reasoning.as_deref().map(|r| r.chars().count()).unwrap_or(0),
+                        reasoning_chars: resp
+                            .reasoning
+                            .as_deref()
+                            .map(|r| r.chars().count())
+                            .unwrap_or(0),
                         tool_calls: &resp.tool_calls,
                         input_tokens: iter_in,
                         output_tokens: iter_out,
@@ -1336,7 +1379,9 @@ impl ChatTurnEngine {
                 );
             }
 
-            let prepared = direct.as_ref().is_some_and(|plan| plan.prepare(&mut resp.tool_calls));
+            let prepared = direct
+                .as_ref()
+                .is_some_and(|plan| plan.prepare(&mut resp.tool_calls));
             if direct.is_some() && !prepared && !resp.tool_calls.is_empty() {
                 // Never execute a malformed plan against the previous document.
                 continue;
@@ -1393,7 +1438,10 @@ impl ChatTurnEngine {
             };
             working_history.push(assistant_msg.clone());
             request_history.push(assistant_msg.clone());
-            emit(events_tx, TurnEvent::MessageAppended(Box::new(assistant_msg)));
+            emit(
+                events_tx,
+                TurnEvent::MessageAppended(Box::new(assistant_msg)),
+            );
 
             if resp.tool_calls.is_empty() || executor.is_none() {
                 // If user queued a steering note while the assistant was answering, inject and continue!
@@ -1463,7 +1511,9 @@ impl ChatTurnEngine {
             //    empty/repeating search batches and the model still tries to call search/list tools,
             //    terminate cleanly immediately without running another futile lookup.
             if search_stop_injected && calls.iter().all(|c| is_search_or_list_tool(&c.name)) {
-                warn!("aborting tool loop: model continued searching after empty-search stop instruction");
+                warn!(
+                    "aborting tool loop: model continued searching after empty-search stop instruction"
+                );
                 let stats = emit_turn_telemetry(
                     events_tx,
                     active,
@@ -1681,7 +1731,9 @@ impl ChatTurnEngine {
                     });
                     continue;
                 }
-                if (!ordered || exec.is_write_tool(&call.name)) && let Some(&orig_idx) = batch_seen.get(&key) {
+                if (!ordered || exec.is_write_tool(&call.name))
+                    && let Some(&orig_idx) = batch_seen.get(&key)
+                {
                     reuse_from_batch[idx] = Some(orig_idx);
                     continue;
                 }
@@ -1810,11 +1862,18 @@ impl ChatTurnEngine {
             // A click, its dependent keystrokes and observation must not race, even across turns.
             let run_batch = async {
                 if !ordered {
-                    return join_all(exec_indices.iter().map(|&idx| exec.execute_tool(&calls[idx]))).await;
+                    return join_all(
+                        exec_indices
+                            .iter()
+                            .map(|&idx| exec.execute_tool(&calls[idx])),
+                    )
+                    .await;
                 }
-                crate::control::execute_ordered(&control_session,exec,&calls,&exec_indices).await
+                crate::control::execute_ordered(&control_session, exec, &calls, &exec_indices).await
             };
-            let shell = exec_indices.iter().any(|&i| calls[i].name == "execute_shell_command");
+            let shell = exec_indices
+                .iter()
+                .any(|&i| calls[i].name == "execute_shell_command");
             let pending = options.steering_queue;
             let batch_with_chat = async {
                 let Some(queue) = pending.filter(|_| !exec_indices.is_empty()) else {
@@ -1828,8 +1887,18 @@ impl ChatTurnEngine {
                 };
                 // Poll the original future exactly once. Keep its timeout, approvals,
                 // output and cancellation alive while handling conversational requests.
-                tokio::join!(work, self.during_tools(queue, shell, finished, active,
-                    &request_history, events_tx, cancel_rx))
+                tokio::join!(
+                    work,
+                    self.during_tools(
+                        queue,
+                        shell,
+                        finished,
+                        active,
+                        &request_history,
+                        events_tx,
+                        cancel_rx
+                    )
+                )
             };
             let (results, exchanges) = if let Some(rx) = cancel_rx {
                 let mut rx_clone = rx.clone();
@@ -1904,14 +1973,24 @@ impl ChatTurnEngine {
                 planned_outputs[idx] = Some(output);
             }
             last_batch_progressed = any_progressed;
-            let click_idx = calls.len()-1;
-            let single_action = (calls.len()==1 && exec_indices==[0]) ||
-                (prepared && calls.len()==2 && calls[0].name=="browser_navigate"
-                    && exec_indices==[0,1] && planned_outputs[0].as_ref().is_some_and(|o|o.succeeded));
+            let click_idx = calls.len() - 1;
+            let single_action = (calls.len() == 1 && exec_indices == [0])
+                || (prepared
+                    && calls.len() == 2
+                    && calls[0].name == "browser_navigate"
+                    && exec_indices == [0, 1]
+                    && planned_outputs[0].as_ref().is_some_and(|o| o.succeeded));
             let local_receipt = if !effective_dry_run && single_action {
-                planned_outputs[click_idx].as_ref().and_then(|out|
-                    crate::control::receipt_text(&calls[click_idx].name,&calls[click_idx].arguments,out))
-            }else{None};
+                planned_outputs[click_idx].as_ref().and_then(|out| {
+                    crate::control::receipt_text(
+                        &calls[click_idx].name,
+                        &calls[click_idx].arguments,
+                        out,
+                    )
+                })
+            } else {
+                None
+            };
 
             let mut batch_output_hasher = DefaultHasher::new();
             let mut deferred_inline_user_msgs: Vec<(ChatMessage, bool)> = Vec::new();
@@ -1928,8 +2007,9 @@ impl ChatTurnEngine {
                         duration_ms: 0,
                     });
                 }
-                let out = planned_outputs[idx].take().unwrap_or_else(|| {
-                    ToolExecutionOutput {
+                let out = planned_outputs[idx]
+                    .take()
+                    .unwrap_or_else(|| ToolExecutionOutput {
                         tool_call_id: calls[idx].id.clone(),
                         tool_name: calls[idx].name.clone(),
                         content: serde_json::json!({
@@ -1939,8 +2019,7 @@ impl ChatTurnEngine {
                         .to_string(),
                         succeeded: false,
                         duration_ms: 0,
-                    }
-                });
+                    });
                 let request_content = if target_is_local {
                     ToolResultPruner::cap_local_tool_result(&out.tool_name, &out.content, iteration)
                 } else {
@@ -1957,8 +2036,12 @@ impl ChatTurnEngine {
                             let dims = (
                                 v.get("width").and_then(|n| n.as_u64()),
                                 v.get("height").and_then(|n| n.as_u64()),
-                                v.get("viewport_width").and_then(|n| n.as_f64()).map(|n|n as u64),
-                                v.get("viewport_height").and_then(|n| n.as_f64()).map(|n|n as u64),
+                                v.get("viewport_width")
+                                    .and_then(|n| n.as_f64())
+                                    .map(|n| n as u64),
+                                v.get("viewport_height")
+                                    .and_then(|n| n.as_f64())
+                                    .map(|n| n as u64),
                             );
                             (path, dims)
                         })
@@ -2007,10 +2090,11 @@ impl ChatTurnEngine {
                     img_bytes.hash(&mut batch_output_hasher);
                     hashed_image = true;
 
-                    let is_ephemeral_screen_shot = crate::control::is_control(&out_tool_name) || matches!(
-                        out_tool_name.as_str(),
-                        "browser_screenshot" | "desktop_screenshot"
-                    );
+                    let is_ephemeral_screen_shot = crate::control::is_control(&out_tool_name)
+                        || matches!(
+                            out_tool_name.as_str(),
+                            "browser_screenshot" | "desktop_screenshot"
+                        );
                     let is_duplicate_frame = is_ephemeral_screen_shot
                         && last_attached_screenshot_sig.get(&out_tool_name) == Some(&img_hash);
 
@@ -2138,7 +2222,9 @@ impl ChatTurnEngine {
 
             if !exchanges.is_empty() {
                 // Keep all tool results adjacent to their calls, even in persisted history.
-                if let Some(q) = pending { q.clear_preview(); }
+                if let Some(q) = pending {
+                    q.clear_preview();
+                }
                 for exchange in exchanges {
                     for msg in exchange.messages {
                         working_history.push(msg.clone());
@@ -2153,7 +2239,11 @@ impl ChatTurnEngine {
                 }
                 control_session.lifetime = Arc::new(());
                 control_session.id = Uuid::new_v4().to_string();
-                if let Some(user) = working_history.iter().rev().find(|m| m.role==ChatRole::User && !m.status_note) {
+                if let Some(user) = working_history
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == ChatRole::User && !m.status_note)
+                {
                     control_session.user_instruction(&user.text());
                 }
                 request_history.push(steering::plain(ChatRole::User,
@@ -2161,39 +2251,77 @@ impl ChatTurnEngine {
                 continue;
             }
 
-            if let Some(ref verified_reply)=local_receipt && control_session.lease().valid() {
-                if inject_steering_notes(&mut options, &mut working_history, &mut request_history, events_tx) > 0 {
+            if let Some(ref verified_reply) = local_receipt
+                && control_session.lease().valid()
+            {
+                if inject_steering_notes(
+                    &mut options,
+                    &mut working_history,
+                    &mut request_history,
+                    events_tx,
+                ) > 0
+                {
                     control_session.lifetime = std::sync::Arc::new(());
                     continue;
                 }
-                let ack = direct.as_ref().filter(|_| prepared)
-                    .map_or(verified_reply.as_str(), |plan| plan.acknowledgement.as_str());
+                let ack = direct
+                    .as_ref()
+                    .filter(|_| prepared)
+                    .map_or(verified_reply.as_str(), |plan| {
+                        plan.acknowledgement.as_str()
+                    });
                 let receipt = ChatMessage {
-                    id: Uuid::new_v4().to_string(), role: ChatRole::Assistant,
+                    id: Uuid::new_v4().to_string(),
+                    role: ChatRole::Assistant,
                     parts: vec![MessagePart::Text(ack.to_string())],
-                    attachments: Vec::new(), ui_submission: None, pending: false,
-                    fallback_service_name: fallback_label.clone(), status_note: false,
-                    responses_id: None, timestamp_epoch_ms: Utc::now().timestamp_millis(),
-                    stat: None, created_files: Vec::new(),
+                    attachments: Vec::new(),
+                    ui_submission: None,
+                    pending: false,
+                    fallback_service_name: fallback_label.clone(),
+                    status_note: false,
+                    responses_id: None,
+                    timestamp_epoch_ms: Utc::now().timestamp_millis(),
+                    stat: None,
+                    created_files: Vec::new(),
                 };
                 working_history.push(receipt.clone());
                 emit(events_tx, TurnEvent::MessageAppended(Box::new(receipt)));
-                let stats = emit_turn_telemetry(events_tx, active, total_input_tokens, total_output_tokens,
-                    total_cache_hit_tokens, total_cache_miss_tokens, timings_predicted_tokens,
-                    timings_predicted_ms, last_reported_tok_per_sec, total_decode_ms, turn_start.elapsed());
+                let stats = emit_turn_telemetry(
+                    events_tx,
+                    active,
+                    total_input_tokens,
+                    total_output_tokens,
+                    total_cache_hit_tokens,
+                    total_cache_miss_tokens,
+                    timings_predicted_tokens,
+                    timings_predicted_ms,
+                    last_reported_tok_per_sec,
+                    total_decode_ms,
+                    turn_start.elapsed(),
+                );
                 if let Some(dir) = active_trace_dir {
-                    crate::trace_log::append_trace_event(dir,json!({
-                        "event":"turn_complete","turn_id":turn_id,"agent":trace_agent,
-                        "iter":iteration,"reason":"click_receipt","used_service":active.service.id,
-                        "used_model":active.credentials.model_id,"elapsed_ms":turn_start.elapsed().as_millis() as u64,
-                        "total_input_tokens":total_input_tokens,"total_output_tokens":total_output_tokens,
-                        "total_cache_hit_tokens":total_cache_hit_tokens,"total_cache_miss_tokens":total_cache_miss_tokens,
-                        "final_text_preview":ack
-                    }));
+                    crate::trace_log::append_trace_event(
+                        dir,
+                        json!({
+                            "event":"turn_complete","turn_id":turn_id,"agent":trace_agent,
+                            "iter":iteration,"reason":"click_receipt","used_service":active.service.id,
+                            "used_model":active.credentials.model_id,"elapsed_ms":turn_start.elapsed().as_millis() as u64,
+                            "total_input_tokens":total_input_tokens,"total_output_tokens":total_output_tokens,
+                            "total_cache_hit_tokens":total_cache_hit_tokens,"total_cache_miss_tokens":total_cache_miss_tokens,
+                            "final_text_preview":ack
+                        }),
+                    );
                 }
-                emit(events_tx,TurnEvent::Completed{final_messages:working_history.clone(),
-                    used_service_id:active.service.id.to_string(),used_model_id:active.credentials.model_id.clone(),
-                    fallback_service_name:fallback_label,stats});
+                emit(
+                    events_tx,
+                    TurnEvent::Completed {
+                        final_messages: working_history.clone(),
+                        used_service_id: active.service.id.to_string(),
+                        used_model_id: active.credentials.model_id.clone(),
+                        fallback_service_name: fallback_label,
+                        stats,
+                    },
+                );
                 return Ok(working_history);
             }
 
@@ -2328,9 +2456,9 @@ impl ChatTurnEngine {
         let stop_msg = ChatMessage {
             id: Uuid::new_v4().to_string(),
             role: ChatRole::Assistant,
-            parts: vec![MessagePart::Text(
-                format!("Reached maximum tool-call iterations ({max_tool_iterations}). Stopping here."),
-            )],
+            parts: vec![MessagePart::Text(format!(
+                "Reached maximum tool-call iterations ({max_tool_iterations}). Stopping here."
+            ))],
             attachments: Vec::new(),
             ui_submission: None,
             pending: false,
@@ -2553,7 +2681,9 @@ impl ChatTurnEngine {
                     Err(err) => {
                         // Crucial invariant: NEVER retry or fall back once visible output has streamed.
                         if emitted_visible_token {
-                            debug!("stream failed after emitting output; aborting without fallback");
+                            debug!(
+                                "stream failed after emitting output; aborting without fallback"
+                            );
                             return Err((err, true));
                         }
                         if matches!(err, LlmError::Cancelled) {
@@ -2740,7 +2870,9 @@ mod tests {
         }));
         assert!(is_context_overflow_error(&LlmError::BadRequest {
             status: 400,
-            message: "This model's maximum context length is 32768 tokens (context_length_exceeded)".into(),
+            message:
+                "This model's maximum context length is 32768 tokens (context_length_exceeded)"
+                    .into(),
         }));
         assert!(is_context_overflow_error(&LlmError::BadRequest {
             status: 400,
@@ -2750,8 +2882,12 @@ mod tests {
             status: 400,
             message: "invalid JSON in request body".into(),
         }));
-        assert!(!is_context_overflow_error(&LlmError::InvalidApiKey("bad key".into())));
-        assert!(!is_context_overflow_error(&LlmError::RateLimited("429".into())));
+        assert!(!is_context_overflow_error(&LlmError::InvalidApiKey(
+            "bad key".into()
+        )));
+        assert!(!is_context_overflow_error(&LlmError::RateLimited(
+            "429".into()
+        )));
     }
 
     #[tokio::test]
@@ -2909,9 +3045,16 @@ mod tests {
             .await
             .expect("overflow recovery retry should succeed");
 
-        assert_eq!(result.last().unwrap().text(), "Here are 3 hikes near Toronto.");
+        assert_eq!(
+            result.last().unwrap().text(),
+            "Here are 3 hikes near Toronto."
+        );
         let reqs = captured.lock().unwrap();
-        assert_eq!(reqs.len(), 2, "expected 1 overflow failure + 1 compacted retry");
+        assert_eq!(
+            reqs.len(),
+            2,
+            "expected 1 overflow failure + 1 compacted retry"
+        );
         assert!(
             reqs[1].len() < reqs[0].len(),
             "retried request ({} bytes) must be strictly smaller than initial ({} bytes)",
@@ -2927,7 +3070,10 @@ mod tests {
                 saw_recovery_status = true;
             }
         }
-        assert!(saw_recovery_status, "expected overflow recovery status event");
+        assert!(
+            saw_recovery_status,
+            "expected overflow recovery status event"
+        );
     }
 
     #[test]
@@ -2946,7 +3092,10 @@ mod tests {
 
         let transient = LlmError::from_status_with_retry_after(529, "overloaded".into(), Some(4));
         assert!(transient.is_retryable());
-        assert_eq!(transient.retry_after_duration(), Some(Duration::from_secs(4)));
+        assert_eq!(
+            transient.retry_after_duration(),
+            Some(Duration::from_secs(4))
+        );
 
         let compat = service_by_id("openai-compatible");
         assert!(crate::catalog::is_local_endpoint(
@@ -3150,7 +3299,8 @@ mod tests {
     }
 
     #[test]
-    fn cache_aware_batch_screenshot_pruning_preserves_prefix_until_trigger_and_keeps_user_uploads() {
+    fn cache_aware_batch_screenshot_pruning_preserves_prefix_until_trigger_and_keeps_user_uploads()
+    {
         let mk_shot = |id: &str, name: &str, status_note: bool| ChatMessage {
             id: id.into(),
             role: ChatRole::User,
@@ -3200,7 +3350,11 @@ mod tests {
             INLINE_SCREENSHOT_KEEP_REMOTE,
         );
         assert_eq!(pruned, 3);
-        assert_eq!(hist[0].attachments.len(), 1, "user upload must never be pruned");
+        assert_eq!(
+            hist[0].attachments.len(),
+            1,
+            "user upload must never be pruned"
+        );
         assert!(hist[1].attachments.is_empty());
         assert!(hist[2].attachments.is_empty());
         assert!(hist[3].attachments.is_empty());

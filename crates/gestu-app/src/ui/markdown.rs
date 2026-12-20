@@ -1,5 +1,5 @@
+use crate::turn_runtime::lock_recover;
 use std::collections::HashSet;
-use crate::turn_runtime::{lock_recover};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,9 +14,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagE
 
 use crate::icons::{IconName, icon};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
-use crate::ui::dynamic_ui::{
-    DynamicUiContext, parse_gestu_ui, render_gestu_ui_card_with_source,
-};
+use crate::ui::dynamic_ui::{DynamicUiContext, parse_gestu_ui, render_gestu_ui_card_with_source};
 use crate::ui::file_paths::{
     detect_local_paths_in_text, extract_context_dirs_from_text, normalize_windows_path,
     parse_file_url, resolve_candidate_path,
@@ -351,7 +349,9 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(argb_to_hsla(palette.on_background))
                 .pt(top_pad)
-                .when(level <= 2, |el| el.pb(px(4.0)).border_b_1().border_color(line))
+                .when(level <= 2, |el| {
+                    el.pb(px(4.0)).border_b_1().border_color(line)
+                })
                 .child(rt_el)
                 .into_any_element()
         }
@@ -427,9 +427,7 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
         }
         Block::Code { lang, code } => {
             let is_gestu_ui = lang.trim().eq_ignore_ascii_case("gestu-ui");
-            if is_gestu_ui
-                && let Some(ui_node) = parse_gestu_ui(&code)
-            {
+            if is_gestu_ui && let Some(ui_node) = parse_gestu_ui(&code) {
                 let card_key = ctx.alloc_id("card");
                 return render_gestu_ui_card_with_source(
                     &ui_node,
@@ -663,10 +661,7 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
                     .border_b_1()
                     .border_color(line);
                 for col_idx in 0..col_count {
-                    let align = alignments
-                        .get(col_idx)
-                        .copied()
-                        .unwrap_or(TableAlign::Left);
+                    let align = alignments.get(col_idx).copied().unwrap_or(TableAlign::Left);
                     let cell_rt = headers.get(col_idx);
                     let mut cell = div()
                         .flex_1()
@@ -712,10 +707,7 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
                     body_row = body_row.border_b_1().border_color(line);
                 }
                 for col_idx in 0..col_count {
-                    let align = alignments
-                        .get(col_idx)
-                        .copied()
-                        .unwrap_or(TableAlign::Left);
+                    let align = alignments.get(col_idx).copied().unwrap_or(TableAlign::Left);
                     let cell_rt = row.get(col_idx);
                     let mut cell = div()
                         .flex_1()
@@ -1063,7 +1055,8 @@ fn is_keyword(lang: SyntaxLang, word: &str) -> bool {
         ),
         SyntaxLang::Kotlin => matches!(
             word,
-            "fun" | "val"
+            "fun"
+                | "val"
                 | "var"
                 | "class"
                 | "data"
@@ -1095,7 +1088,8 @@ fn is_keyword(lang: SyntaxLang, word: &str) -> bool {
         ),
         SyntaxLang::Python => matches!(
             word,
-            "def" | "class"
+            "def"
+                | "class"
                 | "import"
                 | "from"
                 | "as"
@@ -1128,7 +1122,8 @@ fn is_keyword(lang: SyntaxLang, word: &str) -> bool {
         ),
         SyntaxLang::JsTs => matches!(
             word,
-            "function" | "const"
+            "function"
+                | "const"
                 | "let"
                 | "var"
                 | "class"
@@ -1163,7 +1158,8 @@ fn is_keyword(lang: SyntaxLang, word: &str) -> bool {
             let up = word.to_ascii_uppercase();
             matches!(
                 up.as_str(),
-                "SELECT" | "FROM"
+                "SELECT"
+                    | "FROM"
                     | "WHERE"
                     | "INSERT"
                     | "INTO"
@@ -1197,7 +1193,8 @@ fn is_keyword(lang: SyntaxLang, word: &str) -> bool {
             let low = word.to_ascii_lowercase();
             matches!(
                 low.as_str(),
-                "function" | "param"
+                "function"
+                    | "param"
                     | "if"
                     | "elseif"
                     | "else"
@@ -1237,7 +1234,8 @@ fn is_keyword(lang: SyntaxLang, word: &str) -> bool {
         ),
         SyntaxLang::HtmlCss => matches!(
             word,
-            "div" | "span"
+            "div"
+                | "span"
                 | "html"
                 | "head"
                 | "body"
@@ -1298,7 +1296,11 @@ pub fn highlight_code(code: &str, lang: &str) -> Vec<SyntaxSpan> {
         // Block comments: /* ... */ or <!-- ... -->
         if matches!(
             lang,
-            SyntaxLang::Rust | SyntaxLang::Kotlin | SyntaxLang::JsTs | SyntaxLang::HtmlCss | SyntaxLang::Sql
+            SyntaxLang::Rust
+                | SyntaxLang::Kotlin
+                | SyntaxLang::JsTs
+                | SyntaxLang::HtmlCss
+                | SyntaxLang::Sql
         ) && b == b'/'
             && i + 1 < len
             && bytes[i + 1] == b'*'
@@ -1401,8 +1403,7 @@ pub fn highlight_code(code: &str, lang: &str) -> Vec<SyntaxSpan> {
                     i += 1;
                 }
             } else {
-                while i < len
-                    && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'_')
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'_')
                 {
                     i += 1;
                 }
@@ -1485,13 +1486,8 @@ fn render_widget_card(
         )
     };
     let id_str = id.to_string();
-    let show_code = !streaming
-        && lock_recover(&widget_code_open()
-            )
-            .contains(&id_str);
-    let is_saved = lock_recover(&widget_saved_ids()
-        )
-        .contains(&id_str);
+    let show_code = !streaming && lock_recover(&widget_code_open()).contains(&id_str);
+    let is_saved = lock_recover(&widget_saved_ids()).contains(&id_str);
 
     let source_open = code.to_string();
     let source_save = code.to_string();
@@ -1937,7 +1933,10 @@ fn render_art_card(code: &str, palette: &GestuPalette, line: gpui_kit::Hsla) -> 
             .into_any_element();
     };
     let image = crate::svg_art::art_image(&art);
-    let caption = art.title.clone().unwrap_or_else(|| "Illustration".to_string());
+    let caption = art
+        .title
+        .clone()
+        .unwrap_or_else(|| "Illustration".to_string());
     let ratio = art.aspect_ratio;
     frame
         .child(
@@ -1974,7 +1973,11 @@ fn render_art_card(code: &str, palette: &GestuPalette, line: gpui_kit::Hsla) -> 
                         .flex_shrink_0()
                         .text_size(px(11.0))
                         .text_color(argb_alpha(palette.on_surface_variant, 0.8))
-                        .child(if art.removed { "Drawn by Gestu · cleaned" } else { "Drawn by Gestu" }),
+                        .child(if art.removed {
+                            "Drawn by Gestu · cleaned"
+                        } else {
+                            "Drawn by Gestu"
+                        }),
                 ),
         )
         .into_any_element()
@@ -2004,11 +2007,7 @@ fn cached_highlight(code: &str, lang: &str) -> Arc<[SyntaxSpan]> {
     spans
 }
 
-fn render_highlighted_code(
-    code: &str,
-    lang: &str,
-    ctx: &mut RenderCtx<'_, '_>,
-) -> AnyElement {
+fn render_highlighted_code(code: &str, lang: &str, ctx: &mut RenderCtx<'_, '_>) -> AnyElement {
     let palette = ctx.palette;
     let el_id = ctx.alloc_id("code-text");
     let doc_order = ctx.alloc_doc_order();
@@ -2042,8 +2041,21 @@ fn render_highlighted_code(
     let allow_bare = lang.trim().is_empty()
         || matches!(
             lang.trim().to_ascii_lowercase().as_str(),
-            "text" | "txt" | "plain" | "log" | "console" | "shell" | "powershell" | "ps1"
-                | "pwsh" | "bash" | "sh" | "cmd" | "bat" | "tree" | "diff"
+            "text"
+                | "txt"
+                | "plain"
+                | "log"
+                | "console"
+                | "shell"
+                | "powershell"
+                | "ps1"
+                | "pwsh"
+                | "bash"
+                | "sh"
+                | "cmd"
+                | "bat"
+                | "tree"
+                | "diff"
         );
     let detected = detect_local_paths_in_text(code, &[], &[], &ctx.base_dirs, allow_bare);
     let mut file_ranges: Vec<Range<usize>> = Vec::with_capacity(detected.len());
@@ -2129,7 +2141,13 @@ pub fn format_latex_math(tex: &str) -> String {
     }
 
     // Unwrap \text{...}, \mathrm{...}, \mathbf{...}, \mathit{...}
-    for cmd in ["\\text", "\\mathrm", "\\mathbf", "\\mathit", "\\operatorname"] {
+    for cmd in [
+        "\\text",
+        "\\mathrm",
+        "\\mathbf",
+        "\\mathit",
+        "\\operatorname",
+    ] {
         while let Some(pos) = s.find(cmd) {
             let rest = &s[pos + cmd.len()..];
             if let Some((inner, after)) = take_latex_group(rest) {
@@ -2597,10 +2615,7 @@ fn cached_blocks(md: &str) -> Arc<[Block]> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     md.hash(&mut h);
     let key = h.finish();
-    if let Some(hit) = lock_recover(&CACHE)
-        .as_ref()
-        .and_then(|m| m.get(&key))
-    {
+    if let Some(hit) = lock_recover(&CACHE).as_ref().and_then(|m| m.get(&key)) {
         return Arc::clone(hit);
     }
     let blocks: Arc<[Block]> = Arc::from(parse_blocks(md));
@@ -3125,20 +3140,28 @@ mod tests {
             assert!(rt.text.is_char_boundary(run.range.end));
             prev_end = run.range.end;
         }
-        assert!(rt.runs.iter().any(|r| &rt.text[r.range.clone()] == "bold" && r.style.bold));
-        assert!(rt.runs.iter().any(|r| &rt.text[r.range.clone()] == "italic" && r.style.italic));
-        assert!(rt.runs.iter().any(|r| &rt.text[r.range.clone()] == "code" && r.style.code));
+        assert!(
+            rt.runs
+                .iter()
+                .any(|r| &rt.text[r.range.clone()] == "bold" && r.style.bold)
+        );
+        assert!(
+            rt.runs
+                .iter()
+                .any(|r| &rt.text[r.range.clone()] == "italic" && r.style.italic)
+        );
+        assert!(
+            rt.runs
+                .iter()
+                .any(|r| &rt.text[r.range.clone()] == "code" && r.style.code)
+        );
         assert!(
             rt.runs
                 .iter()
                 .any(|r| &rt.text[r.range.clone()] == "gone" && r.style.strikethrough)
         );
-        assert!(
-            rt.runs
-                .iter()
-                .any(|r| &rt.text[r.range.clone()] == "link"
-                    && r.style.link.as_deref() == Some("https://gestu.ca"))
-        );
+        assert!(rt.runs.iter().any(|r| &rt.text[r.range.clone()] == "link"
+            && r.style.link.as_deref() == Some("https://gestu.ca")));
         assert!(
             rt.runs
                 .iter()
@@ -3256,21 +3279,51 @@ mod tests {
             assert!(sp.range.start < sp.range.end);
             prev_end = sp.range.end;
         }
-        assert!(spans.iter().any(|s| &rust_code[s.range.clone()] == "fn" && s.kind == SyntaxTokenKind::Keyword));
-        assert!(spans.iter().any(|s| rust_code[s.range.clone()].starts_with("//") && s.kind == SyntaxTokenKind::Comment));
-        assert!(spans.iter().any(|s| &rust_code[s.range.clone()] == "\"hi\"" && s.kind == SyntaxTokenKind::String));
-        assert!(spans.iter().any(|s| &rust_code[s.range.clone()] == "42" && s.kind == SyntaxTokenKind::Number));
+        assert!(
+            spans
+                .iter()
+                .any(|s| &rust_code[s.range.clone()] == "fn" && s.kind == SyntaxTokenKind::Keyword)
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| rust_code[s.range.clone()].starts_with("//")
+                    && s.kind == SyntaxTokenKind::Comment)
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| &rust_code[s.range.clone()] == "\"hi\""
+                    && s.kind == SyntaxTokenKind::String)
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| &rust_code[s.range.clone()] == "42" && s.kind == SyntaxTokenKind::Number)
+        );
 
         let json_code = "{\"ok\": true, \"count\": 7}";
         let jspans = highlight_code(json_code, "json");
-        assert!(jspans.iter().any(|s| &json_code[s.range.clone()] == "\"ok\"" && s.kind == SyntaxTokenKind::TypeOrKey));
-        assert!(jspans.iter().any(|s| &json_code[s.range.clone()] == "true" && s.kind == SyntaxTokenKind::Keyword));
+        assert!(jspans.iter().any(
+            |s| &json_code[s.range.clone()] == "\"ok\"" && s.kind == SyntaxTokenKind::TypeOrKey
+        ));
+        assert!(
+            jspans.iter().any(
+                |s| &json_code[s.range.clone()] == "true" && s.kind == SyntaxTokenKind::Keyword
+            )
+        );
     }
 
     #[test]
     fn formats_inline_and_display_latex_math_and_emojis() {
-        assert_eq!(format_latex_math(r"x^2 + y_1 = \alpha \cdot \beta"), "x² + y₁ = α · β");
-        assert_eq!(format_latex_math(r"\frac{a + b}{2} \le \sqrt{c}"), "(a + b)/2 ≤ √c");
+        assert_eq!(
+            format_latex_math(r"x^2 + y_1 = \alpha \cdot \beta"),
+            "x² + y₁ = α · β"
+        );
+        assert_eq!(
+            format_latex_math(r"\frac{a + b}{2} \le \sqrt{c}"),
+            "(a + b)/2 ≤ √c"
+        );
         assert_eq!(format_latex_math(r"x \in \mathbb{R}, \infty"), "x ∈ ℝ, ∞");
 
         let md = "Ready :rocket: with $E = mc^2$ and :check:\n\n$$\\sum_{i=1}^{n} x_i$$\n";
@@ -3308,7 +3361,10 @@ mod tests {
         let open_fence = "Intro paragraph.\n\n```python\ndef foo():\n\n    return 1";
         let split = split_stable_markdown_prefix(open_fence);
         assert!(split <= "Intro paragraph.\n\n".len());
-        assert_eq!(cached_streaming_blocks(open_fence), parse_blocks(open_fence));
+        assert_eq!(
+            cached_streaming_blocks(open_fence),
+            parse_blocks(open_fence)
+        );
     }
 
     #[test]
@@ -3336,7 +3392,10 @@ mod tests {
         assert_eq!(merged[3].0, 22..30);
         assert!(merged[3].1.underline.is_some());
         for w in merged.windows(2) {
-            assert!(w[0].0.end <= w[1].0.start, "ranges must be sorted & disjoint");
+            assert!(
+                w[0].0.end <= w[1].0.start,
+                "ranges must be sorted & disjoint"
+            );
         }
     }
 }

@@ -27,24 +27,26 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use crate::mobile_server::{gen_code, hash_token};
 use crate::state::{
     AppController, approve_on_ctrl, needs_you_value, pm_chat_history_value, pm_retry_task,
     pm_snapshot_value, pm_task_action, pm_task_result_preview, record_phone_pm_event,
-    rename_pm_conversation,
-    send_pm_chat_message, set_pm_turbo, start_pm_task, validate_dispatch_prompt,
+    rename_pm_conversation, send_pm_chat_message, set_pm_turbo, start_pm_task,
+    validate_dispatch_prompt,
 };
-use crate::mobile_server::{gen_code, hash_token};
 
 pub const RELAY_BASE_URL: &str = "https://api.gestu.ca";
 const HKDF_INFO: &[u8] = b"gestu-relay-v1";
 const CLAIM_POLL_SECS: u64 = 5;
 const CLAIM_POLLS: u32 = 60;
 
-
 fn relay_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent(format!("Gestu/{} (Windows; relay)", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!(
+            "Gestu/{} (Windows; relay)",
+            env!("CARGO_PKG_VERSION")
+        ))
         .build()
         .unwrap_or_default()
 }
@@ -92,9 +94,7 @@ pub fn seal_to(recipient_pubkey_b64: &str, plaintext: &[u8]) -> Result<String, S
     let mut eph_bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut eph_bytes);
     let eph_secret = StaticSecret::from(eph_bytes);
-    let shared = eph_secret
-        .diffie_hellman(&PublicKey::from(pk))
-        .to_bytes();
+    let shared = eph_secret.diffie_hellman(&PublicKey::from(pk)).to_bytes();
     if shared == [0u8; 32] {
         return Err("invalid recipient public key (low-order point)".into());
     }
@@ -194,7 +194,10 @@ pub async fn start_relay_pairing(ctrl: &Arc<AppController>) -> Result<String, St
         .map_err(|e| format!("Couldn't reach the relay: {e}"))?;
     if !resp.status().is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(relay_error(&text, "Couldn't start relay pairing. Please try again."));
+        return Err(relay_error(
+            &text,
+            "Couldn't start relay pairing. Please try again.",
+        ));
     }
     let ctrl_claim = ctrl.clone();
     let code_for_poll = code.clone();
@@ -202,7 +205,9 @@ pub async fn start_relay_pairing(ctrl: &Arc<AppController>) -> Result<String, St
         let client = relay_client();
         for _ in 0..CLAIM_POLLS {
             tokio::time::sleep(Duration::from_secs(CLAIM_POLL_SECS)).await;
-            if ctrl_claim.settings.total_privacy_mode() { break; }
+            if ctrl_claim.settings.total_privacy_mode() {
+                break;
+            }
             let Ok(resp) = client
                 .post(format!("{RELAY_BASE_URL}/relay/pair/claim"))
                 .json(&json!({ "code": code_for_poll }))
@@ -217,12 +222,16 @@ pub async fn start_relay_pairing(ctrl: &Arc<AppController>) -> Result<String, St
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(v) = resp.json::<Value>().await else { continue };
+            let Ok(v) = resp.json::<Value>().await else {
+                continue;
+            };
             let Some(claim) = parse_claim(&v, &priv_bytes) else {
                 tracing::warn!("relay claim envelope did not decrypt");
                 continue;
             };
-            if ctrl_claim.settings.total_privacy_mode() { break; }
+            if ctrl_claim.settings.total_privacy_mode() {
+                break;
+            }
             let phone_name = claim.phone_name.clone();
             let secret = claim.secret.clone();
             crate::personal_sync::disconnect(&ctrl_claim.settings);
@@ -232,9 +241,11 @@ pub async fn start_relay_pairing(ctrl: &Arc<AppController>) -> Result<String, St
                 phone_pubkey_b64: claim.phone_pubkey,
                 phone_name: claim.phone_name,
             });
-            ctrl_claim
-                .settings
-                .add_paired_device_with_transport(&phone_name, &hash_token(&secret), "relay");
+            ctrl_claim.settings.add_paired_device_with_transport(
+                &phone_name,
+                &hash_token(&secret),
+                "relay",
+            );
             let _ = ctrl_claim.ui_tx.send(crate::state::UiNotification::Refresh);
             start_relay_poller(&ctrl_claim);
             break;
@@ -246,7 +257,11 @@ pub async fn start_relay_pairing(ctrl: &Arc<AppController>) -> Result<String, St
 fn relay_error(body: &str, fallback: &str) -> String {
     serde_json::from_str::<Value>(body)
         .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()))
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .map(|s| s.to_string())
+        })
         .unwrap_or_else(|| fallback.to_string())
 }
 
@@ -301,7 +316,8 @@ fn pick_pm_project_id(projects: &[Project], requested: Option<&str>) -> Option<S
         Some("") => None,
         Some(id) => projects.iter().find(|p| p.id == id),
         None => projects.first(),
-    }.map(|p| p.id.clone())
+    }
+    .map(|p| p.id.clone())
 }
 
 /// Handle one decrypted relay command; returns an optional reply payload.
@@ -317,7 +333,10 @@ fn handle_relay_command(
         Some("approve") => {
             let gate = payload.get("gate").and_then(|x| x.as_str()).unwrap_or("");
             let id = payload.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
-            let approved = payload.get("approve").and_then(|x| x.as_bool()).unwrap_or(false);
+            let approved = payload
+                .get("approve")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
             // S54: plan edits from the phone (amended title/steps).
             let edited_steps: Vec<String> = payload
                 .get("edited_steps")
@@ -345,7 +364,9 @@ fn handle_relay_command(
                             .unwrap_or_default()
                     });
                 let resolved =
-                    ctrl.gates.plan.resolve_edited(id, edited_title.clone(), edited_steps);
+                    ctrl.gates
+                        .plan
+                        .resolve_edited(id, edited_title.clone(), edited_steps);
                 if resolved {
                     record_phone_pm_event(
                         ctrl,
@@ -419,8 +440,10 @@ fn handle_relay_command(
             match validate_dispatch_prompt(prompt) {
                 Err(e) => Some(json!({ "type": "pm_new_task_result", "error": e })),
                 Ok(prompt) => {
-                    let projects =
-                        ctrl.conversations_db.list_projects(false).unwrap_or_default();
+                    let projects = ctrl
+                        .conversations_db
+                        .list_projects(false)
+                        .unwrap_or_default();
                     let requested = requested_project(payload);
                     match pick_pm_project_id(&projects, requested) {
                         None if requested.is_some() => Some(json!({
@@ -466,9 +489,7 @@ fn handle_relay_command(
                                         "project_id": project_id,
                                     }))
                                 }
-                                Err(e) => {
-                                    Some(json!({ "type": "pm_new_task_result", "error": e }))
-                                }
+                                Err(e) => Some(json!({ "type": "pm_new_task_result", "error": e })),
                             }
                         }
                     }
@@ -519,10 +540,7 @@ fn handle_relay_command(
                 .get("task_id")
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
-            let action = payload
-                .get("action")
-                .and_then(|x| x.as_str())
-                .unwrap_or("");
+            let action = payload.get("action").and_then(|x| x.as_str()).unwrap_or("");
             match pm_task_action(ctrl, task_id, action) {
                 Ok(()) => Some(json!({
                     "type": "pm_task_action_result",
@@ -550,28 +568,26 @@ fn handle_relay_command(
                 })),
             }
         }
-        Some("pm_set_turbo") => {
-            match payload.get("enabled").and_then(|x| x.as_bool()) {
-                Some(enabled) => {
-                    let turbo = set_pm_turbo(ctrl, enabled);
-                    record_phone_pm_event(
-                        ctrl,
-                        format!(
-                            "[Phone] Turbo mode turned {}.",
-                            if turbo { "ON" } else { "OFF" }
-                        ),
-                    );
-                    Some(json!({
-                        "type": "pm_turbo_result",
-                        "turbo": turbo,
-                    }))
-                }
-                None => Some(json!({
+        Some("pm_set_turbo") => match payload.get("enabled").and_then(|x| x.as_bool()) {
+            Some(enabled) => {
+                let turbo = set_pm_turbo(ctrl, enabled);
+                record_phone_pm_event(
+                    ctrl,
+                    format!(
+                        "[Phone] Turbo mode turned {}.",
+                        if turbo { "ON" } else { "OFF" }
+                    ),
+                );
+                Some(json!({
                     "type": "pm_turbo_result",
-                    "error": "Missing enabled flag.",
-                })),
+                    "turbo": turbo,
+                }))
             }
-        }
+            None => Some(json!({
+                "type": "pm_turbo_result",
+                "error": "Missing enabled flag.",
+            })),
+        },
         other => {
             tracing::warn!("relay: unknown command type {:?}", other);
             None
@@ -900,7 +916,11 @@ async fn post_bot_reply(
     }
 }
 
-async fn drain_bot_queue(ctrl: &Arc<AppController>, client: &reqwest::Client, pairing: &RelayPairing) -> bool {
+async fn drain_bot_queue(
+    ctrl: &Arc<AppController>,
+    client: &reqwest::Client,
+    pairing: &RelayPairing,
+) -> bool {
     let alias = match ctrl.settings.relay_bot_alias() {
         Some(a) if !a.is_empty() => a,
         _ => {
@@ -922,10 +942,16 @@ async fn drain_bot_queue(ctrl: &Arc<AppController>, client: &reqwest::Client, pa
         .send()
         .await;
     let Ok(resp) = resp else { return false };
-    if !resp.status().is_success() { return false; }
-    let Ok(v) = resp.json::<Value>().await else { return false };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(v) = resp.json::<Value>().await else {
+        return false;
+    };
     let messages = parse_bot_messages(&v);
-    if !current_pair(ctrl, pairing) { return false; }
+    if !current_pair(ctrl, pairing) {
+        return false;
+    }
     for msg in &messages {
         dispatch_bot_message(ctrl, client, pairing, msg);
     }
@@ -943,12 +969,21 @@ fn dispatch_bot_message(
     let project = msg
         .project_id
         .as_deref()
-        .and_then(|pid| store.get_project(pid).ok().flatten().filter(|p| !p.archived))
-        .or_else(|| {
+        .and_then(|pid| {
             store
-                .list_projects(false)
+                .get_project(pid)
                 .ok()
-                .and_then(|mut ps| if ps.is_empty() { None } else { Some(ps.remove(0)) })
+                .flatten()
+                .filter(|p| !p.archived)
+        })
+        .or_else(|| {
+            store.list_projects(false).ok().and_then(|mut ps| {
+                if ps.is_empty() {
+                    None
+                } else {
+                    Some(ps.remove(0))
+                }
+            })
         });
     let Some(project) = project else {
         record_phone_pm_event(
@@ -983,7 +1018,11 @@ fn dispatch_bot_message(
                     use gestu_storage::WorkTaskStatus;
                     for _ in 0..24 {
                         tokio::time::sleep(Duration::from_secs(15)).await;
-                        let task = ctrl2.conversations_db.get_work_task(&task_id).ok().flatten();
+                        let task = ctrl2
+                            .conversations_db
+                            .get_work_task(&task_id)
+                            .ok()
+                            .flatten();
                         let Some(task) = task else { continue };
                         let done_text = match task.status {
                             WorkTaskStatus::AwaitingReview | WorkTaskStatus::Done => {
@@ -999,8 +1038,7 @@ fn dispatch_bot_message(
                             }
                             _ => continue,
                         };
-                        post_bot_reply(&client2, &secret, &device_id, &reply_ref, &done_text)
-                            .await;
+                        post_bot_reply(&client2, &secret, &device_id, &reply_ref, &done_text).await;
                         return;
                     }
                     post_bot_reply(
@@ -1008,7 +1046,9 @@ fn dispatch_bot_message(
                         &secret,
                         &device_id,
                         &reply_ref,
-                        &format!("Job '{title2}' is still running on Gestu — check the app for progress."),
+                        &format!(
+                            "Job '{title2}' is still running on Gestu — check the app for progress."
+                        ),
                     )
                     .await;
                 });
@@ -1199,7 +1239,10 @@ mod tests {
         let msgs = parse_bot_messages(&v);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].source, "slack");
-        assert_eq!(msgs[0].reply_ref.as_deref(), Some("https://hooks.slack.com/x"));
+        assert_eq!(
+            msgs[0].reply_ref.as_deref(),
+            Some("https://hooks.slack.com/x")
+        );
         assert_eq!(msgs[0].preset.as_deref(), Some("standard"));
         assert_eq!(msgs[1].source, "webhook");
         assert!(parse_bot_messages(&json!({"ok": true})).is_empty());

@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use gestu_llm::stream::ToolSchema;
 use serde_json::{Value, json};
-use windows::core::{BOOL, HSTRING, w};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -17,6 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{BOOL, HSTRING, w};
 
 use crate::gates::DestructiveActionType;
 use crate::registry::{Tool, ToolContext, ToolEffect};
@@ -24,12 +26,17 @@ use crate::scoped_fs::ScopedHostFileResolver;
 
 pub struct DeviceStateTool;
 impl Tool for DeviceStateTool {
-    fn id(&self) -> &'static str { "get_device_state" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "get_device_state"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Inspect PC battery/power status, RAM usage, CPU count, and uptime.".into(),
+            description: "Inspect PC battery/power status, RAM usage, CPU count, and uptime."
+                .into(),
             parameters: json!({ "type": "object", "properties": {} }),
         }
     }
@@ -86,8 +93,12 @@ impl Tool for DeviceStateTool {
 
 pub struct SetVolumeTool;
 impl Tool for SetVolumeTool {
-    fn id(&self) -> &'static str { "set_volume" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "set_volume"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -107,8 +118,14 @@ impl Tool for SetVolumeTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let action = args.get("action").and_then(|v| v.as_str()).map(str::to_string);
-            let percent = args.get("percent").and_then(|v| v.as_i64()).map(|p| p as i32);
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let percent = args
+                .get("percent")
+                .and_then(|v| v.as_i64())
+                .map(|p| p as i32);
             if action.as_deref() != Some("get")
                 && let Some(gates) = &ctx.gates
                 && !gates
@@ -116,7 +133,10 @@ impl Tool for SetVolumeTool {
                     .confirm_action(
                         DestructiveActionType::DeviceToggle,
                         "Change master audio volume",
-                        action.clone().or_else(|| percent.map(|p| format!("{p}%"))).unwrap_or_default(),
+                        action
+                            .clone()
+                            .or_else(|| percent.map(|p| format!("{p}%")))
+                            .unwrap_or_default(),
                         vec![],
                         "",
                         ctx.conversation_id.clone(),
@@ -126,11 +146,14 @@ impl Tool for SetVolumeTool {
                 return json!({ "success": false, "error": "User declined volume change." });
             }
 
-            let res = tokio::task::spawn_blocking(move || com_volume_op(action.as_deref(), percent))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+            let res =
+                tokio::task::spawn_blocking(move || com_volume_op(action.as_deref(), percent))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
             match res {
-                Ok((lvl, muted)) => json!({ "success": true, "volume_percent": lvl, "muted": muted }),
+                Ok((lvl, muted)) => {
+                    json!({ "success": true, "volume_percent": lvl, "muted": muted })
+                }
                 Err(e) => json!({ "success": false, "error": e }),
             }
         })
@@ -153,16 +176,24 @@ fn com_volume_op(action: Option<&str>, percent: Option<i32>) -> Result<(i32, boo
                 .map_err(|e| format!("Activate IAudioEndpointVolume: {e}"))?;
 
             match action {
-                Some("mute") => epv.SetMute(true, std::ptr::null()).map_err(|e| e.to_string())?,
-                Some("unmute") => epv.SetMute(false, std::ptr::null()).map_err(|e| e.to_string())?,
+                Some("mute") => epv
+                    .SetMute(true, std::ptr::null())
+                    .map_err(|e| e.to_string())?,
+                Some("unmute") => epv
+                    .SetMute(false, std::ptr::null())
+                    .map_err(|e| e.to_string())?,
                 Some("up") => {
-                    let cur = epv.GetMasterVolumeLevelScalar().map_err(|e| e.to_string())?;
+                    let cur = epv
+                        .GetMasterVolumeLevelScalar()
+                        .map_err(|e| e.to_string())?;
                     let next = (cur + 0.1).clamp(0.0, 1.0);
                     epv.SetMasterVolumeLevelScalar(next, std::ptr::null())
                         .map_err(|e| e.to_string())?;
                 }
                 Some("down") => {
-                    let cur = epv.GetMasterVolumeLevelScalar().map_err(|e| e.to_string())?;
+                    let cur = epv
+                        .GetMasterVolumeLevelScalar()
+                        .map_err(|e| e.to_string())?;
                     let next = (cur - 0.1).clamp(0.0, 1.0);
                     epv.SetMasterVolumeLevelScalar(next, std::ptr::null())
                         .map_err(|e| e.to_string())?;
@@ -177,7 +208,9 @@ fn com_volume_op(action: Option<&str>, percent: Option<i32>) -> Result<(i32, boo
                 }
             }
 
-            let cur = epv.GetMasterVolumeLevelScalar().map_err(|e| e.to_string())?;
+            let cur = epv
+                .GetMasterVolumeLevelScalar()
+                .map_err(|e| e.to_string())?;
             let muted: BOOL = epv.GetMute().map_err(|e| e.to_string())?;
             Ok(((cur * 100.0).round() as i32, muted.as_bool()))
         })();
@@ -190,12 +223,18 @@ fn com_volume_op(action: Option<&str>, percent: Option<i32>) -> Result<(i32, boo
 
 pub struct MediaControlTool;
 impl Tool for MediaControlTool {
-    fn id(&self) -> &'static str { "control_media" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "control_media"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Send Windows media playback transport keys (play_pause, next, previous, stop).".into(),
+            description:
+                "Send Windows media playback transport keys (play_pause, next, previous, stop)."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "action": { "type": "string", "enum": ["play_pause", "next", "previous", "stop"] } },
@@ -268,12 +307,18 @@ pub(crate) fn send_vk_tap(vk: VIRTUAL_KEY) {
 
 pub struct OpenFileTool;
 impl Tool for OpenFileTool {
-    fn id(&self) -> &'static str { "open_file" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "open_file"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Open a file inside Documents\\Gestu or a shared folder in its default Windows app.".into(),
+            description:
+                "Open a file inside Documents\\Gestu or a shared folder in its default Windows app."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
@@ -287,7 +332,12 @@ impl Tool for OpenFileTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let Some(raw) = args.get("path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(raw) = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 return json!({ "success": false, "error": "path is required" });
             };
             let target = resolve_open_target(raw, ctx);
@@ -298,7 +348,8 @@ impl Tool for OpenFileTool {
                 });
             };
             let hpath = HSTRING::from(file_path.as_os_str());
-            let hinst = unsafe { ShellExecuteW(None, w!("open"), &hpath, None, None, SW_SHOWNORMAL) };
+            let hinst =
+                unsafe { ShellExecuteW(None, w!("open"), &hpath, None, None, SW_SHOWNORMAL) };
             if (hinst.0 as isize) <= 32 {
                 return json!({ "success": false, "error": "ShellExecuteW failed to open file" });
             }

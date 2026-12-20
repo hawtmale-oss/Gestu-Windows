@@ -44,8 +44,7 @@ impl SystemTrayController {
                 unsafe {
                     let mut init_msg = MSG::default();
                     let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
-                    *tid_ref.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(GetCurrentThreadId());
+                    *tid_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(GetCurrentThreadId());
                 }
 
                 if shutdown_ref.load(Ordering::SeqCst) {
@@ -85,28 +84,35 @@ impl SystemTrayController {
                 let events_handle = std::thread::Builder::new()
                     .name("gestu-tray-events".into())
                     .spawn(move || {
-                        run_tray_event_poll_loop(&shutdown_events, Duration::from_millis(40), || {
-                            if let Ok(ev) = menu_rx.try_recv() {
-                                map_menu_id(
-                                    &ev.id,
-                                    &open_id,
-                                    &new_id,
-                                    &settings_id,
-                                    &quit_id,
-                                    &tx_menu,
-                                );
-                            }
-                            if let Ok(TrayIconEvent::Click {
-                                button: MouseButton::Left,
-                                ..
-                            } | TrayIconEvent::DoubleClick {
-                                button: MouseButton::Left,
-                                ..
-                            }) = tray_rx.try_recv()
-                            {
-                                let _ = tx_menu.send(TrayAction::Open);
-                            }
-                        });
+                        run_tray_event_poll_loop(
+                            &shutdown_events,
+                            Duration::from_millis(40),
+                            || {
+                                if let Ok(ev) = menu_rx.try_recv() {
+                                    map_menu_id(
+                                        &ev.id,
+                                        &open_id,
+                                        &new_id,
+                                        &settings_id,
+                                        &quit_id,
+                                        &tx_menu,
+                                    );
+                                }
+                                if let Ok(
+                                    TrayIconEvent::Click {
+                                        button: MouseButton::Left,
+                                        ..
+                                    }
+                                    | TrayIconEvent::DoubleClick {
+                                        button: MouseButton::Left,
+                                        ..
+                                    },
+                                ) = tray_rx.try_recv()
+                                {
+                                    let _ = tx_menu.send(TrayAction::Open);
+                                }
+                            },
+                        );
                     })
                     .ok();
 
@@ -161,8 +167,11 @@ impl SystemTrayController {
     }
 }
 
-pub(crate) fn run_tray_event_poll_loop<F>(shutdown: &AtomicBool, interval: Duration, mut poll_once: F)
-where
+pub(crate) fn run_tray_event_poll_loop<F>(
+    shutdown: &AtomicBool,
+    interval: Duration,
+    mut poll_once: F,
+) where
     F: FnMut(),
 {
     while !shutdown.load(Ordering::SeqCst) {
@@ -239,9 +248,7 @@ pub(crate) fn build_toast_script(title: &str, body: &str) -> String {
 
 /// S9e: true when this process owns the foreground window.
 pub fn own_window_is_foreground() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {

@@ -54,7 +54,9 @@ const SKIPPED_DIRS: &[&str] = &[
 
 #[derive(Debug, Error)]
 pub enum HostFileError {
-    #[error("No shared folders configured. Add a folder in Settings -> Tools & Permissions -> Shared Folders.")]
+    #[error(
+        "No shared folders configured. Add a folder in Settings -> Tools & Permissions -> Shared Folders."
+    )]
     NoFolders,
     #[error("Access denied: {0}")]
     Denied(String),
@@ -132,7 +134,11 @@ impl ScopedHostFileResolver {
             .collect()
     }
 
-    pub fn resolve(&self, input: Option<&str>, write: bool) -> Result<ResolvedHostPath, HostFileError> {
+    pub fn resolve(
+        &self,
+        input: Option<&str>,
+        write: bool,
+    ) -> Result<ResolvedHostPath, HostFileError> {
         let roots: Vec<SharedFolderConfig> = self.configured_roots();
         if roots.is_empty() {
             return Err(HostFileError::NoFolders);
@@ -142,7 +148,10 @@ impl ScopedHostFileResolver {
             HostFileError::Denied(format!("{} is not a usable folder.", roots[0].path))
         })?;
 
-        let raw = input.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(".");
+        let raw = input
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".");
         if is_windows_device_or_unc(raw) {
             return Err(HostFileError::Denied(format!(
                 "UNC or Windows device paths are not permitted: {raw}"
@@ -228,7 +237,10 @@ fn realish(target: &Path) -> Result<PathBuf, HostFileError> {
     }
 
     let mut base = fs::canonicalize(&existing).map_err(|e| {
-        HostFileError::Denied(format!("Could not canonicalize {}: {e}", existing.display()))
+        HostFileError::Denied(format!(
+            "Could not canonicalize {}: {e}",
+            existing.display()
+        ))
     })?;
     for part in tail.into_iter().rev() {
         base.push(part);
@@ -462,12 +474,18 @@ impl FsListTool {
     }
 }
 impl Tool for FsListTool {
-    fn id(&self) -> &'static str { "fs_list" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "fs_list"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "List workspace/shared files with glob, .gitignore filtering, and mtime sorting.".into(),
+            description:
+                "List workspace/shared files with glob, .gitignore filtering, and mtime sorting."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -487,7 +505,8 @@ impl Tool for FsListTool {
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let resolver = self.slot.resolver(ctx);
-            let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), false) {
+            let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), false)
+            {
                 Ok(r) => r,
                 Err(e) => return json!({ "success": false, "error": e.to_string() }),
             };
@@ -497,7 +516,11 @@ impl Tool for FsListTool {
             if !resolved.path.is_dir() {
                 return json!({ "success": false, "error": format!("{} is not a folder.", resolved.path.display()) });
             }
-            let pattern = args.get("pattern").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let pattern = args
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let compiled = pattern.and_then(compile_glob);
             let sort_mtime = args
                 .get("sort_by")
@@ -507,13 +530,26 @@ impl Tool for FsListTool {
                 .get("include_ignored")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let depth = args.get("depth").and_then(|v| v.as_u64()).map(|d| d as usize)
+            let depth = args
+                .get("depth")
+                .and_then(|v| v.as_u64())
+                .map(|d| d as usize)
                 .filter(|&d| d > 0)
-                .unwrap_or_else(|| if pattern.is_some() { LIST_DEPTH_WITH_PATTERN } else { LIST_DEPTH_DEFAULT })
+                .unwrap_or_else(|| {
+                    if pattern.is_some() {
+                        LIST_DEPTH_WITH_PATTERN
+                    } else {
+                        LIST_DEPTH_DEFAULT
+                    }
+                })
                 .clamp(1, LIST_DEPTH_MAX);
 
             let mut entries: Vec<(String, std::time::SystemTime)> = Vec::new();
-            let cap = if sort_mtime { LIST_ENTRY_CAP * 4 } else { LIST_ENTRY_CAP };
+            let cap = if sort_mtime {
+                LIST_ENTRY_CAP * 4
+            } else {
+                LIST_ENTRY_CAP
+            };
             let completed = walk_dir_respecting_ignore(
                 &resolved.path,
                 &resolved.root_path,
@@ -544,7 +580,15 @@ impl Tool for FsListTool {
                 entries.truncate(LIST_ENTRY_CAP);
             }
             let lines: Vec<String> = entries.into_iter().map(|(l, _)| l).collect();
-            let mut body = format!("{}\n{}", resolved.path.display(), if lines.is_empty() { "(empty / no matches)".to_string() } else { lines.join("\n") });
+            let mut body = format!(
+                "{}\n{}",
+                resolved.path.display(),
+                if lines.is_empty() {
+                    "(empty / no matches)".to_string()
+                } else {
+                    lines.join("\n")
+                }
+            );
             if !completed || lines.len() >= LIST_ENTRY_CAP {
                 body.push_str("\n…(limit reached; narrow with pattern)");
             }
@@ -566,8 +610,12 @@ impl FsReadTool {
     }
 }
 impl Tool for FsReadTool {
-    fn id(&self) -> &'static str { "fs_read" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "fs_read"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -590,12 +638,16 @@ impl Tool for FsReadTool {
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let resolver = self.slot.resolver(ctx);
-            let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), false) {
+            let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), false)
+            {
                 Ok(r) => r,
                 Err(e) => return Value::String(format!("Error: {e}")),
             };
             if !resolved.path.exists() {
-                return Value::String(format!("Error: {} does not exist.", resolved.path.display()));
+                return Value::String(format!(
+                    "Error: {} does not exist.",
+                    resolved.path.display()
+                ));
             }
             if resolved.path.is_dir() {
                 return Value::String(format!("Error: {} is a folder.", resolved.path.display()));
@@ -604,7 +656,11 @@ impl Tool for FsReadTool {
                 return Value::String("Error: failed to stat file.".into());
             };
             if meta.len() > READ_MAX_FILE_BYTES {
-                return Value::String(format!("Error: {} is {} (exceeds 16 MB read cap; use fs_search).", resolved.path.display(), format_size(meta.len())));
+                return Value::String(format!(
+                    "Error: {} is {} (exceeds 16 MB read cap; use fs_search).",
+                    resolved.path.display(),
+                    format_size(meta.len())
+                ));
             }
             let Ok(bytes) = fs::read(&resolved.path) else {
                 return Value::String("Error: failed to read file.".into());
@@ -612,8 +668,9 @@ impl Tool for FsReadTool {
             let file_name = resolved.path.file_name().and_then(|s| s.to_str());
             let (text, header_suffix) =
                 if gestu_llm::documents::is_supported_document(file_name, "") {
-                    match gestu_llm::documents::extract_document_from_bytes(&bytes, file_name, "", None)
-                    {
+                    match gestu_llm::documents::extract_document_from_bytes(
+                        &bytes, file_name, "", None,
+                    ) {
                         Ok(doc) => (doc.text, format!(" · {}", doc.format_label)),
                         Err(e) => {
                             return Value::String(format!(
@@ -622,7 +679,8 @@ impl Tool for FsReadTool {
                             ));
                         }
                     }
-                } else if is_raster_image_path(&resolved.path) && meta.len() <= READ_MAX_IMAGE_BYTES {
+                } else if is_raster_image_path(&resolved.path) && meta.len() <= READ_MAX_IMAGE_BYTES
+                {
                     return json!({
                         "success": true,
                         "path": resolved.path.display().to_string(),
@@ -640,8 +698,16 @@ impl Tool for FsReadTool {
                     (String::from_utf8_lossy(&bytes).into_owned(), String::new())
                 };
             let lines: Vec<&str> = text.lines().collect();
-            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(READ_LINE_LIMIT_DEFAULT as u64).clamp(1, READ_LINE_LIMIT_MAX as u64) as usize;
+            let offset = args
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .max(1) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(READ_LINE_LIMIT_DEFAULT as u64)
+                .clamp(1, READ_LINE_LIMIT_MAX as u64) as usize;
             let start = offset - 1;
             let end = (start + limit).min(lines.len());
             let mut out = format!(
@@ -680,12 +746,18 @@ impl FsSearchTool {
     }
 }
 impl Tool for FsSearchTool {
-    fn id(&self) -> &'static str { "fs_search" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "fs_search"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Search workspace files (literal or Rust regex) with glob and .gitignore filtering.".into(),
+            description:
+                "Search workspace files (literal or Rust regex) with glob and .gitignore filtering."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -708,16 +780,25 @@ impl Tool for FsSearchTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let Some(query) = args.get("query").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(query) = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 return Value::String("Error: query is required.".into());
             };
             let resolver = self.slot.resolver(ctx);
-            let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), false) {
+            let resolved = match resolver.resolve(args.get("path").and_then(|v| v.as_str()), false)
+            {
                 Ok(r) => r,
                 Err(e) => return Value::String(format!("Error: {e}")),
             };
             if !resolved.path.is_dir() {
-                return Value::String(format!("Error: {} is not a folder.", resolved.path.display()));
+                return Value::String(format!(
+                    "Error: {} is not a folder.",
+                    resolved.path.display()
+                ));
             }
             // Keep the runtime free for voice and steering. Dropping the
             // awaiting future also stops the walk at the next entry.
@@ -877,12 +958,17 @@ impl FsWriteTool {
     }
 }
 impl Tool for FsWriteTool {
-    fn id(&self) -> &'static str { "fs_write" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "fs_write"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Create or overwrite a file (parent folders created, preserves CRLF).".into(),
+            description: "Create or overwrite a file (parent folders created, preserves CRLF)."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -914,9 +1000,14 @@ impl Tool for FsWriteTool {
                 ctx,
                 "Write file",
                 &target_str,
-                vec![("Mode".into(), if existed { "Overwrite" } else { "Create" }.into())],
+                vec![(
+                    "Mode".into(),
+                    if existed { "Overwrite" } else { "Create" }.into(),
+                )],
                 DestructiveActionType::HostFileWrite,
-            ).await {
+            )
+            .await
+            {
                 return Value::String("User declined fs_write.".into());
             }
             if let Some(parent) = resolved.path.parent()
@@ -977,8 +1068,12 @@ impl FsEditTool {
     }
 }
 impl Tool for FsEditTool {
-    fn id(&self) -> &'static str { "fs_edit" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "fs_edit"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1017,19 +1112,37 @@ impl Tool for FsEditTool {
             let mut specs: Vec<(String, String, bool)> = Vec::new();
             if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
                 for (i, item) in arr.iter().enumerate() {
-                    let Some(o) = item.get("old").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-                        return Value::String(format!("Error: edits[{i}].old is required and non-empty."));
+                    let Some(o) = item
+                        .get("old")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Value::String(format!(
+                            "Error: edits[{i}].old is required and non-empty."
+                        ));
                     };
                     let n = item.get("new").and_then(|v| v.as_str()).unwrap_or("");
-                    let ra = item.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let ra = item
+                        .get("replace_all")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     specs.push((o.to_string(), n.to_string(), ra));
                 }
             } else {
-                let Some(old_text) = args.get("old").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-                    return Value::String("Error: old is required (or pass non-empty edits array).".into());
+                let Some(old_text) = args
+                    .get("old")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Value::String(
+                        "Error: old is required (or pass non-empty edits array).".into(),
+                    );
                 };
                 let new_text = args.get("new").and_then(|v| v.as_str()).unwrap_or("");
-                let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+                let replace_all = args
+                    .get("replace_all")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 specs.push((old_text.to_string(), new_text.to_string(), replace_all));
             }
             if specs.is_empty() {
@@ -1052,7 +1165,11 @@ impl Tool for FsEditTool {
             }
             let original = String::from_utf8_lossy(&raw_bytes).to_string();
             let crlf = original.contains("\r\n");
-            let mut working = if crlf { original.replace("\r\n", "\n") } else { original };
+            let mut working = if crlf {
+                original.replace("\r\n", "\n")
+            } else {
+                original
+            };
             let mut total_replacements = 0usize;
             let mut first_changed_line: Option<usize> = None;
 
@@ -1070,7 +1187,8 @@ impl Tool for FsEditTool {
                     if first_changed_line.is_none()
                         && let Some(byte_pos) = working.find(&old_norm)
                     {
-                        first_changed_line = Some(working[..byte_pos].bytes().filter(|&b| b == b'\n').count() + 1);
+                        first_changed_line =
+                            Some(working[..byte_pos].bytes().filter(|&b| b == b'\n').count() + 1);
                     }
                     working = if *replace_all {
                         total_replacements += occurrences;
@@ -1086,9 +1204,10 @@ impl Tool for FsEditTool {
                     if old_lines.len() <= doc_lines.len() {
                         let matches: Vec<usize> = (0..=doc_lines.len() - old_lines.len())
                             .filter(|&i| {
-                                old_lines.iter().enumerate().all(|(j, o)| {
-                                    doc_lines[i + j].trim_end() == o.trim_end()
-                                })
+                                old_lines
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(j, o)| doc_lines[i + j].trim_end() == o.trim_end())
                             })
                             .collect();
                         if matches.len() == 1 {
@@ -1115,7 +1234,9 @@ impl Tool for FsEditTool {
                             .lines()
                             .enumerate()
                             .find(|(_, l)| l.contains(first_trimmed))
-                            .map(|(ln, _)| format!(" (nearest partial line match near line {})", ln + 1))
+                            .map(|(ln, _)| {
+                                format!(" (nearest partial line match near line {})", ln + 1)
+                            })
                             .unwrap_or_default()
                     } else {
                         String::new()
@@ -1125,7 +1246,10 @@ impl Tool for FsEditTool {
                         idx + 1
                     ));
                 } else {
-                    return Value::String(format!("Error: edit #{} \"old\" text not found.", idx + 1));
+                    return Value::String(format!(
+                        "Error: edit #{} \"old\" text not found.",
+                        idx + 1
+                    ));
                 }
             }
 
@@ -1136,10 +1260,16 @@ impl Tool for FsEditTool {
                 &target_str,
                 vec![("Replacements".into(), total_replacements.to_string())],
                 DestructiveActionType::HostFileWrite,
-            ).await {
+            )
+            .await
+            {
                 return Value::String("User declined fs_edit.".into());
             }
-            let to_write = if crlf { working.replace('\n', "\r\n") } else { working };
+            let to_write = if crlf {
+                working.replace('\n', "\r\n")
+            } else {
+                working
+            };
             match fs::write(&resolved.path, to_write.as_bytes()) {
                 Ok(()) => {
                     let loc = first_changed_line
@@ -1169,8 +1299,12 @@ impl FsMkdirTool {
     }
 }
 impl Tool for FsMkdirTool {
-    fn id(&self) -> &'static str { "fs_mkdir" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "fs_mkdir"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1194,7 +1328,10 @@ impl Tool for FsMkdirTool {
                 Err(e) => return Value::String(format!("Error: {e}")),
             };
             if resolved.path.exists() {
-                return Value::String(format!("Error: {} already exists.", resolved.path.display()));
+                return Value::String(format!(
+                    "Error: {} already exists.",
+                    resolved.path.display()
+                ));
             }
             let target_str = resolved.path.display().to_string();
             if !confirm_fs_write(
@@ -1203,7 +1340,9 @@ impl Tool for FsMkdirTool {
                 &target_str,
                 vec![],
                 DestructiveActionType::HostFileWrite,
-            ).await {
+            )
+            .await
+            {
                 return Value::String("User declined fs_mkdir.".into());
             }
             match fs::create_dir_all(&resolved.path) {
@@ -1227,8 +1366,12 @@ impl FsMoveTool {
     }
 }
 impl Tool for FsMoveTool {
-    fn id(&self) -> &'static str { "fs_move" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "fs_move"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1275,14 +1418,20 @@ impl Tool for FsMoveTool {
                 &src_s,
                 vec![("To".into(), dst_s.clone())],
                 DestructiveActionType::HostFileWrite,
-            ).await {
+            )
+            .await
+            {
                 return Value::String("User declined fs_move.".into());
             }
             if let Some(p) = dst.path.parent() {
                 let _ = fs::create_dir_all(p);
             }
             match fs::rename(&src.path, &dst.path) {
-                Ok(()) => Value::String(format!("Moved {} -> {}", src.path.display(), dst.path.display())),
+                Ok(()) => Value::String(format!(
+                    "Moved {} -> {}",
+                    src.path.display(),
+                    dst.path.display()
+                )),
                 Err(e) => Value::String(format!("Error moving path: {e}")),
             }
         })
@@ -1302,12 +1451,17 @@ impl FsDeleteTool {
     }
 }
 impl Tool for FsDeleteTool {
-    fn id(&self) -> &'static str { "fs_delete" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "fs_delete"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Delete a single file or empty folder (never recursive, never shared roots).".into(),
+            description:
+                "Delete a single file or empty folder (never recursive, never shared roots).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "path": { "type": "string", "description": "target path" } },
@@ -1330,7 +1484,10 @@ impl Tool for FsDeleteTool {
                 return Value::String("Error: refusing to delete a shared root folder.".into());
             }
             if !resolved.path.exists() {
-                return Value::String(format!("Error: {} does not exist.", resolved.path.display()));
+                return Value::String(format!(
+                    "Error: {} does not exist.",
+                    resolved.path.display()
+                ));
             }
             let target_str = resolved.path.display().to_string();
             if !confirm_fs_write(
@@ -1339,12 +1496,16 @@ impl Tool for FsDeleteTool {
                 &target_str,
                 vec![],
                 DestructiveActionType::HostFileDelete,
-            ).await {
+            )
+            .await
+            {
                 return Value::String("User declined fs_delete.".into());
             }
             if resolved.path.is_dir() {
                 match fs::remove_dir(&resolved.path) {
-                    Ok(()) => Value::String(format!("Deleted empty folder {}", resolved.path.display())),
+                    Ok(()) => {
+                        Value::String(format!("Deleted empty folder {}", resolved.path.display()))
+                    }
                     Err(e) => Value::String(format!("Error deleting folder (must be empty): {e}")),
                 }
             } else {
@@ -1440,10 +1601,7 @@ mod tests {
         std::fs::write(outside.join("secret.txt"), "secret").unwrap();
 
         let resolver = ScopedHostFileResolver::new_with_roots(vec![root.clone()]);
-        assert_eq!(
-            resolver.explicit_roots(),
-            Some([root.clone()].as_slice())
-        );
+        assert_eq!(resolver.explicit_roots(), Some([root.clone()].as_slice()));
 
         // Relative write resolves inside the explicit root; parent dirs are created by
         // the fs tools, the resolver itself just confines.
@@ -1458,26 +1616,48 @@ mod tests {
         // Relative read of the file just written lands in the same place.
         let read_resolved = resolver.resolve(Some("sub/notes.txt"), false).unwrap();
         assert_eq!(read_resolved.path, write_resolved.path);
-        assert_eq!(std::fs::read_to_string(&read_resolved.path).unwrap(), "hello");
+        assert_eq!(
+            std::fs::read_to_string(&read_resolved.path).unwrap(),
+            "hello"
+        );
 
         // Default path (None) is the explicit root itself.
         let root_resolved = resolver.resolve(None, false).unwrap();
         assert!(root_resolved.is_root);
 
         // Escapes stay blocked: `../` relative, absolute outside, and UNC/device.
-        assert!(resolver.resolve(Some("..\\outside\\secret.txt"), false).is_err());
-        assert!(resolver.resolve(Some("../outside/secret.txt"), true).is_err());
         assert!(
             resolver
-                .resolve(Some(&outside.join("secret.txt").display().to_string()), false)
+                .resolve(Some("..\\outside\\secret.txt"), false)
                 .is_err()
         );
-        assert!(resolver.resolve(Some(r"\\?\C:\Windows\win.ini"), false).is_err());
+        assert!(
+            resolver
+                .resolve(Some("../outside/secret.txt"), true)
+                .is_err()
+        );
+        assert!(
+            resolver
+                .resolve(
+                    Some(&outside.join("secret.txt").display().to_string()),
+                    false
+                )
+                .is_err()
+        );
+        assert!(
+            resolver
+                .resolve(Some(r"\\?\C:\Windows\win.ini"), false)
+                .is_err()
+        );
 
         // The `with_roots` alias builds the same confinement.
         let alias = ScopedHostFileResolver::with_roots(vec![root.clone()]);
         assert!(alias.resolve(Some("sub/notes.txt"), false).is_ok());
-        assert!(alias.resolve(Some("..\\outside\\secret.txt"), false).is_err());
+        assert!(
+            alias
+                .resolve(Some("..\\outside\\secret.txt"), false)
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1508,7 +1688,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fs_search_supports_regex_gitignore_context_and_modes_and_fs_edit_multiedit_is_atomic() {
+    async fn fs_search_supports_regex_gitignore_context_and_modes_and_fs_edit_multiedit_is_atomic()
+    {
         use gestu_crypto::InMemorySettings;
         use gestu_storage::settings::AppSettings;
         use gestu_storage::{CommitmentStore, MemoryStore, TaskStore, TrustLedgerStore};
@@ -1519,7 +1700,11 @@ mod tests {
         std::fs::create_dir_all(tmp.join(".gestu-worktrees/wt1")).unwrap();
         std::fs::write(tmp.join(".gitignore"), "ignored.log\n").unwrap();
         std::fs::write(tmp.join("ignored.log"), "fn secret_token_123() {}\n").unwrap();
-        std::fs::write(tmp.join(".gestu-worktrees/wt1/dup.rs"), "fn token_999() {}\n").unwrap();
+        std::fs::write(
+            tmp.join(".gestu-worktrees/wt1/dup.rs"),
+            "fn token_999() {}\n",
+        )
+        .unwrap();
         std::fs::write(
             tmp.join("src/main.rs"),
             "line1\nfn compute_42() {\n    let x = 1;\n}\nfn compute_99() {\n    let y = 2;\n}\n",
@@ -1559,9 +1744,18 @@ mod tests {
             .await;
         let text = out.as_str().unwrap();
         assert!(text.contains("compute_42"), "regex hit missing: {text}");
-        assert!(text.contains("compute_99"), "second regex hit missing: {text}");
-        assert!(!text.contains("ignored.log"), "gitignore must exclude ignored.log");
-        assert!(!text.contains(".gestu-worktrees"), "worktrees must be skipped");
+        assert!(
+            text.contains("compute_99"),
+            "second regex hit missing: {text}"
+        );
+        assert!(
+            !text.contains("ignored.log"),
+            "gitignore must exclude ignored.log"
+        );
+        assert!(
+            !text.contains(".gestu-worktrees"),
+            "worktrees must be skipped"
+        );
 
         let files_mode = search
             .execute(
@@ -1586,7 +1780,11 @@ mod tests {
             )
             .await;
         assert!(bad_multi.as_str().unwrap().starts_with("Error:"));
-        assert!(std::fs::read_to_string(tmp.join("src/main.rs")).unwrap().contains("let x = 1;"));
+        assert!(
+            std::fs::read_to_string(tmp.join("src/main.rs"))
+                .unwrap()
+                .contains("let x = 1;")
+        );
 
         let ok_multi = edit
             .execute(

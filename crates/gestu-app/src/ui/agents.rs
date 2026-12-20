@@ -22,7 +22,7 @@ pub fn show(ctrl: &AppController, open: bool) {
     ctrl.settings.raw().put_bool(super::work::KEY, false);
     if open {
         if super::workspace::panel(*read_recover(&ctrl.active_route)) {
-            super::workspace::open(ctrl,crate::state::AppRoute::Chat);
+            super::workspace::open(ctrl, crate::state::AppRoute::Chat);
         }
         ctrl.today_drawer_open.store(false, Ordering::SeqCst);
         ctrl.side_chat_set_open(false);
@@ -71,7 +71,9 @@ pub fn toggle_button(
 }
 
 pub fn panel(ctrl: &Arc<AppController>, p: &GestuPalette, width: f32) -> AnyElement {
-    if super::work::enabled(ctrl) { return super::work::panel(ctrl,p,width); }
+    if super::work::enabled(ctrl) {
+        return super::work::panel(ctrl, p, width);
+    }
     let cid = read_recover(&ctrl.current_conversation_id).clone();
     let rows = SubagentManager::global().panel_rows(&cid);
     let rt = ctrl.runtime_for(&cid);

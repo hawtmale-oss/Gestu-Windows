@@ -302,7 +302,11 @@ pub fn extract_document_attachments_text(
                 }
             }
             Err(_) => {
-                let kind = if fmt.is_pdf_native() { "PDF" } else { fmt.label() };
+                let kind = if fmt.is_pdf_native() {
+                    "PDF"
+                } else {
+                    fmt.label()
+                };
                 out.push_str(&format!(
                     "[Attached {kind}: {label} — invalid base64 payload]\n"
                 ));
@@ -541,8 +545,7 @@ pub fn to_openai_message(
             }
         }
         ChatRole::Tool => {
-            let (call_id, _, content, _) =
-                msg.tool_result().unwrap_or((&None, &None, "", None));
+            let (call_id, _, content, _) = msg.tool_result().unwrap_or((&None, &None, "", None));
             OpenAIMessage {
                 role: "tool".to_string(),
                 content: Some(Value::String(content.to_string())),
@@ -611,7 +614,14 @@ fn build_openai_messages_inner(
     let converted: Vec<OpenAIMessage> = messages
         .iter()
         .filter(|m| !m.pending)
-        .map(|m| to_openai_message(m, service.reasoning_request_mode, supports_images, supports_pdfs))
+        .map(|m| {
+            to_openai_message(
+                m,
+                service.reasoning_request_mode,
+                supports_images,
+                supports_pdfs,
+            )
+        })
         .collect();
 
     let mut out = Vec::new();
@@ -644,7 +654,14 @@ pub fn build_openai_chained_messages(
     messages
         .iter()
         .filter(|m| !m.pending)
-        .map(|m| to_openai_message(m, service.reasoning_request_mode, supports_images, supports_pdfs))
+        .map(|m| {
+            to_openai_message(
+                m,
+                service.reasoning_request_mode,
+                supports_images,
+                supports_pdfs,
+            )
+        })
         .collect()
 }
 
@@ -678,9 +695,11 @@ pub fn sanitize_tool_messages(
                 && following.len() == calls.len()
                 && responded_ids.len() == calls.len()
                 && call_ids.iter().all(|id| responded_ids.contains(id))
-                && following
-                    .iter()
-                    .all(|m| m.tool_call_id.as_deref().is_some_and(|id| call_ids.contains(id)));
+                && following.iter().all(|m| {
+                    m.tool_call_id
+                        .as_deref()
+                        .is_some_and(|id| call_ids.contains(id))
+                });
 
             let has_required_reasoning = !require_reasoning_content
                 || msg
@@ -954,8 +973,8 @@ fn to_anthropic_content_blocks(
                 }
                 for c in calls {
                     let norm_id = map_normalized_tool_id(&c.id, id_map, used_ids, id_counter);
-                    let input = serde_json::from_str::<Value>(&c.arguments)
-                        .unwrap_or_else(|_| json!({}));
+                    let input =
+                        serde_json::from_str::<Value>(&c.arguments).unwrap_or_else(|_| json!({}));
                     blocks.push(json!({
                         "type": "tool_use",
                         "id": norm_id,
@@ -969,8 +988,7 @@ fn to_anthropic_content_blocks(
             }
         }
         ChatRole::Tool => {
-            let (call_id, _, content, _) =
-                msg.tool_result().unwrap_or((&None, &None, "", None));
+            let (call_id, _, content, _) = msg.tool_result().unwrap_or((&None, &None, "", None));
             let norm_id = map_normalized_tool_id(
                 call_id.as_deref().unwrap_or(""),
                 id_map,
@@ -1046,8 +1064,7 @@ fn to_gemini_content(msg: &ChatMessage) -> GeminiContent {
     let mut parts = Vec::new();
     match msg.role {
         ChatRole::Tool => {
-            let (_, tool_name, content, _) =
-                msg.tool_result().unwrap_or((&None, &None, "", None));
+            let (_, tool_name, content, _) = msg.tool_result().unwrap_or((&None, &None, "", None));
             let response_obj = match serde_json::from_str::<Value>(content) {
                 Ok(Value::Object(obj)) => Value::Object(obj),
                 _ => json!({ "result": content }),
@@ -1223,7 +1240,10 @@ mod pdf_extraction_tests {
     use gestu_storage::models::{Attachment, ChatMessage, ChatRole, MessagePart};
 
     fn minimal_valid_pdf_bytes(text: &str) -> Vec<u8> {
-        let escaped = text.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
         let stream = format!("BT\n/F1 12 Tf\n72 720 Td\n({escaped}) Tj\nET\n");
         let objs = [
             "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
@@ -1261,7 +1281,8 @@ mod pdf_extraction_tests {
 
     #[test]
     fn local_openai_message_extracts_pdf_text_and_handles_corrupt_pdf_gracefully() {
-        let pdf_bytes = minimal_valid_pdf_bytes("Senior Rust Engineer - 8 years systems experience");
+        let pdf_bytes =
+            minimal_valid_pdf_bytes("Senior Rust Engineer - 8 years systems experience");
         let good_att = Attachment {
             file_name: Some("resume_v2.pdf".into()),
             mime_type: "application/pdf".into(),
@@ -1298,7 +1319,10 @@ mod pdf_extraction_tests {
             .as_ref()
             .and_then(|v| v.as_str())
             .expect("expected string content for local model");
-        assert!(text.contains("--- resume_v2.pdf (PDF extracted text) ---"), "{text}");
+        assert!(
+            text.contains("--- resume_v2.pdf (PDF extracted text) ---"),
+            "{text}"
+        );
         assert!(text.contains("Senior Rust Engineer"), "{text}");
         assert!(text.contains("[Attached PDF: corrupt.pdf"), "{text}");
         assert!(text.contains("Summarize my resume."), "{text}");
@@ -1347,8 +1371,14 @@ mod pdf_extraction_tests {
             stat: None,
             created_files: Vec::new(),
         };
-        let stamped_t1 = with_current_time(&[summary.clone(), real_user.clone()], Some(1_800_000_000_000));
-        let stamped_t2 = with_current_time(&[summary.clone(), real_user.clone()], Some(1_900_000_000_000));
+        let stamped_t1 = with_current_time(
+            &[summary.clone(), real_user.clone()],
+            Some(1_800_000_000_000),
+        );
+        let stamped_t2 = with_current_time(
+            &[summary.clone(), real_user.clone()],
+            Some(1_900_000_000_000),
+        );
         assert_eq!(stamped_t1[0].text(), "[Earlier conversation compacted]");
         assert_eq!(stamped_t1[0], stamped_t2[0]);
         assert!(stamped_t1[1].text().contains("## Current time"));

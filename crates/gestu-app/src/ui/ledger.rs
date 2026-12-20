@@ -34,7 +34,11 @@ pub fn render_ledger(
                 .w_full()
                 .max_w(px(960.0))
                 .mx_auto()
-                .px(px(if ctrl.current_geometry().width < 520. { 8. } else { GestuSpacing::XXL }))
+                .px(px(if ctrl.current_geometry().width < 520. {
+                    8.
+                } else {
+                    GestuSpacing::XXL
+                }))
                 .py(px(GestuSpacing::XXL))
                 .flex()
                 .flex_col()

@@ -504,11 +504,20 @@ impl SubagentManager {
     /// transcripts from disk or clone private worker histories on a render.
     pub fn panel_rows(&self, conversation: &str) -> Vec<Value> {
         let guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rows: Vec<_> = guard.values().map(|w| &w.record)
+        let mut rows: Vec<_> = guard
+            .values()
+            .map(|w| &w.record)
             .filter(|r| r.parent_conversation_id.as_deref() == Some(conversation))
             .collect();
-        rows.sort_by_key(|r| (r.status != SubagentState::Running, std::cmp::Reverse(r.updated_at_ms)));
-        rows.into_iter().map(PersistedSubagent::summary_json).collect()
+        rows.sort_by_key(|r| {
+            (
+                r.status != SubagentState::Running,
+                std::cmp::Reverse(r.updated_at_ms),
+            )
+        });
+        rows.into_iter()
+            .map(PersistedSubagent::summary_json)
+            .collect()
     }
 
     /// Fast in-memory snapshot of currently running subagents (zero disk I/O).
@@ -746,7 +755,10 @@ impl SubagentManager {
         .await
         {
             Ok(res) => res,
-            Err(payload) => Err(format!("Subagent panicked: {}", panic_payload_message(payload))),
+            Err(payload) => Err(format!(
+                "Subagent panicked: {}",
+                panic_payload_message(payload)
+            )),
         };
         let elapsed_ms = start.elapsed().as_millis() as u64;
         let killed = *cancel_rx.borrow();
@@ -870,7 +882,10 @@ impl SubagentManager {
             .await
             {
                 Ok(res) => res,
-                Err(payload) => Err(format!("Subagent panicked: {}", panic_payload_message(payload))),
+                Err(payload) => Err(format!(
+                    "Subagent panicked: {}",
+                    panic_payload_message(payload)
+                )),
             };
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let killed = *cancel_rx.borrow();
@@ -952,9 +967,8 @@ impl SubagentManager {
                     persisted.live_tool_calls = 0;
                     persisted.active_tool = None;
                     persisted.last_activity = None;
-                    persisted.last_error = Some(
-                        "Interrupted when Gestu exited before this subagent finished.".into(),
-                    );
+                    persisted.last_error =
+                        Some("Interrupted when Gestu exited before this subagent finished.".into());
                     Self::persist(data_dir, &persisted);
                 }
                 let mut v = persisted.summary_json();
@@ -1045,7 +1059,12 @@ impl SubagentManager {
             entry.record.active_tool = None;
             entry.record.last_activity = Some("Continuing…".into());
             entry.cancel_tx = Some(cancel_tx);
-            (entry.record.clone(), cancel_rx, entry.notify.clone(), gen_id)
+            (
+                entry.record.clone(),
+                cancel_rx,
+                entry.notify.clone(),
+                gen_id,
+            )
         };
         Self::persist(&data_dir, &rec_snapshot);
         self.fire_on_change();
@@ -1069,7 +1088,10 @@ impl SubagentManager {
             let start = Instant::now();
             let outcome = match AssertUnwindSafe(runner.run(req)).catch_unwind().await {
                 Ok(res) => res,
-                Err(payload) => Err(format!("Subagent panicked: {}", panic_payload_message(payload))),
+                Err(payload) => Err(format!(
+                    "Subagent panicked: {}",
+                    panic_payload_message(payload)
+                )),
             };
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let killed = *cancel_rx.borrow();
@@ -1114,9 +1136,10 @@ impl SubagentManager {
                 let start = Instant::now();
                 let outcome = match AssertUnwindSafe(runner.run(req)).catch_unwind().await {
                     Ok(res) => res,
-                    Err(payload) => {
-                        Err(format!("Subagent panicked: {}", panic_payload_message(payload)))
-                    }
+                    Err(payload) => Err(format!(
+                        "Subagent panicked: {}",
+                        panic_payload_message(payload)
+                    )),
                 };
                 let elapsed_ms = start.elapsed().as_millis() as u64;
                 let killed = *cancel_rx.borrow();
@@ -1252,15 +1275,13 @@ impl SubagentManager {
             && is_worktree
             && let Some(wt) = target_ws
         {
-            let repo_top = target_repo_root
-                .filter(|p| p.is_dir())
-                .or_else(|| {
-                    if wt.exists() {
-                        crate::git::common_repo_root(&wt).ok()
-                    } else {
-                        None
-                    }
-                });
+            let repo_top = target_repo_root.filter(|p| p.is_dir()).or_else(|| {
+                if wt.exists() {
+                    crate::git::common_repo_root(&wt).ok()
+                } else {
+                    None
+                }
+            });
             if let Some(repo_top) = repo_top {
                 if wt.exists() && wt != repo_top {
                     worktree_removed = crate::git::remove_worktree(&repo_top, &wt, true).is_ok();
@@ -1308,7 +1329,8 @@ async fn confirm_worktree_if_needed(
     prompt: &str,
     workspace_dir: &Path,
 ) -> bool {
-    if !matches!(mode, "worktree" | "shell") || ctx.unattended || ctx.settings.is_full_access_mode() {
+    if !matches!(mode, "worktree" | "shell") || ctx.unattended || ctx.settings.is_full_access_mode()
+    {
         return true;
     }
     let Some(gates) = &ctx.gates else {
@@ -1343,7 +1365,10 @@ pub struct SubagentTool {
 
 impl SubagentTool {
     pub fn new(runner: Option<Arc<dyn SubagentRunner>>) -> Self {
-        Self { runner, manager: None }
+        Self {
+            runner,
+            manager: None,
+        }
     }
     pub fn with_manager(
         runner: Option<Arc<dyn SubagentRunner>>,
@@ -1455,7 +1480,10 @@ pub struct SubagentSpawnTool {
 
 impl SubagentSpawnTool {
     pub fn new(runner: Option<Arc<dyn SubagentRunner>>) -> Self {
-        Self { runner, manager: None }
+        Self {
+            runner,
+            manager: None,
+        }
     }
     pub fn with_manager(
         runner: Option<Arc<dyn SubagentRunner>>,
@@ -1565,7 +1593,9 @@ pub struct SubagentStatusTool {
 
 impl SubagentStatusTool {
     pub fn with_manager(manager: Arc<SubagentManager>) -> Self {
-        Self { manager: Some(manager) }
+        Self {
+            manager: Some(manager),
+        }
     }
 }
 
@@ -1579,7 +1609,8 @@ impl Tool for SubagentStatusTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Check status/result of a subagent; optionally wait up to `wait_seconds`.".into(),
+            description: "Check status/result of a subagent; optionally wait up to `wait_seconds`."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1690,8 +1721,15 @@ impl Tool for SubagentMessageTool {
                 .manager
                 .clone()
                 .unwrap_or_else(|| Arc::clone(SubagentManager::global()));
-            mgr.send_message(runner, agent_id, message, wait, ctx.data_dir.clone(), ctx.unattended)
-                .await
+            mgr.send_message(
+                runner,
+                agent_id,
+                message,
+                wait,
+                ctx.data_dir.clone(),
+                ctx.unattended,
+            )
+            .await
         })
     }
 }
@@ -1738,7 +1776,9 @@ pub struct SubagentKillTool {
 
 impl SubagentKillTool {
     pub fn with_manager(manager: Arc<SubagentManager>) -> Self {
-        Self { manager: Some(manager) }
+        Self {
+            manager: Some(manager),
+        }
     }
 }
 
@@ -1905,7 +1945,8 @@ mod tests {
 
     #[tokio::test]
     async fn subagent_tool_dispatches_readonly_and_worktree() {
-        let dir = std::env::temp_dir().join(format!("gestu-sub-sync-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("gestu-sub-sync-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = make_ctx(&dir);
         let mgr = Arc::new(SubagentManager::new());
@@ -1920,13 +1961,17 @@ mod tests {
         assert_eq!(out["mode"], "readonly");
         assert!(out["agent_id"].as_str().unwrap().starts_with("sub-"));
         assert!(out["summary"].as_str().unwrap().contains("List all crates"));
-        assert!(out.get("_history").is_none(), "internal history must not leak to tool JSON");
+        assert!(
+            out.get("_history").is_none(),
+            "internal history must not leak to tool JSON"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn async_parallel_subagents_multi_turn_resume_and_kill() {
-        let dir = std::env::temp_dir().join(format!("gestu-sub-async-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("gestu-sub-async-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = make_ctx(&dir);
         let mgr = Arc::new(SubagentManager::new());
@@ -1945,7 +1990,10 @@ mod tests {
             .await;
         assert_eq!(a["status"], "running");
         assert_eq!(b["status"], "running");
-        assert!(t0.elapsed() < Duration::from_millis(50), "spawn must be non-blocking");
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "spawn must be non-blocking"
+        );
 
         let aid = a["agent_id"].as_str().unwrap().to_string();
         let bid = b["agent_id"].as_str().unwrap().to_string();
@@ -1980,10 +2028,18 @@ mod tests {
         let slow_spawn = SubagentSpawnTool::with_manager(Some(slow_runner), mgr.clone());
         let killer = SubagentKillTool::with_manager(mgr.clone());
         let c = slow_spawn
-            .execute(json!({ "role": "Long Worker", "prompt": "Wait forever" }), &ctx)
+            .execute(
+                json!({ "role": "Long Worker", "prompt": "Wait forever" }),
+                &ctx,
+            )
             .await;
         let cid = c["agent_id"].as_str().unwrap();
-        mgr.report_progress(cid, 3, Some("memory_recall".into()), Some("Checking memories".into()));
+        mgr.report_progress(
+            cid,
+            3,
+            Some("memory_recall".into()),
+            Some("Checking memories".into()),
+        );
         assert!(mgr.has_running());
         let active = mgr.active_running();
         assert_eq!(active.len(), 1);
@@ -2014,7 +2070,10 @@ mod tests {
 
     #[tokio::test]
     async fn subagent_validates_mode_recovers_orphans_catches_panics_and_cleans_worktrees() {
-        let dir = std::env::temp_dir().join(format!("gestu-sub-robust-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!(
+            "gestu-sub-robust-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = make_ctx(&dir);
         let mgr = Arc::new(SubagentManager::new());
@@ -2023,14 +2082,25 @@ mod tests {
 
         // 1. Strict mode validation rejects unknown modes instead of silent fallback.
         let bad_mode = tool
-            .execute(json!({ "role": "Bad", "prompt": "hi", "mode": "yolo" }), &ctx)
+            .execute(
+                json!({ "role": "Bad", "prompt": "hi", "mode": "yolo" }),
+                &ctx,
+            )
             .await;
         assert_eq!(bad_mode["success"], false);
-        assert!(bad_mode["error"].as_str().unwrap().contains("Invalid subagent mode"));
+        assert!(
+            bad_mode["error"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid subagent mode")
+        );
 
         // 2. Default browser_profile assigns isolated `sub-<id>`; `"none"` disables it.
         let isolated = tool
-            .execute(json!({ "role": "Web Researcher", "prompt": "check docs" }), &ctx)
+            .execute(
+                json!({ "role": "Web Researcher", "prompt": "check docs" }),
+                &ctx,
+            )
             .await;
         assert_eq!(isolated["success"], true);
         assert_eq!(isolated["browser_profile"], isolated["agent_id"]);
@@ -2045,7 +2115,8 @@ mod tests {
         assert!(no_browser.get("browser_profile").is_none());
 
         // 3. Panicking runner cleanly marks subagent Failed instead of hanging forever.
-        let panic_spawn = SubagentSpawnTool::with_manager(Some(Arc::new(PanickingSubagent)), mgr.clone());
+        let panic_spawn =
+            SubagentSpawnTool::with_manager(Some(Arc::new(PanickingSubagent)), mgr.clone());
         let p_out = panic_spawn
             .execute(json!({ "role": "Crashy", "prompt": "crash" }), &ctx)
             .await;
@@ -2087,7 +2158,14 @@ mod tests {
         let after_rec = mgr.status(orphan_id, 0, &dir).await;
         assert_eq!(after_rec["status"], "failed");
         let resumed = mgr
-            .send_message(runner.clone(), orphan_id, "resume now".into(), true, dir.clone(), false)
+            .send_message(
+                runner.clone(),
+                orphan_id,
+                "resume now".into(),
+                true,
+                dir.clone(),
+                false,
+            )
             .await;
         assert_eq!(resumed["success"], true);
         assert_eq!(resumed["status"], "completed");
@@ -2167,7 +2245,8 @@ mod tests {
         use gestu_llm::engine::ToolExecutor;
         use gestu_storage::models::SafetyPreset;
 
-        let dir = std::env::temp_dir().join(format!("gestu-sub-scope-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("gestu-sub-scope-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut ctx = make_ctx(&dir);
         // Standard mode (NOT Full Access) + unattended worktree subagent with isolated browser profile:
@@ -2187,19 +2266,47 @@ mod tests {
         };
         let scoped = ScopedExecutor::new(reg, scope);
         let schemas = scoped.tool_schemas();
-        let names: std::collections::HashSet<&str> = schemas.iter().map(|s| s.name.as_str()).collect();
+        let names: std::collections::HashSet<&str> =
+            schemas.iter().map(|s| s.name.as_str()).collect();
 
         // Bug #1 regression check: Standard-mode worktree subagent MUST retain write/shell/browser tools!
-        assert!(names.contains("fs_write"), "worktree subagent must have fs_write");
-        assert!(names.contains("apply_patch"), "worktree subagent must have apply_patch");
-        assert!(names.contains("execute_shell_command"), "worktree subagent must have execute_shell_command");
-        assert!(names.contains("browser_navigate"), "browser-enabled subagent must have browser_navigate");
-        assert!(names.contains("browser_tabs"), "browser-enabled subagent must have browser_tabs");
+        assert!(
+            names.contains("fs_write"),
+            "worktree subagent must have fs_write"
+        );
+        assert!(
+            names.contains("apply_patch"),
+            "worktree subagent must have apply_patch"
+        );
+        assert!(
+            names.contains("execute_shell_command"),
+            "worktree subagent must have execute_shell_command"
+        );
+        assert!(
+            names.contains("browser_navigate"),
+            "browser-enabled subagent must have browser_navigate"
+        );
+        assert!(
+            names.contains("browser_tabs"),
+            "browser-enabled subagent must have browser_tabs"
+        );
         // Depth-1 isolation invariants MUST hold:
-        assert!(!names.contains("subagent"), "subagent must not nest subagent");
-        assert!(!names.contains("subagent_spawn"), "subagent must not nest subagent_spawn");
-        assert!(!names.contains("desktop_click"), "subagent must never get desktop_click");
-        assert!(!names.contains("send_email"), "subagent must never get send_email");
+        assert!(
+            !names.contains("subagent"),
+            "subagent must not nest subagent"
+        );
+        assert!(
+            !names.contains("subagent_spawn"),
+            "subagent must not nest subagent_spawn"
+        );
+        assert!(
+            !names.contains("desktop_click"),
+            "subagent must never get desktop_click"
+        );
+        assert!(
+            !names.contains("send_email"),
+            "subagent must never get send_email"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

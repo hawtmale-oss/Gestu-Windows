@@ -1,7 +1,8 @@
+use crate::turn_runtime::lock_recover;
 use std::collections::{HashMap, HashSet};
-use crate::turn_runtime::{lock_recover};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use gpui_kit::StyledImage as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
@@ -9,7 +10,6 @@ use gpui_kit::{
     InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_kit::StyledImage as _;
 use serde_json::Value;
 
 use crate::icons::{IconName, icon};
@@ -561,8 +561,8 @@ fn parse_node(val: &Value) -> Option<GestuUiNode> {
                 .clamp(1, 4) as u8,
         }),
         "text" => {
-            let raw_val =
-                string_field_coerced(obj, &["value", "text", "content", "label"]).unwrap_or_default();
+            let raw_val = string_field_coerced(obj, &["value", "text", "content", "label"])
+                .unwrap_or_default();
             let style = match str_field(obj, &["style"])
                 .unwrap_or("body")
                 .to_ascii_lowercase()
@@ -592,7 +592,13 @@ fn parse_node(val: &Value) -> Option<GestuUiNode> {
         }),
         "progress" => {
             let raw = obj.get("value").and_then(Value::as_f64).map(|v| v as f32);
-            let normalized = raw.map(|v| if v > 1.0 { (v / 100.0).clamp(0.0, 1.0) } else { v.clamp(0.0, 1.0) });
+            let normalized = raw.map(|v| {
+                if v > 1.0 {
+                    (v / 100.0).clamp(0.0, 1.0)
+                } else {
+                    v.clamp(0.0, 1.0)
+                }
+            });
             Some(GestuUiNode::Progress {
                 id,
                 value: normalized,
@@ -671,11 +677,7 @@ fn parse_node(val: &Value) -> Option<GestuUiNode> {
             let values = obj
                 .get("values")
                 .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .map(|v| v.as_f64().unwrap_or(0.0) as f32)
-                        .collect()
-                })
+                .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect())
                 .unwrap_or_default();
             Some(GestuUiNode::Chart {
                 id,
@@ -795,8 +797,8 @@ fn parse_node(val: &Value) -> Option<GestuUiNode> {
                                 let value = string_field_coerced(co, &["value"])
                                     .filter(|v| !v.is_empty())
                                     .unwrap_or_else(|| label.clone());
-                                let detail = str_field(co, &["detail", "description"])
-                                    .map(str::to_string);
+                                let detail =
+                                    str_field(co, &["detail", "description"]).map(str::to_string);
                                 Some(ChoiceOptionSpec {
                                     label,
                                     value,
@@ -880,7 +882,10 @@ fn parse_node(val: &Value) -> Option<GestuUiNode> {
             id,
             title: string_field_coerced(obj, &["title", "label"]).unwrap_or_default(),
             children: parse_children(obj, "children"),
-            expanded: obj.get("expanded").and_then(Value::as_bool).unwrap_or(false),
+            expanded: obj
+                .get("expanded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }),
         "image" | "illustration" => Some(GestuUiNode::Image {
             id,
@@ -893,13 +898,21 @@ fn parse_node(val: &Value) -> Option<GestuUiNode> {
         "icon" => Some(GestuUiNode::Icon {
             id,
             name: string_field_coerced(obj, &["name", "icon", "value"]).unwrap_or_default(),
-            size: obj.get("size").and_then(Value::as_f64).unwrap_or(24.0).clamp(12.0, 72.0) as f32,
+            size: obj
+                .get("size")
+                .and_then(Value::as_f64)
+                .unwrap_or(24.0)
+                .clamp(12.0, 72.0) as f32,
             color: str_field(obj, &["color"]).map(str::to_string),
         }),
         "avatar" => Some(GestuUiNode::Avatar {
             id,
             name: string_field_coerced(obj, &["name", "label", "value"]).unwrap_or_default(),
-            size: obj.get("size").and_then(Value::as_f64).unwrap_or(40.0).clamp(24.0, 80.0) as f32,
+            size: obj
+                .get("size")
+                .and_then(Value::as_f64)
+                .unwrap_or(40.0)
+                .clamp(24.0, 80.0) as f32,
         }),
         "countdown" | "timer" => Some(GestuUiNode::Countdown {
             id,
@@ -968,24 +981,21 @@ impl<'a, 'b> UiRenderState<'a, 'b> {
         let Some(store) = self.store_clone() else {
             return false;
         };
-        lock_recover(&store
-            )
+        lock_recover(&store)
             .card(&self.card_key)
             .is_some_and(|c| c.hidden_ids.contains(nid))
     }
 
     fn get_value(&self, field_id: &str) -> Option<String> {
         let store = self.store_clone()?;
-        lock_recover(&store
-            )
+        lock_recover(&store)
             .card(&self.card_key)
             .and_then(|c| c.values.get(field_id).cloned())
     }
 
     fn get_multi(&self, field_id: &str) -> Option<Vec<String>> {
         let store = self.store_clone()?;
-        lock_recover(&store
-            )
+        lock_recover(&store)
             .card(&self.card_key)
             .and_then(|c| c.multi_values.get(field_id).cloned())
     }
@@ -1009,7 +1019,9 @@ fn preview_inputs_store() -> Arc<Mutex<HashMap<String, Entity<InputState>>>> {
 pub fn extract_node_title(node: &GestuUiNode) -> String {
     fn walk(node: &GestuUiNode) -> Option<String> {
         match node {
-            GestuUiNode::Card { title, children, .. } => {
+            GestuUiNode::Card {
+                title, children, ..
+            } => {
                 if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     return Some(t.to_string());
                 }
@@ -1028,9 +1040,9 @@ pub fn extract_node_title(node: &GestuUiNode) -> String {
             GestuUiNode::Column { children, .. }
             | GestuUiNode::Row { children, .. }
             | GestuUiNode::Grid { children, .. } => children.iter().find_map(walk),
-            GestuUiNode::Tabs { tabs, .. } => tabs
-                .iter()
-                .find_map(|t| t.children.iter().find_map(walk)),
+            GestuUiNode::Tabs { tabs, .. } => {
+                tabs.iter().find_map(|t| t.children.iter().find_map(walk))
+            }
             _ => None,
         }
     }
@@ -1090,9 +1102,7 @@ pub fn render_gestu_ui_card_with_source(
     };
 
     let sem = GestuSemantics::for_palette(palette);
-    let is_saved = lock_recover(&saved_ui_card_keys()
-        )
-        .contains(card_key);
+    let is_saved = lock_recover(&saved_ui_card_keys()).contains(card_key);
     let title = extract_node_title(node);
     let json_owned = json_src.to_string();
     let ck_owned = card_key.to_string();
@@ -1149,9 +1159,7 @@ pub fn render_gestu_ui_card_with_source(
                                 "Saved from chat",
                                 &json_owned,
                             );
-                            lock_recover(&saved_ui_card_keys()
-                                )
-                                .insert(ck_owned.clone());
+                            lock_recover(&saved_ui_card_keys()).insert(ck_owned.clone());
                             app.refresh_windows();
                         })
                         .child(icon(
@@ -1247,28 +1255,101 @@ fn icon_glyph(name: &str) -> String {
         return n.to_string();
     }
     let g = match n.to_ascii_lowercase().as_str() {
-        "home" => "🏠", "settings" => "⚙️", "search" => "🔍", "add" => "➕", "delete" => "🗑️",
-        "edit" => "✏️", "check" => "✔️", "check_circle" | "verified" => "✅", "close" => "✖️",
-        "arrow_back" => "⬅️", "arrow_forward" => "➡️", "star" => "⭐", "favorite" => "❤️",
-        "share" => "🔗", "info" => "ℹ️", "warning" => "⚠️", "person" | "account_circle" => "👤",
-        "group" => "👥", "mail" => "✉️", "phone" => "📞", "calendar" => "📅", "location" | "pin" => "📍",
-        "refresh" | "sync" => "🔄", "menu" => "☰", "more" => "⋯", "send" => "📤",
-        "notifications" => "🔔", "trending_up" => "📈", "trending_down" => "📉", "trending_flat" => "➖",
-        "thumb_up" => "👍", "thumb_down" => "👎", "visibility" => "👁️", "lock" | "shield" => "🔒",
-        "shopping_cart" => "🛒", "play" => "▶️", "pause" => "⏸️", "stop" => "⏹️",
-        "download" => "⬇️", "upload" => "⬆️", "cloud" => "☁️", "attachment" => "📎", "link" => "🔗",
-        "code" | "terminal" => "💻", "build" => "🛠️", "bug" => "🐞", "lightbulb" => "💡",
-        "science" => "🔬", "school" => "🎓", "work" => "💼", "language" | "earth" | "translate" => "🌐",
-        "dark_mode" => "🌙", "light_mode" => "☀️", "bolt" => "⚡", "rocket" => "🚀", "money" => "💰",
-        "credit_card" => "💳", "receipt" => "🧾", "inventory" => "📦", "category" => "🗂️",
-        "dashboard" | "analytics" | "chart" | "show_chart" => "📊", "pie_chart" => "🥧",
-        "timer" | "alarm" => "⏰", "task" => "☑️", "bookmark" => "🔖", "flag" => "🚩", "tag" => "🏷️",
-        "copy" | "paste" => "📋", "cut" => "✂️", "undo" => "↩️", "redo" => "↪️", "filter" => "🧹",
-        "sort" => "↕️", "swap" => "🔀", "wifi" => "📶", "bluetooth" => "🔵", "battery" => "🔋",
-        "speed" => "⏱️", "health" => "🩺", "fitness" => "🏋️", "food" => "🍽️", "coffee" => "☕",
-        "airplane" => "✈️", "hotel" => "🏨", "car" => "🚗", "map" => "🗺️", "compass" => "🧭",
-        "pet" => "🐾", "leaf" => "🍃", "water" => "💧", "weather" => "⛅", "party" => "🎉",
-        "trophy" => "🏆", "medal" => "🏅", "premium" => "💎",
+        "home" => "🏠",
+        "settings" => "⚙️",
+        "search" => "🔍",
+        "add" => "➕",
+        "delete" => "🗑️",
+        "edit" => "✏️",
+        "check" => "✔️",
+        "check_circle" | "verified" => "✅",
+        "close" => "✖️",
+        "arrow_back" => "⬅️",
+        "arrow_forward" => "➡️",
+        "star" => "⭐",
+        "favorite" => "❤️",
+        "share" => "🔗",
+        "info" => "ℹ️",
+        "warning" => "⚠️",
+        "person" | "account_circle" => "👤",
+        "group" => "👥",
+        "mail" => "✉️",
+        "phone" => "📞",
+        "calendar" => "📅",
+        "location" | "pin" => "📍",
+        "refresh" | "sync" => "🔄",
+        "menu" => "☰",
+        "more" => "⋯",
+        "send" => "📤",
+        "notifications" => "🔔",
+        "trending_up" => "📈",
+        "trending_down" => "📉",
+        "trending_flat" => "➖",
+        "thumb_up" => "👍",
+        "thumb_down" => "👎",
+        "visibility" => "👁️",
+        "lock" | "shield" => "🔒",
+        "shopping_cart" => "🛒",
+        "play" => "▶️",
+        "pause" => "⏸️",
+        "stop" => "⏹️",
+        "download" => "⬇️",
+        "upload" => "⬆️",
+        "cloud" => "☁️",
+        "attachment" => "📎",
+        "link" => "🔗",
+        "code" | "terminal" => "💻",
+        "build" => "🛠️",
+        "bug" => "🐞",
+        "lightbulb" => "💡",
+        "science" => "🔬",
+        "school" => "🎓",
+        "work" => "💼",
+        "language" | "earth" | "translate" => "🌐",
+        "dark_mode" => "🌙",
+        "light_mode" => "☀️",
+        "bolt" => "⚡",
+        "rocket" => "🚀",
+        "money" => "💰",
+        "credit_card" => "💳",
+        "receipt" => "🧾",
+        "inventory" => "📦",
+        "category" => "🗂️",
+        "dashboard" | "analytics" | "chart" | "show_chart" => "📊",
+        "pie_chart" => "🥧",
+        "timer" | "alarm" => "⏰",
+        "task" => "☑️",
+        "bookmark" => "🔖",
+        "flag" => "🚩",
+        "tag" => "🏷️",
+        "copy" | "paste" => "📋",
+        "cut" => "✂️",
+        "undo" => "↩️",
+        "redo" => "↪️",
+        "filter" => "🧹",
+        "sort" => "↕️",
+        "swap" => "🔀",
+        "wifi" => "📶",
+        "bluetooth" => "🔵",
+        "battery" => "🔋",
+        "speed" => "⏱️",
+        "health" => "🩺",
+        "fitness" => "🏋️",
+        "food" => "🍽️",
+        "coffee" => "☕",
+        "airplane" => "✈️",
+        "hotel" => "🏨",
+        "car" => "🚗",
+        "map" => "🗺️",
+        "compass" => "🧭",
+        "pet" => "🐾",
+        "leaf" => "🍃",
+        "water" => "💧",
+        "weather" => "⛅",
+        "party" => "🎉",
+        "trophy" => "🏆",
+        "medal" => "🏅",
+        "premium" => "💎",
         _ => "•",
     };
     g.to_string()
@@ -1387,8 +1468,7 @@ fn execute_action(
                     })
                     .collect()
             };
-            let mut vars = lock_recover(&store
-                )
+            let mut vars = lock_recover(&store)
                 .card(card_key)
                 .map(|c| c.values.clone())
                 .unwrap_or_default();
@@ -1397,13 +1477,11 @@ fn execute_action(
                 return;
             };
             let text = format_calc(result);
-            lock_recover(&store
-                )
+            lock_recover(&store)
                 .card_mut(card_key)
                 .values
                 .insert(target_id.clone(), text.clone());
-            let target_input = lock_recover(&inputs
-                )
+            let target_input = lock_recover(&inputs)
                 .get(&format!("{card_key}:{target_id}"))
                 .cloned();
             if let Some(ent) = target_input {
@@ -1502,14 +1580,18 @@ pub fn eval_formula(formula: &str, vars: &HashMap<String, String>) -> Option<f64
                 }
                 c if c.is_ascii_digit() || *c == b'.' => {
                     let st = self.i;
-                    while self.i < self.s.len() && (self.s[self.i].is_ascii_digit() || self.s[self.i] == b'.') {
+                    while self.i < self.s.len()
+                        && (self.s[self.i].is_ascii_digit() || self.s[self.i] == b'.')
+                    {
                         self.i += 1;
                     }
                     std::str::from_utf8(&self.s[st..self.i]).ok()?.parse().ok()
                 }
                 c if c.is_ascii_alphabetic() || *c == b'_' => {
                     let st = self.i;
-                    while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
+                    while self.i < self.s.len()
+                        && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+                    {
                         self.i += 1;
                     }
                     let name = std::str::from_utf8(&self.s[st..self.i]).ok()?;
@@ -1831,37 +1913,37 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 .and_then(|i| st.get_value(i))
                 .unwrap_or_else(|| value.clone());
             div()
-            .min_w(px(120.0))
-            .p(px(12.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(line)
-            .bg(argb_to_hsla(palette.surface_container))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                    .child(label.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(22.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(argb_to_hsla(palette.primary))
-                    .child(shown),
-            )
-            .when_some(description.clone(), |el, d| {
-                el.child(
+                .min_w(px(120.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(line)
+                .bg(argb_to_hsla(palette.surface_container))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
                     div()
                         .text_size(px(11.5))
                         .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child(d),
+                        .child(label.clone()),
                 )
-            })
-            .into_any_element()
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(argb_to_hsla(palette.primary))
+                        .child(shown),
+                )
+                .when_some(description.clone(), |el, d| {
+                    el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .child(d),
+                    )
+                })
+                .into_any_element()
         }
         GestuUiNode::KeyValue { key, value, .. } => div()
             .w_full()
@@ -2148,11 +2230,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             color,
             ..
         } => {
-            let max_v = values
-                .iter()
-                .copied()
-                .fold(0.0_f32, f32::max)
-                .max(0.0001);
+            let max_v = values.iter().copied().fold(0.0_f32, f32::max).max(0.0001);
             let bar_col = if color.is_some() {
                 color_from_name(color.as_deref(), palette)
             } else {
@@ -2170,7 +2248,10 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             }
             for (i, val) in values.iter().enumerate() {
                 let frac = (*val / max_v).clamp(0.06, 1.0);
-                let lbl = labels.get(i).cloned().unwrap_or_else(|| format!("#{}", i + 1));
+                let lbl = labels
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{}", i + 1));
                 col = col.child(
                     div()
                         .w_full()
@@ -2380,10 +2461,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             wrap.into_any_element()
         }
         GestuUiNode::Checkbox { id, label, checked } => {
-            let current = st
-                .get_value(id)
-                .map(|v| v == "true")
-                .unwrap_or(*checked);
+            let current = st.get_value(id).map(|v| v == "true").unwrap_or(*checked);
             let el_id = st.alloc_id("chk");
             let mut row = div()
                 .id(el_id)
@@ -2434,53 +2512,47 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             row.into_any_element()
         }
         GestuUiNode::Switch { id, label, checked } => {
-            let current = st
-                .get_value(id)
-                .map(|v| v == "true")
-                .unwrap_or(*checked);
+            let current = st.get_value(id).map(|v| v == "true").unwrap_or(*checked);
             let el_id = st.alloc_id("sw");
-            let mut row = div()
-                .id(el_id)
-                .cursor_pointer()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .py(px(3.0))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .child(label.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(34.0))
-                        .h(px(20.0))
-                        .rounded(px(999.0))
-                        .p(px(2.0))
-                        .bg(if current {
-                            argb_to_hsla(palette.primary)
-                        } else {
-                            argb_to_hsla(palette.surface_container_highest)
-                        })
-                        .flex()
-                        .flex_row()
-                        .when(current, |el| el.justify_end())
-                        .child(
-                            div()
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .rounded(px(999.0))
-                                .bg(if current {
+            let mut row =
+                div()
+                    .id(el_id)
+                    .cursor_pointer()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .py(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(argb_to_hsla(palette.on_background))
+                            .child(label.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .h(px(20.0))
+                            .rounded(px(999.0))
+                            .p(px(2.0))
+                            .bg(if current {
+                                argb_to_hsla(palette.primary)
+                            } else {
+                                argb_to_hsla(palette.surface_container_highest)
+                            })
+                            .flex()
+                            .flex_row()
+                            .when(current, |el| el.justify_end())
+                            .child(div().w(px(16.0)).h(px(16.0)).rounded(px(999.0)).bg(
+                                if current {
                                     argb_to_hsla(palette.on_primary)
                                 } else {
                                     argb_to_hsla(palette.on_surface_variant)
-                                }),
-                        ),
-                );
+                                },
+                            )),
+                    );
             if let Some(store) = st.store_clone() {
                 let ck = st.card_key.clone();
                 let fid = id.clone();
@@ -2545,8 +2617,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                     let fid = id.clone();
                     let val = opt.clone();
                     pill = pill.on_click(move |_, _, cx| {
-                        lock_recover(&store
-                            )
+                        lock_recover(&store)
                             .card_mut(&ck)
                             .values
                             .insert(fid.clone(), val.clone());
@@ -2722,7 +2793,10 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                     row = row.on_click(move |_, _, cx| {
                         let mut guard = lock_recover(&store);
                         let c = guard.card_mut(&ck);
-                        let list = c.multi_values.entry(fid.clone()).or_insert_with(|| seed.clone());
+                        let list = c
+                            .multi_values
+                            .entry(fid.clone())
+                            .or_insert_with(|| seed.clone());
                         if let Some(pos) = list.iter().position(|x| x == &val) {
                             list.remove(pos);
                         } else {
@@ -2889,8 +2963,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             let active = st
                 .store_clone()
                 .and_then(|store| {
-                    lock_recover(&store
-                        )
+                    lock_recover(&store)
                         .card(&st.card_key)
                         .and_then(|c| c.active_tabs.get(&tab_key).copied())
                 })
@@ -2928,8 +3001,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                     let ck = st.card_key.clone();
                     let tk = tab_key.clone();
                     pill = pill.on_click(move |_, _, cx| {
-                        lock_recover(&store
-                            )
+                        lock_recover(&store)
                             .card_mut(&ck)
                             .active_tabs
                             .insert(tk.clone(), idx);
@@ -2951,28 +3023,28 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 .child(body)
                 .into_any_element()
         }
-        GestuUiNode::Image { svg, alt, height, .. } => {
+        GestuUiNode::Image {
+            svg, alt, height, ..
+        } => {
             let art = svg.as_deref().and_then(crate::svg_art::sanitize);
             match art {
                 Some(art) => {
                     let image = crate::svg_art::art_image(&art);
-                    let h = height.unwrap_or(560.0 / art.aspect_ratio).clamp(80.0, 420.0);
+                    let h = height
+                        .unwrap_or(560.0 / art.aspect_ratio)
+                        .clamp(80.0, 420.0);
                     div()
                         .w_full()
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
                         .child(
-                            div()
-                                .w_full()
-                                .rounded(px(10.0))
-                                .overflow_hidden()
-                                .child(
-                                    gpui_kit::img(gpui_kit::ImageSource::Image(image))
-                                        .w_full()
-                                        .h(px(h))
-                                        .object_fit(gpui_kit::ObjectFit::Contain),
-                                ),
+                            div().w_full().rounded(px(10.0)).overflow_hidden().child(
+                                gpui_kit::img(gpui_kit::ImageSource::Image(image))
+                                    .w_full()
+                                    .h(px(h))
+                                    .object_fit(gpui_kit::ObjectFit::Contain),
+                            ),
                         )
                         .when_some(alt.clone().or(art.title.clone()), |el, cap| {
                             el.child(
@@ -3002,7 +3074,9 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                     .into_any_element(),
             }
         }
-        GestuUiNode::Icon { name, size, color, .. } => div()
+        GestuUiNode::Icon {
+            name, size, color, ..
+        } => div()
             .text_size(px(*size))
             .line_height(px(*size * 1.2))
             .text_color(color_from_name(color.as_deref(), palette))
@@ -3027,7 +3101,11 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 .text_size(px(*size * 0.4))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(argb_to_hsla(palette.on_primary_container))
-                .child(if initials.is_empty() { "?".to_string() } else { initials })
+                .child(if initials.is_empty() {
+                    "?".to_string()
+                } else {
+                    initials
+                })
                 .into_any_element()
         }
         GestuUiNode::Countdown {
@@ -3036,14 +3114,20 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             label,
             action,
         } => {
-            let key = format!("{}:{}", st.card_key, id.clone().unwrap_or_else(|| "countdown".into()));
+            let key = format!(
+                "{}:{}",
+                st.card_key,
+                id.clone().unwrap_or_else(|| "countdown".into())
+            );
             let remaining = countdown_remaining(&key, *seconds);
             if let Some(ctx) = st.ui_ctx.as_deref_mut() {
                 if remaining > 0 {
                     // Tick once a second while the timer runs.
                     ctx.cx
                         .spawn(async move |cx| {
-                            cx.background_executor().timer(std::time::Duration::from_millis(1000)).await;
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(1000))
+                                .await;
                             let _ = cx.update(|cx| cx.refresh_windows());
                         })
                         .detach();
@@ -3106,8 +3190,7 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
             let is_open = st
                 .store_clone()
                 .and_then(|store| {
-                    lock_recover(&store
-                        )
+                    lock_recover(&store)
                         .card(&st.card_key)
                         .and_then(|c| c.accordion_open.get(&acc_key).copied())
                 })
@@ -3134,27 +3217,16 @@ fn render_node(node: &GestuUiNode, st: &mut UiRenderState<'_, '_>) -> AnyElement
                 let ck = st.card_key.clone();
                 let ak = acc_key.clone();
                 hdr = hdr.on_click(move |_, _, cx| {
-                    lock_recover(&store
-                        )
+                    lock_recover(&store)
                         .card_mut(&ck)
                         .accordion_open
                         .insert(ak.clone(), !is_open);
                     cx.refresh_windows();
                 });
             }
-            let mut wrap = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(hdr);
+            let mut wrap = div().w_full().flex().flex_col().gap(px(6.0)).child(hdr);
             if is_open {
-                let mut body = div()
-                    .w_full()
-                    .pl(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0));
+                let mut body = div().w_full().pl(px(10.0)).flex().flex_col().gap(px(6.0));
                 for ch in children {
                     body = body.child(render_node(ch, st));
                 }
@@ -3256,7 +3328,10 @@ mod tests {
         let mut vars = HashMap::new();
         vars.insert("price".to_string(), "$1,200".to_string());
         vars.insert("qty".to_string(), "3".to_string());
-        assert_eq!(eval_formula("price * qty * 1.13", &vars).map(|v| v.round()), Some(4068.0));
+        assert_eq!(
+            eval_formula("price * qty * 1.13", &vars).map(|v| v.round()),
+            Some(4068.0)
+        );
         assert_eq!(eval_formula("max(qty, 10) - (2 + 3)", &vars), Some(5.0));
         assert_eq!(eval_formula("round(10 / 3)", &vars), Some(3.0));
         assert_eq!(eval_formula("qty / 0", &vars), None);
@@ -3275,21 +3350,33 @@ mod tests {
             {"type":"countdown","seconds":90,"label":"Left"},
             {"type":"button","label":"Calc","action":{"type":"local_calc","targetId":"total","formula":"a+b"}}
         ]}"##).expect("parses");
-        let GestuUiNode::Column { children, .. } = ui else { panic!("column") };
-        assert!(matches!(&children[0], GestuUiNode::Image { svg: Some(_), .. }));
+        let GestuUiNode::Column { children, .. } = ui else {
+            panic!("column")
+        };
+        assert!(matches!(
+            &children[0],
+            GestuUiNode::Image { svg: Some(_), .. }
+        ));
         assert!(matches!(&children[1], GestuUiNode::Icon { .. }));
         assert!(matches!(&children[2], GestuUiNode::Avatar { .. }));
-        assert!(matches!(&children[3], GestuUiNode::Countdown { seconds: 90, .. }));
+        assert!(matches!(
+            &children[3],
+            GestuUiNode::Countdown { seconds: 90, .. }
+        ));
         assert_eq!(icon_glyph("rocket"), "🚀");
         assert_eq!(icon_glyph("🗺️"), "🗺️");
     }
 
     #[test]
     fn extracts_title_from_card_heading_or_fallback() {
-        let card = parse_gestu_ui(r#"{"type":"card","title":"Budget Tracker","children":[]}"#).unwrap();
+        let card =
+            parse_gestu_ui(r#"{"type":"card","title":"Budget Tracker","children":[]}"#).unwrap();
         assert_eq!(extract_node_title(&card), "Budget Tracker");
 
-        let heading = parse_gestu_ui(r#"{"type":"column","children":[{"type":"heading","text":"Sprint Board"}]}"#).unwrap();
+        let heading = parse_gestu_ui(
+            r#"{"type":"column","children":[{"type":"heading","text":"Sprint Board"}]}"#,
+        )
+        .unwrap();
         assert_eq!(extract_node_title(&heading), "Sprint Board");
 
         let bare = parse_gestu_ui(r#"{"type":"divider"}"#).unwrap();

@@ -86,7 +86,7 @@ impl WindowsTts {
     /// call from installing a stale process and ensuring a user-initiated stop is never misread as
     /// a playback failure.
     pub fn stop(&self) {
-        self.warm.lock().unwrap_or_else(|e|e.into_inner()).take();
+        self.warm.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.stop_playback();
     }
 
@@ -117,27 +117,45 @@ impl WindowsTts {
     }
 
     fn spawn_speaker(&self, mut cmd: Command) -> Result<Child, String> {
-        cmd.kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
-        let child=cmd.spawn().map_err(|e|format!("Failed to spawn Windows TTS helper: {e}"))?;
-        if let Some(pid) = child.id() && let Some(attach) = &self.attach_child_pid { attach(pid); }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn Windows TTS helper: {e}"))?;
+        if let Some(pid) = child.id()
+            && let Some(attach) = &self.attach_child_pid
+        {
+            attach(pid);
+        }
         Ok(child)
     }
 
     /// One silent, single-use worker. No utterance is sent before playback takes ownership.
     pub fn prewarm(&self, req: &SherpaSpeakRequest) {
-        let mut slot=self.warm.lock().unwrap_or_else(|e|e.into_inner());
-        if slot.as_mut().is_some_and(|(_,r,c)| r==req && matches!(c.try_wait(),Ok(None))) {return}
-        let Ok(child)=Self::sherpa_command(req).and_then(|cmd|self.spawn_speaker(cmd)) else{return};
-        let id=self.next_id.fetch_add(1,Ordering::SeqCst);
-        *slot=Some((id,req.clone(),child));
-        let weak=Arc::downgrade(&self.warm);
-        tokio::spawn(async move{
+        let mut slot = self.warm.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_mut()
+            .is_some_and(|(_, r, c)| r == req && matches!(c.try_wait(), Ok(None)))
+        {
+            return;
+        }
+        let Ok(child) = Self::sherpa_command(req).and_then(|cmd| self.spawn_speaker(cmd)) else {
+            return;
+        };
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        *slot = Some((id, req.clone(), child));
+        let weak = Arc::downgrade(&self.warm);
+        tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(20)).await;
-            if let Some(warm)=weak.upgrade(){
-                let mut slot=warm.lock().unwrap_or_else(|e|e.into_inner());
-                if slot.as_ref().is_some_and(|(n,_,_)|*n==id){slot.take();}
+            if let Some(warm) = weak.upgrade() {
+                let mut slot = warm.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_some_and(|(n, _, _)| *n == id) {
+                    slot.take();
+                }
             }
         });
     }
@@ -155,7 +173,11 @@ impl WindowsTts {
     }
 
     pub async fn speak_with_model(
-        &self, text: &str, voice: Option<&str>, rate: f32, pitch: f32,
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        rate: f32,
+        pitch: f32,
         model: Option<&std::path::Path>,
     ) -> Result<(), String> {
         let sherpa = model.map(|root| SherpaSpeakRequest {
@@ -196,20 +218,27 @@ impl WindowsTts {
         // generation so a concurrent `stop()` while spawning kills this child cleanly.
         self.stop_playback();
         let epoch = self.stop_generation.load(Ordering::SeqCst);
-        let (mut child,payload)=if let Some(req)=sherpa {
-            let ready=self.warm.lock().unwrap_or_else(|e|e.into_inner()).take()
-                .filter(|(_,r,_)|r==req)
-                .and_then(|(_,_,mut c)|matches!(c.try_wait(),Ok(None)).then_some(c));
-            let child=match ready {
-                Some(c)=>c,
-                None=>self.spawn_speaker(Self::sherpa_command(req)?)?,
+        let (mut child, payload) = if let Some(req) = sherpa {
+            let ready = self
+                .warm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .filter(|(_, r, _)| r == req)
+                .and_then(|(_, _, mut c)| matches!(c.try_wait(), Ok(None)).then_some(c));
+            let child = match ready {
+                Some(c) => c,
+                None => self.spawn_speaker(Self::sherpa_command(req)?)?,
             };
-            (child,sanitized)
-        }else{
-            let encoded=encode_powershell_utf16le(&build_tts_speak_script(voice,rate,pitch));
-            let mut cmd=Command::new("powershell.exe");
-            cmd.args(["-NoProfile","-NonInteractive","-EncodedCommand",&encoded]);
-            (self.spawn_speaker(cmd)?,build_tts_stdin_payload(&sanitized,pitch))
+            (child, sanitized)
+        } else {
+            let encoded = encode_powershell_utf16le(&build_tts_speak_script(voice, rate, pitch));
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+            (
+                self.spawn_speaker(cmd)?,
+                build_tts_stdin_payload(&sanitized, pitch),
+            )
         };
         if let Some(mut stdin) = child.stdin.take() {
             tokio::spawn(async move {
@@ -364,8 +393,7 @@ fn sanitize_internal(text: &str, humanize_code: bool) -> String {
             }
             let after_open = &trimmed[fence_len..];
             let closing_seq: String = std::iter::repeat_n(fence_ch, fence_len).collect();
-            if after_open.trim_end().ends_with(&closing_seq)
-                && after_open.trim().len() >= fence_len
+            if after_open.trim_end().ends_with(&closing_seq) && after_open.trim().len() >= fence_len
             {
                 continue;
             }
@@ -394,8 +422,7 @@ fn sanitize_internal(text: &str, humanize_code: bool) -> String {
 }
 
 fn ends_with_speech_pause(s: &str) -> bool {
-    s.trim_end()
-        .ends_with(['.', '!', '?', ':', ';', ','])
+    s.trim_end().ends_with(['.', '!', '?', ':', ';', ','])
 }
 
 fn is_heading_or_list_line(trimmed: &str) -> bool {
@@ -563,7 +590,12 @@ fn humanize_code_token(code: &str) -> String {
     }
     let sym_count = code
         .chars()
-        .filter(|c| matches!(c, '{' | '}' | '[' | ']' | '<' | '>' | ';' | '=' | '\\' | '|' | '$'))
+        .filter(|c| {
+            matches!(
+                c,
+                '{' | '}' | '[' | ']' | '<' | '>' | ';' | '=' | '\\' | '|' | '$'
+            )
+        })
         .count();
     if sym_count >= 4 && code.len() > 24 {
         return String::new();
@@ -582,8 +614,22 @@ fn humanize_code_token(code: &str) -> String {
             .map(|(s, ext)| {
                 if matches!(
                     ext.to_ascii_lowercase().as_str(),
-                    "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "json" | "toml" | "md" | "html"
-                        | "css" | "exe" | "ps1" | "sh" | "yaml" | "yml" | "gguf"
+                    "rs" | "ts"
+                        | "tsx"
+                        | "js"
+                        | "jsx"
+                        | "py"
+                        | "json"
+                        | "toml"
+                        | "md"
+                        | "html"
+                        | "css"
+                        | "exe"
+                        | "ps1"
+                        | "sh"
+                        | "yaml"
+                        | "yml"
+                        | "gguf"
                 ) {
                     s
                 } else {
@@ -617,10 +663,7 @@ fn split_identifier_words(raw: &str) -> String {
             out.push(' ');
             continue;
         }
-        if ch.is_ascii_uppercase()
-            && i > 0
-            && chars[i - 1].is_ascii_lowercase()
-        {
+        if ch.is_ascii_uppercase() && i > 0 && chars[i - 1].is_ascii_lowercase() {
             out.push(' ');
         }
         out.push(ch);
@@ -705,7 +748,10 @@ fn replace_numeric_ranges(input: &str) -> String {
             i += 1;
             continue;
         }
-        if chars[i] == '.' && i + 1 < n && chars[i + 1] == '.' && (i + 2 >= n || chars[i + 2] != '.')
+        if chars[i] == '.'
+            && i + 1 < n
+            && chars[i + 1] == '.'
+            && (i + 2 >= n || chars[i + 2] != '.')
         {
             let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
             let next_digit = i + 2 < n && chars[i + 2].is_ascii_digit();
@@ -750,8 +796,22 @@ fn normalize_spoken_token(raw: &str, humanize_code: bool) -> String {
         .filter(|&c| {
             !matches!(
                 c,
-                '✅' | '❌' | '⚠' | '⚡' | '🔥' | '🎯' | '🚀' | '✨' | '💡' | '📌' | '📋' | '🔧'
-                    | '🔒' | '🟢' | '🔴' | '🟡' | '\u{fe0f}'
+                '✅' | '❌'
+                    | '⚠'
+                    | '⚡'
+                    | '🔥'
+                    | '🎯'
+                    | '🚀'
+                    | '✨'
+                    | '💡'
+                    | '📌'
+                    | '📋'
+                    | '🔧'
+                    | '🔒'
+                    | '🟢'
+                    | '🔴'
+                    | '🟡'
+                    | '\u{fe0f}'
             )
         })
         .collect();
@@ -803,7 +863,12 @@ fn split_wrapping_punct(s: &str) -> (&str, &str, &str) {
     let trail_len = rest
         .bytes()
         .rev()
-        .take_while(|&b| matches!(b, b',' | b';' | b':' | b'!' | b'?' | b')' | b']' | b'"' | b'\''))
+        .take_while(|&b| {
+            matches!(
+                b,
+                b',' | b';' | b':' | b'!' | b'?' | b')' | b']' | b'"' | b'\''
+            )
+        })
         .count();
     let core_end = rest.len().saturating_sub(trail_len);
     let mut core = &rest[..core_end];

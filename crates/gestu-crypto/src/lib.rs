@@ -133,8 +133,7 @@ impl InMemorySettings {
     }
 
     fn put_typed(&self, key: &str, tag: &str, value: &str) {
-        write_recover(&self.values)
-            .insert(key.to_string(), format!("{tag}:{value}"));
+        write_recover(&self.values).insert(key.to_string(), format!("{tag}:{value}"));
     }
 }
 
@@ -245,8 +244,7 @@ pub fn get_or_create_db_key(store: &dyn SettingsStore) -> Result<Zeroizing<Strin
         }
     }
     let mut raw = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *raw)
-        .map_err(|e| CryptoError::Crypto(format!("CSPRNG failure: {e}")))?;
+    getrandom::fill(&mut *raw).map_err(|e| CryptoError::Crypto(format!("CSPRNG failure: {e}")))?;
     let hex_key = Zeroizing::new(hex::encode(*raw));
     store.put_string(KEY_ENCRYPTION_KEY, &hex_key);
     Ok(hex_key)
@@ -279,7 +277,10 @@ mod tests {
         }
 
         let reopened = DpapiSettings::open_preserving_secrets(&dir).expect("reopen");
-        assert_eq!(reopened.get_string("str_k").as_deref(), Some("hello gestu 🔐"));
+        assert_eq!(
+            reopened.get_string("str_k").as_deref(),
+            Some("hello gestu 🔐")
+        );
         assert_eq!(reopened.get_int("int_k"), Some(-42));
         assert_eq!(reopened.get_long("long_k"), Some(1_700_000_000_123));
         assert_eq!(reopened.get_bool("bool_t"), Some(true));
@@ -303,14 +304,29 @@ mod tests {
         let store = DpapiSettings::open(&dir).unwrap();
         assert!(store.compare_and_set_string("view", None, "first"));
         assert!(!store.compare_and_set_string("view", None, "stale"));
-        let held = std::fs::OpenOptions::new().read(true).share_mode(0)
-            .open(dir.join("secure.bin")).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join("secure.bin"))
+            .unwrap();
         assert!(!store.compare_and_set_string("view", Some("first"), "second"));
         assert_eq!(store.get_string("view").as_deref(), Some("first"));
         drop(held);
-        assert_eq!(DpapiSettings::open(&dir).unwrap().get_string("view").as_deref(), Some("first"));
+        assert_eq!(
+            DpapiSettings::open(&dir)
+                .unwrap()
+                .get_string("view")
+                .as_deref(),
+            Some("first")
+        );
         assert!(store.compare_and_set_string("view", Some("first"), "third"));
-        assert_eq!(DpapiSettings::open(&dir).unwrap().get_string("view").as_deref(), Some("third"));
+        assert_eq!(
+            DpapiSettings::open(&dir)
+                .unwrap()
+                .get_string("view")
+                .as_deref(),
+            Some("third")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -375,8 +391,16 @@ mod tests {
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(entries.iter().any(|n| n.starts_with("secure.key.unreadable-")));
-        assert!(entries.iter().any(|n| n.starts_with("secure.bin.unreadable-")));
+        assert!(
+            entries
+                .iter()
+                .any(|n| n.starts_with("secure.key.unreadable-"))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|n| n.starts_with("secure.bin.unreadable-"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

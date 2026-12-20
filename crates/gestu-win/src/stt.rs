@@ -74,7 +74,10 @@ fn worker_events_keep_readiness_and_commands_separate_from_text() {
         ("CONTROL:IDLE", SttEvent::Idle),
         ("CONTROL:SLEEP", SttEvent::Sleep),
         ("CONTROL:INTERRUPT", SttEvent::Interrupt),
-        ("CONTROL:FOLLOWUP:Where are we?", SttEvent::FollowUp("Where are we?".into())),
+        (
+            "CONTROL:FOLLOWUP:Where are we?",
+            SttEvent::FollowUp("Where are we?".into()),
+        ),
         ("CONTROL:END", SttEvent::End),
         ("FINAL:CONTROL:END", SttEvent::Final("CONTROL:END".into())),
     ] {
@@ -368,7 +371,11 @@ pub(crate) fn parse_stt_stdout_line(line: &str) -> Option<SttEvent> {
     }
     let trimmed = line.trim();
     if let Some(raw) = trimmed.strip_prefix("LEVEL:") {
-        return raw.parse::<u8>().ok().filter(|v| (1..=100).contains(v)).map(SttEvent::Level);
+        return raw
+            .parse::<u8>()
+            .ok()
+            .filter(|v| (1..=100).contains(v))
+            .map(SttEvent::Level);
     }
     match trimmed {
         "READY" => return Some(SttEvent::Ready),

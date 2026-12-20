@@ -1,5 +1,5 @@
+use crate::turn_runtime::lock_recover;
 use std::sync::{Arc, Mutex};
-use crate::turn_runtime::{lock_recover};
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
@@ -1013,8 +1013,18 @@ fn render_ready_step(
                     privacy_summary,
                     palette,
                 ))
-                .child(summary_row(IconName::Volume2, "Voice", voice_summary, palette))
-                .child(summary_row(IconName::Cpu, "Models", &model_summary, palette)),
+                .child(summary_row(
+                    IconName::Volume2,
+                    "Voice",
+                    voice_summary,
+                    palette,
+                ))
+                .child(summary_row(
+                    IconName::Cpu,
+                    "Models",
+                    &model_summary,
+                    palette,
+                )),
         )
         .into_any_element()
 }
@@ -1311,12 +1321,24 @@ mod tests {
     fn onboarding_steps_advance_and_retreat_cleanly() {
         assert_eq!(OnboardingStep::total(), 5);
         assert_eq!(OnboardingStep::Welcome.prev(), None);
-        assert_eq!(OnboardingStep::Welcome.next(), Some(OnboardingStep::Privacy));
+        assert_eq!(
+            OnboardingStep::Welcome.next(),
+            Some(OnboardingStep::Privacy)
+        );
         assert_eq!(OnboardingStep::Privacy.next(), Some(OnboardingStep::Voice));
-        assert_eq!(OnboardingStep::Voice.next(), Some(OnboardingStep::ModelSetup));
-        assert_eq!(OnboardingStep::ModelSetup.next(), Some(OnboardingStep::Ready));
+        assert_eq!(
+            OnboardingStep::Voice.next(),
+            Some(OnboardingStep::ModelSetup)
+        );
+        assert_eq!(
+            OnboardingStep::ModelSetup.next(),
+            Some(OnboardingStep::Ready)
+        );
         assert_eq!(OnboardingStep::Ready.next(), None);
-        assert_eq!(OnboardingStep::Ready.prev(), Some(OnboardingStep::ModelSetup));
+        assert_eq!(
+            OnboardingStep::Ready.prev(),
+            Some(OnboardingStep::ModelSetup)
+        );
     }
 
     #[test]

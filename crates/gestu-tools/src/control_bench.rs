@@ -139,7 +139,10 @@ async fn local_observation_smoke() {
 fn window_label_route_uses_the_real_tool_contract() {
     use gestu_llm::direct::{DirectTurn, Route};
     let mut schemas = vec![DesktopUiTreeTool.schema(), DesktopClickTool.schema()];
-    let plan = DirectTurn { route: Route::Window, acknowledgement: "Done.".into() };
+    let plan = DirectTurn {
+        route: Route::Window,
+        acknowledgement: "Done.".into(),
+    };
     assert!(plan.reduce(&mut schemas));
     assert_eq!(schemas.len(), 1);
     assert_eq!(schemas[0].name, "desktop_click");

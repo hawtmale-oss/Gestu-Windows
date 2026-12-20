@@ -52,7 +52,9 @@ pub fn validate_public_http_url(raw: &str) -> Result<Url, String> {
         }
         Some(Host::Domain(domain)) => {
             if is_forbidden_hostname(domain) {
-                return Err(format!("Access to local/metadata host '{domain}' is blocked"));
+                return Err(format!(
+                    "Access to local/metadata host '{domain}' is blocked"
+                ));
             }
             if let Ok(ip) = domain.parse::<IpAddr>()
                 && is_private_or_reserved_ip(ip)
@@ -145,8 +147,12 @@ fn is_private_v4(ip: Ipv4Addr) -> bool {
 
 pub struct GetCurrentTimeTool;
 impl Tool for GetCurrentTimeTool {
-    fn id(&self) -> &'static str { "get_current_time" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "get_current_time"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -174,8 +180,12 @@ impl Tool for GetCurrentTimeTool {
 
 pub struct CalculateTool;
 impl Tool for CalculateTool {
-    fn id(&self) -> &'static str { "calculate" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "calculate"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -219,8 +229,14 @@ fn parse_expr(chars: &[char], pos: &mut usize) -> Result<f64, String> {
     let mut left = parse_term(chars, pos)?;
     while *pos < chars.len() {
         match chars[*pos] {
-            '+' => { *pos += 1; left += parse_term(chars, pos)?; }
-            '-' => { *pos += 1; left -= parse_term(chars, pos)?; }
+            '+' => {
+                *pos += 1;
+                left += parse_term(chars, pos)?;
+            }
+            '-' => {
+                *pos += 1;
+                left -= parse_term(chars, pos)?;
+            }
             _ => break,
         }
     }
@@ -238,13 +254,17 @@ fn parse_term(chars: &[char], pos: &mut usize) -> Result<f64, String> {
             '/' => {
                 *pos += 1;
                 let r = parse_power(chars, pos)?;
-                if r == 0.0 { return Err("Division by zero".into()); }
+                if r == 0.0 {
+                    return Err("Division by zero".into());
+                }
                 left /= r;
             }
             '%' => {
                 *pos += 1;
                 let r = parse_power(chars, pos)?;
-                if r == 0.0 { return Err("Modulo by zero".into()); }
+                if r == 0.0 {
+                    return Err("Modulo by zero".into());
+                }
                 left %= r;
             }
             _ => break,
@@ -364,31 +384,77 @@ fn parse_primary(chars: &[char], pos: &mut usize) -> Result<f64, String> {
 fn eval_math_fn(name: &str, args: &[f64]) -> Result<f64, String> {
     let need = |n: usize| -> Result<(), String> {
         if args.len() != n {
-            Err(format!("{name}() expects {n} argument(s), got {}", args.len()))
+            Err(format!(
+                "{name}() expects {n} argument(s), got {}",
+                args.len()
+            ))
         } else {
             Ok(())
         }
     };
     match name {
-        "sqrt" => { need(1)?; Ok(args[0].sqrt()) }
-        "abs" => { need(1)?; Ok(args[0].abs()) }
-        "round" => { need(1)?; Ok(args[0].round()) }
-        "floor" => { need(1)?; Ok(args[0].floor()) }
-        "ceil" => { need(1)?; Ok(args[0].ceil()) }
-        "ln" | "log" => { need(1)?; Ok(args[0].ln()) }
-        "log10" => { need(1)?; Ok(args[0].log10()) }
-        "log2" => { need(1)?; Ok(args[0].log2()) }
-        "exp" => { need(1)?; Ok(args[0].exp()) }
-        "sin" => { need(1)?; Ok(args[0].sin()) }
-        "cos" => { need(1)?; Ok(args[0].cos()) }
-        "tan" => { need(1)?; Ok(args[0].tan()) }
-        "pow" => { need(2)?; Ok(args[0].powf(args[1])) }
+        "sqrt" => {
+            need(1)?;
+            Ok(args[0].sqrt())
+        }
+        "abs" => {
+            need(1)?;
+            Ok(args[0].abs())
+        }
+        "round" => {
+            need(1)?;
+            Ok(args[0].round())
+        }
+        "floor" => {
+            need(1)?;
+            Ok(args[0].floor())
+        }
+        "ceil" => {
+            need(1)?;
+            Ok(args[0].ceil())
+        }
+        "ln" | "log" => {
+            need(1)?;
+            Ok(args[0].ln())
+        }
+        "log10" => {
+            need(1)?;
+            Ok(args[0].log10())
+        }
+        "log2" => {
+            need(1)?;
+            Ok(args[0].log2())
+        }
+        "exp" => {
+            need(1)?;
+            Ok(args[0].exp())
+        }
+        "sin" => {
+            need(1)?;
+            Ok(args[0].sin())
+        }
+        "cos" => {
+            need(1)?;
+            Ok(args[0].cos())
+        }
+        "tan" => {
+            need(1)?;
+            Ok(args[0].tan())
+        }
+        "pow" => {
+            need(2)?;
+            Ok(args[0].powf(args[1]))
+        }
         "min" => {
-            if args.is_empty() { return Err("min() expects at least 1 argument".into()); }
+            if args.is_empty() {
+                return Err("min() expects at least 1 argument".into());
+            }
             Ok(args.iter().copied().fold(f64::INFINITY, f64::min))
         }
         "max" => {
-            if args.is_empty() { return Err("max() expects at least 1 argument".into()); }
+            if args.is_empty() {
+                return Err("max() expects at least 1 argument".into());
+            }
             Ok(args.iter().copied().fold(f64::NEG_INFINITY, f64::max))
         }
         _ => Err(format!("Unknown function '{name}'")),
@@ -471,8 +537,12 @@ async fn read_capped_response_body(resp: &mut reqwest::Response, max_bytes: usiz
 
 pub struct WebFetchTool;
 impl Tool for WebFetchTool {
-    fn id(&self) -> &'static str { "web_fetch" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "web_fetch"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -539,8 +609,12 @@ impl Tool for WebFetchTool {
 
 pub struct WebSearchTool;
 impl Tool for WebSearchTool {
-    fn id(&self) -> &'static str { "web_search" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "web_search"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -580,13 +654,18 @@ impl Tool for WebSearchTool {
             let resp = match ctx
                 .http_client
                 .get(&url)
-                .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (compatible; Gestu/1.0)")
+                .header(
+                    reqwest::header::USER_AGENT,
+                    "Mozilla/5.0 (compatible; Gestu/1.0)",
+                )
                 .timeout(Duration::from_secs(30))
                 .send()
                 .await
             {
                 Ok(r) => r,
-                Err(e) => return json!({ "success": false, "error": format!("Search failed: {e}") }),
+                Err(e) => {
+                    return json!({ "success": false, "error": format!("Search failed: {e}") });
+                }
             };
 
             let status = resp.status();
@@ -1016,7 +1095,12 @@ fn strip_html_tags(raw: &str) -> String {
 pub const MAX_MEMORY_TOOL_CONTENT_CHARS: usize = 220;
 
 fn parse_memory_category(raw: Option<&str>) -> MemoryCategory {
-    match raw.unwrap_or("GENERAL").trim().to_ascii_uppercase().as_str() {
+    match raw
+        .unwrap_or("GENERAL")
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
         "PREFERENCE" => MemoryCategory::Preference,
         "LEARNING" => MemoryCategory::Learning,
         "ERROR" => MemoryCategory::Error,
@@ -1028,10 +1112,7 @@ fn validate_memory_write(key: &str, raw_content: &str) -> Result<String, String>
     if key.is_empty() || raw_content.is_empty() {
         return Err("key and content are required".to_string());
     }
-    let normalized = raw_content
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let normalized = raw_content.split_whitespace().collect::<Vec<_>>().join(" ");
     let char_count = normalized.chars().count();
     if raw_content.contains('\n') && char_count > MAX_MEMORY_TOOL_CONTENT_CHARS {
         return Err(format!(
@@ -1081,8 +1162,12 @@ fn detect_skill_overlap_warning(
 
 pub struct MemoryStoreTool;
 impl Tool for MemoryStoreTool {
-    fn id(&self) -> &'static str { "memory_store" }
-    fn effect(&self) -> ToolEffect { ToolEffect::LocalState }
+    fn id(&self) -> &'static str {
+        "memory_store"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::LocalState
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1098,13 +1183,25 @@ impl Tool for MemoryStoreTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             if !ctx.settings.is_memory_writes_enabled() {
                 return json!({ "success": false, "error": "Making new memories is currently toggled off." });
             }
-            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let raw_content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let raw_content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let cat = parse_memory_category(args.get("category").and_then(|v| v.as_str()));
             let content = match validate_memory_write(key, raw_content) {
                 Ok(c) => c,
@@ -1126,8 +1223,12 @@ impl Tool for MemoryStoreTool {
 /// the decision text tells the model whether it may proceed.
 pub struct SubmitPlanTool;
 impl Tool for SubmitPlanTool {
-    fn id(&self) -> &'static str { "submit_plan" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "submit_plan"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1142,13 +1243,26 @@ impl Tool for SubmitPlanTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let steps: Vec<String> = args
                 .get("steps")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|s| s.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
                 .unwrap_or_default();
             if title.is_empty() || steps.is_empty() {
                 return json!({ "success": false, "error": "title and at least one step are required" });
@@ -1184,8 +1298,12 @@ impl Tool for SubmitPlanTool {
 
 pub struct MemoryLearnTool;
 impl Tool for MemoryLearnTool {
-    fn id(&self) -> &'static str { "memory_learn" }
-    fn effect(&self) -> ToolEffect { ToolEffect::LocalState }
+    fn id(&self) -> &'static str {
+        "memory_learn"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::LocalState
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1201,13 +1319,25 @@ impl Tool for MemoryLearnTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             if !ctx.settings.is_memory_writes_enabled() {
                 return json!({ "success": false, "error": "Making new memories is currently toggled off." });
             }
-            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let raw_content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let raw_content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let cat = parse_memory_category(args.get("category").and_then(|v| v.as_str()));
             let content = match validate_memory_write(key, raw_content) {
                 Ok(c) => c,
@@ -1226,8 +1356,12 @@ impl Tool for MemoryLearnTool {
 
 pub struct MemoryReinforceTool;
 impl Tool for MemoryReinforceTool {
-    fn id(&self) -> &'static str { "memory_reinforce" }
-    fn effect(&self) -> ToolEffect { ToolEffect::LocalState }
+    fn id(&self) -> &'static str {
+        "memory_reinforce"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::LocalState
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1239,12 +1373,20 @@ impl Tool for MemoryReinforceTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             if !ctx.settings.is_memory_writes_enabled() {
                 return json!({ "success": false, "error": "Making new memories is currently toggled off." });
             }
-            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             match ctx.memory_store.reinforce(key) {
                 Some(entry) => json!({ "success": true, "entry": entry }),
                 None => json!({ "success": false, "error": "Memory key not found" }),
@@ -1255,8 +1397,12 @@ impl Tool for MemoryReinforceTool {
 
 pub struct MemoryForgetTool;
 impl Tool for MemoryForgetTool {
-    fn id(&self) -> &'static str { "memory_forget" }
-    fn effect(&self) -> ToolEffect { ToolEffect::LocalState }
+    fn id(&self) -> &'static str {
+        "memory_forget"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::LocalState
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1268,12 +1414,20 @@ impl Tool for MemoryForgetTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             if !ctx.settings.is_memory_writes_enabled() {
                 return json!({ "success": false, "error": "Making new memories is currently toggled off." });
             }
-            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let removed = ctx.memory_store.forget(key);
             json!({ "success": removed })
         })
@@ -1282,8 +1436,12 @@ impl Tool for MemoryForgetTool {
 
 pub struct MemoryRecallTool;
 impl Tool for MemoryRecallTool {
-    fn id(&self) -> &'static str { "memory_recall" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "memory_recall"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1294,15 +1452,27 @@ impl Tool for MemoryRecallTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+            let q = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             let all = ctx.memory_store.get_all_memories();
             let matched: Vec<_> = if q.is_empty() {
                 all
             } else {
                 all.into_iter()
-                    .filter(|m| m.key.to_ascii_lowercase().contains(&q) || m.content.to_ascii_lowercase().contains(&q))
+                    .filter(|m| {
+                        m.key.to_ascii_lowercase().contains(&q)
+                            || m.content.to_ascii_lowercase().contains(&q)
+                    })
                     .collect()
             };
             json!({ "success": true, "memories": matched })
@@ -1314,8 +1484,12 @@ impl Tool for MemoryRecallTool {
 
 pub struct ScheduleTaskTool;
 impl Tool for ScheduleTaskTool {
-    fn id(&self) -> &'static str { "schedule_task" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "schedule_task"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1334,20 +1508,39 @@ impl Tool for ScheduleTaskTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let desc = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let prompt = args
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if desc.is_empty() || prompt.is_empty() {
                 return json!({ "success": false, "error": "description and prompt are required" });
             }
-            let cron_opt = args.get("cron").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let cron_opt = args
+                .get("cron")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if let Some(expr) = cron_opt
                 && let Err(e) = CronExpression::parse(expr)
             {
                 return json!({ "success": false, "error": format!("Invalid cron expression: {e}") });
             }
-            let on_hb = args.get("on_heartbeat").and_then(|v| v.as_bool()).unwrap_or(false);
+            let on_hb = args
+                .get("on_heartbeat")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if on_hb
                 && gestu_llm::pro::is_feature_locked_now(
                     gestu_llm::pro::ProFeature::HeartbeatCustomization,
@@ -1370,10 +1563,19 @@ impl Tool for ScheduleTaskTool {
             let scheduled_at = args
                 .get("execute_at")
                 .and_then(|v| v.as_str())
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.timestamp_millis()))
+                .and_then(|s| {
+                    DateTime::parse_from_rfc3339(s)
+                        .ok()
+                        .map(|dt| dt.timestamp_millis())
+                })
                 .unwrap_or(0);
 
-            if let Some(tid) = args.get("task_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(tid) = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 return match ctx.task_store.update_task(
                     tid,
                     Some(desc),
@@ -1420,11 +1622,22 @@ impl Tool for ScheduleTaskTool {
                 }
             }
 
-            match ctx.task_store.add_task_if_absent(desc, prompt, scheduled_at, cron_opt, trigger, |existing| {
-                existing.description.eq_ignore_ascii_case(desc) && existing.trigger == trigger && existing.cron.as_deref() == cron_opt
-            }) {
+            match ctx.task_store.add_task_if_absent(
+                desc,
+                prompt,
+                scheduled_at,
+                cron_opt,
+                trigger,
+                |existing| {
+                    existing.description.eq_ignore_ascii_case(desc)
+                        && existing.trigger == trigger
+                        && existing.cron.as_deref() == cron_opt
+                },
+            ) {
                 AddTaskResult::Added(t) => json!({ "success": true, "task": t }),
-                AddTaskResult::AlreadyPresent(t) => json!({ "success": true, "already_scheduled": true, "task": t }),
+                AddTaskResult::AlreadyPresent(t) => {
+                    json!({ "success": true, "already_scheduled": true, "task": t })
+                }
             }
         })
     }
@@ -1432,8 +1645,12 @@ impl Tool for ScheduleTaskTool {
 
 pub struct ListTasksTool;
 impl Tool for ListTasksTool {
-    fn id(&self) -> &'static str { "list_tasks" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "list_tasks"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1444,25 +1661,36 @@ impl Tool for ListTasksTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let tasks = ctx.task_store.list_tasks();
-            if let Some(tid) = args.get("task_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            if let Some(tid) = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
                 return match tasks.into_iter().find(|t| t.id == tid) {
                     Some(t) => json!({ "success": true, "task": t }),
                     None => json!({ "success": false, "error": "Task not found" }),
                 };
             }
-            let summaries: Vec<Value> = tasks.into_iter().map(|t| {
-                json!({
-                    "id": t.id,
-                    "description": t.description,
-                    "trigger": t.trigger,
-                    "cron": t.cron,
-                    "scheduledAtEpochMs": t.scheduled_at_epoch_ms,
-                    "status": t.status,
+            let summaries: Vec<Value> = tasks
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "description": t.description,
+                        "trigger": t.trigger,
+                        "cron": t.cron,
+                        "scheduledAtEpochMs": t.scheduled_at_epoch_ms,
+                        "status": t.status,
+                    })
                 })
-            }).collect();
+                .collect();
             json!({ "success": true, "tasks": summaries })
         })
     }
@@ -1470,8 +1698,12 @@ impl Tool for ListTasksTool {
 
 pub struct CancelTaskTool;
 impl Tool for CancelTaskTool {
-    fn id(&self) -> &'static str { "cancel_task" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "cancel_task"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1483,21 +1715,32 @@ impl Tool for CancelTaskTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let tid = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let tid = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if tid.is_empty() {
                 return json!({ "success": false, "error": "task_id is required" });
             }
             if let Some(gates) = &ctx.gates
-                && !gates.action.confirm_action(
-                    DestructiveActionType::TaskCancel,
-                    "Cancel scheduled task",
-                    tid,
-                    vec![("Task ID".into(), tid.into())],
-                    "",
-                    ctx.conversation_id.clone(),
-                ).await
+                && !gates
+                    .action
+                    .confirm_action(
+                        DestructiveActionType::TaskCancel,
+                        "Cancel scheduled task",
+                        tid,
+                        vec![("Task ID".into(), tid.into())],
+                        "",
+                        ctx.conversation_id.clone(),
+                    )
+                    .await
             {
                 return json!({ "success": false, "error": "User declined task cancellation." });
             }
@@ -1509,12 +1752,17 @@ impl Tool for CancelTaskTool {
 
 pub struct UpdateNotesTool;
 impl Tool for UpdateNotesTool {
-    fn id(&self) -> &'static str { "update_notes" }
-    fn effect(&self) -> ToolEffect { ToolEffect::LocalState }
+    fn id(&self) -> &'static str {
+        "update_notes"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::LocalState
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Update the pinned session scratchpad (rendered at end of system prompt).".into(),
+            description: "Update the pinned session scratchpad (rendered at end of system prompt)."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "notes": { "type": "string" } },
@@ -1522,7 +1770,11 @@ impl Tool for UpdateNotesTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let notes = args.get("notes").and_then(|v| v.as_str()).unwrap_or("");
             let mut guard = ctx.pinned_notes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1534,12 +1786,18 @@ impl Tool for UpdateNotesTool {
 
 pub struct UpdateSoulTool;
 impl Tool for UpdateSoulTool {
-    fn id(&self) -> &'static str { "update_soul" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "update_soul"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Propose adding an enduring rule/trait to the user's Soul (requires approval).".into(),
+            description:
+                "Propose adding an enduring rule/trait to the user's Soul (requires approval)."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1550,10 +1808,22 @@ impl Tool for UpdateSoulTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let addition = args.get("addition").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let addition = args
+                .get("addition")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if addition.is_empty() {
                 return json!({ "success": false, "error": "addition is required" });
             }
@@ -1577,12 +1847,17 @@ impl Tool for UpdateSoulTool {
 
 pub struct CreateCommitmentTool;
 impl Tool for CreateCommitmentTool {
-    fn id(&self) -> &'static str { "create_commitment" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "create_commitment"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Track a user commitment or follow-up reminder with a due timestamp.".into(),
+            description: "Track a user commitment or follow-up reminder with a due timestamp."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1593,18 +1868,32 @@ impl Tool for CreateCommitmentTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let due_ms = args
                 .get("due_at")
                 .and_then(|v| v.as_str())
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.timestamp_millis()))
+                .and_then(|s| {
+                    DateTime::parse_from_rfc3339(s)
+                        .ok()
+                        .map(|dt| dt.timestamp_millis())
+                })
                 .unwrap_or_else(|| Utc::now().timestamp_millis() + 3_600_000);
             if text.is_empty() {
                 return json!({ "success": false, "error": "text is required" });
             }
-            let entry = ctx.commitment_store.add(text, due_ms, CommitmentBasis::UserRequest);
+            let entry = ctx
+                .commitment_store
+                .add(text, due_ms, CommitmentBasis::UserRequest);
             json!({ "success": true, "commitment": entry })
         })
     }
@@ -1612,8 +1901,12 @@ impl Tool for CreateCommitmentTool {
 
 pub struct ListCommitmentsTool;
 impl Tool for ListCommitmentsTool {
-    fn id(&self) -> &'static str { "list_commitments" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "list_commitments"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1621,17 +1914,25 @@ impl Tool for ListCommitmentsTool {
             parameters: json!({ "type": "object", "properties": {} }),
         }
     }
-    fn execute<'a>(&'a self, _args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
-        Box::pin(async move {
-            json!({ "success": true, "commitments": ctx.commitment_store.list() })
-        })
+    fn execute<'a>(
+        &'a self,
+        _args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(
+            async move { json!({ "success": true, "commitments": ctx.commitment_store.list() }) },
+        )
     }
 }
 
 pub struct CompleteCommitmentTool;
 impl Tool for CompleteCommitmentTool {
-    fn id(&self) -> &'static str { "complete_commitment" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "complete_commitment"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1643,7 +1944,11 @@ impl Tool for CompleteCommitmentTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
             json!({ "success": ctx.commitment_store.mark_done(id) })
@@ -1673,12 +1978,17 @@ pub fn validate_open_url(raw: &str) -> Result<Url, String> {
 
 pub struct OpenUrlTool;
 impl Tool for OpenUrlTool {
-    fn id(&self) -> &'static str { "open_url" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "open_url"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Open a validated http/https URL in the user's default Windows browser.".into(),
+            description: "Open a validated http/https URL in the user's default Windows browser."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1756,8 +2066,12 @@ fn open_url_in_shell(_url: &str) -> Result<(), String> {
 
 pub struct MemoryLogTool;
 impl Tool for MemoryLogTool {
-    fn id(&self) -> &'static str { "memory_log" }
-    fn effect(&self) -> ToolEffect { ToolEffect::LocalState }
+    fn id(&self) -> &'static str {
+        "memory_log"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::LocalState
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1811,12 +2125,17 @@ impl Tool for MemoryLogTool {
 
 pub struct MemorySearchTool;
 impl Tool for MemorySearchTool {
-    fn id(&self) -> &'static str { "memory_search" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "memory_search"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Search episodic daily memory logs by keyword, tags, or recent days.".into(),
+            description: "Search episodic daily memory logs by keyword, tags, or recent days."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1853,12 +2172,18 @@ impl Tool for MemorySearchTool {
 
 pub struct PromoteLearningTool;
 impl Tool for PromoteLearningTool {
-    fn id(&self) -> &'static str { "promote_learning" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "promote_learning"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Promote a durable memory/learning by key into the user's Soul (requires approval).".into(),
+            description:
+                "Promote a durable memory/learning by key into the user's Soul (requires approval)."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1888,7 +2213,11 @@ impl Tool for PromoteLearningTool {
             if !ctx.settings.is_memory_writes_enabled() {
                 return json!({ "success": false, "error": "Making new memories is currently toggled off." });
             }
-            let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if key.is_empty() {
                 return json!({ "success": false, "error": "key is required" });
             }
@@ -1933,8 +2262,12 @@ impl Tool for PromoteLearningTool {
 
 pub struct ReadResultTool;
 impl Tool for ReadResultTool {
-    fn id(&self) -> &'static str { "read_result" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "read_result"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -2018,8 +2351,12 @@ pub(crate) fn build_notification_toast_script(title: &str, body: &str) -> String
 
 pub struct SendNotificationTool;
 impl Tool for SendNotificationTool {
-    fn id(&self) -> &'static str { "send_notification" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "send_notification"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -2156,7 +2493,10 @@ mod eval_arith_tests {
         assert!(!text.contains("schema.org"), "json-ld leaked: {text}");
         assert!(!text.contains(".nav"), "style leaked: {text}");
         assert!(!text.contains("tracking comment"), "comment leaked: {text}");
-        assert!(text.contains("AI News & Models"), "headline missing: {text}");
+        assert!(
+            text.contains("AI News & Models"),
+            "headline missing: {text}"
+        );
         assert!(
             text.contains("First headline Second headline's details"),
             "paragraphs glued or unescaped: {text}"

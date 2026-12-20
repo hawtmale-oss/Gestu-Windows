@@ -32,25 +32,67 @@ pub(super) fn automatic(m: &[ChatMessage]) -> Vec<ChatMessage> {
 // user's own decisions, rather than a series of replies to imitate.
 pub(super) fn decision(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
-    super::handoff::confirmation(text) || ["go ahead with ", "yes, go ahead", "please go ahead", "yeah, go ahead",
-        "okay, go ahead", "go ahead and ", "do that now"].iter().any(|p| lower.starts_with(p))
+    super::handoff::confirmation(text)
+        || [
+            "go ahead with ",
+            "yes, go ahead",
+            "please go ahead",
+            "yeah, go ahead",
+            "okay, go ahead",
+            "go ahead and ",
+            "do that now",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
         || lower.trim_end_matches(['.', '!']).ends_with("and do it")
 }
 
-pub(super) fn discussion(text:&str)->bool {
-    let lower=text.trim().to_ascii_lowercase();
-    let recap = ["recap ", "can you recap ", "could you recap ", "please recap ", "what did we settle on", "what have we agreed"]
-        .iter().any(|p| lower.starts_with(p))
-        && !lower.contains(" and ") && !lower.contains(" then ");
-    recap || ["what did ", "what was ", "what are my requirements", "which ", "why did ", "how did ",
-        "remind me what ", "tell me about ", "explain ", "are there ", "did we "]
-        .iter().any(|p|lower.starts_with(p))
-        || ["just tell me", "just recap", "only tell me", "only discussing", "without making anything",
-            "don't do anything", "do not do anything", "just discussing", "just remind me"]
-            .iter().any(|p|lower.contains(p))
+pub(super) fn discussion(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    let recap = [
+        "recap ",
+        "can you recap ",
+        "could you recap ",
+        "please recap ",
+        "what did we settle on",
+        "what have we agreed",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+        && !lower.contains(" and ")
+        && !lower.contains(" then ");
+    recap
+        || [
+            "what did ",
+            "what was ",
+            "what are my requirements",
+            "which ",
+            "why did ",
+            "how did ",
+            "remind me what ",
+            "tell me about ",
+            "explain ",
+            "are there ",
+            "did we ",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        || [
+            "just tell me",
+            "just recap",
+            "only tell me",
+            "only discussing",
+            "without making anything",
+            "don't do anything",
+            "do not do anything",
+            "just discussing",
+            "just remind me",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
 }
 
-pub(super) fn rules(utterance:&str, approved:bool) -> &'static str {
+pub(super) fn rules(utterance: &str, approved: bool) -> &'static str {
     if discussion(utterance) {
         "Answer the newest question directly in one or two lively spoken sentences. Use relevant facts from earlier notes. Apply each correction in order, including relative time changes. Keep the unchanged details. Skip filler and follow-up questions. No actions or markup."
     } else if approved {
@@ -63,12 +105,17 @@ pub(super) fn rules(utterance:&str, approved:bool) -> &'static str {
 pub(super) const CONVERSATION: &str = "Keep track of who said what. Resolve references like 'the second one' against your earlier replies. A suggestion is not a decision. Apply the user's latest corrections and keep every other constraint. If a reference is ambiguous, ask one specific question. Answer in one to three short spoken sentences. Skip greetings, offers and sign-offs. Use 'you' for the speaker.";
 
 /// Retain both speakers. Do not present a pending action as an example to repeat.
-pub(super) fn conversation(m: &[ChatMessage], utterance: &str, background: &str) -> Vec<ChatMessage> {
+pub(super) fn conversation(
+    m: &[ChatMessage],
+    utterance: &str,
+    background: &str,
+) -> Vec<ChatMessage> {
     let mut history = local(m, utterance);
     for reply in history.iter_mut().skip(1).step_by(2) {
         if let Some(body) = reply.text().strip_prefix("[WORK]") {
             reply.parts = vec![super::MessagePart::Text(format!(
-                "Previously requested, completion unconfirmed: {}", super::excerpt(body, 900)
+                "Previously requested, completion unconfirmed: {}",
+                super::excerpt(body, 900)
             ))];
         }
     }
@@ -81,37 +128,66 @@ pub(super) fn conversation(m: &[ChatMessage], utterance: &str, background: &str)
     history
 }
 
-pub(super) fn spoken_request(m: &[ChatMessage], utterance: &str, snapshot: &str, approved: bool) -> ChatMessage {
+pub(super) fn spoken_request(
+    m: &[ChatMessage],
+    utterance: &str,
+    snapshot: &str,
+    approved: bool,
+) -> ChatMessage {
     let chosen = local(m, utterance);
     let mut notes = String::new();
     let query = terms(utterance);
-    let last = chosen.len().saturating_sub(2)/2;
-    let dependent=super::handoff::refers_back(utterance) || utterance.split_whitespace().count() < 5;
-    for (i,pair) in chosen.chunks_exact(2).enumerate() {
-        let u=pair[0].text();
-        let a=pair[1].text();
+    let last = chosen.len().saturating_sub(2) / 2;
+    let dependent =
+        super::handoff::refers_back(utterance) || utterance.split_whitespace().count() < 5;
+    for (i, pair) in chosen.chunks_exact(2).enumerate() {
+        let u = pair[0].text();
+        let a = pair[1].text();
         let relevant = !terms(&u).is_disjoint(&query);
         let options = a.contains("option") || a.ends_with('?') || a.contains(" or ");
         let recent_plan = approved && i + 4 >= last;
-        if !recent_plan && u.ends_with('?') && !relevant && evidence(&u,&a)==0 && !(i==last && dependent) { continue; }
+        if !recent_plan
+            && u.ends_with('?')
+            && !relevant
+            && evidence(&u, &a) == 0
+            && !(i == last && dependent)
+        {
+            continue;
+        }
         notes.push_str(&format!("- {u}\n"));
         if a.starts_with("Main Chat replied: ") {
             notes.push_str(&format!("  {}\n", super::excerpt(&a, 900)));
         } else if a.starts_with("[WORK]") {
-            notes.push_str(&format!("  Previously requested, completion unconfirmed: {}\n",a.trim_start_matches("[WORK]")));
-        } else if recent_plan || options || (i==last && dependent) {
-            notes.push_str(&format!("  Voice reply: {}\n",super::excerpt(&a,700)));
+            notes.push_str(&format!(
+                "  Previously requested, completion unconfirmed: {}\n",
+                a.trim_start_matches("[WORK]")
+            ));
+        } else if recent_plan || options || (i == last && dependent) {
+            notes.push_str(&format!("  Voice reply: {}\n", super::excerpt(&a, 700)));
         }
     }
     let mut input = String::new();
-    if !notes.is_empty(){ input.push_str(&format!("Earlier spoken discussion, oldest first\n{notes}\n")); }
-    if !approved && !snapshot.is_empty(){input.push_str(&format!("Worker update (background only)\n{}\n\n",super::excerpt(snapshot,1200)));}
-    if approved { input.push_str("The following approval supersedes any earlier wait for approval. Keep all other restrictions.\n"); }
+    if !notes.is_empty() {
+        input.push_str(&format!(
+            "Earlier spoken discussion, oldest first\n{notes}\n"
+        ));
+    }
+    if !approved && !snapshot.is_empty() {
+        input.push_str(&format!(
+            "Worker update (background only)\n{}\n\n",
+            super::excerpt(snapshot, 1200)
+        ));
+    }
+    if approved {
+        input.push_str("The following approval supersedes any earlier wait for approval. Keep all other restrictions.\n");
+    }
     input.push_str("Current request\n");
-    input.push_str(&super::excerpt(utterance,2400));
-    if approved { input.push_str("\nReturn only the final [WORK] instruction, one line. Apply the latest corrections, including related filenames."); }
-    let mut message=line(ChatRole::User,"");
-    message.parts=vec![super::MessagePart::Text(input)];
+    input.push_str(&super::excerpt(utterance, 2400));
+    if approved {
+        input.push_str("\nReturn only the final [WORK] instruction, one line. Apply the latest corrections, including related filenames.");
+    }
+    let mut message = line(ChatRole::User, "");
+    message.parts = vec![super::MessagePart::Text(input)];
     message
 }
 
@@ -160,7 +236,8 @@ fn terms(text: &str) -> HashSet<String> {
 }
 
 fn recent_users(m: &[ChatMessage]) -> impl Iterator<Item = String> + '_ {
-    m.rchunks_exact(2).take(6)
+    m.rchunks_exact(2)
+        .take(6)
         .take_while(|pair| {
             let reply = pair[1].text();
             !super::handoff::internal_record(&reply) && !reply.starts_with("Main Chat replied: ")
@@ -172,46 +249,70 @@ fn recent_users(m: &[ChatMessage]) -> impl Iterator<Item = String> + '_ {
 /// actually said. Assistant proposals alone cannot authorize delivery.
 pub(super) fn ground_approval(m: &[ChatMessage], utterance: &str, task: String) -> Option<String> {
     use std::sync::LazyLock;
-    static DELIVERY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+    static DELIVERY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
         r"(?i)(?:^|[.,;]\s+|\s+(?:and|then|to)\s+)(?:then\s+)?(send|post|publish|share|distribute|email|forward|text|submit)\b"
-    ).unwrap());
-    static TIME: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
-        r"(?i)\b(at\s+)(1[0-2]|[1-9])(?::00)?\s*[ap]\.?m\b\.?"
-    ).unwrap());
-    static SPOKEN_CLOCK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+    ).unwrap()
+    });
+    static TIME: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(at\s+)(1[0-2]|[1-9])(?::00)?\s*[ap]\.?m\b\.?").unwrap()
+    });
+    static SPOKEN_CLOCK: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
         r"(?i)\b(?:at|time (?:to|is))\s+(1[0-2]|[1-9])(?::00)?\b(\s*(?:[ap]\.?m\b|(?:in the )?(?:morning|evening|afternoon)|at night))?"
-    ).unwrap());
+    ).unwrap()
+    });
     let users = std::iter::once(utterance.to_ascii_lowercase())
-        .chain(recent_users(m).map(|s| s.to_ascii_lowercase())).collect::<Vec<_>>();
+        .chain(recent_users(m).map(|s| s.to_ascii_lowercase()))
+        .collect::<Vec<_>>();
     let (brief, extra) = task.split_once("\n\n").unwrap_or((&task, ""));
     let mut grounded = brief;
     for action in DELIVERY.captures_iter(brief) {
         let verb = action[1].to_ascii_lowercase();
-        let requested = users.iter().find(|s| s.split_whitespace().any(|w| w == verb))
-            .is_some_and(|s| !["don't ", "do not ", "never ", "not yet", "draft only", "without "]
-                .iter().any(|negative| s.contains(negative)));
+        let requested = users
+            .iter()
+            .find(|s| s.split_whitespace().any(|w| w == verb))
+            .is_some_and(|s| {
+                ![
+                    "don't ",
+                    "do not ",
+                    "never ",
+                    "not yet",
+                    "draft only",
+                    "without ",
+                ]
+                .iter()
+                .any(|negative| s.contains(negative))
+            });
         if !requested {
             let before = brief[..action.get(0)?.start()].trim_end_matches([' ', ',', '.']);
             // Only detach a separate trailing action from an intact draft.
-            if !["draft ", "write ", "create ", "prepare ", "compose "].iter()
+            if !["draft ", "write ", "create ", "prepare ", "compose "]
+                .iter()
                 .any(|verb| before.to_ascii_lowercase().starts_with(verb))
-                || before.split_whitespace().count() < 4 || before.ends_with(" to") {
+                || before.split_whitespace().count() < 4
+                || before.ends_with(" to")
+            {
                 return None;
             }
             grounded = before;
             break;
         }
     }
-    let mut clean = TIME.replace_all(grounded, |caps: &regex::Captures<'_>| {
-        let hour = &caps[2];
-        let spoken = users.iter().flat_map(|s| SPOKEN_CLOCK.captures_iter(s))
-            .find(|spoken| &spoken[1] == hour);
-        if spoken.is_some_and(|m| m.get(2).is_none()) {
-            format!("{}{hour}", &caps[1])
-        } else {
-            caps[0].to_owned()
-        }
-    }).into_owned();
+    let mut clean = TIME
+        .replace_all(grounded, |caps: &regex::Captures<'_>| {
+            let hour = &caps[2];
+            let spoken = users
+                .iter()
+                .flat_map(|s| SPOKEN_CLOCK.captures_iter(s))
+                .find(|spoken| &spoken[1] == hour);
+            if spoken.is_some_and(|m| m.get(2).is_none()) {
+                format!("{}{hour}", &caps[1])
+            } else {
+                caps[0].to_owned()
+            }
+        })
+        .into_owned();
     if !extra.is_empty() {
         clean.push_str("\n\n");
         clean.push_str(extra);
@@ -232,29 +333,69 @@ fn preserve_format(m: &[ChatMessage], utterance: &str, mut task: String) -> Stri
     let brief = task.split("\n\n").next().unwrap_or_default();
     let topic = terms(brief);
     let recent = recent_users(m);
-    for (i, text) in std::iter::once(utterance.to_owned()).chain(recent).enumerate() {
+    for (i, text) in std::iter::once(utterance.to_owned())
+        .chain(recent)
+        .enumerate()
+    {
         let lower = text.to_ascii_lowercase();
-        if ["no length limit", "any length", "new topic", "scratch that", "forget that",
-            "different task", "ignore the length", "as long as"].iter().any(|s| lower.contains(s)) {
+        if [
+            "no length limit",
+            "any length",
+            "new topic",
+            "scratch that",
+            "forget that",
+            "different task",
+            "ignore the length",
+            "as long as",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+        {
             break;
         }
         let mut hits = LENGTH.find_iter(&lower);
         let Some(hit) = hits.next() else { continue };
-        let prefix = lower[..hit.start()].rsplit(['.', '!', '?']).next().unwrap_or("").trim();
+        let prefix = lower[..hit.start()]
+            .rsplit(['.', '!', '?'])
+            .next()
+            .unwrap_or("")
+            .trim();
         let suffix = &lower[hit.end()..];
         // Don't infer a decision from alternatives, rejected lengths, or input sizes.
-        if hits.next().is_some() || suffix.starts_with('?') || suffix.starts_with(" or ")
-            || prefix.contains(" or ") || prefix.contains(" not ") || prefix.contains("n't ")
-            || prefix.starts_with("should ") || prefix.starts_with("could ")
-            || ![" should be", " must be", "keep it", "make it", "limit it to",
-                " in", " to"].iter().any(|s| prefix.ends_with(s)) {
+        if hits.next().is_some()
+            || suffix.starts_with('?')
+            || suffix.starts_with(" or ")
+            || prefix.contains(" or ")
+            || prefix.contains(" not ")
+            || prefix.contains("n't ")
+            || prefix.starts_with("should ")
+            || prefix.starts_with("could ")
+            || ![
+                " should be",
+                " must be",
+                "keep it",
+                "make it",
+                "limit it to",
+                " in",
+                " to",
+            ]
+            .iter()
+            .any(|s| prefix.ends_with(s))
+        {
             break;
         }
-        let implicit = matches!(prefix, "make it" | "keep it" | "limit it to" | "it should be");
+        let implicit = matches!(
+            prefix,
+            "make it" | "keep it" | "limit it to" | "it should be"
+        );
         if i > 0 && topic.is_disjoint(&terms(prefix)) && !(i == 1 && implicit) {
             break;
         }
-        if !brief.to_ascii_lowercase().replace('-', " ").contains(&hit.as_str().replace('-', " ")) {
+        if !brief
+            .to_ascii_lowercase()
+            .replace('-', " ")
+            .contains(&hit.as_str().replace('-', " "))
+        {
             task.push_str("\n\nUser's latest output length requirement: ");
             task.push_str(hit.as_str());
         }
@@ -403,7 +544,10 @@ mod tests {
     #[test]
     fn followups_and_approvals_retain_the_options_before_a_correction() {
         let d = super::super::Dialogue::default();
-        d.remember("What are two indoor ideas?", "First, chess. Second, sketching.");
+        d.remember(
+            "What are two indoor ideas?",
+            "First, chess. Second, sketching.",
+        );
         d.remember("I like the second one.", "We can do that on Sunday.");
         d.remember("Make it Saturday instead.", "Saturday works.");
         let m = super::super::read_recover(&d.memory);
@@ -421,13 +565,28 @@ mod tests {
     #[test]
     fn approval_cannot_turn_drafting_into_delivery_or_guess_a_time_of_day() {
         let d = super::super::Dialogue::default();
-        d.remember("Draft a meeting notice for Thursday at 7.", "I could send it too.");
-        let check = |task: &str| ground_approval(&super::super::read_recover(&d.memory), "Go ahead", task.into());
+        d.remember(
+            "Draft a meeting notice for Thursday at 7.",
+            "I could send it too.",
+        );
+        let check = |task: &str| {
+            ground_approval(
+                &super::super::read_recover(&d.memory),
+                "Go ahead",
+                task.into(),
+            )
+        };
         let draft = check("Create a meeting notice at 7:00 PM in the library, and send it to the group.\n\nDraft only.").unwrap();
-        assert_eq!(draft, "Create a meeting notice at 7 in the library\n\nDraft only.");
+        assert_eq!(
+            draft,
+            "Create a meeting notice at 7 in the library\n\nDraft only."
+        );
         assert!(check("Send the notice to the group").is_none());
         d.remember("Please send it to the group at 7 PM.", "Okay.");
-        assert_eq!(check("Send the notice at 7 PM").unwrap(), "Send the notice at 7 PM");
+        assert_eq!(
+            check("Send the notice at 7 PM").unwrap(),
+            "Send the notice at 7 PM"
+        );
         d.remember("Actually don't send it.", "Okay.");
         assert!(check("Send the notice to the group").is_none());
     }
@@ -435,16 +594,34 @@ mod tests {
     #[test]
     fn approval_keeps_length_across_corrections_but_stops_at_task_boundaries() {
         let d = super::super::Dialogue::default();
-        d.remember("The notice should be one sentence. Wait for approval.", "Okay.");
+        d.remember(
+            "The notice should be one sentence. Wait for approval.",
+            "Okay.",
+        );
         d.remember("Move it to the library.", "Sure.");
-        let check = |task: &str| preserve_format(&super::super::read_recover(&d.memory), "Go ahead", task.into());
+        let check = |task: &str| {
+            preserve_format(
+                &super::super::read_recover(&d.memory),
+                "Go ahead",
+                task.into(),
+            )
+        };
         assert!(check("Draft the library notice").ends_with("one sentence"));
         assert_eq!(check("Draft the email"), "Draft the email");
-        assert_eq!(check("Draft a one-sentence notice"), "Draft a one-sentence notice");
-        assert_eq!(check("Draft the notice in one sentence"), "Draft the notice in one sentence");
+        assert_eq!(
+            check("Draft a one-sentence notice"),
+            "Draft a one-sentence notice"
+        );
+        assert_eq!(
+            check("Draft the notice in one sentence"),
+            "Draft the notice in one sentence"
+        );
         d.remember("Make it two lines.", "Okay.");
         assert!(check("Draft the notice").ends_with("two lines"));
-        d.remember("Go ahead.", "Sent for work, completion unconfirmed: Draft the notice");
+        d.remember(
+            "Go ahead.",
+            "Sent for work, completion unconfirmed: Draft the notice",
+        );
         assert_eq!(check("Draft the notice"), "Draft the notice");
         d.remember("Should the notice be one sentence?", "I suggest two lines.");
         assert_eq!(check("Draft the notice"), "Draft the notice");

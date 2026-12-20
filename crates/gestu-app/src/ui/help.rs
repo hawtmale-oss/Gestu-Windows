@@ -285,11 +285,7 @@ pub fn render_help_overlay(
                                     .border_color(line)
                                     .px(px(10.0))
                                     .py(px(6.0))
-                                    .child(
-                                        Input::new(search)
-                                            .appearance(false)
-                                            .bordered(false),
-                                    ),
+                                    .child(Input::new(search).appearance(false).bordered(false)),
                             ),
                     )
                     .child(list),
@@ -376,7 +372,11 @@ mod tests {
         let terms: Vec<&str> = recipes().iter().map(|e| e.term).collect();
         assert_eq!(
             terms,
-            vec!["Fix a bug", "Review before keeping", "Run something every day"]
+            vec![
+                "Fix a bug",
+                "Review before keeping",
+                "Run something every day"
+            ]
         );
         assert_eq!(recipes().len(), 3);
     }
@@ -385,7 +385,12 @@ mod tests {
     fn every_body_is_at_most_35_words() {
         for entry in glossary().iter().chain(recipes()) {
             let n = word_count(entry.body);
-            assert!(n <= 35, "{} body has {n} words: {:?}", entry.term, entry.body);
+            assert!(
+                n <= 35,
+                "{} body has {n} words: {:?}",
+                entry.term,
+                entry.body
+            );
             assert!(!entry.term.trim().is_empty());
             assert!(!entry.body.trim().is_empty());
         }

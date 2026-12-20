@@ -6,7 +6,9 @@ use crate::state::AppController;
 use crate::theme::{GestuPalette, argb_to_hsla, hairline};
 use crate::turn_runtime::{read_recover, write_recover};
 use crate::ui::tokens::GestuRadius;
-use gestu_llm::prompt::{LOCAL_MEMORY_BUDGET_CHARS, REMOTE_MEMORY_BUDGET_CHARS, memory_key_overlaps_skill};
+use gestu_llm::prompt::{
+    LOCAL_MEMORY_BUDGET_CHARS, REMOTE_MEMORY_BUDGET_CHARS, memory_key_overlaps_skill,
+};
 use gestu_storage::memory::{DailyMemoryEntry, MemoryChange, MemoryRecord};
 use gestu_storage::models::{MemoryCategory, MemoryEntry};
 use gestu_tools::common::MAX_MEMORY_TOOL_CONTENT_CHARS;
@@ -212,7 +214,10 @@ pub(super) fn rows(
                         let mut pruned = 0usize;
                         for stub in &stubs {
                             if c.memory_store
-                                .change_record(&MemoryRecord::Daily(stub.clone()), MemoryChange::Delete)
+                                .change_record(
+                                    &MemoryRecord::Daily(stub.clone()),
+                                    MemoryChange::Delete,
+                                )
                                 .is_ok()
                             {
                                 pruned += 1;
@@ -275,7 +280,9 @@ fn record_row(
             let overlap = find_overlapping_skill_id(m, enabled_skills);
             let mut flags = Vec::new();
             if char_len > MAX_MEMORY_TOOL_CONTENT_CHARS {
-                flags.push(format!("Verbose: {char_len} chars (>{MAX_MEMORY_TOOL_CONTENT_CHARS})"));
+                flags.push(format!(
+                    "Verbose: {char_len} chars (>{MAX_MEMORY_TOOL_CONTENT_CHARS})"
+                ));
             }
             if let Some(sid) = overlap {
                 flags.push(format!("Overlaps skill: /{sid}"));
@@ -284,7 +291,10 @@ fn record_row(
             let can_promote = char_len > MAX_MEMORY_TOOL_CONTENT_CHARS;
             (
                 format!("memory-{}", m.key),
-                format!("{:?} · {} · ×{} · {} chars", m.category, m.key, m.hit_count, char_len),
+                format!(
+                    "{:?} · {} · ×{} · {} chars",
+                    m.category, m.key, m.hit_count, char_len
+                ),
                 m.content.clone(),
                 "Delete this saved memory from this PC?",
                 "Saved memory deleted.",
@@ -465,7 +475,11 @@ fn record_row(
         let edit_locked = ctrl.is_feature_locked(gestu_llm::pro::ProFeature::MemoryManagement);
         actions = actions.child(action_pill_icon(
             format!("{id}-edit"),
-            Some(if edit_locked { IconName::Lock } else { IconName::Pencil }),
+            Some(if edit_locked {
+                IconName::Lock
+            } else {
+                IconName::Pencil
+            }),
             if edit_locked { "Edit · Lite+" } else { "Edit" },
             false,
             false,
@@ -509,13 +523,9 @@ fn record_row(
                         .take(120)
                         .collect();
                     let trigger = mem.key.replace('_', " ");
-                    let res = render_skill_markdown(
-                        &mem.key,
-                        &desc_preview,
-                        &[trigger],
-                        &mem.content,
-                    )
-                    .and_then(|md| c_prom.skills.install_skill(&md));
+                    let res =
+                        render_skill_markdown(&mem.key, &desc_preview, &[trigger], &mem.content)
+                            .and_then(|md| c_prom.skills.install_skill(&md));
                     match res {
                         Ok(sk) => {
                             let _ = c_prom.memory_store.forget(&mem.key);

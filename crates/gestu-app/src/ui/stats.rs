@@ -4,8 +4,8 @@
 //! 4-column desktop grid, per-model breakdown bars using `GestuDataPalette`, and collapsible
 //! newest-first response history grouped by hour/day/month.
 
+use crate::turn_runtime::{lock_recover, read_recover};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use crate::turn_runtime::{read_recover, lock_recover};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
@@ -525,8 +525,7 @@ pub fn render_stats(
                                             .text_color(argb_to_hsla(palette.on_error))
                                             .on_click(move |_, _, app| {
                                                 ctrl_reset.settings.clear_response_stats();
-                                                let mut st =
-                                                    lock_recover(&stats_state());
+                                                let mut st = lock_recover(&stats_state());
                                                 st.confirm_reset = false;
                                                 st.expanded_groups.clear();
                                                 st.expanded_seeded_for = None;
@@ -552,9 +551,7 @@ pub fn render_stats(
                                             .text_size(px(12.0))
                                             .text_color(argb_to_hsla(palette.on_surface_variant))
                                             .on_click(|_, _, app| {
-                                                lock_recover(&stats_state()
-                                                    )
-                                                    .confirm_reset = false;
+                                                lock_recover(&stats_state()).confirm_reset = false;
                                                 app.refresh_windows();
                                             })
                                             .child("Cancel"),
@@ -578,8 +575,7 @@ pub fn render_stats(
                                     .text_size(px(12.0))
                                     .text_color(argb_to_hsla(palette.on_surface_variant))
                                     .on_click(|_, _, app| {
-                                        lock_recover(&stats_state()).confirm_reset =
-                                            true;
+                                        lock_recover(&stats_state()).confirm_reset = true;
                                         app.refresh_windows();
                                     })
                                     .child(icon(
@@ -886,7 +882,11 @@ fn render_stats_dashboard(
                     format!(
                         "{} {}",
                         m.count,
-                        if m.count == 1 { "response" } else { "responses" }
+                        if m.count == 1 {
+                            "response"
+                        } else {
+                            "responses"
+                        }
                     ),
                     format!("{} in", format_tokens(m.input_tokens)),
                     format!("{} out", format_tokens(m.output_tokens)),
@@ -990,7 +990,12 @@ fn render_stats_dashboard(
                             .text_color(argb_to_hsla(palette.on_background))
                             .child("Model Breakdown"),
                     )
-                    .child(card_plate(palette).w_full().p(px(GestuSpacing::LG)).child(rows_col)),
+                    .child(
+                        card_plate(palette)
+                            .w_full()
+                            .p(px(GestuSpacing::LG))
+                            .child(rows_col),
+                    ),
             )
         })
         // Collapsible Response History
@@ -1083,7 +1088,8 @@ fn render_stats_dashboard(
                             .single()
                             .map(|dt| dt.format("%H:%M:%S").to_string())
                             .unwrap_or_else(|| "—".to_string());
-                        let model_label = format_model_display_name(&stat.service_id, &stat.model_id);
+                        let model_label =
+                            format_model_display_name(&stat.service_id, &stat.model_id);
                         let tot = stat.input_tokens.max(0) + stat.output_tokens.max(0);
                         let mut parts = vec![format!(
                             "{} in + {} out ({} tok)",
@@ -1095,8 +1101,7 @@ fn render_stats_dashboard(
                             let denom = (stat.cache_hit_tokens + stat.cache_miss_tokens)
                                 .max(stat.input_tokens)
                                 .max(1);
-                            let pct = ((stat.cache_hit_tokens.max(0) as f64 / denom as f64)
-                                * 100.0)
+                            let pct = ((stat.cache_hit_tokens.max(0) as f64 / denom as f64) * 100.0)
                                 .round() as u32;
                             parts.push(format!("cache {pct}%"));
                         }
@@ -1278,9 +1283,39 @@ mod tests {
             .unwrap()
             .timestamp_millis();
         let stats = vec![
-            mk_stat("anthropic", "claude-sonnet-4", 10_000, 2_000, 6_000, 4_000, 2_000, Some(40.0), now - 5_000),
-            mk_stat("anthropic", "claude-sonnet-4", 5_000, 1_000, 2_000, 3_000, 1_000, Some(50.0), now - 10_000),
-            mk_stat("openai", "gpt-4o-mini", 2_000, 500, 0, 2_000, 500, None, now - 20_000),
+            mk_stat(
+                "anthropic",
+                "claude-sonnet-4",
+                10_000,
+                2_000,
+                6_000,
+                4_000,
+                2_000,
+                Some(40.0),
+                now - 5_000,
+            ),
+            mk_stat(
+                "anthropic",
+                "claude-sonnet-4",
+                5_000,
+                1_000,
+                2_000,
+                3_000,
+                1_000,
+                Some(50.0),
+                now - 10_000,
+            ),
+            mk_stat(
+                "openai",
+                "gpt-4o-mini",
+                2_000,
+                500,
+                0,
+                2_000,
+                500,
+                None,
+                now - 20_000,
+            ),
         ];
 
         let filtered = filter_stats_newest_first(&stats, now - StatsInterval::Daily.window_ms());
@@ -1328,7 +1363,17 @@ mod tests {
         let stats = vec![
             mk_stat("openai", "gpt-4o", 100, 50, 0, 0, 500, Some(20.0), h15),
             mk_stat("openai", "gpt-4o", 200, 100, 0, 0, 600, Some(25.0), h14),
-            mk_stat("openai", "gpt-4o", 300, 150, 0, 0, 700, Some(30.0), prev_day),
+            mk_stat(
+                "openai",
+                "gpt-4o",
+                300,
+                150,
+                0,
+                0,
+                700,
+                Some(30.0),
+                prev_day,
+            ),
         ];
 
         let daily_groups = build_history_groups(&stats[..2], StatsInterval::Daily);
@@ -1368,10 +1413,7 @@ mod tests {
             format_model_display_name("anthropic", "claude-sonnet-4"),
             "claude-sonnet-4"
         );
-        assert_eq!(
-            format_model_display_name("zai", "gestu-free"),
-            "Gestu Free"
-        );
+        assert_eq!(format_model_display_name("zai", "gestu-free"), "Gestu Free");
 
         let stats = vec![mk_stat(
             "litert",

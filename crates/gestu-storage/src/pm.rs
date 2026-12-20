@@ -6,7 +6,7 @@
 //! created_at`): no method materializes a whole table beyond the queried
 //! set, so this layer does not worsen the whole-DB reload perf debt.
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::{ConversationStore, DbError, lock_recover};
@@ -501,7 +501,7 @@ fn insert_work_task(conn: &Connection, task: &WorkTask) -> Result<(), DbError> {
 mod tests {
     use super::*;
     use crate::models::Conversation;
-    use rusqlite::{params, Connection};
+    use rusqlite::{Connection, params};
     use std::path::PathBuf;
 
     const HEX_KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -626,7 +626,8 @@ mod tests {
         // Downgrade to the v5 shape, then reopen through the store.
         {
             let conn = store.conn.lock().unwrap();
-            conn.execute("ALTER TABLE workTaskEntity DROP COLUMN pushedAt", []).unwrap();
+            conn.execute("ALTER TABLE workTaskEntity DROP COLUMN pushedAt", [])
+                .unwrap();
             conn.execute_batch("PRAGMA user_version = 5;").unwrap();
         }
         drop(store);
@@ -786,12 +787,16 @@ mod tests {
         assert_eq!(wts[0].branch, "gestu/task-1");
         assert_eq!(wts[0].status, WorktreeStatus::Active);
         assert!(store.list_worktrees("p2").unwrap().is_empty());
-        assert!(store
-            .update_worktree_status("w1", WorktreeStatus::Missing)
-            .unwrap());
-        assert!(!store
-            .update_worktree_status("missing", WorktreeStatus::Merged)
-            .unwrap());
+        assert!(
+            store
+                .update_worktree_status("w1", WorktreeStatus::Missing)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_worktree_status("missing", WorktreeStatus::Merged)
+                .unwrap()
+        );
         let wts = store.list_worktrees("p1").unwrap();
         assert_eq!(wts[0].status, WorktreeStatus::Missing);
         assert_eq!(wts[1].status, WorktreeStatus::Active);
@@ -815,17 +820,23 @@ mod tests {
         let tasks = store.list_work_tasks("p1", None).unwrap();
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].id, "t1");
-        assert!(store
-            .list_work_tasks("p1", Some(WorkTaskStatus::Running))
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .list_work_tasks("p1", Some(WorkTaskStatus::Running))
+                .unwrap()
+                .is_empty()
+        );
 
-        assert!(store
-            .update_work_task_status("t1", WorkTaskStatus::Running)
-            .unwrap());
-        assert!(!store
-            .update_work_task_status("missing", WorkTaskStatus::Done)
-            .unwrap());
+        assert!(
+            store
+                .update_work_task_status("t1", WorkTaskStatus::Running)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_work_task_status("missing", WorkTaskStatus::Done)
+                .unwrap()
+        );
         let running = store
             .list_work_tasks("p1", Some(WorkTaskStatus::Running))
             .unwrap();
@@ -834,16 +845,18 @@ mod tests {
         assert!(running[0].updated_at >= 1300);
 
         // Links: conversation + PR
-        assert!(store
-            .update_work_task_links(
-                "t1",
-                Some("c1"),
-                Some("w1"),
-                Some("https://github.com/example/demo/pull/7"),
-                Some(7),
-                Some("abc123"),
-            )
-            .unwrap());
+        assert!(
+            store
+                .update_work_task_links(
+                    "t1",
+                    Some("c1"),
+                    Some("w1"),
+                    Some("https://github.com/example/demo/pull/7"),
+                    Some(7),
+                    Some("abc123"),
+                )
+                .unwrap()
+        );
         let linked = store.get_work_task("t1").unwrap().unwrap();
         assert_eq!(linked.conversation_id.as_deref(), Some("c1"));
         assert_eq!(linked.worktree_id.as_deref(), Some("w1"));
@@ -855,36 +868,44 @@ mod tests {
         assert_eq!(linked.base_sha.as_deref(), Some("abc123"));
 
         // Routing: preset / model fields, blank clears t2 safety preset is None already
-        assert!(store
-            .update_work_task_routing(
-                "t1",
-                Some("safe"),
-                Some("inst-1"),
-                Some("m-1"),
-                Some("deep")
-            )
-            .unwrap());
+        assert!(
+            store
+                .update_work_task_routing(
+                    "t1",
+                    Some("safe"),
+                    Some("inst-1"),
+                    Some("m-1"),
+                    Some("deep")
+                )
+                .unwrap()
+        );
         let routed = store.get_work_task("t1").unwrap().unwrap();
         assert_eq!(routed.safety_preset.as_deref(), Some("safe"));
         assert_eq!(routed.model_instance_id.as_deref(), Some("inst-1"));
         assert_eq!(routed.model_id.as_deref(), Some("m-1"));
         assert_eq!(routed.thinking_depth.as_deref(), Some("deep"));
         // Blank clears back to None.
-        assert!(store
-            .update_work_task_routing("t1", Some("  "), None, Some("m-2"), None)
-            .unwrap());
+        assert!(
+            store
+                .update_work_task_routing("t1", Some("  "), None, Some("m-2"), None)
+                .unwrap()
+        );
         let cleared = store.get_work_task("t1").unwrap().unwrap();
         assert_eq!(cleared.safety_preset, None);
         assert_eq!(cleared.model_instance_id, None);
         assert_eq!(cleared.model_id.as_deref(), Some("m-2"));
 
         // Status transition to review and back via changes-requested
-        assert!(store
-            .update_work_task_status("t2", WorkTaskStatus::AwaitingReview)
-            .unwrap());
-        assert!(store
-            .update_work_task_status("t2", WorkTaskStatus::ChangesRequested)
-            .unwrap());
+        assert!(
+            store
+                .update_work_task_status("t2", WorkTaskStatus::AwaitingReview)
+                .unwrap()
+        );
+        assert!(
+            store
+                .update_work_task_status("t2", WorkTaskStatus::ChangesRequested)
+                .unwrap()
+        );
         assert_eq!(
             store.get_work_task("t2").unwrap().unwrap().status,
             WorkTaskStatus::ChangesRequested

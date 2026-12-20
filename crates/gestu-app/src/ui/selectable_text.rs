@@ -8,9 +8,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::base::{
-    TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
-};
+use gpui_kit::base::{TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
 use gpui_kit::{
     App, BorderStyle, Bounds, Corners, CursorStyle, Edges, Element, ElementId, GlobalElementId,
     Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
@@ -89,12 +87,7 @@ impl SelectableRichText {
         self
     }
 
-    fn paint_selection(
-        layout: &TextLayout,
-        range: Range<usize>,
-        color: Hsla,
-        window: &mut Window,
-    ) {
+    fn paint_selection(layout: &TextLayout, range: Range<usize>, color: Hsla, window: &mut Window) {
         if range.is_empty() {
             return;
         }

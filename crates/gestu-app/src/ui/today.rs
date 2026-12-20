@@ -3,8 +3,8 @@
 //! Mirrors Android's `ui/today/{TodayPanel,TodayQuickStarts,TodayUiState,TodayViewModel}.kt`
 //! backed by `DailyFocusStore`, `TaskStore`, and `CommitmentStore`.
 
-use std::cell::RefCell;
 use crate::turn_runtime::{lock_recover, write_recover};
+use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -109,7 +109,11 @@ pub fn build_focus_plan_draft(items: &[DailyFocusItem]) -> Option<String> {
     if bullets.is_empty() {
         return None;
     }
-    Some(format!("{}\n\n{}", FOCUS_PLAN_INTRODUCTION.trim_end(), bullets.join("\n")))
+    Some(format!(
+        "{}\n\n{}",
+        FOCUS_PLAN_INTRODUCTION.trim_end(),
+        bullets.join("\n")
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -214,7 +218,10 @@ pub fn project_upcoming(
     let mut open_commitments = 0usize;
 
     for task in tasks {
-        if task.is_hidden || task.status != TaskStatus::Pending || task.trigger == TaskTrigger::Heartbeat {
+        if task.is_hidden
+            || task.status != TaskStatus::Pending
+            || task.trigger == TaskTrigger::Heartbeat
+        {
             continue;
         }
         pending_tasks += 1;
@@ -232,10 +239,15 @@ pub fn project_upcoming(
             timing,
             is_recurring: task.trigger == TaskTrigger::Cron || task.cron.is_some(),
             source: UpcomingSource::Automation,
-            status: if task.running_since_epoch_ms > 0 { "Run claimed" }
-                else if !scheduling_enabled { "Paused" }
-                else if task.consecutive_failures > 0 && task.trigger != TaskTrigger::Cron { "Retry" }
-                else { "Next run" },
+            status: if task.running_since_epoch_ms > 0 {
+                "Run claimed"
+            } else if !scheduling_enabled {
+                "Paused"
+            } else if task.consecutive_failures > 0 && task.trigger != TaskTrigger::Cron {
+                "Retry"
+            } else {
+                "Next run"
+            },
         });
     }
 
@@ -261,7 +273,11 @@ pub fn project_upcoming(
                 gestu_storage::models::CommitmentBasis::UserRequest => UpcomingSource::Reminder,
                 gestu_storage::models::CommitmentBasis::Promise => UpcomingSource::Commitment,
             },
-            status: if commitment.notified_at_epoch_ms.is_some() { "Notified" } else { "Due" },
+            status: if commitment.notified_at_epoch_ms.is_some() {
+                "Notified"
+            } else {
+                "Due"
+            },
         });
     }
 
@@ -394,7 +410,9 @@ fn submit_focus_item(
                     format!("Focus item is too long ({actual}/{max} characters).")
                 }
                 DailyFocusError::UnfinishedLimitReached { max } => {
-                    format!("Limit of {max} open focus items reached. Complete or remove one first.")
+                    format!(
+                        "Limit of {max} open focus items reached. Complete or remove one first."
+                    )
                 }
             };
             let mut st = lock_recover(&today_state());
@@ -583,7 +601,11 @@ fn render_today_body(
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(if compact { GestuSpacing::MD } else { GestuSpacing::LG }))
+        .gap(px(if compact {
+            GestuSpacing::MD
+        } else {
+            GestuSpacing::LG
+        }))
         // Segmented Tab Switcher (Personal Focus | Upcoming)
         .child(
             div()
@@ -803,7 +825,9 @@ fn render_focus_section(
             .into_any_element()
     } else {
         div()
-            .id(SharedString::from(format!("today-focus-input-init-{scope}")))
+            .id(SharedString::from(format!(
+                "today-focus-input-init-{scope}"
+            )))
             .flex_1()
             .min_w_0()
             .cursor_text()
@@ -817,8 +841,7 @@ fn render_focus_section(
             .text_color(argb_alpha(palette.on_surface_variant, 0.78))
             .on_mouse_down(MouseButton::Left, move |_, window, app| {
                 let ent = app.new(|cx_in| {
-                    InputState::new(window, cx_in)
-                        .placeholder("Add a focus item for today...")
+                    InputState::new(window, cx_in).placeholder("Add a focus item for today...")
                 });
                 let fh = ent.read(app).focus_handle(app);
                 fh.focus(window, app);
@@ -1207,7 +1230,10 @@ fn render_focus_row(
         // Checkbox + Text toggle target
         .child(
             div()
-                .id(SharedString::from(format!("focus-toggle-{scope}-{}", item.id)))
+                .id(SharedString::from(format!(
+                    "focus-toggle-{scope}-{}",
+                    item.id
+                )))
                 .flex_1()
                 .min_w_0()
                 .cursor_pointer()
@@ -1280,7 +1306,10 @@ fn render_focus_row(
                 .gap(px(4.0))
                 .child(
                     div()
-                        .id(SharedString::from(format!("focus-del-yes-{scope}-{}", item.id)))
+                        .id(SharedString::from(format!(
+                            "focus-del-yes-{scope}-{}",
+                            item.id
+                        )))
                         .cursor_pointer()
                         .px(px(8.0))
                         .py(px(3.0))
@@ -1300,7 +1329,10 @@ fn render_focus_row(
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("focus-del-no-{scope}-{}", item.id)))
+                        .id(SharedString::from(format!(
+                            "focus-del-no-{scope}-{}",
+                            item.id
+                        )))
                         .cursor_pointer()
                         .px(px(6.0))
                         .py(px(3.0))
@@ -1317,7 +1349,10 @@ fn render_focus_row(
                 .into_any_element()
         } else {
             div()
-                .id(SharedString::from(format!("focus-del-ask-{scope}-{}", item.id)))
+                .id(SharedString::from(format!(
+                    "focus-del-ask-{scope}-{}",
+                    item.id
+                )))
                 .cursor_pointer()
                 .flex_shrink_0()
                 .w(px(26.0))
@@ -1328,8 +1363,7 @@ fn render_focus_row(
                 .items_center()
                 .justify_center()
                 .on_click(move |_, _, app| {
-                    lock_recover(&today_state()).confirm_delete_id =
-                        Some(item_id_ask.clone());
+                    lock_recover(&today_state()).confirm_delete_id = Some(item_id_ask.clone());
                     app.refresh_windows();
                 })
                 .child(icon(
@@ -1703,17 +1737,16 @@ fn render_everyday_drafts(
 
     let mut grid = div().w_full().flex().flex_col().gap(px(GestuSpacing::SM));
     for chunk in visible_starters.chunks(2) {
-        let mut row = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .gap(px(GestuSpacing::SM));
+        let mut row = div().w_full().flex().flex_row().gap(px(GestuSpacing::SM));
         for starter in chunk {
             let is_selected = view.preview_quickstart_id == Some(starter.id);
             let sid = starter.id;
             row = row.child(
                 div()
-                    .id(SharedString::from(format!("today-qs-{scope}-{}", starter.id)))
+                    .id(SharedString::from(format!(
+                        "today-qs-{scope}-{}",
+                        starter.id
+                    )))
                     .flex_1()
                     .min_w_0()
                     .cursor_pointer()
@@ -1978,7 +2011,12 @@ mod tests {
         }
     }
 
-    fn sample_commitment(id: &str, text: &str, due_at: i64, status: CommitmentStatus) -> Commitment {
+    fn sample_commitment(
+        id: &str,
+        text: &str,
+        due_at: i64,
+        status: CommitmentStatus,
+    ) -> Commitment {
         Commitment {
             id: id.to_string(),
             text: text.to_string(),
@@ -2066,12 +2104,27 @@ mod tests {
         let tasks = vec![
             sample_task("t1", "Overdue sync", now_ms - 3_600_000, TaskTrigger::Time),
             sample_task("t2", "Due right now", now_ms + 60_000, TaskTrigger::Cron),
-            sample_task("t3", "Afternoon wrap", now_ms + 2 * 3_600_000, TaskTrigger::Time),
-            sample_task("t4", "Two days out", now_ms + 48 * 3_600_000, TaskTrigger::Time),
+            sample_task(
+                "t3",
+                "Afternoon wrap",
+                now_ms + 2 * 3_600_000,
+                TaskTrigger::Time,
+            ),
+            sample_task(
+                "t4",
+                "Two days out",
+                now_ms + 48 * 3_600_000,
+                TaskTrigger::Time,
+            ),
             sample_task("hb", "Hidden heartbeat", now_ms, TaskTrigger::Heartbeat),
         ];
         let commitments = vec![
-            sample_commitment("c1", "Send follow-up", now_ms + 3 * 3_600_000, CommitmentStatus::Open),
+            sample_commitment(
+                "c1",
+                "Send follow-up",
+                now_ms + 3 * 3_600_000,
+                CommitmentStatus::Open,
+            ),
             sample_commitment("c2", "Already done", now_ms - 1000, CommitmentStatus::Done),
         ];
 
@@ -2084,8 +2137,16 @@ mod tests {
         promise.notified_at_epoch_ms = Some(now_ms);
         let reminders = project_upcoming(&[], &[commitments[0].clone(), promise], false, now_ms, 3);
         let items = &reminders.buckets[0].items;
-        assert!(items.iter().any(|i| i.source == UpcomingSource::Reminder && i.status == "Due"));
-        assert!(items.iter().any(|i| i.source == UpcomingSource::Commitment && i.status == "Notified"));
+        assert!(
+            items
+                .iter()
+                .any(|i| i.source == UpcomingSource::Reminder && i.status == "Due")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.source == UpcomingSource::Commitment && i.status == "Notified")
+        );
         assert_eq!(proj.pending_tasks, 4);
         assert_eq!(proj.open_commitments, 1);
         assert_eq!(proj.overdue_count, 1);

@@ -216,7 +216,10 @@ pub struct HardwareAdvisor {
 
 impl HardwareAdvisor {
     pub fn format_text(&self) -> String {
-        let mut out = format!("{}\n{}\n{}", self.tier_title, self.memory_line, self.summary);
+        let mut out = format!(
+            "{}\n{}\n{}",
+            self.tier_title, self.memory_line, self.summary
+        );
         if !self.recommended_models.is_empty() {
             out.push_str("\nBest-fit models: ");
             out.push_str(&self.recommended_models.join(" · "));
@@ -543,8 +546,18 @@ mod tests {
         };
         let adv_mid = advise_hardware(mid_gpu, 1536);
         assert_eq!(adv_mid.tier, HardwareTier::MidrangeGpu);
-        assert!(adv_mid.recommended_models.iter().any(|m| m.contains("GGUF")));
-        assert!(adv_mid.recommended_models.iter().any(|m| m.contains("Gemma 4 26B-A4B")));
+        assert!(
+            adv_mid
+                .recommended_models
+                .iter()
+                .any(|m| m.contains("GGUF"))
+        );
+        assert!(
+            adv_mid
+                .recommended_models
+                .iter()
+                .any(|m| m.contains("Gemma 4 26B-A4B"))
+        );
         assert!(adv_mid.capabilities.iter().any(|c| c.contains("MoE")));
     }
 
@@ -581,8 +594,20 @@ mod tests {
             ram: Memory::new(16384, 10500).unwrap(),
             gpu: None,
         };
-        let ctx_cpu = recommend_auto_context(laptop, 5120, 0, &attn, weights::CacheType::F16, 0, false, 1536);
-        assert!(ctx_cpu <= 8_192, "expected <= 8192 on 16 GB CPU laptop, got {ctx_cpu}");
+        let ctx_cpu = recommend_auto_context(
+            laptop,
+            5120,
+            0,
+            &attn,
+            weights::CacheType::F16,
+            0,
+            false,
+            1536,
+        );
+        assert!(
+            ctx_cpu <= 8_192,
+            "expected <= 8192 on 16 GB CPU laptop, got {ctx_cpu}"
+        );
         assert!(ctx_cpu >= 2_048);
 
         // 12 GB RTX 3080 Ti + 32 GB RAM running a 7 GiB model -> comfortably gets 16K–32K.
@@ -590,7 +615,19 @@ mod tests {
             ram: Memory::new(32768, 22000).unwrap(),
             gpu: Memory::new(12288, 11000),
         };
-        let ctx_gpu = recommend_auto_context(desktop, 7168, 0, &attn, weights::CacheType::Q8, 99, false, 1536);
-        assert!(ctx_gpu >= 16_384, "expected >= 16384 on 12 GB GPU desktop, got {ctx_gpu}");
+        let ctx_gpu = recommend_auto_context(
+            desktop,
+            7168,
+            0,
+            &attn,
+            weights::CacheType::Q8,
+            99,
+            false,
+            1536,
+        );
+        assert!(
+            ctx_gpu >= 16_384,
+            "expected >= 16384 on 12 GB GPU desktop, got {ctx_gpu}"
+        );
     }
 }

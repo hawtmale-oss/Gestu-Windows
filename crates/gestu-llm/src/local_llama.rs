@@ -28,12 +28,11 @@ use crate::local_models::{
     LocalModelFormat, discover_unified_local_model_entries_in, resolve_local_model_in,
 };
 use crate::messages::{
-    MAX_REQUEST_MESSAGE_CHARS, OpenAIMessage, cap_for_request,
-    sanitize_tool_messages, split_attachments, to_openai_message, unconsumable_note,
-    with_current_time,
+    MAX_REQUEST_MESSAGE_CHARS, OpenAIMessage, cap_for_request, sanitize_tool_messages,
+    split_attachments, to_openai_message, unconsumable_note, with_current_time,
 };
+use crate::runtime_memory::{self, MemoryEvents, Monitor};
 use crate::sse::SseDecoder;
-use crate::runtime_memory::{self, Monitor, MemoryEvents};
 use crate::stream::{
     LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkingDepth, TokenUsage,
     ToolSchema,
@@ -59,9 +58,16 @@ pub const MIN_CONTEXT_TOKENS: u32 = 1_024;
 pub const DEFAULT_CONTEXT_TOKENS: u32 = 32_768;
 pub const MAX_CONTEXT_TOKENS: u32 = 131_072;
 pub const CONTEXT_PRESETS: &[(i32, &str)] = &[
-    (0, "Auto"), (2048, "2k"), (4096, "4k"), (8192, "8k"),
-    (16384, "16k"), (24576, "24k"), (32768, "32k"),
-    (49152, "49k"), (65536, "65k"), (131072, "128k"),
+    (0, "Auto"),
+    (2048, "2k"),
+    (4096, "4k"),
+    (8192, "8k"),
+    (16384, "16k"),
+    (24576, "24k"),
+    (32768, "32k"),
+    (49152, "49k"),
+    (65536, "65k"),
+    (131072, "128k"),
 ];
 pub const RECOMMENDED_MAX_CONTEXT_TOKENS: u32 = 49_152;
 pub const RECOMMENDED_CONTEXT_ALIGNMENT_TOKENS: u32 = 4_096;
@@ -120,7 +126,9 @@ pub enum LocalLlamaError {
     #[error("This local model is paused. Load it in Settings → Local AI to switch models.")]
     Paused,
 
-    #[error("llama-server executable not found. Choose llama-server.exe in Settings under Local AI or repair the installation.")]
+    #[error(
+        "llama-server executable not found. Choose llama-server.exe in Settings under Local AI or repair the installation."
+    )]
     ExecutableNotFound,
 
     #[error("No local GGUF model found for '{0}'")]
@@ -401,10 +409,7 @@ pub fn catalog_models() -> Vec<LocalModelEntry> {
 
 /// True when `file_name` ends with `.gguf` (case-insensitive) and has a stem before the dot.
 pub fn is_gguf_extension(file_name: &str) -> bool {
-    let base = file_name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(file_name);
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let Some((stem, ext)) = base.rsplit_once('.') else {
         return false;
     };
@@ -521,11 +526,9 @@ pub fn find_mmproj_file(model_file: &Path) -> Option<PathBuf> {
             .map(|e| e.path())
             .filter(|p| {
                 p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| {
-                            is_mmproj_filename(n) && n.to_ascii_lowercase() != model_name_lower
-                        })
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        is_mmproj_filename(n) && n.to_ascii_lowercase() != model_name_lower
+                    })
             })
             .collect();
         matches.sort();
@@ -577,7 +580,10 @@ pub fn discover_gguf_models(models_dir: &Path) -> Vec<DownloadedLocalModel> {
 /// User folders are read in place (nothing is copied) and searched
 /// [`MODEL_FOLDER_SCAN_DEPTH`] levels deep, so a library such as `E:\Models\<family>\*.gguf`
 /// is found without importing multi-gigabyte files into the app data folder.
-pub fn discover_gguf_models_in(models_dir: &Path, extra_dirs: &[PathBuf]) -> Vec<DownloadedLocalModel> {
+pub fn discover_gguf_models_in(
+    models_dir: &Path,
+    extra_dirs: &[PathBuf],
+) -> Vec<DownloadedLocalModel> {
     let mut dirs_to_scan = Vec::new();
     if models_dir.is_dir() {
         collect_scan_dirs(models_dir, 2, &mut dirs_to_scan);
@@ -781,7 +787,8 @@ pub fn delete_local_model(
     };
 
     // Guard against deleting anything outside models_dir.
-    let canonical_root = std::fs::canonicalize(models_dir).unwrap_or_else(|_| models_dir.to_path_buf());
+    let canonical_root =
+        std::fs::canonicalize(models_dir).unwrap_or_else(|_| models_dir.to_path_buf());
     let canonical_target =
         std::fs::canonicalize(&target.file_path).unwrap_or_else(|_| target.file_path.clone());
     if !canonical_target.starts_with(&canonical_root) {
@@ -792,7 +799,8 @@ pub fn delete_local_model(
 
     std::fs::remove_file(&target.file_path)?;
     if let Some(parent) = target.file_path.parent() {
-        let source_sidecar = parent.join(format!("{}{SOURCE_DIR_SIDECAR_SUFFIX}", target.file_name));
+        let source_sidecar =
+            parent.join(format!("{}{SOURCE_DIR_SIDECAR_SUFFIX}", target.file_name));
         let sha_sidecar = parent.join(format!("{}.sha256", target.file_name));
         let _ = std::fs::remove_file(source_sidecar);
         let _ = std::fs::remove_file(sha_sidecar);
@@ -984,7 +992,11 @@ impl LlamaLaunchConfig {
             vision_projector_enabled: self.vision_projector_enabled,
             idle_unload_minutes: self.idle_unload_minutes,
             server_executable_path: self.server_executable_path.trim().to_string(),
-            external_server_url: self.external_server_url.trim().trim_end_matches('/').to_string(),
+            external_server_url: self
+                .external_server_url
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
             external_server_api_key: self.external_server_api_key.trim().to_string(),
             share_on_lan: self.share_on_lan,
             lan_api_key: self.lan_api_key.trim().to_string(),
@@ -1122,8 +1134,7 @@ impl LlamaLaunchConfig {
             }
 
             let wants_kv_quant = cfg.kv_cache_quant != KvCacheQuant::F16;
-            if (cfg.flash_attention || wants_kv_quant)
-                && !has_extra_flag(&["-fa", "--flash-attn"])
+            if (cfg.flash_attention || wants_kv_quant) && !has_extra_flag(&["-fa", "--flash-attn"])
             {
                 args.push("-fa".into());
                 args.push("on".into());
@@ -1251,10 +1262,7 @@ fn probe_dir_for_llama(dir: &Path, include_app_llama: bool) -> Option<PathBuf> {
     if !dir.is_dir() {
         return None;
     }
-    let mut subdirs = vec![
-        dir.join("llama"),
-        dir.join("llama").join("bin"),
-    ];
+    let mut subdirs = vec![dir.join("llama"), dir.join("llama").join("bin")];
     if include_app_llama {
         subdirs.push(dir.join("app").join("llama"));
     }
@@ -1292,13 +1300,10 @@ pub const MIN_BONSAI_LLAMA_BUILD: u32 = 11_556;
 pub const MIN_QWEN4_LLAMA_BUILD: u32 = 13_269;
 
 fn is_qwen4_model_path(model: &Path) -> bool {
-    model
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| {
-            let lower = n.to_ascii_lowercase();
-            lower.contains("qwen4") || lower.contains("qwen3.8")
-        })
+    model.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+        let lower = n.to_ascii_lowercase();
+        lower.contains("qwen4") || lower.contains("qwen3.8")
+    })
 }
 
 fn llama_build(banner: &str) -> Option<u32> {
@@ -1307,7 +1312,12 @@ fn llama_build(banner: &str) -> Option<u32> {
         if let Some((_, build)) = version.split_once("(build ") {
             return build.split([',', ')', ' ']).next()?.parse().ok();
         }
-        version.split_whitespace().next()?.trim_start_matches('b').parse().ok()
+        version
+            .split_whitespace()
+            .next()?
+            .trim_start_matches('b')
+            .parse()
+            .ok()
     })
 }
 
@@ -1350,7 +1360,11 @@ async fn probe_llama_server_build_async(exe: &Path) -> Option<u32> {
 /// Checks whether the selected `llama-server` build meets known minimum requirements for
 /// newer model families (e.g. Ternary Bonsai 2.5 Q2_0 Hadamard support, Qwen4 `qwen4exp`).
 fn check_runner_build_advisory(build: Option<u32>, model: &Path) -> Result<(), LocalLlamaError> {
-    let name = model.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let name = model
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
     let required = if name.contains("ternary-bonsai-2.5-27b") && name.contains("q2_0") {
         Some(("Ternary Bonsai 2.5 27B Q2_0", MIN_BONSAI_LLAMA_BUILD))
     } else if is_qwen4_model_path(model) {
@@ -1560,7 +1574,9 @@ pub fn detect_lan_ipv4() -> Option<String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("1.1.1.1:80").ok()?;
     match sock.local_addr().ok()?.ip() {
-        std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4.to_string()),
+        std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => {
+            Some(v4.to_string())
+        }
         _ => None,
     }
 }
@@ -1614,31 +1630,42 @@ pub fn select_llama_release_asset_urls(
     let mut chosen = Vec::new();
     match backend {
         LlamaRuntimeBackend::Cuda124 => {
-            let main = find_matching(&|n| {
-                n.contains("bin-win-cuda-12.4-x64") && !n.contains("cudart")
-            })
-            .or_else(|| {
-                find_matching(&|n| n.contains("bin-win-cuda") && n.contains("x64") && !n.contains("cudart"))
-            })
-            .ok_or_else(|| "No Windows x64 CUDA release zip found in latest llama.cpp release.".to_string())?;
+            let main =
+                find_matching(&|n| n.contains("bin-win-cuda-12.4-x64") && !n.contains("cudart"))
+                    .or_else(|| {
+                        find_matching(&|n| {
+                            n.contains("bin-win-cuda") && n.contains("x64") && !n.contains("cudart")
+                        })
+                    })
+                    .ok_or_else(|| {
+                        "No Windows x64 CUDA release zip found in latest llama.cpp release."
+                            .to_string()
+                    })?;
             chosen.push(main);
-            if let Some(cudart) = find_matching(&|n| {
-                n.contains("cudart") && n.contains("win-cuda-12.4-x64")
-            })
-            .or_else(|| find_matching(&|n| n.contains("cudart") && n.contains("win-cuda") && n.contains("x64")))
+            if let Some(cudart) =
+                find_matching(&|n| n.contains("cudart") && n.contains("win-cuda-12.4-x64")).or_else(
+                    || {
+                        find_matching(&|n| {
+                            n.contains("cudart") && n.contains("win-cuda") && n.contains("x64")
+                        })
+                    },
+                )
             {
                 chosen.push(cudart);
             }
         }
         LlamaRuntimeBackend::Vulkan => {
-            let main = find_matching(&|n| n.contains("bin-win-vulkan-x64"))
-                .ok_or_else(|| "No Windows x64 Vulkan release zip found in latest llama.cpp release.".to_string())?;
+            let main = find_matching(&|n| n.contains("bin-win-vulkan-x64")).ok_or_else(|| {
+                "No Windows x64 Vulkan release zip found in latest llama.cpp release.".to_string()
+            })?;
             chosen.push(main);
         }
         LlamaRuntimeBackend::Cpu => {
             let main = find_matching(&|n| n.contains("bin-win-cpu-x64"))
                 .or_else(|| find_matching(&|n| n.contains("win-avx2-x64")))
-                .ok_or_else(|| "No Windows x64 CPU release zip found in latest llama.cpp release.".to_string())?;
+                .ok_or_else(|| {
+                    "No Windows x64 CPU release zip found in latest llama.cpp release.".to_string()
+                })?;
             chosen.push(main);
         }
     }
@@ -1654,7 +1681,11 @@ pub fn select_latest_llama_release_for_backend(
 ) -> Result<(String, Vec<(String, String)>), String> {
     let mut last_err: Option<String> = None;
     for release in releases {
-        if release.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if release
+            .get("draft")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
             continue;
         }
         let tag = release
@@ -1740,41 +1771,46 @@ pub async fn install_latest_llama_server(
     }
 
     let install_dir = target_dir.to_path_buf();
-    let (exe_path, files_extracted) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, usize), String> {
-        std::fs::create_dir_all(&install_dir)
-            .map_err(|e| format!("Failed creating {}: {e}", install_dir.display()))?;
-        // Remove any legacy bundled CPU marker when installing a real runtime.
-        let _ = std::fs::remove_file(install_dir.join("gestu-cpu-only.txt"));
-        let mut extracted = 0usize;
-        for zip_bytes in raw_zips {
-            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
-                .map_err(|e| format!("Invalid llama.cpp zip archive: {e}"))?;
-            for i in 0..archive.len() {
-                let mut entry = archive
-                    .by_index(i)
-                    .map_err(|e| format!("Zip entry read error: {e}"))?;
-                if entry.is_dir() {
-                    continue;
+    let (exe_path, files_extracted) =
+        tokio::task::spawn_blocking(move || -> Result<(PathBuf, usize), String> {
+            std::fs::create_dir_all(&install_dir)
+                .map_err(|e| format!("Failed creating {}: {e}", install_dir.display()))?;
+            // Remove any legacy bundled CPU marker when installing a real runtime.
+            let _ = std::fs::remove_file(install_dir.join("gestu-cpu-only.txt"));
+            let mut extracted = 0usize;
+            for zip_bytes in raw_zips {
+                let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+                    .map_err(|e| format!("Invalid llama.cpp zip archive: {e}"))?;
+                for i in 0..archive.len() {
+                    let mut entry = archive
+                        .by_index(i)
+                        .map_err(|e| format!("Zip entry read error: {e}"))?;
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    let Some(fname) = Path::new(entry.name()).file_name().map(|s| s.to_owned())
+                    else {
+                        continue;
+                    };
+                    let out_path = install_dir.join(fname);
+                    let mut out_file = std::fs::File::create(&out_path)
+                        .map_err(|e| format!("Failed writing {}: {e}", out_path.display()))?;
+                    std::io::copy(&mut entry, &mut out_file)
+                        .map_err(|e| format!("Failed extracting {}: {e}", out_path.display()))?;
+                    extracted += 1;
                 }
-                let Some(fname) = Path::new(entry.name()).file_name().map(|s| s.to_owned()) else {
-                    continue;
-                };
-                let out_path = install_dir.join(fname);
-                let mut out_file = std::fs::File::create(&out_path)
-                    .map_err(|e| format!("Failed writing {}: {e}", out_path.display()))?;
-                std::io::copy(&mut entry, &mut out_file)
-                    .map_err(|e| format!("Failed extracting {}: {e}", out_path.display()))?;
-                extracted += 1;
             }
-        }
-        let exe = install_dir.join("llama-server.exe");
-        if !exe.is_file() {
-            return Err(format!("llama-server.exe not found after extracting to {}", install_dir.display()));
-        }
-        Ok((exe, extracted))
-    })
-    .await
-    .map_err(|e| format!("Runtime extraction task failed: {e}"))??;
+            let exe = install_dir.join("llama-server.exe");
+            if !exe.is_file() {
+                return Err(format!(
+                    "llama-server.exe not found after extracting to {}",
+                    install_dir.display()
+                ));
+            }
+            Ok((exe, extracted))
+        })
+        .await
+        .map_err(|e| format!("Runtime extraction task failed: {e}"))??;
 
     Ok(LlamaRuntimeInstallResult {
         tag,
@@ -1894,7 +1930,11 @@ pub struct LocalLlamaEngine {
 }
 
 fn basalt_overrides_from_llama_cfg(cfg: &LlamaLaunchConfig) -> (u32, String) {
-    let ctx = if cfg.auto_context { 0 } else { cfg.context_tokens };
+    let ctx = if cfg.auto_context {
+        0
+    } else {
+        cfg.context_tokens
+    };
     let kv = match cfg.kv_cache_quant {
         KvCacheQuant::F16 => "fp16".to_string(),
         KvCacheQuant::Q8_0 | KvCacheQuant::Q4_0 => "fp8".to_string(),
@@ -1934,7 +1974,7 @@ impl LocalLlamaEngine {
                     DEFAULT_EXTERNAL_ATTACH_TIMEOUT.as_millis() as i64,
                 ),
                 health_poll_interval_ms: AtomicI64::new(
-                    DEFAULT_HEALTH_POLL_INTERVAL.as_millis() as i64,
+                    DEFAULT_HEALTH_POLL_INTERVAL.as_millis() as i64
                 ),
                 idle_unload_override_ms: AtomicI64::new(0),
                 lifecycle: AsyncMutex::new(ManagedServerState::default()),
@@ -2018,7 +2058,9 @@ impl LocalLlamaEngine {
     /// Overrides the idle-unload timer duration (for deterministic testing). `None` restores config minutes.
     pub fn with_idle_unload_override(self, duration: Option<Duration>) -> Self {
         let ms = duration.map(|d| d.as_millis().max(1) as i64).unwrap_or(0);
-        self.inner.idle_unload_override_ms.store(ms, Ordering::SeqCst);
+        self.inner
+            .idle_unload_override_ms
+            .store(ms, Ordering::SeqCst);
         self
     }
 
@@ -2044,7 +2086,10 @@ impl LocalLlamaEngine {
             cfg.vram_headroom_mb = cfg.vram_headroom_mb.max(SAFE_MODE_VRAM_HEADROOM_MB);
             let has_ub = cfg.extra_args.iter().any(|a| {
                 let low = a.to_ascii_lowercase();
-                low == "-ub" || low == "--ubatch-size" || low.starts_with("-ub=") || low.starts_with("--ubatch-size=")
+                low == "-ub"
+                    || low == "--ubatch-size"
+                    || low.starts_with("-ub=")
+                    || low.starts_with("--ubatch-size=")
             });
             if !has_ub {
                 cfg.extra_args.push("-ub".into());
@@ -2057,7 +2102,9 @@ impl LocalLlamaEngine {
     pub fn update_config(&self, config: LlamaLaunchConfig) {
         let normalized = config.normalized();
         let (basalt_ctx, basalt_kv) = basalt_overrides_from_llama_cfg(&normalized);
-        self.inner.basalt.set_launch_overrides(basalt_ctx, basalt_kv);
+        self.inner
+            .basalt
+            .set_launch_overrides(basalt_ctx, basalt_kv);
         *write_recover(&self.inner.config) = normalized;
     }
 
@@ -2093,7 +2140,10 @@ impl LocalLlamaEngine {
         discover_local_model_entries_in(&cfg.effective_models_dir(), &cfg.extra_model_dirs)
     }
 
-    pub fn import_model(&self, source_path: &Path) -> Result<DownloadedLocalModel, LocalLlamaError> {
+    pub fn import_model(
+        &self,
+        source_path: &Path,
+    ) -> Result<DownloadedLocalModel, LocalLlamaError> {
         import_gguf_model(source_path, &self.config().effective_models_dir())
     }
 
@@ -2146,7 +2196,13 @@ impl LocalLlamaEngine {
             .store(Utc::now().timestamp_millis(), Ordering::SeqCst);
     }
 
-    fn update_status_from_state(&self, state: &ManagedServerState, engine_state: LocalEngineState, last_error: Option<String>, redacted_args: Option<Vec<String>>) {
+    fn update_status_from_state(
+        &self,
+        state: &ManagedServerState,
+        engine_state: LocalEngineState,
+        last_error: Option<String>,
+        redacted_args: Option<Vec<String>>,
+    ) {
         let mut s = write_recover(&self.inner.status);
         s.state = engine_state;
         s.active_model_id = state.active_model_id.clone();
@@ -2177,7 +2233,8 @@ impl LocalLlamaEngine {
             _ = wait_for_cancelled(cancel_rx) => return Err(LocalLlamaError::Cancelled),
             guard = self.inner.inference_lock.lock() => guard,
         };
-        self.ensure_started_locked(model_id_or_path, cancel_rx).await
+        self.ensure_started_locked(model_id_or_path, cancel_rx)
+            .await
     }
 
     async fn ensure_started_locked(
@@ -2215,16 +2272,14 @@ impl LocalLlamaEngine {
             return match resolved.format {
                 LocalModelFormat::Basalt => {
                     self.inner.safetensors.shutdown().await;
-                    *write_recover(&self.inner.active_format) =
-                        LocalModelFormat::Basalt;
+                    *write_recover(&self.inner.active_format) = LocalModelFormat::Basalt;
                     self.inner
                         .basalt
                         .ensure_started(&resolved.file_path, cancel_rx)
                         .await
                 }
                 LocalModelFormat::SafeTensors => {
-                    *write_recover(&self.inner.active_format) =
-                        LocalModelFormat::SafeTensors;
+                    *write_recover(&self.inner.active_format) = LocalModelFormat::SafeTensors;
                     self.inner
                         .safetensors
                         .ensure_started(&resolved.file_path, Some(&self.inner.basalt), cancel_rx)
@@ -2256,12 +2311,21 @@ impl LocalLlamaEngine {
                 return Ok(self.status_snapshot());
             }
             Self::shutdown_state_locked(&mut state, &self.inner.logs, true).await;
-            self.update_status_from_state(&state, LocalEngineState::Initializing, None, Some(Vec::new()));
+            self.update_status_from_state(
+                &state,
+                LocalEngineState::Initializing,
+                None,
+                Some(Vec::new()),
+            );
             self.record_log(
                 LocalEngineLogSource::Lifecycle,
                 &format!(
                     "attaching to external llama-server at {external}{}",
-                    if ext_key.is_some() { " (with Bearer auth)" } else { "" }
+                    if ext_key.is_some() {
+                        " (with Bearer auth)"
+                    } else {
+                        ""
+                    }
                 ),
             );
             let timeout = Duration::from_millis(
@@ -2320,8 +2384,9 @@ impl LocalLlamaEngine {
         // 2. Resolve the requested `.gguf` file on disk.
         let cuda_safe_mode = self.is_cuda_safe_mode();
         let models_dir = cfg.effective_models_dir();
-        let model_path = resolve_model_path_in(&models_dir, &cfg.extra_model_dirs, model_id_or_path)
-            .ok_or_else(|| LocalLlamaError::ModelNotFound(model_id_or_path.to_string()))?;
+        let model_path =
+            resolve_model_path_in(&models_dir, &cfg.extra_model_dirs, model_id_or_path)
+                .ok_or_else(|| LocalLlamaError::ModelNotFound(model_id_or_path.to_string()))?;
         let canonical_model = strip_windows_verbatim_prefix(
             &std::fs::canonicalize(&model_path).unwrap_or_else(|_| model_path.clone()),
         );
@@ -2405,26 +2470,24 @@ impl LocalLlamaEngine {
             None
         };
 
-        let candidates: Vec<(i32, HardwareBackend)> = if cfg.gpu_layers == 0 || is_bundled_cpu_runner(&exe) {
-            vec![(0, HardwareBackend::Cpu)]
-        } else if cfg.cpu_fallback {
-            vec![
-                (cfg.gpu_layers, HardwareBackend::Gpu),
-                (0, HardwareBackend::Cpu),
-            ]
-        } else {
-            vec![(cfg.gpu_layers, HardwareBackend::Gpu)]
-        };
+        let candidates: Vec<(i32, HardwareBackend)> =
+            if cfg.gpu_layers == 0 || is_bundled_cpu_runner(&exe) {
+                vec![(0, HardwareBackend::Cpu)]
+            } else if cfg.cpu_fallback {
+                vec![
+                    (cfg.gpu_layers, HardwareBackend::Gpu),
+                    (0, HardwareBackend::Cpu),
+                ]
+            } else {
+                vec![(cfg.gpu_layers, HardwareBackend::Gpu)]
+            };
 
         let start_port = self.inner.base_start_port.load(Ordering::SeqCst) as u16;
-        let health_timeout = Duration::from_millis(
-            self.inner.health_timeout_ms.load(Ordering::SeqCst) as u64,
-        );
-        let poll_interval = Duration::from_millis(
-            self.inner.health_poll_interval_ms.load(Ordering::SeqCst) as u64,
-        );
-        let pid_cb = read_recover(&self.inner.on_child_spawned)
-            .clone();
+        let health_timeout =
+            Duration::from_millis(self.inner.health_timeout_ms.load(Ordering::SeqCst) as u64);
+        let poll_interval =
+            Duration::from_millis(self.inner.health_poll_interval_ms.load(Ordering::SeqCst) as u64);
+        let pid_cb = read_recover(&self.inner.on_child_spawned).clone();
 
         let mut mmproj_failed = false;
         let mut optional_flags_unsupported = false;
@@ -2435,11 +2498,20 @@ impl LocalLlamaEngine {
             let mut try_with_mmproj = mmproj_file.is_some() && !mmproj_failed;
             loop {
                 if is_cancelled(cancel_rx) {
-                    self.update_status_from_state(&state, LocalEngineState::Uninitialized, None, None);
+                    self.update_status_from_state(
+                        &state,
+                        LocalEngineState::Uninitialized,
+                        None,
+                        None,
+                    );
                     return Err(LocalLlamaError::Cancelled);
                 }
 
-                let projector = if try_with_mmproj { mmproj_file.as_ref() } else { None };
+                let projector = if try_with_mmproj {
+                    mmproj_file.as_ref()
+                } else {
+                    None
+                };
                 let adapted = crate::model_fit::adapt_gguf_launch(
                     model_path.clone(),
                     projector.cloned(),
@@ -2449,7 +2521,12 @@ impl LocalLlamaEngine {
                 )
                 .await;
                 if is_cancelled(cancel_rx) {
-                    self.update_status_from_state(&state, LocalEngineState::Uninitialized, None, None);
+                    self.update_status_from_state(
+                        &state,
+                        LocalEngineState::Uninitialized,
+                        None,
+                        None,
+                    );
                     return Err(LocalLlamaError::Cancelled);
                 }
                 let mut launch_cfg = cfg.clone();
@@ -2484,7 +2561,9 @@ impl LocalLlamaEngine {
                     if let Some(ip) = detect_lan_ipv4() {
                         self.record_log(
                             LocalEngineLogSource::Lifecycle,
-                            &format!("Office LAN Hub active at http://{ip}:{port} (Bearer auth enforced)"),
+                            &format!(
+                                "Office LAN Hub active at http://{ip}:{port} (Bearer auth enforced)"
+                            ),
                         );
                     }
                     Some(key)
@@ -2506,7 +2585,9 @@ impl LocalLlamaEngine {
                     LocalEngineLogSource::Lifecycle,
                     &format!(
                         "launch: {} port={port} ngl={gpu_layers} ctx={} moe_cpu={} fa={} kv={}",
-                        exe.file_name().and_then(|s| s.to_str()).unwrap_or("llama-server"),
+                        exe.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("llama-server"),
                         launch_cfg.context_tokens,
                         launch_cfg.moe_cpu_layers,
                         launch_cfg.flash_attention && !optional_flags_unsupported,
@@ -2567,15 +2648,29 @@ impl LocalLlamaEngine {
 
                 let ready_res: Result<Option<(bool, u32)>, LocalLlamaError> = async {
                     if !wait_for_healthy(
-                        &self.inner.client, Some(&mut child), &started_url,
-                        launch_api_key.as_deref(), health_timeout, poll_interval, cancel_rx,
-                    ).await? {
+                        &self.inner.client,
+                        Some(&mut child),
+                        &started_url,
+                        launch_api_key.as_deref(),
+                        health_timeout,
+                        poll_interval,
+                        cancel_rx,
+                    )
+                    .await?
+                    {
                         return Ok(None);
                     }
-                    Ok(Some(probe_server_props(
-                        &self.inner.client, &started_url, launch_api_key.as_deref(), &self.inner.logs,
-                    ).await))
-                }.await;
+                    Ok(Some(
+                        probe_server_props(
+                            &self.inner.client,
+                            &started_url,
+                            launch_api_key.as_deref(),
+                            &self.inner.logs,
+                        )
+                        .await,
+                    ))
+                }
+                .await;
 
                 match ready_res {
                     Ok(Some((vision, n_ctx))) => {
@@ -2590,14 +2685,21 @@ impl LocalLlamaEngine {
                         state.base_url = Some(started_url);
                         state.api_key = launch_api_key;
                         state.owns_process = true;
-                        state.monitor = Some(Monitor::spawn(&self.inner, gpu_layers != 0, Self::memory_tick));
+                        state.monitor = Some(Monitor::spawn(
+                            &self.inner,
+                            gpu_layers != 0,
+                            Self::memory_tick,
+                        ));
                         state.active_model_path = Some(canonical_model);
                         state.active_model_id = Some(model_id);
                         state.active_config = Some(cfg.clone());
                         state.active_backend = Some(target_backend);
                         state.vision_enabled = vision;
-                        state.context_window_tokens =
-                            if n_ctx > 0 { n_ctx } else { launch_cfg.context_tokens };
+                        state.context_window_tokens = if n_ctx > 0 {
+                            n_ctx
+                        } else {
+                            launch_cfg.context_tokens
+                        };
 
                         self.touch_activity();
                         state.idle_generation = state.idle_generation.wrapping_add(1);
@@ -2628,16 +2730,18 @@ impl LocalLlamaEngine {
                             .collect::<Vec<_>>()
                             .join(" | ");
                         let msg = match exit_status {
-                            Some(code) if !tail.is_empty() => format!(
-                                "llama-server exited ({code}) on port {port}: {tail}"
-                            ),
+                            Some(code) if !tail.is_empty() => {
+                                format!("llama-server exited ({code}) on port {port}: {tail}")
+                            }
                             Some(code) => {
                                 format!("llama-server exited ({code}) on port {port}")
                             }
                             None if !tail.is_empty() => format!(
                                 "llama-server failed to become healthy on port {port}: {tail}"
                             ),
-                            None => format!("llama-server timed out becoming healthy on port {port}"),
+                            None => {
+                                format!("llama-server timed out becoming healthy on port {port}")
+                            }
                         };
                         self.record_log(LocalEngineLogSource::Lifecycle, &msg);
                         if exit_status.is_some()
@@ -2693,10 +2797,20 @@ impl LocalLlamaEngine {
                         .await;
                         if let LocalLlamaError::MemoryPressure(reason) = &err {
                             self.record_log(LocalEngineLogSource::Lifecycle, reason);
-                            self.update_status_from_state(&state, LocalEngineState::Error, Some(reason.clone()), None);
+                            self.update_status_from_state(
+                                &state,
+                                LocalEngineState::Error,
+                                Some(reason.clone()),
+                                None,
+                            );
                             self.inner.memory_events.notify(Some(reason.clone()));
                         } else {
-                            self.update_status_from_state(&state, LocalEngineState::Uninitialized, None, None);
+                            self.update_status_from_state(
+                                &state,
+                                LocalEngineState::Uninitialized,
+                                None,
+                                None,
+                            );
                         }
                         return Err(err);
                     }
@@ -2710,12 +2824,7 @@ impl LocalLlamaEngine {
                 model_path.display()
             ))
         });
-        self.update_status_from_state(
-            &state,
-            LocalEngineState::Error,
-            Some(err.to_string()),
-            None,
-        );
+        self.update_status_from_state(&state, LocalEngineState::Error, Some(err.to_string()), None);
         Err(err)
     }
 
@@ -2725,15 +2834,24 @@ impl LocalLlamaEngine {
         sample: gestu_model_fit::pressure::Reading,
     ) {
         let engine = Self { inner };
-        let Ok(mut state) = engine.inner.lifecycle.try_lock() else { return };
+        let Ok(mut state) = engine.inner.lifecycle.try_lock() else {
+            return;
+        };
         if !state.owns_process || state.child.is_none() || !monitor.current(&state.monitor) {
             return;
         }
-        if state.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_)))) {
+        if state
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+        {
             // The server exited independently. Retain normal crash recovery semantics.
             Self::shutdown_state_locked(&mut state, &engine.inner.logs, true).await;
             engine.update_status_from_state(
-                &state, LocalEngineState::Error, Some("Local runner exited.".into()), None,
+                &state,
+                LocalEngineState::Error,
+                Some("Local runner exited.".into()),
+                None,
             );
             drop(state);
             engine.inner.memory_events.notify(None);
@@ -2743,14 +2861,23 @@ impl LocalLlamaEngine {
         if let Some(message) = &reason {
             engine.record_log(LocalEngineLogSource::Lifecycle, message);
             Self::shutdown_state_locked(&mut state, &engine.inner.logs, true).await;
-            engine.update_status_from_state(&state, LocalEngineState::Uninitialized, None, Some(Vec::new()));
+            engine.update_status_from_state(
+                &state,
+                LocalEngineState::Uninitialized,
+                None,
+                Some(Vec::new()),
+            );
             write_recover(&engine.inner.status).memory_status = Some(message.clone());
         }
         drop(state);
         engine.inner.memory_events.notify(reason);
     }
 
-    fn spawn_idle_watchdog(&self, cfg: &LlamaLaunchConfig, generation: u64) -> Option<JoinHandle<()>> {
+    fn spawn_idle_watchdog(
+        &self,
+        cfg: &LlamaLaunchConfig,
+        generation: u64,
+    ) -> Option<JoinHandle<()>> {
         let override_ms = self.inner.idle_unload_override_ms.load(Ordering::SeqCst);
         let idle_duration = if override_ms > 0 {
             Duration::from_millis(override_ms as u64)
@@ -2824,7 +2951,12 @@ impl LocalLlamaEngine {
         let mut state = self.inner.lifecycle.lock().await;
         if state.child.is_some() || state.base_url.is_some() {
             Self::shutdown_state_locked(&mut state, &self.inner.logs, true).await;
-            self.update_status_from_state(&state, LocalEngineState::Uninitialized, None, Some(Vec::new()));
+            self.update_status_from_state(
+                &state,
+                LocalEngineState::Uninitialized,
+                None,
+                Some(Vec::new()),
+            );
         }
     }
 
@@ -2834,7 +2966,12 @@ impl LocalLlamaEngine {
         *write_recover(&self.inner.active_format) = LocalModelFormat::Gguf;
         let mut state = self.inner.lifecycle.lock().await;
         Self::shutdown_state_locked(&mut state, &self.inner.logs, true).await;
-        self.update_status_from_state(&state, LocalEngineState::Uninitialized, None, Some(Vec::new()));
+        self.update_status_from_state(
+            &state,
+            LocalEngineState::Uninitialized,
+            None,
+            Some(Vec::new()),
+        );
     }
 
     async fn shutdown_state_locked(
@@ -2899,9 +3036,13 @@ impl LocalLlamaEngine {
         if !cred_base.is_empty() && self.config().external_server_url.is_empty() {
             let api_key = (!req.credentials.api_key.trim().is_empty())
                 .then(|| req.credentials.api_key.trim().to_string());
-            let (vision, n_ctx) =
-                probe_server_props(&self.inner.client, cred_base, api_key.as_deref(), &self.inner.logs)
-                    .await;
+            let (vision, n_ctx) = probe_server_props(
+                &self.inner.client,
+                cred_base,
+                api_key.as_deref(),
+                &self.inner.logs,
+            )
+            .await;
             let cfg = self.config();
             let effective_ctx = if n_ctx > 0 { n_ctx } else { cfg.context_tokens };
             let resp = stream_llama_chat_completions(
@@ -2949,7 +3090,8 @@ impl LocalLlamaEngine {
             self.inner.inference_lock.lock().await
         };
         let model_selector = req.credentials.model_id.trim();
-        self.check_selection(model_selector).map_err(|e| LlmError::Generic(e.to_string()))?;
+        self.check_selection(model_selector)
+            .map_err(|e| LlmError::Generic(e.to_string()))?;
 
         let cfg = self.config();
         if cfg.external_server_url.is_empty()
@@ -2966,16 +3108,14 @@ impl LocalLlamaEngine {
             return match resolved.format {
                 LocalModelFormat::Basalt => {
                     self.inner.safetensors.shutdown().await;
-                    *write_recover(&self.inner.active_format) =
-                        LocalModelFormat::Basalt;
+                    *write_recover(&self.inner.active_format) = LocalModelFormat::Basalt;
                     self.inner
                         .basalt
                         .stream_chat(&resolved.file_path, req, cancel_rx, on_event)
                         .await
                 }
                 LocalModelFormat::SafeTensors => {
-                    *write_recover(&self.inner.active_format) =
-                        LocalModelFormat::SafeTensors;
+                    *write_recover(&self.inner.active_format) = LocalModelFormat::SafeTensors;
                     self.inner
                         .safetensors
                         .stream_chat(
@@ -2992,7 +3132,8 @@ impl LocalLlamaEngine {
         }
 
         for attempt in 0..2 {
-            self.ensure_started_locked(model_selector, cancel_rx).await?;
+            self.ensure_started_locked(model_selector, cancel_rx)
+                .await?;
             let (base_url, api_key, vision_enabled, context_window_tokens, owns_process, lease) = {
                 let st = self.inner.lifecycle.lock().await;
                 (
@@ -3045,8 +3186,7 @@ impl LocalLlamaEngine {
                 Ok(resp) => {
                     if let Some(t) = &resp.timings {
                         self.inner.timings_tx.send_replace(Some(t.clone()));
-                        write_recover(&self.inner.status).last_timings =
-                            Some(t.clone());
+                        write_recover(&self.inner.status).last_timings = Some(t.clone());
                     }
                     return Ok(resp);
                 }
@@ -3106,7 +3246,11 @@ impl LocalLlamaEngine {
         let _active_guard = ActiveRequestGuard::new(&self.inner);
         let (base_url, api_key, _lease) = {
             let st = self.inner.lifecycle.lock().await;
-            (st.base_url.clone()?, st.api_key.clone(), st.monitor.as_ref().map(|m| m.subscribe()))
+            (
+                st.base_url.clone()?,
+                st.api_key.clone(),
+                st.monitor.as_ref().map(|m| m.subscribe()),
+            )
         };
 
         let mut plain_messages = Vec::new();
@@ -3391,10 +3535,7 @@ async fn find_healthy_matching_server(
         let Ok(val) = resp.json::<Value>().await else {
             continue;
         };
-        let advertised = val
-            .get("model_path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let advertised = val.get("model_path").and_then(|v| v.as_str()).unwrap_or("");
         let advertised_name = advertised
             .rsplit(['/', '\\'])
             .next()
@@ -3544,16 +3685,13 @@ fn parse_timings_dto(dto: &LlamaTimingsDto, live_n_ctx: u32) -> LocalGenerationT
     let cache = dto.cache_n.unwrap_or(0);
     let generated = dto.predicted_n.unwrap_or(0);
     let tps = dto.predicted_per_second.unwrap_or(0.0);
-    let predicted_ms = dto
-        .predicted_ms
-        .filter(|&ms| ms > 0.0)
-        .unwrap_or_else(|| {
-            if generated > 0 && tps > 0.0 {
-                (generated as f64 / tps) * 1000.0
-            } else {
-                0.0
-            }
-        });
+    let predicted_ms = dto.predicted_ms.filter(|&ms| ms > 0.0).unwrap_or_else(|| {
+        if generated > 0 && tps > 0.0 {
+            (generated as f64 / tps) * 1000.0
+        } else {
+            0.0
+        }
+    });
     let total_used = prompt.saturating_add(cache).saturating_add(generated);
     let n_ctx = if live_n_ctx > 0 {
         u64::from(live_n_ctx)
@@ -3751,7 +3889,8 @@ pub(crate) fn sampling_for_local_model(
         || name.contains("gemma4")
     {
         (1.0, 0.95, 64, 0.0)
-    } else if (name.contains("qwen3") || name.contains("qwen-3")) && thinking != ThinkingDepth::Off {
+    } else if (name.contains("qwen3") || name.contains("qwen-3")) && thinking != ThinkingDepth::Off
+    {
         (0.6, 0.95, 20, 0.0)
     } else if name.contains("deepseek-r1") || name.contains("deepseek_r1") {
         (0.6, 0.95, 40, 0.05)
@@ -3867,9 +4006,7 @@ where
         http_req = http_req.bearer_auth(key.trim());
     }
 
-
-    let first_byte_timeout =
-        crate::adapters::effective_first_byte_timeout(true, request_timeout);
+    let first_byte_timeout = crate::adapters::effective_first_byte_timeout(true, request_timeout);
     let resp = tokio::select! {
         biased;
         _ = wait_for_cancelled(cancel_rx) => return Err(LlmError::Cancelled),
@@ -4057,9 +4194,11 @@ where
 }
 
 fn usage_dto_to_event(u: &LlamaUsageDto) -> StreamEvent {
-    let hit = u
-        .prompt_cache_hit_tokens
-        .or_else(|| u.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens));
+    let hit = u.prompt_cache_hit_tokens.or_else(|| {
+        u.prompt_tokens_details
+            .as_ref()
+            .and_then(|d| d.cached_tokens)
+    });
     let miss = u
         .prompt_cache_miss_tokens
         .or_else(|| hit.and_then(|h| u.prompt_tokens.map(|tot| (tot - h).max(0))));
@@ -4203,7 +4342,9 @@ mod tests {
         let notifications = Arc::new(AtomicUsize::new(0));
         let notices = notifications.clone();
         engine.set_memory_callback(Arc::new(move |reason| {
-            if reason.is_some() { notices.fetch_add(1, Ordering::SeqCst); }
+            if reason.is_some() {
+                notices.fetch_add(1, Ordering::SeqCst);
+            }
         }));
         {
             let mut state = engine.inner.lifecycle.lock().await;
@@ -4238,10 +4379,20 @@ mod tests {
             let mut state = engine.inner.lifecycle.lock().await;
             state.child = Some(child);
             state.owns_process = true;
-            state.monitor = Some(Monitor::spawn(&engine.inner, false, LocalLlamaEngine::memory_tick));
+            state.monitor = Some(Monitor::spawn(
+                &engine.inner,
+                false,
+                LocalLlamaEngine::memory_tick,
+            ));
         }
-        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv()).await.unwrap();
-        assert_eq!(event, Some(None), "ordinary exit must not send a pressure warning");
+        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(
+            event,
+            Some(None),
+            "ordinary exit must not send a pressure warning"
+        );
         assert!(engine.inner.lifecycle.lock().await.monitor.is_none());
         assert_eq!(engine.status_snapshot().state, LocalEngineState::Error);
     }
@@ -4254,24 +4405,39 @@ mod tests {
         let exe = std::env::var("GESTU_SMOKE_RUNNER").unwrap();
         assert!(file.is_file() && Path::new(&exe).is_file());
         let cfg = LlamaLaunchConfig {
-            gpu_layers: 0, threads: 2, context_tokens: 2048, ram_cache_mb: 0,
-            cache_reuse_tokens: 0, cpu_fallback: false, reuse_existing_server: false,
-            vision_projector_enabled: false, server_executable_path: exe,
-            models_dir: Some(file.parent().unwrap().to_owned()), ..Default::default()
+            gpu_layers: 0,
+            threads: 2,
+            context_tokens: 2048,
+            ram_cache_mb: 0,
+            cache_reuse_tokens: 0,
+            cpu_fallback: false,
+            reuse_existing_server: false,
+            vision_projector_enabled: false,
+            server_executable_path: exe,
+            models_dir: Some(file.parent().unwrap().to_owned()),
+            ..Default::default()
         };
         let client = Client::builder().no_proxy().build().unwrap();
         let engine = LocalLlamaEngine::new(client.clone(), cfg);
         let report = engine.check_fit(file.clone()).await.unwrap();
         println!("{report}");
-        if std::env::var("GESTU_SMOKE_GENERATE").as_deref() != Ok("1") { return; }
-        assert!(gestu_model_fit::hardware::ram_memory().unwrap().free >= 15*1024);
+        if std::env::var("GESTU_SMOKE_GENERATE").as_deref() != Ok("1") {
+            return;
+        }
+        assert!(gestu_model_fit::hardware::ram_memory().unwrap().free >= 15 * 1024);
         let start = std::time::Instant::now();
-        let snapshot = engine.ensure_started(file.to_str().unwrap(), None).await.unwrap();
+        let snapshot = engine
+            .ensure_started(file.to_str().unwrap(), None)
+            .await
+            .unwrap();
         let load = start.elapsed();
         let (key, lease) = {
             let st = engine.inner.lifecycle.lock().await;
             assert!(st.owns_process);
-            (st.api_key.clone().unwrap(), st.monitor.as_ref().unwrap().subscribe())
+            (
+                st.api_key.clone().unwrap(),
+                st.monitor.as_ref().unwrap().subscribe(),
+            )
         };
         let url = snapshot.active_server_url.unwrap();
         let result = client.post(format!("{url}/completion")).bearer_auth(key)
@@ -4285,9 +4451,21 @@ mod tests {
         drop(lease);
         engine.shutdown().await;
         let response = body.unwrap();
-        println!("Load {load:?}, timings {}, output {:?}", response["timings"], response["content"]);
-        assert!(response["content"].as_str().unwrap_or_default().to_lowercase().contains("paris"));
-        assert_eq!(engine.status_snapshot().state, LocalEngineState::Uninitialized);
+        println!(
+            "Load {load:?}, timings {}, output {:?}",
+            response["timings"], response["content"]
+        );
+        assert!(
+            response["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains("paris")
+        );
+        assert_eq!(
+            engine.status_snapshot().state,
+            LocalEngineState::Uninitialized
+        );
     }
 
     fn temp_dir(prefix: &str) -> PathBuf {
@@ -4303,7 +4481,9 @@ mod tests {
         assert!(!is_bundled_cpu_runner(&exe));
         std::fs::write(dir.join("gestu-cpu-only.txt"), "cpu").unwrap();
         assert!(is_bundled_cpu_runner(&exe));
-        assert!(!is_bundled_cpu_runner(&dir.join("custom").join("llama-server.exe")));
+        assert!(!is_bundled_cpu_runner(
+            &dir.join("custom").join("llama-server.exe")
+        ));
 
         // A GPU-capable runner in a lower-priority directory beats a bundled CPU-only runner.
         let gpu_dir = dir.join("gpu");
@@ -4328,10 +4508,19 @@ mod tests {
 
     #[test]
     fn bonsai_version_uses_only_the_runner_build_number() {
-        assert_eq!(llama_build("CUDA 13.0\nversion: 10743 (abc)\n"), Some(10743));
+        assert_eq!(
+            llama_build("CUDA 13.0\nversion: 10743 (abc)\n"),
+            Some(10743)
+        );
         assert_eq!(llama_build("version: b11556 (abc)"), Some(11556));
-        assert_eq!(llama_build("version: 0.6.0-dev (build 11556, commit a9d27ac69)"), Some(11556));
-        assert_eq!(llama_build("version: 1.1.1-dev (build 13334, commit f294bd888)"), Some(13334));
+        assert_eq!(
+            llama_build("version: 0.6.0-dev (build 11556, commit a9d27ac69)"),
+            Some(11556)
+        );
+        assert_eq!(
+            llama_build("version: 1.1.1-dev (build 13334, commit f294bd888)"),
+            Some(13334)
+        );
         assert_eq!(llama_build("CUDA 13010"), None);
 
         let qwen4_model = PathBuf::from(r"models\Qwen4-example-Q4_K_M.gguf");
@@ -4344,7 +4533,10 @@ mod tests {
             extract_unknown_model_architecture(sample_err).as_deref(),
             Some("qwen4exp")
         );
-        assert_eq!(extract_unknown_model_architecture("unrelated failure"), None);
+        assert_eq!(
+            extract_unknown_model_architecture("unrelated failure"),
+            None
+        );
     }
 
     #[test]
@@ -4360,7 +4552,10 @@ mod tests {
             true,
         );
 
-        assert!(args.windows(2).any(|w| w == ["-m", r"C:\models\qwen3-8b-Q4_K_M.gguf"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-m", r"C:\models\qwen3-8b-Q4_K_M.gguf"])
+        );
         assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
         assert!(args.windows(2).any(|w| w == ["--port", "8089"]));
         assert!(args.windows(2).any(|w| w == ["-c", "32768"]));
@@ -4372,7 +4567,10 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-np", "1"]));
         assert!(args.windows(2).any(|w| w == ["-ub", "512"]));
         assert!(args.iter().any(|a| a == "--no-webui"));
-        assert!(args.windows(2).any(|w| w == ["--api-key", "secret-token-123"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--api-key", "secret-token-123"])
+        );
         assert!(args.windows(2).any(|w| w == ["-fa", "on"]));
         assert!(args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
         assert!(args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
@@ -4384,7 +4582,8 @@ mod tests {
             moe_cpu_layers: 16,
             ..Default::default()
         };
-        let moe_args = moe_cfg.build_launch_args(&model, None, 8092, DEFAULT_GPU_LAYERS, None, true);
+        let moe_args =
+            moe_cfg.build_launch_args(&model, None, 8092, DEFAULT_GPU_LAYERS, None, true);
         assert!(moe_args.windows(2).any(|w| w == ["-ngl", "99"]));
         assert!(moe_args.windows(2).any(|w| w == ["-ncmoe", "16"]));
         assert!(!moe_args.iter().any(|a| a == "-fit"));
@@ -4394,11 +4593,16 @@ mod tests {
             moe_cpu_layers: -1,
             ..Default::default()
         };
-        let all_moe_args = all_moe_cfg.build_launch_args(&model, None, 8093, DEFAULT_GPU_LAYERS, None, true);
+        let all_moe_args =
+            all_moe_cfg.build_launch_args(&model, None, 8093, DEFAULT_GPU_LAYERS, None, true);
         assert!(all_moe_args.iter().any(|a| a == "-cmoe"));
 
         let redacted = redact_launch_args(&args);
-        assert!(redacted.windows(2).any(|w| w == ["--api-key", "<redacted>"]));
+        assert!(
+            redacted
+                .windows(2)
+                .any(|w| w == ["--api-key", "<redacted>"])
+        );
         assert!(!redacted.iter().any(|a| a.contains("secret-token-123")));
         assert!(args.windows(2).any(|w| w == ["--cache-ram", "8192"]));
         assert!(!args.iter().any(|a| a == "-nkvo"));
@@ -4410,31 +4614,23 @@ mod tests {
             ram_cache_mb: 12_288,
             ..Default::default()
         };
-        let ram_kv_args = ram_kv_cfg.build_launch_args(
-            &model,
-            None,
-            8091,
-            DEFAULT_GPU_LAYERS,
-            None,
-            true,
-        );
+        let ram_kv_args =
+            ram_kv_cfg.build_launch_args(&model, None, 8091, DEFAULT_GPU_LAYERS, None, true);
         assert!(ram_kv_args.windows(2).any(|w| w == ["-c", "131072"]));
         assert!(ram_kv_args.windows(2).any(|w| w == ["-ngl", "99"]));
         assert!(!ram_kv_args.iter().any(|a| a == "-fit"));
         assert!(ram_kv_args.iter().any(|a| a == "-nkvo"));
-        assert!(ram_kv_args.windows(2).any(|w| w == ["--cache-ram", "12288"]));
+        assert!(
+            ram_kv_args
+                .windows(2)
+                .any(|w| w == ["--cache-ram", "12288"])
+        );
 
         // Qwen4 GGUF enables 3-tier lazy NVMe PLE (`--lazy-mode auto --load-mode none`),
         // preserves native `-fit on`, and auto-tunes physical CPU decode threads (`-t`/`-tb`).
         let qwen4_model = PathBuf::from(r"models\Qwen4-example-Q4_K_M.gguf");
-        let qwen4_args = cfg.build_launch_args(
-            &qwen4_model,
-            None,
-            8094,
-            DEFAULT_GPU_LAYERS,
-            None,
-            true,
-        );
+        let qwen4_args =
+            cfg.build_launch_args(&qwen4_model, None, 8094, DEFAULT_GPU_LAYERS, None, true);
         assert!(qwen4_args.windows(2).any(|w| w == ["-fit", "on"]));
         assert!(!qwen4_args.iter().any(|a| a == "-ngl"));
         assert!(qwen4_args.windows(2).any(|w| w == ["--lazy-mode", "auto"]));
@@ -4457,23 +4653,46 @@ mod tests {
             true,
         );
         assert!(lan_args.windows(2).any(|w| w == ["--host", "0.0.0.0"]));
-        assert!(lan_args.windows(2).any(|w| w == ["--api-key", "gestu-lan-testtoken"]));
+        assert!(
+            lan_args
+                .windows(2)
+                .any(|w| w == ["--api-key", "gestu-lan-testtoken"])
+        );
         let lan_redacted = redact_launch_args(&lan_args);
-        assert!(!lan_redacted.iter().any(|a| a.contains("gestu-lan-testtoken")));
+        assert!(
+            !lan_redacted
+                .iter()
+                .any(|a| a.contains("gestu-lan-testtoken"))
+        );
 
         // Runtime release asset selection picks the right Windows x64 zips for CUDA, Vulkan, CPU.
         let fake_assets = vec![
-            ("llama-b13269-bin-win-cuda-12.4-x64.zip".into(), "https://ex/cuda.zip".into()),
-            ("cudart-llama-bin-win-cuda-12.4-x64.zip".into(), "https://ex/cudart.zip".into()),
-            ("llama-b13269-bin-win-vulkan-x64.zip".into(), "https://ex/vulkan.zip".into()),
-            ("llama-b13269-bin-win-cpu-x64.zip".into(), "https://ex/cpu.zip".into()),
+            (
+                "llama-b13269-bin-win-cuda-12.4-x64.zip".into(),
+                "https://ex/cuda.zip".into(),
+            ),
+            (
+                "cudart-llama-bin-win-cuda-12.4-x64.zip".into(),
+                "https://ex/cudart.zip".into(),
+            ),
+            (
+                "llama-b13269-bin-win-vulkan-x64.zip".into(),
+                "https://ex/vulkan.zip".into(),
+            ),
+            (
+                "llama-b13269-bin-win-cpu-x64.zip".into(),
+                "https://ex/cpu.zip".into(),
+            ),
         ];
-        let cuda_zips = select_llama_release_asset_urls(&fake_assets, LlamaRuntimeBackend::Cuda124).unwrap();
+        let cuda_zips =
+            select_llama_release_asset_urls(&fake_assets, LlamaRuntimeBackend::Cuda124).unwrap();
         assert_eq!(cuda_zips.len(), 2);
-        let vk_zips = select_llama_release_asset_urls(&fake_assets, LlamaRuntimeBackend::Vulkan).unwrap();
+        let vk_zips =
+            select_llama_release_asset_urls(&fake_assets, LlamaRuntimeBackend::Vulkan).unwrap();
         assert_eq!(vk_zips.len(), 1);
         assert!(vk_zips[0].0.contains("vulkan"));
-        let cpu_zips = select_llama_release_asset_urls(&fake_assets, LlamaRuntimeBackend::Cpu).unwrap();
+        let cpu_zips =
+            select_llama_release_asset_urls(&fake_assets, LlamaRuntimeBackend::Cpu).unwrap();
         assert_eq!(cpu_zips.len(), 1);
         assert!(cpu_zips[0].0.contains("cpu"));
 
@@ -4538,7 +4757,11 @@ mod tests {
         assert!(cpu_args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
         assert!(cpu_args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
         assert!(cpu_args.windows(2).any(|w| w == ["-t", "8"]));
-        assert!(cpu_args.windows(2).any(|w| w == ["--mmproj", r"C:\models\mmproj-BF16.gguf"]));
+        assert!(
+            cpu_args
+                .windows(2)
+                .any(|w| w == ["--mmproj", r"C:\models\mmproj-BF16.gguf"])
+        );
         assert!(cpu_args.iter().any(|a| a == "--no-mmproj-offload"));
 
         // Quantized KV (Q4_0) forces `-fa on` even when `flash_attention` is false, and extra_args
@@ -4559,8 +4782,14 @@ mod tests {
         assert!(q4_args.windows(2).any(|w| w == ["-ub", "512"]));
 
         // Baseline fallback (older llama-server) strips optional flags and uses `-ngl`.
-        let base_args =
-            LlamaLaunchConfig::default().build_launch_args(&model, None, 8092, 99, Some("k"), false);
+        let base_args = LlamaLaunchConfig::default().build_launch_args(
+            &model,
+            None,
+            8092,
+            99,
+            Some("k"),
+            false,
+        );
         assert!(base_args.windows(2).any(|w| w == ["-ngl", "99"]));
         assert!(!base_args.iter().any(|a| a == "-fit"));
         assert!(!base_args.iter().any(|a| a == "--no-webui"));
@@ -4634,9 +4863,15 @@ mod tests {
         // Discovery finds root + imports models, skips mmproj / dotfiles / txt.
         let discovered = discover_gguf_models(&models_dir);
         assert_eq!(discovered.len(), 3);
-        assert!(discovered.iter().any(|m| m.id == "custom-Gemma-4-IQ4_XS" && m.quantization.as_deref() == Some("IQ4_XS")));
+        assert!(discovered.iter().any(
+            |m| m.id == "custom-Gemma-4-IQ4_XS" && m.quantization.as_deref() == Some("IQ4_XS")
+        ));
         assert!(discovered.iter().any(|m| m.id == "custom-Qwen3-8B-Q4_K_M"));
-        assert!(discovered.iter().any(|m| m.id == "custom-Qwen3-8B-Q4_K_M_2"));
+        assert!(
+            discovered
+                .iter()
+                .any(|m| m.id == "custom-Qwen3-8B-Q4_K_M_2")
+        );
 
         // Resolution by id and filename works.
         assert_eq!(
@@ -4799,11 +5034,13 @@ mod tests {
             external_server_url: format!("http://{addr}"),
             ..Default::default()
         };
-        let local = Arc::new(LocalLlamaEngine::new(Client::new(), cfg).with_health_timeouts(
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_millis(20),
-        ));
+        let local = Arc::new(
+            LocalLlamaEngine::new(Client::new(), cfg).with_health_timeouts(
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_millis(20),
+            ),
+        );
 
         let turn_engine = ChatTurnEngine::new(Client::new(), None).with_local_llama(local.clone());
         let exec = EchoToolExecutor(AtomicUsize::new(0));
@@ -4948,9 +5185,7 @@ mod tests {
                 let mut buf = [0u8; 1024];
                 let _ = s.read(&mut buf).await;
                 let _ = s
-                    .write_all(
-                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\n{}",
-                    )
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\n{}")
                     .await;
             }
         });
@@ -5144,7 +5379,10 @@ mod tests {
         assert!(!final_snap.is_managed_process);
 
         let logs = engine.snapshot_logs(0);
-        assert!(logs.iter().any(|l| l.text.contains("unloading idle llama-server")));
+        assert!(
+            logs.iter()
+                .any(|l| l.text.contains("unloading idle llama-server"))
+        );
         assert!(logs.iter().any(|l| l.text == "stopped"));
     }
 }

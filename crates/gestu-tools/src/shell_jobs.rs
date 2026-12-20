@@ -73,7 +73,11 @@ impl Tool for BgStartTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let Some(command) = args
                 .get("command")
@@ -163,7 +167,11 @@ impl Tool for BgOutputTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        _ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let Some(job_id) = args
                 .get("job_id")
@@ -245,7 +253,11 @@ impl Tool for BgStopTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        _ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let Some(job_id) = args
                 .get("job_id")
@@ -294,7 +306,11 @@ impl Tool for BgListTool {
             parameters: json!({ "type": "object", "properties": {} }),
         }
     }
-    fn execute<'a>(&'a self, _args: Value, _ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        _args: Value,
+        _ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let list = self.jobs.list();
             json!({
@@ -352,7 +368,11 @@ impl Tool for TodoWriteTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let Some(arr) = args.get("items").and_then(|v| v.as_array()) else {
                 return json!({ "success": false, "error": "'items' array is required." });
@@ -474,7 +494,10 @@ mod tests {
             .await;
         assert_eq!(out["success"], true);
         assert!(
-            out["stdout"].as_str().unwrap().contains("SERVER_READY_8899"),
+            out["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("SERVER_READY_8899"),
             "expected startup marker, got: {out}"
         );
 

@@ -1,8 +1,8 @@
 //! Collapsible `CategoryRail` (`240px` expanded / `68px` collapsed) with Frost selected state,
 //! Lucide icons, SemiBold titles, 1-line subtitles, and cross-category search input.
 
-use std::sync::Arc;
 use crate::turn_runtime::{read_recover, write_recover};
+use std::sync::Arc;
 
 use gpui_kit::Focusable;
 use gpui_kit::component::input::Input;
@@ -302,10 +302,7 @@ pub fn render_category_rail(
                     if collapsed {
                         row = row.h(px(42.0)).justify_center().px(px(0.0));
                     } else {
-                        row = row
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .gap(px(10.0));
+                        row = row.px(px(10.0)).py(px(8.0)).gap(px(10.0));
                     }
 
                     if is_selected {

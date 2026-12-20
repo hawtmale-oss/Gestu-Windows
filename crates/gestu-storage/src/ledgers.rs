@@ -86,7 +86,10 @@ impl TrustLedgerStore {
     }
 
     fn read(&self) -> Vec<TrustLedgerEntry> {
-        let raw = self.settings.get_string(KEY_TRUST_LEDGER).unwrap_or_default();
+        let raw = self
+            .settings
+            .get_string(KEY_TRUST_LEDGER)
+            .unwrap_or_default();
         if raw.trim().is_empty() {
             return Vec::new();
         }
@@ -148,7 +151,10 @@ impl HeartbeatStore {
 
     pub fn logs(&self) -> Vec<HeartbeatLogEntry> {
         let _g = lock_recover(&self.lock);
-        let raw = self.settings.get_string(KEY_HEARTBEAT_LOG).unwrap_or_default();
+        let raw = self
+            .settings
+            .get_string(KEY_HEARTBEAT_LOG)
+            .unwrap_or_default();
         if raw.trim().is_empty() {
             return Vec::new();
         }
@@ -163,7 +169,10 @@ impl HeartbeatStore {
     pub fn append_log(&self, entry: HeartbeatLogEntry) {
         let _g = lock_recover(&self.lock);
         let mut all = {
-            let raw = self.settings.get_string(KEY_HEARTBEAT_LOG).unwrap_or_default();
+            let raw = self
+                .settings
+                .get_string(KEY_HEARTBEAT_LOG)
+                .unwrap_or_default();
             if raw.trim().is_empty() {
                 Vec::new()
             } else {

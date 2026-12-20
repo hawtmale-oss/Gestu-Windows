@@ -84,7 +84,8 @@ fn run_git_raw(repo: &Path, args: &[OsString]) -> Result<(bool, String, String),
         .map_err(|e| format!("Failed to spawn git: {e}"))?;
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || read_bounded(out_pipe.take(), MAX_GIT_OUTPUT_BYTES));
+    let out_handle =
+        std::thread::spawn(move || read_bounded(out_pipe.take(), MAX_GIT_OUTPUT_BYTES));
     let err_handle = std::thread::spawn(move || read_bounded(err_pipe.take(), 32 * 1024));
 
     let deadline = Instant::now() + GIT_TOOL_TIMEOUT;
@@ -164,8 +165,15 @@ impl Tool for GitStatusTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
-        let path_arg = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        let path_arg = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         Box::pin(async move {
             let repo = match resolve_repo_dir(ctx, path_arg.as_deref()) {
                 Ok(p) => p,
@@ -224,9 +232,19 @@ impl Tool for GitDiffTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
-        let staged = args.get("staged").and_then(|v| v.as_bool()).unwrap_or(false);
-        let stat_only = args.get("stat_only").and_then(|v| v.as_bool()).unwrap_or(false);
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        let staged = args
+            .get("staged")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let stat_only = args
+            .get("stat_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let base_ref = args
             .get("base_ref")
             .and_then(|v| v.as_str())
@@ -238,11 +256,19 @@ impl Tool for GitDiffTool {
             .and_then(|v| v.as_array())
             .map(|a| {
                 a.iter()
-                    .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                    .filter_map(|x| {
+                        x.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        let path_arg = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+        let path_arg = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         Box::pin(async move {
             let repo = match resolve_repo_dir(ctx, path_arg.as_deref()) {
                 Ok(p) => p,
@@ -312,7 +338,11 @@ impl Tool for GitLogTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         let limit = args
             .get("limit")
             .and_then(|v| v.as_u64())
@@ -325,7 +355,10 @@ impl Tool for GitLogTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let path_arg = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+        let path_arg = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         Box::pin(async move {
             let repo = match resolve_repo_dir(ctx, path_arg.as_deref()) {
                 Ok(p) => p,
@@ -383,7 +416,11 @@ impl Tool for GitShowTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         let rev = args
             .get("rev")
             .and_then(|v| v.as_str())
@@ -391,8 +428,14 @@ impl Tool for GitShowTool {
             .filter(|s| !s.is_empty())
             .unwrap_or("HEAD")
             .to_string();
-        let stat_only = args.get("stat_only").and_then(|v| v.as_bool()).unwrap_or(false);
-        let path_arg = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+        let stat_only = args
+            .get("stat_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let path_arg = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         Box::pin(async move {
             if let Err(e) = validate_safe_arg(&rev, "rev") {
                 return json!({ "success": false, "error": e });
@@ -408,7 +451,9 @@ impl Tool for GitShowTool {
                 }
                 argv.push(OsString::from(&rev));
                 match run_git_raw(&repo, &argv) {
-                    Ok((true, stdout, _)) => json!({ "success": true, "rev": rev, "output": stdout }),
+                    Ok((true, stdout, _)) => {
+                        json!({ "success": true, "rev": rev, "output": stdout })
+                    }
                     Ok((false, _, stderr)) => json!({ "success": false, "error": stderr.trim() }),
                     Err(e) => json!({ "success": false, "error": e }),
                 }
@@ -446,7 +491,11 @@ impl Tool for GitCommitTool {
             }),
         }
     }
-    fn execute<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             let Some(message) = args
                 .get("message")
@@ -457,13 +506,21 @@ impl Tool for GitCommitTool {
             else {
                 return json!({ "success": false, "error": "commit message is required" });
             };
-            let stage_all = args.get("stage_all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let stage_all = args
+                .get("stage_all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let paths: Vec<String> = args
                 .get("paths")
                 .and_then(|v| v.as_array())
                 .map(|a| {
                     a.iter()
-                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                        .filter_map(|x| {
+                            x.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -602,7 +659,10 @@ mod tests {
         assert!(df["diff"].as_str().unwrap().contains("+hello world"));
 
         let cm = GitCommitTool
-            .execute(json!({ "message": "update greeting", "paths": ["a.txt"] }), &ctx)
+            .execute(
+                json!({ "message": "update greeting", "paths": ["a.txt"] }),
+                &ctx,
+            )
             .await;
         assert_eq!(cm["success"], true);
         assert!(!cm["sha"].as_str().unwrap().is_empty());
@@ -611,7 +671,9 @@ mod tests {
         assert_eq!(lg["success"], true);
         assert!(lg["log"].as_str().unwrap().contains("update greeting"));
 
-        let sh = GitShowTool.execute(json!({ "rev": "HEAD", "stat_only": true }), &ctx).await;
+        let sh = GitShowTool
+            .execute(json!({ "rev": "HEAD", "stat_only": true }), &ctx)
+            .await;
         assert_eq!(sh["success"], true);
         assert!(sh["output"].as_str().unwrap().contains("a.txt"));
 

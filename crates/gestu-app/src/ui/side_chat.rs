@@ -3,8 +3,8 @@
 //! each answer; writes nothing back anywhere. Ctrl+; or the sidebar
 //! message button toggles it.
 
+use crate::turn_runtime::read_recover;
 use std::sync::Arc;
-use crate::turn_runtime::{read_recover};
 
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -46,11 +46,7 @@ pub fn render_side_chat(
     if !ctrl.side_chat_is_open() {
         return None;
     }
-    let messages: Vec<(bool, String)> = read_recover(&ctrl
-        .side_chat
-        .messages
-        )
-        .clone();
+    let messages: Vec<(bool, String)> = read_recover(&ctrl.side_chat.messages).clone();
     let streaming = read_recover(&ctrl.side_chat.streaming).clone();
     let line = hairline(palette);
 
@@ -93,21 +89,17 @@ pub fn render_side_chat(
         );
         if *is_user {
             list = list.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        div()
-                            .max_w(px(300.0))
-                            .rounded(px(GestuRadius::CHIP))
-                            .bg(argb_to_hsla(palette.secondary_container))
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .text_size(px(GestuTypeScale::SMALL))
-                            .text_color(argb_to_hsla(palette.on_secondary_container))
-                            .child(txt_el),
-                    ),
+                div().w_full().flex().justify_end().child(
+                    div()
+                        .max_w(px(300.0))
+                        .rounded(px(GestuRadius::CHIP))
+                        .bg(argb_to_hsla(palette.secondary_container))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .text_size(px(GestuTypeScale::SMALL))
+                        .text_color(argb_to_hsla(palette.on_secondary_container))
+                        .child(txt_el),
+                ),
             );
         } else {
             list = list.child(
@@ -199,9 +191,7 @@ pub fn render_side_chat(
                     .border_t_1()
                     .border_color(line)
                     .on_key_down(move |ev, window, cx| {
-                        if ev.keystroke.key.as_str() == "enter"
-                            && !ev.keystroke.modifiers.shift
-                        {
+                        if ev.keystroke.key.as_str() == "enter" && !ev.keystroke.modifiers.shift {
                             cx.stop_propagation();
                             submit_side_chat(&ctrl_submit_key, &input_key, window, cx);
                         }

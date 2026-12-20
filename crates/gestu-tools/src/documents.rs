@@ -24,8 +24,9 @@ const MAX_DOC_READ_BYTES: u64 = 32 * 1024 * 1024;
 fn parse_sections(args: &Value) -> Result<Vec<DocxSectionSpec>, String> {
     match args.get("sections") {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(v) => serde_json::from_value(v.clone())
-            .map_err(|e| format!("Invalid 'sections' array: {e}")),
+        Some(v) => {
+            serde_json::from_value(v.clone()).map_err(|e| format!("Invalid 'sections' array: {e}"))
+        }
     }
 }
 
@@ -137,7 +138,9 @@ impl Tool for DocCreateXlsxTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Create a multi-sheet .xlsx workbook (supports '=' formulas and auto-fit columns).".into(),
+            description:
+                "Create a multi-sheet .xlsx workbook (supports '=' formulas and auto-fit columns)."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -306,16 +309,18 @@ impl Tool for DocCreateDocxTool {
                     return json!({ "success": false, "error": "User declined doc_create_docx." });
                 }
                 return match fill_docx_template_bytes(&tpl_bytes, &replacements) {
-                    Ok((bytes, replaced)) => match ensure_parent_and_write(&resolved.path, &bytes) {
-                        Ok(()) => json!({
-                            "success": true,
-                            "path": target_str,
-                            "mode": "template_fill",
-                            "replacements_applied": replaced,
-                            "bytes": bytes.len(),
-                        }),
-                        Err(e) => json!({ "success": false, "error": e }),
-                    },
+                    Ok((bytes, replaced)) => {
+                        match ensure_parent_and_write(&resolved.path, &bytes) {
+                            Ok(()) => json!({
+                                "success": true,
+                                "path": target_str,
+                                "mode": "template_fill",
+                                "replacements_applied": replaced,
+                                "bytes": bytes.len(),
+                            }),
+                            Err(e) => json!({ "success": false, "error": e }),
+                        }
+                    }
                     Err(e) => json!({ "success": false, "error": e }),
                 };
             }
@@ -325,7 +330,10 @@ impl Tool for DocCreateDocxTool {
                 Err(e) => return json!({ "success": false, "error": e }),
             };
             let spec = DocxSpec {
-                title: args.get("title").and_then(|v| v.as_str()).map(str::to_string),
+                title: args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
                 subtitle: args
                     .get("subtitle")
                     .and_then(|v| v.as_str())
@@ -437,7 +445,10 @@ impl Tool for DocPdfTool {
                         Err(e) => return json!({ "success": false, "error": e }),
                     };
                     let spec = PdfCreateSpec {
-                        title: args.get("title").and_then(|v| v.as_str()).map(str::to_string),
+                        title: args
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
                         sections,
                     };
                     let target_str = resolved.path.display().to_string();
@@ -510,17 +521,18 @@ impl Tool for DocPdfTool {
                         return json!({ "success": false, "error": "User declined doc_pdf fill_form." });
                     }
                     match fill_pdf_form_bytes(&src_bytes, &pairs) {
-                        Ok((bytes, filled)) => match ensure_parent_and_write(&out_resolved.path, &bytes)
-                        {
-                            Ok(()) => json!({
-                                "success": true,
-                                "action": "fill_form",
-                                "path": target_str,
-                                "fields_filled": filled,
-                                "bytes": bytes.len(),
-                            }),
-                            Err(e) => json!({ "success": false, "error": e }),
-                        },
+                        Ok((bytes, filled)) => {
+                            match ensure_parent_and_write(&out_resolved.path, &bytes) {
+                                Ok(()) => json!({
+                                    "success": true,
+                                    "action": "fill_form",
+                                    "path": target_str,
+                                    "fields_filled": filled,
+                                    "bytes": bytes.len(),
+                                }),
+                                Err(e) => json!({ "success": false, "error": e }),
+                            }
+                        }
                         Err(e) => json!({ "success": false, "error": e }),
                     }
                 }
@@ -561,22 +573,25 @@ impl Tool for DocPdfTool {
                     }
                     let slices: Vec<&[u8]> = raw_docs.iter().map(Vec::as_slice).collect();
                     match merge_pdfs_bytes(&slices) {
-                        Ok((bytes, pages)) => match ensure_parent_and_write(&out_resolved.path, &bytes)
-                        {
-                            Ok(()) => json!({
-                                "success": true,
-                                "action": "merge",
-                                "path": target_str,
-                                "merged_files": raw_docs.len(),
-                                "total_pages": pages,
-                                "bytes": bytes.len(),
-                            }),
-                            Err(e) => json!({ "success": false, "error": e }),
-                        },
+                        Ok((bytes, pages)) => {
+                            match ensure_parent_and_write(&out_resolved.path, &bytes) {
+                                Ok(()) => json!({
+                                    "success": true,
+                                    "action": "merge",
+                                    "path": target_str,
+                                    "merged_files": raw_docs.len(),
+                                    "total_pages": pages,
+                                    "bytes": bytes.len(),
+                                }),
+                                Err(e) => json!({ "success": false, "error": e }),
+                            }
+                        }
                         Err(e) => json!({ "success": false, "error": e }),
                     }
                 }
-                _ => json!({ "success": false, "error": format!("Unknown doc_pdf action '{action}'. Expected create, inspect_forms, fill_form, or merge.") }),
+                _ => {
+                    json!({ "success": false, "error": format!("Unknown doc_pdf action '{action}'. Expected create, inspect_forms, fill_form, or merge.") })
+                }
             }
         })
     }

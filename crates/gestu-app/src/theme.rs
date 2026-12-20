@@ -130,7 +130,8 @@ impl GestuPalette {
                     self.surface_container = lerp_argb(bg, self.on_background, 0.08);
                     self.surface_container_high = lerp_argb(bg, self.on_background, 0.13);
                     self.surface_container_highest = lerp_argb(bg, self.on_background, 0.18);
-                    self.surface_variant = lerp_argb(bg, self.on_background, if is_dark { 0.18 } else { 0.09 });
+                    self.surface_variant =
+                        lerp_argb(bg, self.on_background, if is_dark { 0.18 } else { 0.09 });
                     self.surface_bright = if is_dark {
                         lerp_argb(bg, self.on_background, 0.22)
                     } else {
@@ -181,7 +182,9 @@ pub fn parse_hex_argb(hex: &str) -> Option<u32> {
 
 fn lerp_argb(a: u32, b: u32, t: f32) -> u32 {
     let mix = |ca: u32, cb: u32| -> u32 {
-        ((ca as f32) + ((cb as f32) - (ca as f32)) * t).round().clamp(0.0, 255.0) as u32
+        ((ca as f32) + ((cb as f32) - (ca as f32)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u32
     };
     let r = mix((a >> 16) & 0xFF, (b >> 16) & 0xFF);
     let g = mix((a >> 8) & 0xFF, (b >> 8) & 0xFF);
@@ -232,21 +235,37 @@ fn pick_contrasting_on_accent(accent: u32) -> u32 {
     let soft_dark = 0xFF0E_1117;
     let soft_l = contrast_ratio(relative_luminance(soft_light), accent_lum);
     let soft_d = contrast_ratio(relative_luminance(soft_dark), accent_lum);
-    let best_soft = if soft_l >= soft_d { (soft_light, soft_l) } else { (soft_dark, soft_d) };
+    let best_soft = if soft_l >= soft_d {
+        (soft_light, soft_l)
+    } else {
+        (soft_dark, soft_d)
+    };
     if best_soft.1 >= 4.5 {
         return best_soft.0;
     }
     let white_r = contrast_ratio(1.0, accent_lum);
     let black_r = contrast_ratio(0.0, accent_lum);
-    if white_r >= black_r { 0xFFFF_FFFF } else { 0xFF00_0000 }
+    if white_r >= black_r {
+        0xFFFF_FFFF
+    } else {
+        0xFF00_0000
+    }
 }
 
-pub fn custom_palette_from_hex(primary_hex: &str, secondary_hex: &str, bg_hex: &str) -> GestuPalette {
+pub fn custom_palette_from_hex(
+    primary_hex: &str,
+    secondary_hex: &str,
+    bg_hex: &str,
+) -> GestuPalette {
     let bg = parse_hex_argb(bg_hex).unwrap_or(0xFF10_131A);
     let dark = is_argb_dark(bg);
     let on_bg = if dark { 0xFFF2_F6FC } else { 0xFF14_1821 };
     let primary = ensure_aa_accent(parse_hex_argb(primary_hex).unwrap_or(0xFF64_B2FF), bg, dark);
-    let secondary = ensure_aa_accent(parse_hex_argb(secondary_hex).unwrap_or(0xFF7C_E8B4), bg, dark);
+    let secondary = ensure_aa_accent(
+        parse_hex_argb(secondary_hex).unwrap_or(0xFF7C_E8B4),
+        bg,
+        dark,
+    );
     let tertiary = ensure_aa_accent(lerp_argb(primary, secondary, 0.5), bg, dark);
     let primary_container = lerp_argb(bg, primary, if dark { 0.26 } else { 0.20 });
     let secondary_container = lerp_argb(bg, secondary, if dark { 0.24 } else { 0.18 });
@@ -310,7 +329,11 @@ pub fn palette_for(
 ) -> GestuPalette {
     let base = match mode {
         ThemeMode::System => {
-            if system_is_dark { DARK_PALETTE } else { LIGHT_PALETTE }
+            if system_is_dark {
+                DARK_PALETTE
+            } else {
+                LIGHT_PALETTE
+            }
         }
         ThemeMode::Light => LIGHT_PALETTE,
         ThemeMode::Dark => DARK_PALETTE,
@@ -336,7 +359,10 @@ pub fn palette_for(
 
 /// Quiet hairline border derived from on_background at low opacity.
 pub fn hairline(palette: &GestuPalette) -> Hsla {
-    argb_alpha(palette.on_background, if palette.dark { 0.09 } else { 0.12 })
+    argb_alpha(
+        palette.on_background,
+        if palette.dark { 0.09 } else { 0.12 },
+    )
 }
 
 /// Synchronizes `gpui_component::Theme` (dark/light mode, fonts, radii, inputs, buttons,
@@ -434,14 +460,30 @@ pub fn sync_gpui_theme(palette: &GestuPalette, cx: &mut App) {
 pub fn register_bundled_fonts(cx: &mut App) {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
         Cow::Borrowed(include_bytes!("../../../assets/fonts/cinzel_bold.ttf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/plus_jakarta_sans_regular.ttf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/plus_jakarta_sans_medium.ttf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/plus_jakarta_sans_semibold.ttf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/plus_jakarta_sans_bold.ttf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/plus_jakarta_sans_extrabold.ttf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/jetbrains_mono_regular.ttf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/jetbrains_mono_medium.ttf")),
-        Cow::Borrowed(include_bytes!("../../../assets/fonts/jetbrains_mono_semibold.ttf")),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/plus_jakarta_sans_regular.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/plus_jakarta_sans_medium.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/plus_jakarta_sans_semibold.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/plus_jakarta_sans_bold.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/plus_jakarta_sans_extrabold.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/jetbrains_mono_regular.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/jetbrains_mono_medium.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/jetbrains_mono_semibold.ttf"
+        )),
     ];
     let _ = cx.text_system().add_fonts(fonts);
 }
@@ -965,10 +1007,12 @@ mod tests {
                 "#10131A",
                 true,
             );
-            assert!(contrast_ratio(
-                relative_luminance(pal.on_background),
-                relative_luminance(pal.background),
-            ) >= 4.5);
+            assert!(
+                contrast_ratio(
+                    relative_luminance(pal.on_background),
+                    relative_luminance(pal.background),
+                ) >= 4.5
+            );
         }
     }
 
@@ -994,8 +1038,14 @@ mod tests {
                 relative_luminance(pal.primary),
             );
             assert!(bg_vs_fg >= 4.5, "bg contrast {bg_vs_fg} for {bg_hex}");
-            assert!(primary_vs_bg >= 4.5, "primary contrast {primary_vs_bg} for {p_hex} on {bg_hex}");
-            assert!(on_primary_vs_primary >= 4.5, "on_primary contrast {on_primary_vs_primary}");
+            assert!(
+                primary_vs_bg >= 4.5,
+                "primary contrast {primary_vs_bg} for {p_hex} on {bg_hex}"
+            );
+            assert!(
+                on_primary_vs_primary >= 4.5,
+                "on_primary contrast {on_primary_vs_primary}"
+            );
         }
     }
 }

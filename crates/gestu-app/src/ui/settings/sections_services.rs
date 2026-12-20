@@ -24,14 +24,12 @@ use crate::icons::IconName;
 use crate::state::{AppController, SettingsSection, UiNotification};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::turn_runtime::{read_recover, write_recover};
-use crate::ui::tokens::{
-    GestuRadius, page_header, pill_switch, pro_glow_card_plate,
-};
+use crate::ui::tokens::{GestuRadius, page_header, pill_switch, pro_glow_card_plate};
 
 use super::SettingsInputs;
 use super::components::{
-    BadgeTone, action_pill, action_pill_icon, card_header, chip_pill,
-    settings_card_with, status_badge, themed_input_box,
+    BadgeTone, action_pill, action_pill_icon, card_header, chip_pill, settings_card_with,
+    status_badge, themed_input_box,
 };
 use super::rail::section_meta;
 use super::search::card_ids;
@@ -448,7 +446,10 @@ fn render_providers_card(
     palette: &GestuPalette,
     inputs: &SettingsInputs,
 ) -> Div {
-    let instances: Vec<_> = ctrl.settings.configured_service_instances().into_iter()
+    let instances: Vec<_> = ctrl
+        .settings
+        .configured_service_instances()
+        .into_iter()
         .filter(|i| editable(ctrl, i))
         .collect();
     let cur_id = ctrl
@@ -709,7 +710,6 @@ fn render_providers_card(
     )
 }
 
-
 /// The managed route is separate from the editable provider list.
 fn render_free_and_pro_card(
     ctrl: &Arc<AppController>,
@@ -723,7 +723,9 @@ fn render_free_and_pro_card(
     let now = Utc::now().timestamp_millis();
     let is_pro_active = ent.allowed || ctrl.pro_manager.is_pro_features_unlocked(now);
     let unlock = ent.allowed && ent.plan == gestu_llm::pro::ProPlan::Unlock;
-    let paid_cloud = ent.allowed && !unlock && !ctrl.settings.total_privacy_mode()
+    let paid_cloud = ent.allowed
+        && !unlock
+        && !ctrl.settings.total_privacy_mode()
         && !ctrl.pro_manager.virtual_key().is_empty();
     let line = hairline(palette);
 
@@ -732,56 +734,65 @@ fn render_free_and_pro_card(
     let c_release = ctrl.clone();
     let k_input = inputs.pro_key.clone();
 
-    let plan_tile = |billing: ProBilling, title: &'static str, note: &'static str, primary: bool| {
-        let c_buy = ctrl.clone();
-        div()
-            .flex_1()
-            .min_w(px(200.0))
-            .p(px(14.0))
-            .rounded(px(GestuRadius::CONTROL))
-            .border_1()
-            .border_color(if primary { argb_alpha(palette.primary, 0.6) } else { line })
-            .bg(if primary {
-                argb_alpha(palette.primary, 0.08)
-            } else {
-                argb_to_hsla(palette.surface_container)
-            })
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(argb_to_hsla(palette.on_background))
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(px(18.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(argb_to_hsla(palette.primary))
-                    .child(billing.price_label()),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                    .child(note),
-            )
-            .child(div().pt(px(4.0)).child(action_pill_icon(
-                SharedString::from(format!("pro-buy-{}", billing.plan_param())),
-                Some(IconName::Sparkles),
-                if primary { "Subscribe monthly" } else { "Get Pro Unlock" },
-                primary,
-                false,
-                palette,
-                move |_, cx| {
-                    c_buy.start_pro_checkout(billing);
-                    cx.refresh_windows();
-                },
-            )))
-    };
+    let plan_tile =
+        |billing: ProBilling, title: &'static str, note: &'static str, primary: bool| {
+            let c_buy = ctrl.clone();
+            div()
+                .flex_1()
+                .min_w(px(200.0))
+                .p(px(14.0))
+                .rounded(px(GestuRadius::CONTROL))
+                .border_1()
+                .border_color(if primary {
+                    argb_alpha(palette.primary, 0.6)
+                } else {
+                    line
+                })
+                .bg(if primary {
+                    argb_alpha(palette.primary, 0.08)
+                } else {
+                    argb_to_hsla(palette.surface_container)
+                })
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_background))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(18.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(argb_to_hsla(palette.primary))
+                        .child(billing.price_label()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .child(note),
+                )
+                .child(div().pt(px(4.0)).child(action_pill_icon(
+                    SharedString::from(format!("pro-buy-{}", billing.plan_param())),
+                    Some(IconName::Sparkles),
+                    if primary {
+                        "Subscribe monthly"
+                    } else {
+                        "Get Pro Unlock"
+                    },
+                    primary,
+                    false,
+                    palette,
+                    move |_, cx| {
+                        c_buy.start_pro_checkout(billing);
+                        cx.refresh_windows();
+                    },
+                )))
+        };
 
     let hl = inputs.is_highlighted(card_ids::SERVICES_PRO);
     let container = if is_pro_active {

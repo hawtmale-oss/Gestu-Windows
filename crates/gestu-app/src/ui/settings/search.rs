@@ -2,8 +2,8 @@
 //! sections PLUS dynamic user entries (configured model instances, local models, MCP servers,
 //! installed skills, and built-in tools).
 
+use crate::turn_runtime::write_recover;
 use std::sync::Arc;
-use crate::turn_runtime::{write_recover};
 
 use gestu_llm::catalog::service_by_id;
 use gpui_kit::{
@@ -405,15 +405,17 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
     ];
 
     raw.iter()
-        .map(|(id, card_id, section, title, subtitle, keywords)| SettingsSearchEntry {
-            id: (*id).to_string(),
-            card_id: (*card_id).to_string(),
-            section: *section,
-            title: (*title).to_string(),
-            subtitle: (*subtitle).to_string(),
-            keywords: (*keywords).to_string(),
-            is_dynamic: false,
-        })
+        .map(
+            |(id, card_id, section, title, subtitle, keywords)| SettingsSearchEntry {
+                id: (*id).to_string(),
+                card_id: (*card_id).to_string(),
+                section: *section,
+                title: (*title).to_string(),
+                subtitle: (*subtitle).to_string(),
+                keywords: (*keywords).to_string(),
+                is_dynamic: false,
+            },
+        )
         .collect()
 }
 
@@ -462,7 +464,10 @@ pub fn build_settings_search_index(ctrl: &AppController) -> Vec<SettingsSearchEn
             } else {
                 format!("Model: {model}")
             },
-            keywords: format!("provider service model {} {} {model}", def.id, def.display_name),
+            keywords: format!(
+                "provider service model {} {} {model}",
+                def.id, def.display_name
+            ),
             is_dynamic: true,
         });
     }
@@ -673,7 +678,11 @@ mod navigation_tests {
         assert_eq!(hits[0].hits[0].card_id, card_ids::VOICE_STT);
         assert_eq!(destination_id(&hits[0].hits[0]), "voice-input-mic-toggle");
         assert!(focus_control(&hits[0].hits[0].card_id));
-        assert!(hits.iter().flat_map(|group| &group.hits).any(|hit| hit.card_id == card_ids::LOCAL_VOICE));
+        assert!(
+            hits.iter()
+                .flat_map(|group| &group.hits)
+                .any(|hit| hit.card_id == card_ids::LOCAL_VOICE)
+        );
     }
 
     #[test]
@@ -746,7 +755,11 @@ pub fn search_settings(entries: &[SettingsSearchEntry], query: &str) -> Vec<Sett
     scored.sort_by(|(sa, a), (sb, b)| {
         sb.cmp(sa)
             .then_with(|| a.is_dynamic.cmp(&b.is_dynamic))
-            .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+            .then_with(|| {
+                a.title
+                    .to_ascii_lowercase()
+                    .cmp(&b.title.to_ascii_lowercase())
+            })
     });
 
     let mut groups = Vec::new();
@@ -767,7 +780,10 @@ pub fn search_settings(entries: &[SettingsSearchEntry], query: &str) -> Vec<Sett
     // Enter takes the first visible hit. A category name such as "voice"
     // should lead to its controls before incidental matches in Local AI.
     if let Some(index) = groups.iter().position(|group| {
-        group.label.split(" & ").any(|name| name.eq_ignore_ascii_case(&q))
+        group
+            .label
+            .split(" & ")
+            .any(|name| name.eq_ignore_ascii_case(&q))
     }) {
         groups[..=index].rotate_right(1);
     }
@@ -840,7 +856,11 @@ fn result_summary(total_hits: usize, categories: usize) -> String {
         return "No matches".into();
     }
     let matches = if total_hits == 1 { "match" } else { "matches" };
-    let group = if categories == 1 { "category" } else { "categories" };
+    let group = if categories == 1 {
+        "category"
+    } else {
+        "categories"
+    };
     format!("{total_hits} {matches} in {categories} {group}")
 }
 

@@ -126,9 +126,16 @@ pub fn build_ingest_payload(seq: u64, ex: &WireTapExchange<'_>) -> Value {
                         for p in &m.parts {
                             match p {
                                 MessagePart::Text(t) if !t.trim().is_empty() => {
-                                    blocks.push(json!({ "type": "text", "text": truncate_chars(t, 4_000) }));
+                                    blocks.push(
+                                        json!({ "type": "text", "text": truncate_chars(t, 4_000) }),
+                                    );
                                 }
-                                MessagePart::ToolCall { id, name, arguments, .. } => {
+                                MessagePart::ToolCall {
+                                    id,
+                                    name,
+                                    arguments,
+                                    ..
+                                } => {
                                     blocks.push(json!({
                                         "type": "tool_use",
                                         "id": id,
@@ -267,7 +274,12 @@ pub fn build_ingest_payload(seq: u64, ex: &WireTapExchange<'_>) -> Value {
                             .parts
                             .iter()
                             .filter_map(|p| match p {
-                                MessagePart::ToolCall { id, name, arguments, .. } => Some(json!({
+                                MessagePart::ToolCall {
+                                    id,
+                                    name,
+                                    arguments,
+                                    ..
+                                } => Some(json!({
                                     "id": id,
                                     "type": "function",
                                     "function": {
@@ -370,7 +382,10 @@ pub fn emit_exchange(enabled: bool, endpoint: &str, ex: WireTapExchange<'_>) {
     let seq = SEQ_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
     let payload = build_ingest_payload(seq, &ex);
     let target_owned = target.to_string();
-    let agent_header = ex.agent.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let agent_header = ex
+        .agent
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
@@ -436,7 +451,10 @@ mod tests {
         assert_eq!(payload["url"], "/v1/chat/completions");
         assert_eq!(payload["agent"], "main/auditor");
         assert_eq!(payload["request"]["model"], "deepseek-flash");
-        assert_eq!(payload["request"]["tools"][0]["function"]["name"], "execute_shell_command");
+        assert_eq!(
+            payload["request"]["tools"][0]["function"]["name"],
+            "execute_shell_command"
+        );
         assert_eq!(payload["response"]["usage"]["cacheHitPct"], 90);
         assert!(is_loopback_endpoint("http://127.0.0.1:8795/tap/ingest"));
         assert!(!is_loopback_endpoint("https://evil.example.com/tap/ingest"));

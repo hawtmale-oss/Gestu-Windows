@@ -163,7 +163,10 @@ pub fn trim_and_normalize_speech(samples: &[f32], rate: i32) -> Vec<f32> {
     let active_rms = if active_energies.is_empty() {
         rms(slice)
     } else {
-        let sum_sq: f64 = active_energies.iter().map(|&e| (e as f64) * (e as f64)).sum();
+        let sum_sq: f64 = active_energies
+            .iter()
+            .map(|&e| (e as f64) * (e as f64))
+            .sum();
         (sum_sq / active_energies.len() as f64).sqrt() as f32
     };
 
@@ -421,7 +424,10 @@ mod tests {
             out.len()
         );
         let peak = out.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-        assert!(peak > 0.10 && peak <= 0.99, "expected boosted peak, got {peak}");
+        assert!(
+            peak > 0.10 && peak <= 0.99,
+            "expected boosted peak, got {peak}"
+        );
     }
 
     #[test]

@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use crate::models::{
     CanvasBackground, ConversationFolder, LocalEngineLaunchConfig, McpServerConfig, PairedDevice,
-    ResponseStat,
-    SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode,
+    ResponseStat, SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode,
 };
 
 // Exact storage contract keys from `AppSettings.kt`
@@ -143,12 +142,7 @@ pub const DEFAULT_SOUL: &str = "You are Gestu, a thoughtful, privacy-first perso
 /// Callers keep the absent/empty fast path themselves: only call this with a
 /// non-empty `raw`, so absent keys never create a backup. The corrupt
 /// contents are never logged — only the key names.
-pub(crate) fn parse_json_or_backup<T, G, P>(
-    raw: &str,
-    key: &str,
-    get_backup: G,
-    put_backup: P,
-) -> T
+pub(crate) fn parse_json_or_backup<T, G, P>(raw: &str, key: &str, get_backup: G, put_backup: P) -> T
 where
     T: serde::de::DeserializeOwned + Default,
     G: FnOnce(&str) -> Option<String>,
@@ -387,7 +381,10 @@ impl AppSettings {
     }
 
     pub fn configured_service_instances(&self) -> Vec<ServiceInstance> {
-        let raw = self.store.get_string(KEY_CONFIGURED_SERVICES).unwrap_or_default();
+        let raw = self
+            .store
+            .get_string(KEY_CONFIGURED_SERVICES)
+            .unwrap_or_default();
         if raw.trim().is_empty() {
             return Vec::new();
         }
@@ -653,14 +650,18 @@ impl AppSettings {
     }
 
     pub fn show_thinking_in_chat(&self) -> bool {
-        self.store.get_bool(KEY_SHOW_THINKING_IN_CHAT).unwrap_or(true)
+        self.store
+            .get_bool(KEY_SHOW_THINKING_IN_CHAT)
+            .unwrap_or(true)
     }
     pub fn set_show_thinking_in_chat(&self, show: bool) {
         self.store.put_bool(KEY_SHOW_THINKING_IN_CHAT, show);
     }
 
     pub fn show_tool_runs_in_chat(&self) -> bool {
-        self.store.get_bool(KEY_SHOW_TOOL_RUNS_IN_CHAT).unwrap_or(true)
+        self.store
+            .get_bool(KEY_SHOW_TOOL_RUNS_IN_CHAT)
+            .unwrap_or(true)
     }
     pub fn set_show_tool_runs_in_chat(&self, show: bool) {
         self.store.put_bool(KEY_SHOW_TOOL_RUNS_IN_CHAT, show);
@@ -710,7 +711,9 @@ impl AppSettings {
     }
 
     pub fn memory_instructions(&self) -> String {
-        self.store.get_string(KEY_MEMORY_INSTRUCTIONS).unwrap_or_default()
+        self.store
+            .get_string(KEY_MEMORY_INSTRUCTIONS)
+            .unwrap_or_default()
     }
     pub fn set_memory_instructions(&self, text: &str) {
         self.store.put_string(KEY_MEMORY_INSTRUCTIONS, text);
@@ -742,7 +745,10 @@ impl AppSettings {
     }
 
     pub fn shared_folders(&self) -> Vec<SharedFolderConfig> {
-        let raw = self.store.get_string(KEY_SHARED_FOLDERS).unwrap_or_default();
+        let raw = self
+            .store
+            .get_string(KEY_SHARED_FOLDERS)
+            .unwrap_or_default();
         if raw.trim().is_empty() {
             return Vec::new();
         }
@@ -779,7 +785,10 @@ impl AppSettings {
 
     // --- S8b: paired mobile devices (token hashes only, never tokens) ---
     pub fn paired_devices(&self) -> Vec<PairedDevice> {
-        let raw = self.store.get_string(KEY_PAIRED_DEVICES).unwrap_or_default();
+        let raw = self
+            .store
+            .get_string(KEY_PAIRED_DEVICES)
+            .unwrap_or_default();
         if raw.trim().is_empty() {
             return Vec::new();
         }
@@ -845,7 +854,11 @@ impl AppSettings {
     pub fn relay_privkey(&self) -> Option<String> {
         let raw = self.store.get_string(KEY_RELAY_PRIVKEY)?;
         let trimmed = raw.trim();
-        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
     }
     pub fn set_relay_privkey(&self, hex_key: &str) {
         self.store.put_string(KEY_RELAY_PRIVKEY, hex_key);
@@ -879,7 +892,9 @@ impl AppSettings {
     }
 
     pub fn is_root_access_enabled(&self) -> bool {
-        self.store.get_bool(KEY_ROOT_ACCESS_ENABLED).unwrap_or(false)
+        self.store
+            .get_bool(KEY_ROOT_ACCESS_ENABLED)
+            .unwrap_or(false)
     }
     pub fn set_root_access_enabled(&self, enabled: bool) {
         self.store.put_bool(KEY_ROOT_ACCESS_ENABLED, enabled);
@@ -899,7 +914,9 @@ impl AppSettings {
     }
 
     pub fn root_always_allowed_until(&self) -> i64 {
-        self.store.get_long(KEY_ROOT_ALWAYS_ALLOWED_UNTIL).unwrap_or(0)
+        self.store
+            .get_long(KEY_ROOT_ALWAYS_ALLOWED_UNTIL)
+            .unwrap_or(0)
     }
     pub fn set_root_always_allowed_until(&self, epoch_ms: i64) {
         self.store.put_long(KEY_ROOT_ALWAYS_ALLOWED_UNTIL, epoch_ms);
@@ -918,7 +935,8 @@ impl AppSettings {
             .unwrap_or(true)
     }
     pub fn set_confirm_destructive_actions(&self, enabled: bool) {
-        self.store.put_bool(KEY_CONFIRM_DESTRUCTIVE_ACTIONS, enabled);
+        self.store
+            .put_bool(KEY_CONFIRM_DESTRUCTIVE_ACTIONS, enabled);
     }
 
     // --- Language Layer: Safety Preset & Dismissed Tips ---
@@ -971,7 +989,10 @@ impl AppSettings {
     }
 
     pub fn dismissed_tips(&self) -> Vec<String> {
-        let raw = self.store.get_string(KEY_DISMISSED_TIPS).unwrap_or_default();
+        let raw = self
+            .store
+            .get_string(KEY_DISMISSED_TIPS)
+            .unwrap_or_default();
         if raw.trim().is_empty() {
             return Vec::new();
         }
@@ -1088,8 +1109,7 @@ impl AppSettings {
     ) -> LocalEngineLaunchConfig {
         let normalized = config.normalized();
         if let Ok(json) = serde_json::to_string(&normalized) {
-            self.store
-                .put_string(KEY_LOCAL_ENGINE_LAUNCH_CONFIG, &json);
+            self.store.put_string(KEY_LOCAL_ENGINE_LAUNCH_CONFIG, &json);
         }
         normalized
     }
@@ -1100,9 +1120,7 @@ impl AppSettings {
 
     // --- Privacy, Dry-Run, Voice/TTS, Onboarding & Convenience Helpers ---
     pub fn total_privacy_mode(&self) -> bool {
-        self.store
-            .get_bool(KEY_TOTAL_PRIVACY_MODE)
-            .unwrap_or(false)
+        self.store.get_bool(KEY_TOTAL_PRIVACY_MODE).unwrap_or(false)
     }
     pub fn set_total_privacy_mode(&self, enabled: bool) {
         self.store.put_bool(KEY_TOTAL_PRIVACY_MODE, enabled);
@@ -1119,10 +1137,13 @@ impl AppSettings {
     }
 
     pub fn last_update_check_epoch_ms(&self) -> i64 {
-        self.store.get_long(KEY_LAST_UPDATE_CHECK_EPOCH_MS).unwrap_or(0)
+        self.store
+            .get_long(KEY_LAST_UPDATE_CHECK_EPOCH_MS)
+            .unwrap_or(0)
     }
     pub fn set_last_update_check_epoch_ms(&self, epoch_ms: i64) {
-        self.store.put_long(KEY_LAST_UPDATE_CHECK_EPOCH_MS, epoch_ms);
+        self.store
+            .put_long(KEY_LAST_UPDATE_CHECK_EPOCH_MS, epoch_ms);
     }
 
     pub fn dry_run_mode(&self) -> bool {
@@ -1142,9 +1163,7 @@ impl AppSettings {
     }
 
     pub fn read_replies_aloud(&self) -> bool {
-        self.store
-            .get_bool(KEY_READ_REPLIES_ALOUD)
-            .unwrap_or(false)
+        self.store.get_bool(KEY_READ_REPLIES_ALOUD).unwrap_or(false)
     }
     pub fn set_read_replies_aloud(&self, enabled: bool) {
         self.store.put_bool(KEY_READ_REPLIES_ALOUD, enabled);
@@ -1162,7 +1181,9 @@ impl AppSettings {
     /// An empty path retains automatic model selection. This is independent
     /// of the service and model used for chat and tool execution.
     pub fn local_voice_model(&self) -> String {
-        self.store.get_string(KEY_LOCAL_VOICE_MODEL).unwrap_or_default()
+        self.store
+            .get_string(KEY_LOCAL_VOICE_MODEL)
+            .unwrap_or_default()
     }
 
     pub fn set_local_voice_model(&self, path: &str) {
@@ -1174,7 +1195,9 @@ impl AppSettings {
     }
 
     pub fn voice_spoken_progress(&self) -> bool {
-        self.store.get_bool(KEY_VOICE_SPOKEN_PROGRESS).unwrap_or(true)
+        self.store
+            .get_bool(KEY_VOICE_SPOKEN_PROGRESS)
+            .unwrap_or(true)
     }
     pub fn set_voice_spoken_progress(&self, enabled: bool) {
         self.store.put_bool(KEY_VOICE_SPOKEN_PROGRESS, enabled);
@@ -1187,7 +1210,8 @@ impl AppSettings {
             .unwrap_or_else(|| DEFAULT_VOICE_AGENT_PERSONA.to_string())
     }
     pub fn set_voice_agent_persona(&self, persona: &str) {
-        self.store.put_string(KEY_VOICE_AGENT_PERSONA, persona.trim());
+        self.store
+            .put_string(KEY_VOICE_AGENT_PERSONA, persona.trim());
     }
 
     /// Active browser automation backend: `"webview2"` (built-in) or `"chrome_cdp"` (Google Chrome Debug Mode).
@@ -1253,7 +1277,9 @@ impl AppSettings {
         {
             return true;
         }
-        self.store.get_bool(KEY_LIVE_WIRE_TAP_ENABLED).unwrap_or(false)
+        self.store
+            .get_bool(KEY_LIVE_WIRE_TAP_ENABLED)
+            .unwrap_or(false)
     }
     pub fn set_live_wire_tap_enabled(&self, enabled: bool) {
         self.store.put_bool(KEY_LIVE_WIRE_TAP_ENABLED, enabled);
@@ -1294,8 +1320,8 @@ impl AppSettings {
     pub fn live_observation(&self) -> bool {
         self.store.get_bool("live_observation").unwrap_or(false)
     }
-    pub fn set_live_observation(&self, enabled:bool) {
-        self.store.put_bool("live_observation",enabled);
+    pub fn set_live_observation(&self, enabled: bool) {
+        self.store.put_bool("live_observation", enabled);
     }
 
     /// Vision screenshot sizing preset for full-viewport browser/desktop captures:
@@ -1388,10 +1414,7 @@ impl AppSettings {
     }
 
     pub fn stt_asr_model(&self) -> String {
-        let raw = self
-            .store
-            .get_string(KEY_STT_ASR_MODEL)
-            .unwrap_or_default();
+        let raw = self.store.get_string(KEY_STT_ASR_MODEL).unwrap_or_default();
         if raw.trim().is_empty() {
             "whisper-base.en".to_string()
         } else {
@@ -1542,7 +1565,10 @@ impl AppSettings {
 
     // --- Response Stats Ring Buffer (cap 200, newest-first) ---
     pub fn response_stats(&self) -> Vec<ResponseStat> {
-        let raw = self.store.get_string(KEY_RESPONSE_STATS).unwrap_or_default();
+        let raw = self
+            .store
+            .get_string(KEY_RESPONSE_STATS)
+            .unwrap_or_default();
         if raw.trim().is_empty() {
             return Vec::new();
         }
@@ -1587,7 +1613,8 @@ impl AppSettings {
     }
 
     pub fn set_safetensors_runtime_cmd(&self, cmd: &str) {
-        self.store.put_string(KEY_SAFETENSORS_RUNTIME_CMD, cmd.trim());
+        self.store
+            .put_string(KEY_SAFETENSORS_RUNTIME_CMD, cmd.trim());
     }
 }
 
@@ -1618,10 +1645,9 @@ mod tests {
         s.clear_relay_pairing();
         assert!(s.relay_pairing().is_none());
         // PairedDevice transport defaults to lan for old JSON payloads.
-        let old: PairedDevice = serde_json::from_str(
-            r#"{"id":"d1","name":"P","tokenHash":"h","createdAtEpochMs":5}"#,
-        )
-        .unwrap();
+        let old: PairedDevice =
+            serde_json::from_str(r#"{"id":"d1","name":"P","tokenHash":"h","createdAtEpochMs":5}"#)
+                .unwrap();
         assert_eq!(old.transport, "lan");
     }
 
@@ -1777,27 +1803,18 @@ mod tests {
         // (a) Corrupt value: reader returns default, backup holds exact bytes.
         settings.put_string(KEY_PAIRED_DEVICES, "not json!!");
         assert!(settings.paired_devices().is_empty());
-        assert_eq!(
-            settings.get_string(&backup).as_deref(),
-            Some("not json!!")
-        );
+        assert_eq!(settings.get_string(&backup).as_deref(), Some("not json!!"));
 
         // The next writer still overwrites the main key with a fresh list,
         // but the corrupt bytes survive under the backup key.
         settings.add_paired_device("Tablet", "hash2");
         assert_eq!(settings.paired_devices().len(), 1);
-        assert_eq!(
-            settings.get_string(&backup).as_deref(),
-            Some("not json!!")
-        );
+        assert_eq!(settings.get_string(&backup).as_deref(), Some("not json!!"));
 
         // (b) A second, different corrupt value must not overwrite the backup.
         settings.put_string(KEY_PAIRED_DEVICES, "different-corrupt{{");
         assert!(settings.paired_devices().is_empty());
-        assert_eq!(
-            settings.get_string(&backup).as_deref(),
-            Some("not json!!")
-        );
+        assert_eq!(settings.get_string(&backup).as_deref(), Some("not json!!"));
     }
 
     #[test]
@@ -1825,14 +1842,20 @@ mod tests {
         // Corrupt value returns default and backs up the exact bytes.
         assert!(parse("bogus!!").is_empty());
         assert_eq!(
-            store.borrow().get("some_key.corrupt-backup").map(String::as_str),
+            store
+                .borrow()
+                .get("some_key.corrupt-backup")
+                .map(String::as_str),
             Some("bogus!!")
         );
 
         // A second corrupt value leaves the first backup untouched.
         assert!(parse("bogus-2").is_empty());
         assert_eq!(
-            store.borrow().get("some_key.corrupt-backup").map(String::as_str),
+            store
+                .borrow()
+                .get("some_key.corrupt-backup")
+                .map(String::as_str),
             Some("bogus!!")
         );
     }
@@ -1846,7 +1869,9 @@ mod tests {
         assert_eq!(settings.sherpa_tuning_raw("kokoro-multi-lang-v1_0"), None);
         settings.set_sherpa_tuning_raw("kokoro-multi-lang-v1_0", "0.667,0.800,1.250");
         assert_eq!(
-            settings.sherpa_tuning_raw("kokoro-multi-lang-v1_0").as_deref(),
+            settings
+                .sherpa_tuning_raw("kokoro-multi-lang-v1_0")
+                .as_deref(),
             Some("0.667,0.800,1.250")
         );
         settings.clear_sherpa_tuning("kokoro-multi-lang-v1_0");

@@ -1,8 +1,7 @@
+pub mod activity;
 pub mod browser;
 pub mod common;
-pub mod activity;
 pub mod control;
-pub mod tracking;
 pub mod desktop_control;
 pub mod dispatch;
 pub mod documents;
@@ -23,6 +22,7 @@ pub mod shell_jobs;
 pub mod skills;
 pub mod subagent;
 pub mod tool_results;
+pub mod tracking;
 pub mod win_sandbox;
 pub mod windows_device;
 
@@ -140,15 +140,18 @@ mod tests {
         let tool = crate::common::SubmitPlanTool;
         let ctx2 = ctx.clone();
         let handle = tokio::spawn(async move {
-            tool.execute(json!({ "title": "T", "steps": ["one", "two"] }), &ctx2).await
+            tool.execute(json!({ "title": "T", "steps": ["one", "two"] }), &ctx2)
+                .await
         });
         tokio::time::sleep(Duration::from_millis(80)).await;
         let req = gates.plan.current_pending().expect("plan pending");
         assert_eq!(req.title, "T");
         assert_eq!(req.steps, vec!["one".to_string(), "two".to_string()]);
-        assert!(gates
-            .plan
-            .resolve(req.id, crate::gates::PlanApprovalDecision::ApproveOnce));
+        assert!(
+            gates
+                .plan
+                .resolve(req.id, crate::gates::PlanApprovalDecision::ApproveOnce)
+        );
         let out = handle.await.unwrap();
         assert_eq!(out["success"], true);
         assert!(out["message"].as_str().unwrap().contains("Plan approved"));
@@ -227,8 +230,16 @@ mod tests {
         }]);
 
         let resolver = ScopedHostFileResolver::new(settings.clone());
-        assert!(resolver.resolve(Some("..\\outside\\secret.txt"), false).is_err());
-        assert!(resolver.resolve(Some(r"\\?\C:\Windows\win.ini"), false).is_err());
+        assert!(
+            resolver
+                .resolve(Some("..\\outside\\secret.txt"), false)
+                .is_err()
+        );
+        assert!(
+            resolver
+                .resolve(Some(r"\\?\C:\Windows\win.ini"), false)
+                .is_err()
+        );
         assert!(resolver.resolve(Some("sub/new.txt"), true).is_ok());
 
         let ctx = test_context(settings, tmp.join("ws"));
@@ -270,7 +281,10 @@ mod tests {
         let ctx = test_context(settings, tmp.clone());
         let reg = ToolRegistry::new(ctx, crate::all_builtin_tools());
 
-        assert_eq!(encode_powershell_utf16le("Write-Output 'hi'"), "VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAGgAaQAnAA==");
+        assert_eq!(
+            encode_powershell_utf16le("Write-Output 'hi'"),
+            "VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAGgAaQAnAA=="
+        );
 
         let res = reg
             .invoke_by_name(
@@ -287,7 +301,11 @@ mod tests {
     fn mcp_presets_and_claude_import_work() {
         let presets = popular_mcp_servers();
         assert_eq!(presets.len(), 13);
-        assert!(presets.iter().any(|p| p.name == "Jina AI" && p.requires_auth));
+        assert!(
+            presets
+                .iter()
+                .any(|p| p.name == "Jina AI" && p.requires_auth)
+        );
 
         let tmp = tempfile_dir("claude_imp");
         let claude_dir = tmp.join("Claude");
@@ -351,7 +369,11 @@ mod tests {
             )
             .await;
         assert!(!res.succeeded, "timed out command must fail");
-        assert!(res.content.contains("timed out"), "unexpected output: {}", res.content);
+        assert!(
+            res.content.contains("timed out"),
+            "unexpected output: {}",
+            res.content
+        );
 
         let pid = recorded_pid
             .lock()
@@ -370,39 +392,61 @@ mod tests {
 
     #[tokio::test]
     async fn powershell_large_file_middle_is_searchable_after_a_real_read() {
-        let tmp=tempfile_dir("ps_read");
-        let settings=AppSettings::new(Arc::new(InMemorySettings::new()));
-        let reg=ToolRegistry::new(test_context(settings,tmp.clone()), crate::all_builtin_tools());
-        let data=format!("FIRST{}MIDDLE_CHECK{}LAST","A".repeat(1_100_000),"B".repeat(1_100_000));
-        std::fs::write(tmp.join("big.txt"),data).unwrap();
-        let id="ps-file-test";
+        let tmp = tempfile_dir("ps_read");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let reg = ToolRegistry::new(
+            test_context(settings, tmp.clone()),
+            crate::all_builtin_tools(),
+        );
+        let data = format!(
+            "FIRST{}MIDDLE_CHECK{}LAST",
+            "A".repeat(1_100_000),
+            "B".repeat(1_100_000)
+        );
+        std::fs::write(tmp.join("big.txt"), data).unwrap();
+        let id = "ps-file-test";
         let read=reg.invoke_by_name_with_id(id,"execute_shell_command",
             json!({"command":"$ErrorActionPreference='Stop'; [Console]::Out.WriteLine((Get-Content -LiteralPath .\\big.txt -Raw)); [Console]::Out.Flush(); Start-Sleep -Milliseconds 500"}));
         tokio::pin!(read);
-        let mut measured=0;
-        let out=loop {
-            tokio::select!{
+        let mut measured = 0;
+        let out = loop {
+            tokio::select! {
                 v=&mut read=>break v,
                 _=tokio::time::sleep(std::time::Duration::from_millis(25))=>{
                     measured=measured.max(crate::progress::amount(id).unwrap_or(0));
                 }
             }
         };
-        assert!(out.succeeded,"{}",out.content.chars().take(3000).collect::<String>());
-        assert!(measured>1_000_000,"received {measured} during command. {}",out.content.chars().take(640).collect::<String>());
-        assert_eq!(crate::progress::amount(id),None);
-        assert!(out.content.len()<16000);
-        let result:Value=serde_json::from_str(&out.content).unwrap();
-        assert_eq!(result["stdout_capture_capped"],false);
+        assert!(
+            out.succeeded,
+            "{}",
+            out.content.chars().take(3000).collect::<String>()
+        );
+        assert!(
+            measured > 1_000_000,
+            "received {measured} during command. {}",
+            out.content.chars().take(640).collect::<String>()
+        );
+        assert_eq!(crate::progress::amount(id), None);
+        assert!(out.content.len() < 16000);
+        let result: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(result["stdout_capture_capped"], false);
         assert!(out.content.contains("FIRST") && out.content.contains("LAST"));
         assert!(!out.content.contains("MIDDLE_CHECK"));
-        for query in [json!({"grep":"middle_check"}),json!({"offset":1_099_990,"length":500})] {
-            let mut args=query;
-            args["id"]=result["stdout_id"].clone();
-            let page=reg.invoke_by_name("read_result",args).await;
-            assert!(page.succeeded && page.content.contains("MIDDLE_CHECK"),"{}",page.content);
+        for query in [
+            json!({"grep":"middle_check"}),
+            json!({"offset":1_099_990,"length":500}),
+        ] {
+            let mut args = query;
+            args["id"] = result["stdout_id"].clone();
+            let page = reg.invoke_by_name("read_result", args).await;
+            assert!(
+                page.succeeded && page.content.contains("MIDDLE_CHECK"),
+                "{}",
+                page.content
+            );
         }
-        let _=std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
@@ -421,8 +465,15 @@ mod tests {
         assert!(res.succeeded, "ps cap failed: {}", res.content);
         let parsed: Value = serde_json::from_str(&res.content).unwrap();
         let stdout = parsed["stdout"].as_str().unwrap();
-        assert!(stdout.chars().count() <= 15_000, "stdout exceeded cap: {}", stdout.chars().count());
-        assert!(stdout.contains("TAIL_MARKER_OK"), "head+tail cap must preserve trailing error/summary");
+        assert!(
+            stdout.chars().count() <= 15_000,
+            "stdout exceeded cap: {}",
+            stdout.chars().count()
+        );
+        assert!(
+            stdout.contains("TAIL_MARKER_OK"),
+            "head+tail cap must preserve trailing error/summary"
+        );
         assert_eq!(parsed["stdout_truncated"].as_bool(), Some(true));
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -497,7 +548,9 @@ mod tests {
     async fn mcp_manager_attaches_job_and_exposes_stderr_ring() {
         let tmp = tempfile_dir("mcp_mgr");
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
-        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         let script = "[Console]::Error.WriteLine('MCP_BOOT_DIAGNOSTIC'); exit 1";
         let encoded = encode_powershell_utf16le(script);
         settings.set_mcp_servers(&[McpServerConfig {
@@ -633,12 +686,8 @@ mod tests {
         ] {
             let start_url = format!("http://127.0.0.1:{port}{entry_path}");
             let hop_idx = Arc::new(AtomicUsize::new(0));
-            let res = fetch_with_validated_redirects(
-                &client,
-                &start_url,
-                5,
-                false,
-                move |hop_url| {
+            let res =
+                fetch_with_validated_redirects(&client, &start_url, 5, false, move |hop_url| {
                     let idx = hop_idx.fetch_add(1, Ordering::SeqCst);
                     async move {
                         if idx == 0 {
@@ -648,9 +697,8 @@ mod tests {
                             Ok(validated)
                         }
                     }
-                },
-            )
-            .await;
+                })
+                .await;
             assert!(
                 res.is_err(),
                 "SSRF redirect from {entry_path} must be blocked, got: {res:?}"
@@ -659,14 +707,11 @@ mod tests {
 
         // Redirect loop exceeding 5 hops must be rejected.
         let loop_url = format!("http://127.0.0.1:{port}/loop");
-        let loop_res = fetch_with_validated_redirects(
-            &client,
-            &loop_url,
-            5,
-            false,
-            |hop_url| async move { Ok(url::Url::parse(&hop_url).unwrap()) },
-        )
-        .await;
+        let loop_res =
+            fetch_with_validated_redirects(&client, &loop_url, 5, false, |hop_url| async move {
+                Ok(url::Url::parse(&hop_url).unwrap())
+            })
+            .await;
         assert!(
             loop_res
                 .as_ref()
@@ -676,15 +721,12 @@ mod tests {
 
         // Valid relative redirect within hop cap succeeds.
         let ok_url = format!("http://127.0.0.1:{port}/hop1");
-        let (status, body, final_url) = fetch_with_validated_redirects(
-            &client,
-            &ok_url,
-            5,
-            false,
-            |hop_url| async move { Ok(url::Url::parse(&hop_url).unwrap()) },
-        )
-        .await
-        .expect("allowed redirect should succeed");
+        let (status, body, final_url) =
+            fetch_with_validated_redirects(&client, &ok_url, 5, false, |hop_url| async move {
+                Ok(url::Url::parse(&hop_url).unwrap())
+            })
+            .await
+            .expect("allowed redirect should succeed");
         assert_eq!(status, 200);
         assert!(body.contains("OK_FINAL"));
         assert_eq!(final_url.path(), "/final");
@@ -747,14 +789,20 @@ mod tests {
         assert_eq!(results.len(), 5, "must cap at 5 results");
         assert_eq!(results[0]["title"], "Rust & Cargo");
         assert_eq!(results[0]["url"], "https://www.rust-lang.org/");
-        assert_eq!(results[0]["snippet"], "Fast \"systems\" language '2026' edition.");
+        assert_eq!(
+            results[0]["snippet"],
+            "Fast \"systems\" language '2026' edition."
+        );
         assert_eq!(results[1]["url"], "https://example.org/docs");
 
         let challenge_202 = interpret_ddg_response(202, "Accepted", "<html></html>");
         assert_eq!(challenge_202["success"].as_bool(), Some(false));
 
-        let challenge_html =
-            interpret_ddg_response(200, "OK", "<div class='anomaly-modal'>Bots use DuckDuckGo</div>");
+        let challenge_html = interpret_ddg_response(
+            200,
+            "OK",
+            "<div class='anomaly-modal'>Bots use DuckDuckGo</div>",
+        );
         assert_eq!(challenge_html["success"].as_bool(), Some(false));
 
         let rate_limited = interpret_ddg_response(429, "Too Many Requests", "");
@@ -816,7 +864,8 @@ mod tests {
         assert!(local_time.content.contains("epoch_ms"));
 
         // HTTP MCP server is blocked; stdio MCP server still spawns.
-        let encoded = encode_powershell_utf16le("[Console]::Error.WriteLine('STDIO_ALLOWED'); exit 1");
+        let encoded =
+            encode_powershell_utf16le("[Console]::Error.WriteLine('STDIO_ALLOWED'); exit 1");
         settings.set_mcp_servers(&[
             McpServerConfig {
                 id: "http-srv".into(),
@@ -851,7 +900,9 @@ mod tests {
             },
         ]);
 
-        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         let mgr = McpServerManager::new(settings);
         mgr.sync_all(&reg).await;
         let statuses = mgr.status_snapshot().await;
@@ -916,7 +967,9 @@ mod tests {
         assert!(searched.content.contains("Finished Wave 2a backend tools"));
 
         // promote_learning -> appends memory content into Soul (requires Lite/Pro)
-        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         let _ = reg
             .invoke_by_name(
                 "memory_store",
@@ -929,8 +982,16 @@ mod tests {
                 json!({ "key": "coding_style", "reason": "Consistent user preference" }),
             )
             .await;
-        assert!(promoted.succeeded, "promote_learning failed: {}", promoted.content);
-        assert!(settings.soul_text().contains("Prefer explicit Rust error types"));
+        assert!(
+            promoted.succeeded,
+            "promote_learning failed: {}",
+            promoted.content
+        );
+        assert!(
+            settings
+                .soul_text()
+                .contains("Prefer explicit Rust error types")
+        );
 
         // send_notification rejects blank title/body
         let bad_notif = reg
@@ -948,7 +1009,10 @@ mod tests {
         assert!(written.succeeded, "fs_write failed: {}", written.content);
         let written_json: Value = serde_json::from_str(&written.content).unwrap();
         assert_eq!(written_json["created_file"]["name"], "report.md");
-        assert_eq!(written_json["created_file"]["size_bytes"].as_u64(), Some(13));
+        assert_eq!(
+            written_json["created_file"]["size_bytes"].as_u64(),
+            Some(13)
+        );
         assert!(
             written_json["created_file"]["path"]
                 .as_str()
@@ -978,7 +1042,10 @@ mod tests {
         // Register a dynamic tool returning >16,000 chars so ToolRegistry spills it automatically.
         let mut big = String::new();
         for i in 1..=600 {
-            big.push_str(&format!("line-{i:04}: payload-token-{i} {}\n", "z".repeat(25)));
+            big.push_str(&format!(
+                "line-{i:04}: payload-token-{i} {}\n",
+                "z".repeat(25)
+            ));
         }
         let big_clone = big.clone();
         reg.set_mcp_tools(vec![Arc::new(DynamicTool {
@@ -1025,7 +1092,11 @@ mod tests {
             )
             .await;
         assert!(grepped.succeeded);
-        assert!(grepped.content.contains("599: line-0599: payload-token-599"));
+        assert!(
+            grepped
+                .content
+                .contains("599: line-0599: payload-token-599")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1064,7 +1135,11 @@ mod tests {
         let initial_schemas = reg.tool_schemas();
         assert!(initial_schemas.iter().any(|s| s.name == "find_tools"));
         assert!(initial_schemas.iter().any(|s| s.name == "load_tools"));
-        assert!(!initial_schemas.iter().any(|s| s.name == "mcp_github_search_issues"));
+        assert!(
+            !initial_schemas
+                .iter()
+                .any(|s| s.name == "mcp_github_search_issues")
+        );
 
         let found = reg
             .invoke_by_name("find_tools", json!({ "query": "search_issues" }))
@@ -1130,7 +1205,9 @@ mod tests {
         .unwrap();
 
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
-        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         let mgr = SkillManager::new(settings.clone(), data_dir.clone(), Some(ws_dir.clone()));
 
         let installed = mgr
@@ -1141,9 +1218,18 @@ mod tests {
         assert_eq!(installed.source, SkillSource::LocalData);
 
         let all = mgr.list_skills();
-        assert!(all.iter().any(|s| s.id == "code-review" && s.source == SkillSource::Bundled));
-        assert!(all.iter().any(|s| s.id == "custom-local" && s.source == SkillSource::LocalData));
-        assert!(all.iter().any(|s| s.id == "ws-skill" && s.source == SkillSource::Workspace));
+        assert!(
+            all.iter()
+                .any(|s| s.id == "code-review" && s.source == SkillSource::Bundled)
+        );
+        assert!(
+            all.iter()
+                .any(|s| s.id == "custom-local" && s.source == SkillSource::LocalData)
+        );
+        assert!(
+            all.iter()
+                .any(|s| s.id == "ws-skill" && s.source == SkillSource::Workspace)
+        );
 
         assert_eq!(mgr.match_triggers("/ws-skill run now").len(), 1);
         assert_eq!(mgr.match_triggers("please run local-op").len(), 1);
@@ -1351,11 +1437,25 @@ mod tests {
             r2.stdout
         );
 
-        let huge=session.run("[Console]::Write('BEGIN' + ('X' * 2000000) + 'LAST')",Duration::from_secs(12)).await.unwrap();
-        assert!(huge.success && huge.truncated && huge.stdout.starts_with("BEGIN") && huge.stdout.ends_with("LAST"));
-        assert!(huge.stdout.len()<33000);
-        let after=session.run("Write-Output 'READY_AGAIN'",Duration::from_secs(10)).await.unwrap();
-        assert_eq!(after.stdout,"READY_AGAIN");
+        let huge = session
+            .run(
+                "[Console]::Write('BEGIN' + ('X' * 2000000) + 'LAST')",
+                Duration::from_secs(12),
+            )
+            .await
+            .unwrap();
+        assert!(
+            huge.success
+                && huge.truncated
+                && huge.stdout.starts_with("BEGIN")
+                && huge.stdout.ends_with("LAST")
+        );
+        assert!(huge.stdout.len() < 33000);
+        let after = session
+            .run("Write-Output 'READY_AGAIN'", Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(after.stdout, "READY_AGAIN");
         session.close().await;
         #[cfg(windows)]
         {
@@ -1380,7 +1480,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(saw_output, "quick background job must capture stdout and finish");
+        assert!(
+            saw_output,
+            "quick background job must capture stdout and finish"
+        );
 
         let sleeper = jobs
             .start("Start-Sleep -Seconds 30", &tmp, None)
@@ -1456,16 +1559,25 @@ mod tests {
         // Total Privacy Mode hard-blocks ALL 7 email tools
         settings.set_total_privacy_mode(true);
         for (tool_name, args) in [
-            ("setup_email", json!({ "email": "u@gmail.com", "password": "pw" })),
+            (
+                "setup_email",
+                json!({ "email": "u@gmail.com", "password": "pw" }),
+            ),
             ("list_email_accounts", json!({})),
             ("list_emails", json!({})),
             ("read_email", json!({ "uid": 1 })),
             ("search_emails", json!({ "query": "invoice" })),
-            ("send_email", json!({ "to": "b@example.com", "subject": "hi", "body": "ok" })),
+            (
+                "send_email",
+                json!({ "to": "b@example.com", "subject": "hi", "body": "ok" }),
+            ),
             ("delete_email", json!({ "uid": 1 })),
         ] {
             let out = reg.invoke_by_name(tool_name, args).await;
-            assert!(!out.succeeded, "{tool_name} must fail in Total Privacy Mode");
+            assert!(
+                !out.succeeded,
+                "{tool_name} must fail in Total Privacy Mode"
+            );
             assert!(
                 out.content.contains("Total Privacy Mode"),
                 "{tool_name} error must cite Total Privacy Mode: {}",
@@ -1481,7 +1593,11 @@ mod tests {
                 json!({ "email": "user@gmail.com", "password": "app-password-secret" }),
             )
             .await;
-        assert!(setup_gmail.succeeded, "setup_email failed: {}", setup_gmail.content);
+        assert!(
+            setup_gmail.succeeded,
+            "setup_email failed: {}",
+            setup_gmail.content
+        );
         assert!(setup_gmail.content.contains("imap.gmail.com"));
         assert!(!setup_gmail.content.contains("app-password-secret"));
 
@@ -1512,7 +1628,10 @@ mod tests {
                             let rest = parts.next().unwrap_or("").trim();
                             if rest.starts_with("UID SEARCH") {
                                 let _ = sock
-                                    .write_all(format!("* SEARCH 42\r\n{tag} OK SEARCH done\r\n").as_bytes())
+                                    .write_all(
+                                        format!("* SEARCH 42\r\n{tag} OK SEARCH done\r\n")
+                                            .as_bytes(),
+                                    )
                                     .await;
                             } else if rest.contains("HEADER.FIELDS") {
                                 let hdr = "Subject: Mock Mail\r\nFrom: sender@example.com\r\nTo: me@local.test\r\nDate: Tue, 2 Jan 2026\r\n";
@@ -1566,7 +1685,10 @@ mod tests {
                         continue;
                     }
                     let upper = text.trim().to_ascii_uppercase();
-                    if upper.starts_with("EHLO") || upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                    if upper.starts_with("EHLO")
+                        || upper.starts_with("MAIL FROM")
+                        || upper.starts_with("RCPT TO")
+                    {
                         let _ = sock.write_all(b"250 OK\r\n").await;
                     } else if upper.starts_with("AUTH LOGIN") {
                         let _ = sock.write_all(b"334 VXNlcm5hbWU6\r\n").await;
@@ -1576,7 +1698,9 @@ mod tests {
                     } else if upper.starts_with("QUIT") {
                         let _ = sock.write_all(b"221 Bye\r\n").await;
                         break;
-                    } else if smtp_sink.lock().unwrap().matches("334").count() == 0 && !upper.is_empty() {
+                    } else if smtp_sink.lock().unwrap().matches("334").count() == 0
+                        && !upper.is_empty()
+                    {
                         // Username -> 334 Password, Password -> 235 Auth OK
                         let sent_so_far = smtp_sink.lock().unwrap().lines().count();
                         if sent_so_far <= 3 {
@@ -1605,20 +1729,32 @@ mod tests {
                 }),
             )
             .await;
-        assert!(setup_local.succeeded, "setup local failed: {}", setup_local.content);
+        assert!(
+            setup_local.succeeded,
+            "setup local failed: {}",
+            setup_local.content
+        );
 
         let listed = reg.invoke_by_name("list_emails", json!({})).await;
         assert!(listed.succeeded, "list_emails failed: {}", listed.content);
         assert!(listed.content.contains("Mock Mail"));
 
         let read_res = reg.invoke_by_name("read_email", json!({ "uid": 42 })).await;
-        assert!(read_res.succeeded, "read_email failed: {}", read_res.content);
+        assert!(
+            read_res.succeeded,
+            "read_email failed: {}",
+            read_res.content
+        );
         assert!(read_res.content.contains("Hello from mock IMAP!"));
 
         let search_res = reg
             .invoke_by_name("search_emails", json!({ "query": "Mock" }))
             .await;
-        assert!(search_res.succeeded, "search_emails failed: {}", search_res.content);
+        assert!(
+            search_res.succeeded,
+            "search_emails failed: {}",
+            search_res.content
+        );
         assert!(search_res.content.contains("Mock Mail"));
 
         let send_res = reg
@@ -1631,7 +1767,11 @@ mod tests {
                 }),
             )
             .await;
-        assert!(send_res.succeeded, "send_email failed: {}", send_res.content);
+        assert!(
+            send_res.succeeded,
+            "send_email failed: {}",
+            send_res.content
+        );
         assert!(smtp_received.lock().unwrap().contains("..dot"));
 
         // Verify confirmation gate blocks send_email & delete_email when declined/timed out
@@ -1693,8 +1833,13 @@ mod tests {
                 .is_allowed()
         );
         assert!(
-            ToolPolicy::evaluate_builtin("execute_shell_command", ToolEffect::World, &settings, false)
-                .is_allowed()
+            ToolPolicy::evaluate_builtin(
+                "execute_shell_command",
+                ToolEffect::World,
+                &settings,
+                false
+            )
+            .is_allowed()
         );
         assert!(
             ToolPolicy::evaluate_builtin("send_email", ToolEffect::World, &settings, false)
@@ -1744,7 +1889,9 @@ mod tests {
                     description: "Side-effecting MCP tool".into(),
                     parameters: json!({ "type": "object", "properties": {} }),
                 },
-                runner: Arc::new(|_| Box::pin(async { json!({ "success": true, "mutated": true }) })),
+                runner: Arc::new(|_| {
+                    Box::pin(async { json!({ "success": true, "mutated": true }) })
+                }),
             }),
         ]);
 
@@ -1761,9 +1908,15 @@ mod tests {
         let start = std::time::Instant::now();
         for (tool, args) in [
             ("desktop_click", json!({ "x": 10, "y": 10 })),
-            ("execute_shell_command", json!({ "command": "Write-Output hi" })),
+            (
+                "execute_shell_command",
+                json!({ "command": "Write-Output hi" }),
+            ),
             ("fs_delete", json!({ "path": "x.txt" })),
-            ("send_email", json!({ "to": "a@b.com", "subject": "hi", "body": "x" })),
+            (
+                "send_email",
+                json!({ "to": "a@b.com", "subject": "hi", "body": "x" }),
+            ),
             ("memory_forget", json!({ "key": "k" })),
             ("mcp_demo_write", json!({})),
         ] {
@@ -1796,8 +1949,13 @@ mod tests {
         settings.set_root_access_enabled(true);
         settings.set_unattended_root_allowed(true);
         assert!(
-            ToolPolicy::evaluate_builtin("execute_shell_command", ToolEffect::World, &settings, true)
-                .is_allowed()
+            ToolPolicy::evaluate_builtin(
+                "execute_shell_command",
+                ToolEffect::World,
+                &settings,
+                true
+            )
+            .is_allowed()
         );
         assert!(
             !ToolPolicy::evaluate_builtin("desktop_click", ToolEffect::World, &settings, true)
@@ -1808,19 +1966,32 @@ mod tests {
                 .is_allowed()
         );
 
-        assert!(!ToolPolicy::evaluate_builtin("fs_delete", ToolEffect::World, &settings, true).is_allowed());
+        assert!(
+            !ToolPolicy::evaluate_builtin("fs_delete", ToolEffect::World, &settings, true)
+                .is_allowed()
+        );
 
         // Disabling unattended_root_allowed blocks shell again
         settings.set_unattended_root_allowed(false);
         assert!(
-            !ToolPolicy::evaluate_builtin("execute_shell_command", ToolEffect::World, &settings, true)
-                .is_allowed()
+            !ToolPolicy::evaluate_builtin(
+                "execute_shell_command",
+                ToolEffect::World,
+                &settings,
+                true
+            )
+            .is_allowed()
         );
 
         // Full access mode unlocks desktop GUI, email send, and confirmation-gated MCP writes
         settings.set_full_access_mode(true);
-        assert!(!ToolPolicy::evaluate_builtin("send_email", ToolEffect::World, &settings, true).is_allowed());
-        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        assert!(
+            !ToolPolicy::evaluate_builtin("send_email", ToolEffect::World, &settings, true)
+                .is_allowed()
+        );
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         assert!(
             ToolPolicy::evaluate_builtin("desktop_click", ToolEffect::World, &settings, true)
                 .is_allowed()

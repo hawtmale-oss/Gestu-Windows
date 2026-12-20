@@ -3,8 +3,8 @@ use std::sync::Mutex;
 use crate::db::lock_recover;
 use crate::models::{MemoryCategory, MemoryEntry};
 use crate::settings::{
-    parse_json_or_backup, AppSettings, KEY_AGENT_EVICTED_MEMORIES, KEY_AGENT_MEMORIES,
-    KEY_DAILY_MEMORY_LOG, KEY_PENDING_MEMORY_CONSENT_QUEUE,
+    AppSettings, KEY_AGENT_EVICTED_MEMORIES, KEY_AGENT_MEMORIES, KEY_DAILY_MEMORY_LOG,
+    KEY_PENDING_MEMORY_CONSENT_QUEUE, parse_json_or_backup,
 };
 
 pub const MAX_MEMORY_ENTRIES: usize = 50;
@@ -127,7 +127,9 @@ impl MemoryStore {
             return Err("Project memory is disabled.");
         }
         let valid = |s: &str, max| {
-            !s.trim().is_empty() && s.encode_utf16().count() <= max && !s.chars().any(char::is_control)
+            !s.trim().is_empty()
+                && s.encode_utf16().count() <= max
+                && !s.chars().any(char::is_control)
         };
         if !valid(key, 80) || !valid(content, 200) || !valid(source, 120) || key.trim() != key {
             return Err("Invalid project memory.");
@@ -136,16 +138,23 @@ impl MemoryStore {
         let mut rows: Vec<MemoryEntry> = serde_json::from_str(raw.as_deref().unwrap_or("[]"))
             .map_err(|_| "The saved memory list is unavailable.")?;
         let queued = self.settings.get_string(KEY_PENDING_MEMORY_CONSENT_QUEUE);
-        let pending: Vec<QueuedMemoryProposal> = serde_json::from_str(queued.as_deref().unwrap_or("[]"))
-            .map_err(|_| "The memory queue is unavailable.")?;
-        if pending.iter().any(|item| item.key == key || item.content.trim() == content.trim()) {
+        let pending: Vec<QueuedMemoryProposal> =
+            serde_json::from_str(queued.as_deref().unwrap_or("[]"))
+                .map_err(|_| "The memory queue is unavailable.")?;
+        if pending
+            .iter()
+            .any(|item| item.key == key || item.content.trim() == content.trim())
+        {
             return Err("A pending memory needs review first.");
         }
         let old = rows.iter().find(|item| item.key == key);
         if old != expected || rows.iter().filter(|item| item.key == key).count() > 1 {
             return Err("The local memory changed. Review the current version.");
         }
-        if rows.iter().any(|item| item.key != key && item.content.trim() == content.trim()) {
+        if rows
+            .iter()
+            .any(|item| item.key != key && item.content.trim() == content.trim())
+        {
             return Err("Already saved under another name.");
         }
         if old.is_none() && rows.len() + pending.len() >= MAX_MEMORY_ENTRIES {
@@ -167,9 +176,14 @@ impl MemoryStore {
             rows.push(entry.clone());
         }
         let next = serde_json::to_string(&rows).map_err(|_| "Cannot encode this memory.")?;
-        if !self.settings.is_memory_enabled() || self.settings.total_privacy_mode()
+        if !self.settings.is_memory_enabled()
+            || self.settings.total_privacy_mode()
             || self.settings.get_string(KEY_PENDING_MEMORY_CONSENT_QUEUE) != queued
-            || !self.settings.raw().compare_and_set_string(KEY_AGENT_MEMORIES, raw.as_deref(), &next)
+            || !self.settings.raw().compare_and_set_string(
+                KEY_AGENT_MEMORIES,
+                raw.as_deref(),
+                &next,
+            )
         {
             return Err("The local memory was not saved. Check the current version.");
         }
@@ -221,7 +235,10 @@ impl MemoryStore {
     }
 
     fn read_memories(&self) -> Vec<MemoryEntry> {
-        let raw = self.settings.get_string(KEY_AGENT_MEMORIES).unwrap_or_default();
+        let raw = self
+            .settings
+            .get_string(KEY_AGENT_MEMORIES)
+            .unwrap_or_default();
         if raw.trim().is_empty() {
             return Vec::new();
         }
@@ -313,17 +330,23 @@ impl MemoryStore {
             MemoryRecord::Daily(e) => (KEY_DAILY_MEMORY_LOG, "id", e.id.as_str()),
         };
         let raw = self.settings.get_string(list).ok_or(CHANGED)?;
-        let mut rows: Vec<serde_json::Value> =
-            serde_json::from_str(&raw).map_err(|_| "This list could not be read. No changes made.")?;
-        let mut matching = rows.iter().enumerate()
+        let mut rows: Vec<serde_json::Value> = serde_json::from_str(&raw)
+            .map_err(|_| "This list could not be read. No changes made.")?;
+        let mut matching = rows
+            .iter()
+            .enumerate()
             .filter(|(_, row)| row.get(field).and_then(|v| v.as_str()) == Some(id));
         let (index, row) = matching.next().ok_or(CHANGED)?;
         if matching.next().is_some() {
             return Err("More than one entry has this identifier. Nothing was changed.");
         }
         let same = match expected {
-            MemoryRecord::Saved(m) => serde_json::from_value::<MemoryEntry>(row.clone()).is_ok_and(|item| item == *m),
-            MemoryRecord::Daily(e) => serde_json::from_value::<DailyMemoryEntry>(row.clone()).is_ok_and(|item| item == *e),
+            MemoryRecord::Saved(m) => {
+                serde_json::from_value::<MemoryEntry>(row.clone()).is_ok_and(|item| item == *m)
+            }
+            MemoryRecord::Daily(e) => {
+                serde_json::from_value::<DailyMemoryEntry>(row.clone()).is_ok_and(|item| item == *e)
+            }
         };
         if !same {
             return Err(CHANGED);
@@ -337,8 +360,12 @@ impl MemoryStore {
                 if value.is_empty() {
                     return Err("Enter some text or use Delete to remove this entry.");
                 }
-                if matches!(expected, MemoryRecord::Daily(_)) && value.chars().count() > MAX_DAILY_LOG_ENTRY_CHARS {
-                    return Err("Daily entries can contain up to 500 characters. Shorten the text to save.");
+                if matches!(expected, MemoryRecord::Daily(_))
+                    && value.chars().count() > MAX_DAILY_LOG_ENTRY_CHARS
+                {
+                    return Err(
+                        "Daily entries can contain up to 500 characters. Shorten the text to save.",
+                    );
                 }
                 rows[index]["content"] = value.into();
                 if matches!(expected, MemoryRecord::Saved(_)) {
@@ -347,8 +374,14 @@ impl MemoryStore {
             }
         }
         let next = serde_json::to_string(&rows).map_err(|_| "Could not prepare this change.")?;
-        if !self.settings.raw().compare_and_set_string(list, Some(&raw), &next) {
-            return Err("Could not save this change. Check that the entry still matches and try again.");
+        if !self
+            .settings
+            .raw()
+            .compare_and_set_string(list, Some(&raw), &next)
+        {
+            return Err(
+                "Could not save this change. Check that the entry still matches and try again.",
+            );
         }
         Ok(())
     }
@@ -374,15 +407,14 @@ impl DailyMemoryLogStore {
             .to_string()
     }
 
-    pub fn append(
-        &self,
-        content: &str,
-        tags: &[String],
-        now_ms: Option<i64>,
-    ) -> DailyMemoryEntry {
+    pub fn append(&self, content: &str, tags: &[String], now_ms: Option<i64>) -> DailyMemoryEntry {
         let _g = lock_recover(&self.lock);
         let ts = now_ms.unwrap_or_else(now_epoch_ms);
-        let trimmed: String = content.trim().chars().take(MAX_DAILY_LOG_ENTRY_CHARS).collect();
+        let trimmed: String = content
+            .trim()
+            .chars()
+            .take(MAX_DAILY_LOG_ENTRY_CHARS)
+            .collect();
         let mut clean_tags = Vec::new();
         for t in tags {
             let norm = t.trim().to_ascii_lowercase();
@@ -419,7 +451,11 @@ impl DailyMemoryLogStore {
     /// its date, timestamp and tags. Content is trimmed and capped like
     /// [`Self::append`]; empty content is a no-op (`None`).
     pub fn update_daily_entry(&self, id: &str, content: &str) -> Option<DailyMemoryEntry> {
-        let trimmed: String = content.trim().chars().take(MAX_DAILY_LOG_ENTRY_CHARS).collect();
+        let trimmed: String = content
+            .trim()
+            .chars()
+            .take(MAX_DAILY_LOG_ENTRY_CHARS)
+            .collect();
         if trimmed.is_empty() {
             return None;
         }
@@ -480,7 +516,10 @@ impl DailyMemoryLogStore {
                     haystack.push(' ');
                     haystack.push_str(&entry.tags.join(" "));
                 }
-                let score = tokens.iter().filter(|t| haystack.contains(t.as_str())).count();
+                let score = tokens
+                    .iter()
+                    .filter(|t| haystack.contains(t.as_str()))
+                    .count();
                 (score > 0).then_some((entry, score))
             })
             .collect();
@@ -587,14 +626,11 @@ impl MemoryConsentClassifier {
             return MemoryWriteDecision::Refuse(Self::CODE_MEMORY_DISABLED);
         }
 
-        let existing = memories
-            .iter()
-            .find(|m| m.key == request.key)
-            .or_else(|| {
-                memories
-                    .iter()
-                    .find(|m| m.content.trim() == request.content.trim())
-            });
+        let existing = memories.iter().find(|m| m.key == request.key).or_else(|| {
+            memories
+                .iter()
+                .find(|m| m.content.trim() == request.content.trim())
+        });
         if let Some(ex) = existing
             && Self::changes_nothing(request, ex)
         {
@@ -645,12 +681,7 @@ impl MemoryConsentClassifier {
         if folded_content.chars().count() < Self::MIN_STATED_CHARS {
             return false;
         }
-        if folded_content
-            .split(' ')
-            .filter(|t| !t.is_empty())
-            .count()
-            < Self::MIN_STATED_TOKENS
-        {
+        if folded_content.split(' ').filter(|t| !t.is_empty()).count() < Self::MIN_STATED_TOKENS {
             return false;
         }
 
@@ -704,18 +735,84 @@ impl MemoryConsentClassifier {
 }
 
 const NEGATORS: &[&str] = &[
-    "not", "no", "never", "none", "nobody", "nothing", "neither", "nor", "without", "hardly",
-    "barely", "rarely", "cannot", "can't", "cant", "won't", "wont", "wouldn't", "wouldnt",
-    "shouldn't", "shouldnt", "couldn't", "couldnt", "don't", "dont", "doesn't", "doesnt",
-    "didn't", "didnt", "isn't", "isnt", "aren't", "arent", "wasn't", "wasnt", "weren't",
-    "werent", "hasn't", "hasnt", "haven't", "havent", "hadn't", "hadnt", "mustn't", "mustnt",
-    "needn't", "neednt", "stop", "quit", "avoid",
+    "not",
+    "no",
+    "never",
+    "none",
+    "nobody",
+    "nothing",
+    "neither",
+    "nor",
+    "without",
+    "hardly",
+    "barely",
+    "rarely",
+    "cannot",
+    "can't",
+    "cant",
+    "won't",
+    "wont",
+    "wouldn't",
+    "wouldnt",
+    "shouldn't",
+    "shouldnt",
+    "couldn't",
+    "couldnt",
+    "don't",
+    "dont",
+    "doesn't",
+    "doesnt",
+    "didn't",
+    "didnt",
+    "isn't",
+    "isnt",
+    "aren't",
+    "arent",
+    "wasn't",
+    "wasnt",
+    "weren't",
+    "werent",
+    "hasn't",
+    "hasnt",
+    "haven't",
+    "havent",
+    "hadn't",
+    "hadnt",
+    "mustn't",
+    "mustnt",
+    "needn't",
+    "neednt",
+    "stop",
+    "quit",
+    "avoid",
 ];
 
 const HEDGES: &[&str] = &[
-    "maybe", "perhaps", "probably", "possibly", "might", "may", "could", "seems", "seem", "guess",
-    "think", "suppose", "assume", "imagine", "if", "unless", "whether", "apparently", "allegedly",
-    "rumor", "rumour", "unsure", "unclear", "likely", "unlikely",
+    "maybe",
+    "perhaps",
+    "probably",
+    "possibly",
+    "might",
+    "may",
+    "could",
+    "seems",
+    "seem",
+    "guess",
+    "think",
+    "suppose",
+    "assume",
+    "imagine",
+    "if",
+    "unless",
+    "whether",
+    "apparently",
+    "allegedly",
+    "rumor",
+    "rumour",
+    "unsure",
+    "unclear",
+    "likely",
+    "unlikely",
 ];
 
 /// Folds text for verbatim-span matching: strips zero-width characters, normalizes curly quotes
@@ -784,7 +881,12 @@ impl MemoryConsentQueueStore {
         }
     }
 
-    pub fn enqueue(&self, key: &str, content: &str, category: MemoryCategory) -> QueuedMemoryProposal {
+    pub fn enqueue(
+        &self,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+    ) -> QueuedMemoryProposal {
         let _g = lock_recover(&self.lock);
         let proposal = QueuedMemoryProposal {
             id: uuid::Uuid::new_v4().to_string(),
@@ -882,14 +984,25 @@ mod tests {
         let date = Some(1_700_000_000_000);
         let first = log.append("same", &["meeting".into()], date);
         let other = log.append("same", &[], date);
-        let saved = store.store(&format!("daily:{}", first.id), "fact", MemoryCategory::General, None);
+        let saved = store.store(
+            &format!("daily:{}", first.id),
+            "fact",
+            MemoryCategory::General,
+            None,
+        );
         let row = MemoryRecord::Daily(first);
         store.change_record(&row, MemoryChange::Delete).unwrap();
         assert!(store.change_record(&row, MemoryChange::Delete).is_err());
         assert_eq!(log.get_all(), vec![other.clone()]);
         assert_eq!(store.get_all_memories(), vec![saved.clone()]);
-        store.change_record(&MemoryRecord::Saved(saved), MemoryChange::Delete).unwrap();
-        assert!(MemoryStore::new(settings.clone()).get_all_memories().is_empty());
+        store
+            .change_record(&MemoryRecord::Saved(saved), MemoryChange::Delete)
+            .unwrap();
+        assert!(
+            MemoryStore::new(settings.clone())
+                .get_all_memories()
+                .is_empty()
+        );
         assert_eq!(DailyMemoryLogStore::new(settings).get_all(), vec![other]);
     }
 
@@ -901,11 +1014,23 @@ mod tests {
         let first = log.append("original", &["meeting".into()], None);
         let row = MemoryRecord::Daily(first.clone());
         for invalid in ["  ", &"x".repeat(MAX_DAILY_LOG_ENTRY_CHARS + 1)] {
-            assert!(store.change_record(&row, MemoryChange::Edit(invalid)).is_err());
+            assert!(
+                store
+                    .change_record(&row, MemoryChange::Edit(invalid))
+                    .is_err()
+            );
         }
-        store.change_record(&row, MemoryChange::Edit("updated")).unwrap();
+        store
+            .change_record(&row, MemoryChange::Edit("updated"))
+            .unwrap();
         assert!(store.change_record(&row, MemoryChange::Delete).is_err());
-        assert_eq!(log.get_all(), vec![DailyMemoryEntry { content: "updated".into(), ..first }]);
+        assert_eq!(
+            log.get_all(),
+            vec![DailyMemoryEntry {
+                content: "updated".into(),
+                ..first
+            }]
+        );
     }
 
     #[test]

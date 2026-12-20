@@ -92,8 +92,14 @@ impl WindowsHost {
         };
         let map = parse_properties(&raw);
         let def = WindowGeometry::default();
-        let x = map.get("window.x").and_then(|v| v.parse::<f32>().ok()).unwrap_or(def.x);
-        let y = map.get("window.y").and_then(|v| v.parse::<f32>().ok()).unwrap_or(def.y);
+        let x = map
+            .get("window.x")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(def.x);
+        let y = map
+            .get("window.y")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(def.y);
         let w = map
             .get("window.width")
             .and_then(|v| v.parse::<f32>().ok())
@@ -119,8 +125,17 @@ impl WindowsHost {
             .unwrap_or_default();
         map.insert("window.x".into(), format!("{:.0}", geom.x));
         map.insert("window.y".into(), format!("{:.0}", geom.y));
-        map.insert("window.width".into(), format!("{:.0}", geom.width.clamp(WindowGeometry::MIN_WIDTH, 3840.0)));
-        map.insert("window.height".into(), format!("{:.0}", geom.height.clamp(WindowGeometry::MIN_HEIGHT, 2160.0)));
+        map.insert(
+            "window.width".into(),
+            format!("{:.0}", geom.width.clamp(WindowGeometry::MIN_WIDTH, 3840.0)),
+        );
+        map.insert(
+            "window.height".into(),
+            format!(
+                "{:.0}",
+                geom.height.clamp(WindowGeometry::MIN_HEIGHT, 2160.0)
+            ),
+        );
 
         let mut out = String::new();
         for (k, v) in map {

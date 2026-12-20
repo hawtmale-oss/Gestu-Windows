@@ -10,8 +10,8 @@
 //! moves. A widget that is not drawn in a frame (scrolled away, another chat, another screen, a
 //! menu open over it) is hidden.
 
+use crate::turn_runtime::lock_recover;
 use std::collections::{HashMap, HashSet};
-use crate::turn_runtime::{lock_recover};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -77,8 +77,7 @@ pub fn set_data_dir(dir: std::path::PathBuf) {
 
 /// Snapshot of active inline widget placements and reported heights (for diagnostics/debug).
 pub fn debug_snapshot() -> serde_json::Value {
-    let placements: Vec<serde_json::Value> = lock_recover(&LAST_SENT
-        )
+    let placements: Vec<serde_json::Value> = lock_recover(&LAST_SENT)
         .iter()
         .map(|p| {
             serde_json::json!({
@@ -89,11 +88,8 @@ pub fn debug_snapshot() -> serde_json::Value {
             })
         })
         .collect();
-    let reported_heights: HashMap<String, f32> = lock_recover(&HEIGHTS
-        )
-        .as_ref()
-        .cloned()
-        .unwrap_or_default();
+    let reported_heights: HashMap<String, f32> =
+        lock_recover(&HEIGHTS).as_ref().cloned().unwrap_or_default();
     serde_json::json!({
         "visibleCount": placements.len(),
         "placements": placements,
@@ -113,8 +109,7 @@ pub fn widget_key(card_id: &str, source: &str, palette: &GestuPalette) -> String
 
 /// The height to reserve for a widget's box (logical px).
 pub fn height_for(key: &str) -> f32 {
-    lock_recover(&HEIGHTS
-        )
+    lock_recover(&HEIGHTS)
         .as_ref()
         .and_then(|m| m.get(key).copied())
         .unwrap_or(DEFAULT_HEIGHT)
@@ -160,13 +155,26 @@ fn owner_hwnd(window: &Window) -> Option<isize> {
 
 /// Called from the widget box's canvas while the frame is laid out: records where the box is and
 /// how much of it the scrolling transcript shows.
-pub fn report(key: &str, source: &str, palette: &GestuPalette, bounds: Bounds<Pixels>, window: &Window) {
-    let Some(owner) = owner_hwnd(window) else { return };
+pub fn report(
+    key: &str,
+    source: &str,
+    palette: &GestuPalette,
+    bounds: Bounds<Pixels>,
+    window: &Window,
+) {
+    let Some(owner) = owner_hwnd(window) else {
+        return;
+    };
     ensure_page(key, source, palette);
     let scale = window.scale_factor();
     let mask = window.content_mask().bounds;
     let px = |v: Pixels| (f32::from(v) * scale).round() as i32;
-    let rect = [px(bounds.origin.x), px(bounds.origin.y), px(bounds.size.width), px(bounds.size.height)];
+    let rect = [
+        px(bounds.origin.x),
+        px(bounds.origin.y),
+        px(bounds.size.width),
+        px(bounds.size.height),
+    ];
     let visible = bounds.intersect(&mask);
     let clip = [
         px(visible.origin.x),
@@ -298,7 +306,8 @@ fn forward_wheel_to_owner(owner: isize, delta_y: f64) {
     unsafe {
         let _ = GetCursorPos(&mut pt);
         let wparam = WPARAM(((delta as u16) as usize) << 16);
-        let lparam = LPARAM((((pt.y as i16 as u16) as isize) << 16) | ((pt.x as i16 as u16) as isize));
+        let lparam =
+            LPARAM((((pt.y as i16 as u16) as isize) << 16) | ((pt.x as i16 as u16) as isize));
         let _ = PostMessageW(Some(HWND(owner as _)), WM_MOUSEWHEEL, wparam, lparam);
     }
 }
@@ -341,8 +350,10 @@ impl Live {
         let [x, y, w, h] = self.rect;
         self.window
             .set_outer_position(tao::dpi::PhysicalPosition::new(origin.0 + x, origin.1 + y));
-        self.window
-            .set_inner_size(tao::dpi::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
+        self.window.set_inner_size(tao::dpi::PhysicalSize::new(
+            w.max(1) as u32,
+            h.max(1) as u32,
+        ));
         let _ = self.webview.set_bounds(wry::Rect {
             position: tao::dpi::PhysicalPosition::new(0, 0).into(),
             size: tao::dpi::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32).into(),
@@ -484,7 +495,10 @@ fn create_widget(
         .with_owner_window(p.owner)
         .with_skip_taskbar(true)
         .with_undecorated_shadow(false)
-        .with_inner_size(tao::dpi::PhysicalSize::new(p.rect[2].max(1) as u32, p.rect[3].max(1) as u32))
+        .with_inner_size(tao::dpi::PhysicalSize::new(
+            p.rect[2].max(1) as u32,
+            p.rect[3].max(1) as u32,
+        ))
         .build(target)
     {
         Ok(w) => w,
@@ -532,11 +546,15 @@ fn create_widget(
 
 /// Messages from the widget's host shell: its height, a follow-up question, a wheel scroll, or a script error.
 fn handle_ipc(key: &str, token: &str, owner: isize, body: &str) {
-    let Some((tok, json)) = body.split_once('\n') else { return };
+    let Some((tok, json)) = body.split_once('\n') else {
+        return;
+    };
     if tok != token {
         return;
     }
-    let Ok(msg) = serde_json::from_str::<serde_json::Value>(json) else { return };
+    let Ok(msg) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
     match msg.get("t").and_then(|t| t.as_str()) {
         Some("h") => {
             let h = msg.get("v").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;

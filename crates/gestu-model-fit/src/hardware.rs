@@ -65,11 +65,11 @@ fn nvidia_memory(text: &str) -> Option<Memory> {
 
 #[cfg(windows)]
 fn dxgi_gpu_memory() -> Option<Memory> {
-    use windows::core::Interface;
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
         DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory1,
     };
+    use windows::core::Interface;
 
     const MIN_DISCRETE_VRAM_BYTES: u64 = 512 * MIB;
 
@@ -216,10 +216,27 @@ mod tests {
     fn dxgi_probe_executes_quickly_and_returns_valid_memory_bounds() {
         let start = Instant::now();
         if let Some(mem) = dxgi_gpu_memory() {
-            assert!(mem.total >= 512, "expected >= 512 MiB GPU total, got {}", mem.total);
-            assert!(mem.free <= mem.total, "free {} > total {}", mem.free, mem.total);
-            println!("DXGI GPU memory: {} MiB free / {} MiB total ({:?})", mem.free, mem.total, start.elapsed());
+            assert!(
+                mem.total >= 512,
+                "expected >= 512 MiB GPU total, got {}",
+                mem.total
+            );
+            assert!(
+                mem.free <= mem.total,
+                "free {} > total {}",
+                mem.free,
+                mem.total
+            );
+            println!(
+                "DXGI GPU memory: {} MiB free / {} MiB total ({:?})",
+                mem.free,
+                mem.total,
+                start.elapsed()
+            );
         }
-        assert!(start.elapsed() < Duration::from_secs(2), "DXGI probe should be fast");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "DXGI probe should be fast"
+        );
     }
 }

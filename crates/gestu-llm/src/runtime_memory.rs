@@ -1,10 +1,7 @@
 /// Passive telemetry monitor for children launched by Gestu. Reports available RAM/VRAM
 /// without forcibly killing or unloading models on diverse hardware setups.
 use crate::{
-    local_llama::LocalEngineStatusSnapshot,
-    read_recover,
-    stream::LlmError,
-    write_recover,
+    local_llama::LocalEngineStatusSnapshot, read_recover, stream::LlmError, write_recover,
 };
 use gestu_model_fit::{
     Memory, hardware,

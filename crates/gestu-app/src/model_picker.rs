@@ -7,8 +7,8 @@
 //! at that path and starts loading it in the background, so the first message does not pay the
 //! whole load time.
 
+use crate::turn_runtime::{lock_recover, read_recover, write_recover};
 use std::path::{Path, PathBuf};
-use crate::turn_runtime::{lock_recover, write_recover, read_recover};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -141,7 +141,10 @@ pub fn count_local_models_in_dir(dir: &Path) -> usize {
 }
 
 /// Scans [`candidate_model_folders`] once, off the UI thread.
-pub fn start_model_folder_suggestions(llama: Arc<LocalLlamaEngine>, ui_tx: tokio::sync::mpsc::UnboundedSender<UiNotification>) {
+pub fn start_model_folder_suggestions(
+    llama: Arc<LocalLlamaEngine>,
+    ui_tx: tokio::sync::mpsc::UnboundedSender<UiNotification>,
+) {
     std::thread::spawn(move || {
         let cfg = llama.config();
         let mut found = Vec::new();
@@ -224,7 +227,9 @@ pub fn thinking_hint(depth: ThinkingDepth, is_local: bool) -> String {
             ThinkingDepth::Max => "Think as long as it needs".into(),
             d => format!(
                 "Think up to {} tokens",
-                local_thinking_budget(d).map(format_tokens).unwrap_or_default()
+                local_thinking_budget(d)
+                    .map(format_tokens)
+                    .unwrap_or_default()
             ),
         };
     }
@@ -324,19 +329,29 @@ impl AppController {
 
     /// Discovery lists options. Only an explicit selection can launch a server.
     pub fn selected_local_model(&self) -> String {
-        let selected = self.settings.local_engine_launch_config().selected_local_model_id;
-        if !selected.trim().is_empty() {return selected;}
-        self.active_service_instance().filter(|i| service_by_id(&i.service_id).is_on_device)
-            .map(|i|self.settings.instance_effective_model_id(&i.instance_id)).unwrap_or_default()
+        let selected = self
+            .settings
+            .local_engine_launch_config()
+            .selected_local_model_id;
+        if !selected.trim().is_empty() {
+            return selected;
+        }
+        self.active_service_instance()
+            .filter(|i| service_by_id(&i.service_id).is_on_device)
+            .map(|i| self.settings.instance_effective_model_id(&i.instance_id))
+            .unwrap_or_default()
     }
 
     /// Folders found to hold `.gguf` files that are not model folders yet.
     pub fn suggested_model_folders(&self) -> Vec<(String, usize)> {
         let added = self.model_folders();
-        lock_recover(&SUGGESTED_FOLDERS
-            )
+        lock_recover(&SUGGESTED_FOLDERS)
             .iter()
-            .filter(|(dir, _)| !added.iter().any(|a| same_file(Path::new(a), Path::new(dir))))
+            .filter(|(dir, _)| {
+                !added
+                    .iter()
+                    .any(|a| same_file(Path::new(a), Path::new(dir)))
+            })
             .cloned()
             .collect()
     }
@@ -369,33 +384,48 @@ impl AppController {
         let chat = match self.active_service_instance() {
             None => "No chat model".to_string(),
             Some(_) if self.active_is_local() => {
-                if !self.local_chat_selected() { "Local chat paused".into() }
-                else { format!("Local chat · {}", self.chat_readiness()) }
+                if !self.local_chat_selected() {
+                    "Local chat paused".into()
+                } else {
+                    format!("Local chat · {}", self.chat_readiness())
+                }
             }
             Some(i) => format!("{} · {}", self.text_route(&i), self.instance_titles(&i).0),
         };
-        let voice = if !self.dialogue_enabled() { "Direct to chat".to_string() }
-            else if self.settings.local_voice_model().is_empty() {
-                "Automatic voice model (local or chat service)".into()
-            } else if self.local_voice_selected() {
-                let state = self.voice_llama.status_snapshot().state;
-                let status = match state {
-                    LocalEngineState::Ready => "ready",
-                    LocalEngineState::Initializing => "loading",
-                    LocalEngineState::Error => "load failed",
-                    LocalEngineState::Uninitialized => "idle",
-                };
-                format!("Local voice {status} · local chat paused")
-            } else { "Local voice paused".into() };
+        let voice = if !self.dialogue_enabled() {
+            "Direct to chat".to_string()
+        } else if self.settings.local_voice_model().is_empty() {
+            "Automatic voice model (local or chat service)".into()
+        } else if self.local_voice_selected() {
+            let state = self.voice_llama.status_snapshot().state;
+            let status = match state {
+                LocalEngineState::Ready => "ready",
+                LocalEngineState::Initializing => "loading",
+                LocalEngineState::Error => "load failed",
+                LocalEngineState::Uninitialized => "idle",
+            };
+            format!("Local voice {status} · local chat paused")
+        } else {
+            "Local voice paused".into()
+        };
         format!("Local speech recognition and playback · {voice} · Chat text → {chat}")
     }
 
     fn text_route(&self, i: &ServiceInstance) -> &'static str {
         let base = self.settings.instance_base_url(&i.instance_id);
-        let base = if base.trim().is_empty() { service_by_id(&i.service_id).default_base_url() } else { base };
-        if gestu_llm::engine::is_loopback_url(&base) && !self.free_cloud.is_managed_instance(&i.instance_id)
-            && i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID { "Loopback" }
-        else { "External service" }
+        let base = if base.trim().is_empty() {
+            service_by_id(&i.service_id).default_base_url()
+        } else {
+            base
+        };
+        if gestu_llm::engine::is_loopback_url(&base)
+            && !self.free_cloud.is_managed_instance(&i.instance_id)
+            && i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
+        {
+            "Loopback"
+        } else {
+            "External service"
+        }
     }
 
     fn chat_readiness(&self) -> &'static str {
@@ -409,7 +439,10 @@ impl AppController {
 
     pub fn model_choices(&self) -> (Vec<ModelChoice>, Vec<ModelChoice>) {
         let active = self.active_service_instance();
-        let active_id = active.as_ref().map(|i| i.instance_id.clone()).unwrap_or_default();
+        let active_id = active
+            .as_ref()
+            .map(|i| i.instance_id.clone())
+            .unwrap_or_default();
         let local_active = self.active_is_local();
 
         let cloud = self
@@ -421,18 +454,34 @@ impl AppController {
                 let (title, provider) = self.instance_titles(&inst);
                 let service = service_by_id(&inst.service_id);
                 let iid = &inst.instance_id;
-                let managed = self.free_cloud.is_managed_instance(iid) || iid == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID;
-                let subscription = gestu_llm::subscription_auth::subscription_instance_display_name(iid).is_some();
+                let managed = self.free_cloud.is_managed_instance(iid)
+                    || iid == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID;
+                let subscription =
+                    gestu_llm::subscription_auth::subscription_instance_display_name(iid).is_some();
                 let readiness = "Configured";
                 let model = self.settings.instance_effective_model_id(iid);
-                let rate = if managed || subscription { "Plan limits apply".into() }
-                    else if let Some(p) = gestu_llm::pricing::price_for(&inst.service_id, &model) {
-                        format!("Est. ${} in / ${} out per 1M tokens", p.input_per_million, p.output_per_million)
-                    } else { "Rate unknown".into() };
+                let rate = if managed || subscription {
+                    "Plan limits apply".into()
+                } else if let Some(p) = gestu_llm::pricing::price_for(&inst.service_id, &model) {
+                    format!(
+                        "Est. ${} in / ${} out per 1M tokens",
+                        p.input_per_million, p.output_per_million
+                    )
+                } else {
+                    "Rate unknown".into()
+                };
                 let mut capabilities = vec!["text"];
-                if service.supports_images { capabilities.push("images"); }
-                if service.supports_pdf { capabilities.push("PDF"); }
-                let subtitle = format!("{provider} · {} · {readiness}\nService supports {} · {rate}", self.text_route(&inst), capabilities.join(", "));
+                if service.supports_images {
+                    capabilities.push("images");
+                }
+                if service.supports_pdf {
+                    capabilities.push("PDF");
+                }
+                let subtitle = format!(
+                    "{provider} · {} · {readiness}\nService supports {} · {rate}",
+                    self.text_route(&inst),
+                    capabilities.join(", ")
+                );
                 ModelChoice {
                     active: inst.instance_id == active_id,
                     kind: ModelChoiceKind::Instance(inst.instance_id),
@@ -448,11 +497,20 @@ impl AppController {
             .into_iter()
             .filter_map(|m: LocalModelEntry| {
                 let path = m.file_path.clone()?;
-                let is_sel = selected_path.as_deref().is_some_and(|p| same_file(p, &path));
-                let state = if self.local_voice_selected() { "Loading pauses local voice" }
-                    else if local_active && is_sel && self.local_chat_selected() { self.chat_readiness() }
-                    else { "On disk" };
-                let subtitle = format!("On device · {state} · No API charge\n{}", format_local_model_subtitle(&m));
+                let is_sel = selected_path
+                    .as_deref()
+                    .is_some_and(|p| same_file(p, &path));
+                let state = if self.local_voice_selected() {
+                    "Loading pauses local voice"
+                } else if local_active && is_sel && self.local_chat_selected() {
+                    self.chat_readiness()
+                } else {
+                    "On disk"
+                };
+                let subtitle = format!(
+                    "On device · {state} · No API charge\n{}",
+                    format_local_model_subtitle(&m)
+                );
                 Some(ModelChoice {
                     active: local_active && is_sel,
                     kind: ModelChoiceKind::LocalFile(path),
@@ -489,7 +547,11 @@ impl AppController {
         }
         let provider = self.pro_manager.display_name_for_instance(inst);
         let svc = service_by_id(&inst.service_id);
-        if self.pro_manager.managed_base_url_for_instance(inst).is_some() {
+        if self
+            .pro_manager
+            .managed_base_url_for_instance(inst)
+            .is_some()
+        {
             return ("Pro Tier".into(), provider);
         }
         let model = self.settings.instance_effective_model_id(&inst.instance_id);
@@ -547,8 +609,10 @@ impl AppController {
             return;
         }
         let inst = self.ensure_local_instance();
-        self.settings.set_instance_use_custom_model(&inst.instance_id, false);
-        self.settings.set_instance_model_id(&inst.instance_id, &selector);
+        self.settings
+            .set_instance_use_custom_model(&inst.instance_id, false);
+        self.settings
+            .set_instance_model_id(&inst.instance_id, &selector);
         self.settings.set_current_service_id(&inst.instance_id);
         self.update_local_engine_config(|cfg| cfg.selected_local_model_id = selector.clone());
         self.chat_model_changed();
@@ -577,7 +641,8 @@ impl AppController {
     pub fn remove_model_folder(&self, folder: &str) {
         let folder = folder.to_string();
         self.update_local_engine_config(|cfg| {
-            cfg.model_folders.retain(|f| !f.eq_ignore_ascii_case(&folder));
+            cfg.model_folders
+                .retain(|f| !f.eq_ignore_ascii_case(&folder));
         });
     }
 
@@ -587,9 +652,15 @@ impl AppController {
             return LocalEngineBadge::Idle;
         }
         let status = self.local_llama.status_snapshot();
-        if !self.local_chat_selected() { return LocalEngineBadge::Idle; }
-        if let Some(elapsed) = self.local_load_elapsed() {return LocalEngineBadge::Loading(elapsed);}
-        if let Some(reason) = self.local_load_issue() {return LocalEngineBadge::Error(reason);}
+        if !self.local_chat_selected() {
+            return LocalEngineBadge::Idle;
+        }
+        if let Some(elapsed) = self.local_load_elapsed() {
+            return LocalEngineBadge::Loading(elapsed);
+        }
+        if let Some(reason) = self.local_load_issue() {
+            return LocalEngineBadge::Error(reason);
+        }
         match status.state {
             LocalEngineState::Initializing => LocalEngineBadge::Loading(0),
             LocalEngineState::Ready => LocalEngineBadge::Ready(
@@ -618,7 +689,8 @@ impl AppController {
             };
         };
         let svc = service_by_id(&inst.service_id);
-        let stored = ThinkingDepth::from_wire(&self.settings.instance_thinking_mode(&inst.instance_id));
+        let stored =
+            ThinkingDepth::from_wire(&self.settings.instance_thinking_mode(&inst.instance_id));
 
         if svc.is_on_device {
             return ThinkingMenu {
@@ -636,7 +708,10 @@ impl AppController {
             };
         }
 
-        let is_pro = self.pro_manager.managed_base_url_for_instance(&inst).is_some();
+        let is_pro = self
+            .pro_manager
+            .managed_base_url_for_instance(&inst)
+            .is_some();
         let model_id = self
             .pro_manager
             .managed_prompt_alias(&inst)
@@ -687,10 +762,19 @@ impl AppController {
 }
 
 /// Debug-server UI actions (`POST /ui/action`), used to drive the running app end to end.
-pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::Value) -> serde_json::Value {
+pub fn debug_ui_action(
+    c: &Arc<AppController>,
+    action: &str,
+    args: &serde_json::Value,
+) -> serde_json::Value {
     use crate::ui::composer::ComposerMenu;
     use serde_json::json;
-    let arg = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let arg = |k: &str| {
+        args.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
     let refresh = || {
         let _ = c.ui_tx.send(UiNotification::Refresh);
     };
@@ -840,15 +924,13 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
             json!({ "ok": true })
         }
         "open_services" => {
-            *write_recover(&c.active_settings_section) =
-                crate::state::SettingsSection::Services;
+            *write_recover(&c.active_settings_section) = crate::state::SettingsSection::Services;
             *write_recover(&c.active_route) = crate::state::AppRoute::Settings;
             refresh();
             json!({ "ok": true })
         }
         "open_local_ai" => {
-            *write_recover(&c.active_settings_section) =
-                crate::state::SettingsSection::LocalAi;
+            *write_recover(&c.active_settings_section) = crate::state::SettingsSection::LocalAi;
             *write_recover(&c.active_route) = crate::state::AppRoute::Settings;
             refresh();
             json!({ "ok": true })
@@ -878,12 +960,13 @@ pub fn debug_ui_action(c: &Arc<AppController>, action: &str, args: &serde_json::
         }),
         "picker_state" => {
             let (cloud, local) = c.model_choices();
-            let row = |m: &ModelChoice| {
-                json!({ "title": m.title, "subtitle": m.subtitle, "active": m.active })
-            };
+            let row = |m: &ModelChoice| json!({ "title": m.title, "subtitle": m.subtitle, "active": m.active });
             let menu = c.thinking_menu();
             let msgs = read_recover(&c.chat_messages).clone();
-            let last = msgs.iter().rev().find(|m| m.role == gestu_storage::models::ChatRole::Assistant);
+            let last = msgs
+                .iter()
+                .rev()
+                .find(|m| m.role == gestu_storage::models::ChatRole::Assistant);
             json!({
                 "ok": true,
                 "cloud": cloud.iter().map(row).collect::<Vec<_>>(),
@@ -937,28 +1020,29 @@ mod tests {
 
     #[test]
     fn formats_gguf_basalt_and_safetensors_picker_subtitles() {
-        let base = |format: &str, quant: Option<&str>, size_bytes: u64, vision: bool, path: &str| {
-            LocalModelEntry {
-                id: "id".into(),
-                display_name: "Name".into(),
-                file_name: "name".into(),
-                file_path: Some(PathBuf::from(path)),
-                size_bytes,
-                download_url: String::new(),
-                sha256: String::new(),
-                gpu_memory_mb: 1000,
-                default_context_tokens: 8192,
-                max_context_tokens: 32768,
-                kv_per_token_bytes: 50_000,
-                is_recommended: false,
-                is_imported: false,
-                format: format.into(),
-                quantization: quant.map(str::to_string),
-                architecture: None,
-                supports_vision: vision,
-                mmproj_path: None,
-            }
-        };
+        let base =
+            |format: &str, quant: Option<&str>, size_bytes: u64, vision: bool, path: &str| {
+                LocalModelEntry {
+                    id: "id".into(),
+                    display_name: "Name".into(),
+                    file_name: "name".into(),
+                    file_path: Some(PathBuf::from(path)),
+                    size_bytes,
+                    download_url: String::new(),
+                    sha256: String::new(),
+                    gpu_memory_mb: 1000,
+                    default_context_tokens: 8192,
+                    max_context_tokens: 32768,
+                    kv_per_token_bytes: 50_000,
+                    is_recommended: false,
+                    is_imported: false,
+                    format: format.into(),
+                    quantization: quant.map(str::to_string),
+                    architecture: None,
+                    supports_vision: vision,
+                    mmproj_path: None,
+                }
+            };
 
         let gguf = base(
             "GGUF",
@@ -1005,10 +1089,8 @@ mod tests {
 
     #[test]
     fn counts_all_three_local_model_formats_in_candidate_folder() {
-        let root = std::env::temp_dir().join(format!(
-            "gestu-picker-formats-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("gestu-picker-formats-{}", uuid::Uuid::new_v4()));
         let hf_dir = root.join("Inkling-2-Mini");
         std::fs::create_dir_all(&hf_dir).expect("mkdir");
         std::fs::write(root.join("Bonsai-Q2_0.gguf"), b"gguf").expect("write gguf");
@@ -1041,9 +1123,21 @@ mod tests {
 
     #[test]
     fn local_hints_name_the_budget() {
-        assert_eq!(thinking_hint(ThinkingDepth::Low, true), "Think up to 512 tokens");
-        assert_eq!(thinking_hint(ThinkingDepth::Medium, true), "Think up to 2k tokens");
-        assert_eq!(thinking_hint(ThinkingDepth::High, true), "Think up to 8k tokens");
-        assert_eq!(thinking_hint(ThinkingDepth::Off, true), "Answer directly, no thinking");
+        assert_eq!(
+            thinking_hint(ThinkingDepth::Low, true),
+            "Think up to 512 tokens"
+        );
+        assert_eq!(
+            thinking_hint(ThinkingDepth::Medium, true),
+            "Think up to 2k tokens"
+        );
+        assert_eq!(
+            thinking_hint(ThinkingDepth::High, true),
+            "Think up to 8k tokens"
+        );
+        assert_eq!(
+            thinking_hint(ThinkingDepth::Off, true),
+            "Answer directly, no thinking"
+        );
     }
 }

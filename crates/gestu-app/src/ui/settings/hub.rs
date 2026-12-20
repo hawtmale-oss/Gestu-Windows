@@ -122,7 +122,7 @@ impl Downloads {
                                 view.fraction = Some(received as f32 / m.size as f32);
                                 view.status = format!(
                                     "{} {} · {} of {}",
-                                    if cached {"Verifying"} else {"Downloading"},
+                                    if cached { "Verifying" } else { "Downloading" },
                                     m.file,
                                     format_bytes(received),
                                     format_bytes(m.size)
@@ -154,7 +154,9 @@ impl Downloads {
                 }
             };
             let cancelled = async {
-                while !ui.cancel.load(Ordering::Acquire) && (cached || !c.settings.total_privacy_mode()) {
+                while !ui.cancel.load(Ordering::Acquire)
+                    && (cached || !c.settings.total_privacy_mode())
+                {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             };

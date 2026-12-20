@@ -114,7 +114,10 @@ where
         _ => 16384,
     };
 
-    let prepped = with_current_time(&cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS), None);
+    let prepped = with_current_time(
+        &cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS),
+        None,
+    );
     let mut wire_messages = build_anthropic_messages(&prepped);
     apply_anthropic_history_cache_breakpoint(&mut wire_messages);
 
@@ -186,7 +189,11 @@ where
     if !status.is_success() {
         let code = status.as_u16();
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(LlmError::from_status_with_retry_after(code, err_body, retry_after));
+        return Err(LlmError::from_status_with_retry_after(
+            code,
+            err_body,
+            retry_after,
+        ));
     }
 
     let mut accumulator = StreamAccumulator::new();
@@ -303,10 +310,7 @@ fn split_anthropic_system_blocks(sys: &str) -> Value {
         "\n## Remembered",
         "\n## Previous UI",
     ];
-    let split_at = VOLATILE_MARKERS
-        .iter()
-        .filter_map(|m| sys.find(m))
-        .min();
+    let split_at = VOLATILE_MARKERS.iter().filter_map(|m| sys.find(m)).min();
     if let Some(idx) = split_at
         && idx >= 256
     {

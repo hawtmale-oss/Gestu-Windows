@@ -8,8 +8,8 @@
 //! (`ImageFormat::Png`) so GPUI renders every radial glow, gradient, rounded cap, and horizontal
 //! alpha edge-fade identically on both dark and light canvases without relying on SVG `<mask>`.
 
+use crate::turn_runtime::lock_recover;
 use std::fmt::Write as _;
-use crate::turn_runtime::{lock_recover};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -451,7 +451,10 @@ pub fn emblem_png(palette: &GestuPalette) -> Arc<gpui_kit::Image> {
                 }
 
                 // Two reflection pills below horizon
-                for &(ry, rw, ra) in &[(horizon_y + 9.0, 22.0, 0.65), (horizon_y + 17.5, 13.0, 0.38)] {
+                for &(ry, rw, ra) in &[
+                    (horizon_y + 9.0, 22.0, 0.65),
+                    (horizon_y + 17.5, 13.0, 0.38),
+                ] {
                     let rdx = (dx.abs() - rw).max(0.0);
                     let rdy = (y - ry).abs();
                     let rcov = (2.1 - rdx.hypot(rdy)).clamp(0.0, 1.0) * disc_cov;
@@ -476,10 +479,7 @@ pub fn emblem_png(palette: &GestuPalette) -> Arc<gpui_kit::Image> {
     }
 
     let png = encode_rgba_png(&buf, SZ, SZ);
-    let image = Arc::new(gpui_kit::Image::from_bytes(
-        gpui_kit::ImageFormat::Png,
-        png,
-    ));
+    let image = Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png));
     *guard = Some((key, Arc::clone(&image)));
     image
 }
@@ -737,8 +737,7 @@ pub fn home_hidden() {
 
 /// Whether the user asked Windows for fewer animations.
 fn reduced_motion() -> bool {
-    *lock_recover(&REDUCED_MOTION
-        )
+    *lock_recover(&REDUCED_MOTION)
         .get_or_insert_with(|| !gestu_win::client_area_animations_enabled())
 }
 
@@ -822,7 +821,11 @@ mod tests {
         assert!(svg.contains("url(#glow)"));
         assert!(svg.contains("url(#sun)"));
         assert!(svg.contains("url(#line)"));
-        assert_eq!(svg.matches("fill-opacity").count(), 3, "three reflection bars");
+        assert_eq!(
+            svg.matches("fill-opacity").count(),
+            3,
+            "three reflection bars"
+        );
     }
 
     #[test]
@@ -830,9 +833,8 @@ mod tests {
         for dark in [true, false] {
             let p = palette(dark);
             let bytes = scene_png(&p, 1.0, [1.0; 3]);
-            let decoded =
-                image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-                    .expect("horizon PNG must decode cleanly");
+            let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .expect("horizon PNG must decode cleanly");
             assert_eq!(decoded.dimensions(), (SCENE_PX_W, SCENE_PX_H));
 
             let cx = SCENE_PX_W / 2;
@@ -846,11 +848,26 @@ mod tests {
             let left_edge_px = decoded.get_pixel(0, horizon_py);
             let right_edge_px = decoded.get_pixel(SCENE_PX_W - 1, horizon_py);
 
-            assert!(sun_px[3] > 240, "sun disc must be solid above horizon (dark={dark})");
-            assert!(line_px[3] > 240, "horizon line must be solid at center (dark={dark})");
-            assert!(bar_px[3] > 100, "reflection bar must be visible below horizon (dark={dark})");
-            assert!(left_edge_px[3] < 12, "left edge must fade smoothly to transparent");
-            assert!(right_edge_px[3] < 12, "right edge must fade smoothly to transparent");
+            assert!(
+                sun_px[3] > 240,
+                "sun disc must be solid above horizon (dark={dark})"
+            );
+            assert!(
+                line_px[3] > 240,
+                "horizon line must be solid at center (dark={dark})"
+            );
+            assert!(
+                bar_px[3] > 100,
+                "reflection bar must be visible below horizon (dark={dark})"
+            );
+            assert!(
+                left_edge_px[3] < 12,
+                "left edge must fade smoothly to transparent"
+            );
+            assert!(
+                right_edge_px[3] < 12,
+                "right edge must fade smoothly to transparent"
+            );
         }
     }
 
@@ -885,11 +902,18 @@ mod tests {
         );
 
         // Expire repaint window, then verify settled frame stops animating.
-        if let Some(c) = SETTLED_CACHE.lock().expect("horizon settled cache").as_mut() {
+        if let Some(c) = SETTLED_CACHE
+            .lock()
+            .expect("horizon settled cache")
+            .as_mut()
+        {
             c.changed_at = Instant::now() - Duration::from_secs(1);
         }
         let f1_idle = scene_frame(&dark);
-        assert!(!f1_idle.animating, "once repaint window expires, frame should idle");
+        assert!(
+            !f1_idle.animating,
+            "once repaint window expires, frame should idle"
+        );
 
         // Live palette switch while settled must trigger repaint window again.
         let f2 = scene_frame(&light);

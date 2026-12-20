@@ -47,7 +47,11 @@ impl InputMeter {
         if rms > threshold && rms.is_finite() {
             self.peak = self.peak.max(rms - threshold);
         }
-        if self.peak == 0.0 || self.last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(40)) {
+        if self.peak == 0.0
+            || self
+                .last
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(40))
+        {
             return None;
         }
         self.last = Some(now);
@@ -137,7 +141,10 @@ fn offline_merge_needs_a_verified_cue() {
     assert!(crate::interruption_remainder(words).is_none());
     assert_eq!(after_verified_cue(words), "what is the capital of Italy?");
     assert_eq!(after_verified_cue("Stoking the fire"), "Stoking the fire");
-    assert_eq!(after_verified_cue("What is the total?"), "What is the total?");
+    assert_eq!(
+        after_verified_cue("What is the total?"),
+        "What is the total?"
+    );
 }
 
 fn control(text: &str) -> Option<Control> {
@@ -151,29 +158,57 @@ fn control(text: &str) -> Option<Control> {
         | "hey gest two" | "hey gest 2" | "hey gest to" | "hey gess two" | "hey gess to"
         | "hey gestoo" | "hey gas two" | "hey jes two" | "hey gets two" | "hey gets to"
         | "hey just two" | "hey jester" | "hey gesture" | "hay gestu" | "hay guess two"
-        | "hay guess too" | "hay guess to" | "a gestu" | "a guess two"
-        | "hey g" | "hey gee" | "hey jee" | "hey ji" | "hey je" | "hey ge" | "hay g"
-        | "h g" | "hi g"
-        | "agent" | "hey agent" | "hay agent" | "hi agent" | "yo agent" | "a agent"
-        | "hey a gent" | "hey agents" | "hey asian" | "hey aging" | "okay agent" | "ok agent"
+        | "hay guess too" | "hay guess to" | "a gestu" | "a guess two" | "hey g" | "hey gee"
+        | "hey jee" | "hey ji" | "hey je" | "hey ge" | "hay g" | "h g" | "hi g" | "agent"
+        | "hey agent" | "hay agent" | "hi agent" | "yo agent" | "a agent" | "hey a gent"
+        | "hey agents" | "hey asian" | "hey aging" | "okay agent" | "ok agent"
         | "one more thing" | "one more ting" | "one more think" | "one more things"
         | "one more tings" | "1 more thing" | "1 more ting" => Some(Control::Wake),
         // Jenny's British pronunciation often decodes as a soft J and a weak H.
         phrase
             if matches!(
                 phrase.split_once(' '),
-                Some(("hey" | "he" | "a" | "hay", "jesu" | "jessu" | "jess u" | "gestu" | "guess" | "guest"))
+                Some((
+                    "hey" | "he" | "a" | "hay",
+                    "jesu" | "jessu" | "jess u" | "gestu" | "guess" | "guest"
+                ))
             ) =>
         {
             Some(Control::Wake)
         }
-        "stop talking" | "stopped talking" | "and stopped talking" | "and stop talking"
-        | "stop speaking" | "stop reading" | "stop voice"
-        | "stop it" | "please stop" | "okay stop" | "ok stop" | "hey stop" | "gestu stop"
-        | "stop gestu" | "jenny stop" | "stop jenny" | "be quiet" | "shut up" | "that s enough"
-        | "thats enough" | "never mind" | "nevermind" | "hold on" | "wait a second"
-        | "wait a sec" | "excuse me" | "skip that" | "next command" | "cut it out"
-        | "alright stop" | "all right stop" | "hang on" | "let me interrupt" => Some(Control::Interrupt),
+        "stop talking"
+        | "stopped talking"
+        | "and stopped talking"
+        | "and stop talking"
+        | "stop speaking"
+        | "stop reading"
+        | "stop voice"
+        | "stop it"
+        | "please stop"
+        | "okay stop"
+        | "ok stop"
+        | "hey stop"
+        | "gestu stop"
+        | "stop gestu"
+        | "jenny stop"
+        | "stop jenny"
+        | "be quiet"
+        | "shut up"
+        | "that s enough"
+        | "thats enough"
+        | "never mind"
+        | "nevermind"
+        | "hold on"
+        | "wait a second"
+        | "wait a sec"
+        | "excuse me"
+        | "skip that"
+        | "next command"
+        | "cut it out"
+        | "alright stop"
+        | "all right stop"
+        | "hang on"
+        | "let me interrupt" => Some(Control::Interrupt),
         "go to sleep" => Some(Control::Sleep),
         "chill out" | "chill" | "chill out gestu" | "chill out jenny" | "stop recording"
         | "mute mic" | "stop listening" | "stopped listening" | "soft listening"
@@ -194,10 +229,15 @@ fn strip_wake_prefix(text: &str) -> Option<String> {
     for filler in ["uh", "um", "oh", "ah", "well", "so", "yeah", "ok", "okay"] {
         let lower_tmp = trimmed.to_ascii_lowercase();
         if let Some(after_filler) = lower_tmp.strip_prefix(filler)
-            && after_filler.chars().next().is_some_and(|c| !c.is_alphanumeric())
+            && after_filler
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_alphanumeric())
         {
             let skip = trimmed.len() - after_filler.len();
-            trimmed = trimmed[skip..].trim_start_matches(|c: char| !c.is_alphanumeric()).trim();
+            trimmed = trimmed[skip..]
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .trim();
             break;
         }
     }
@@ -283,7 +323,10 @@ impl Mode {
                 for tail_len in [3usize, 2, 1] {
                     if words.len() >= tail_len {
                         let tail = words[words.len() - tail_len..].join(" ");
-                        if tail_len == 1 && is_standalone_single_word_trigger(&tail) && words.len() > 2 {
+                        if tail_len == 1
+                            && is_standalone_single_word_trigger(&tail)
+                            && words.len() > 2
+                        {
                             continue;
                         }
                         if let Some(c @ (Control::Interrupt | Control::End | Control::Wake)) =
@@ -301,8 +344,19 @@ impl Mode {
                 let (first, rest) = norm.split_once(' ')?;
                 if matches!(
                     first,
-                    "uh" | "um" | "oh" | "ah" | "eh" | "hm" | "hmm" | "the" | "a" | "so" | "well"
-                        | "yeah" | "ok" | "okay"
+                    "uh" | "um"
+                        | "oh"
+                        | "ah"
+                        | "eh"
+                        | "hm"
+                        | "hmm"
+                        | "the"
+                        | "a"
+                        | "so"
+                        | "well"
+                        | "yeah"
+                        | "ok"
+                        | "okay"
                 ) {
                     control(rest)
                 } else {
@@ -442,7 +496,9 @@ fn run_session(
             if final_rec.is_none() {
                 // Keep the offline recognizer warm in persistent voice sessions so hotwords
                 // ("Hey G", "Agent", "One more ting", "Chill out") and replies verify in ~150ms.
-                final_rec = FinalRecognizer::load(root, &opts.asr_model_id).ok().map(std::sync::Arc::new);
+                final_rec = FinalRecognizer::load(root, &opts.asr_model_id)
+                    .ok()
+                    .map(std::sync::Arc::new);
             }
         }
         let engine = listener.as_mut().unwrap();
@@ -517,9 +573,7 @@ fn run_session(
             // Track utterance peak so AGC release / ambient PC fan noise right after speech
             // still drops cleanly below `active_thresh` instead of stalling VAD forever.
             speech_peak_rms = (speech_peak_rms * 0.992).max(pkt_rms);
-            let active_thresh = (noise_floor * 2.2)
-                .max(speech_peak_rms * 0.28)
-                .max(0.006);
+            let active_thresh = (noise_floor * 2.2).max(speech_peak_rms * 0.28).max(0.006);
             if pkt_rms > active_thresh {
                 speech_active_ms = speech_active_ms.saturating_add(pkt_ms);
                 trailing_quiet_ms = 0;
@@ -533,7 +587,11 @@ fn run_session(
         // detection and the final fallback all use the original stream.
         if mode.accepts_turn() && !engine.partial.is_empty() && !done {
             if let Some(caption) = preview.update(
-                &engine.partial, &speech, rate, trailing_quiet_ms, final_rec.as_ref(),
+                &engine.partial,
+                &speech,
+                rate,
+                trailing_quiet_ms,
+                final_rec.as_ref(),
             ) {
                 emit(&format!("PARTIAL:{caption}"));
             }
@@ -582,8 +640,9 @@ fn run_session(
         let partial_settled = !mode.accepts_turn()
             && (mode != Mode::Commands || trailing_quiet_ms >= 180)
             && !engine.partial.is_empty()
-            && last_partial_change
-                .is_some_and(|t| captured.saturating_duration_since(t) >= Duration::from_millis(450));
+            && last_partial_change.is_some_and(|t| {
+                captured.saturating_duration_since(t) >= Duration::from_millis(450)
+            });
         let vad_done = if mode.accepts_turn() {
             speech_started && speech_active_ms >= 220 && trailing_quiet_ms >= pause_ms
         } else {
@@ -619,7 +678,9 @@ fn run_session(
             // Verify short spoken bursts with our warm cached Whisper/Parakeet recognizer!
             if speech_active_ms >= 160 && !speech.is_empty() {
                 if final_rec.is_none() {
-                    final_rec = FinalRecognizer::load(root, &opts.asr_model_id).ok().map(std::sync::Arc::new);
+                    final_rec = FinalRecognizer::load(root, &opts.asr_model_id)
+                        .ok()
+                        .map(std::sync::Arc::new);
                 }
                 if let Some(rec) = final_rec.as_ref()
                     && let Ok(refined) = rec.transcribe(&text, rate, &speech)
@@ -664,7 +725,10 @@ fn run_session(
                 quiet = 0;
                 emit("PROCESSING");
                 if final_rec.is_none() {
-                    final_rec = Some(std::sync::Arc::new(FinalRecognizer::load(root, &opts.asr_model_id)?));
+                    final_rec = Some(std::sync::Arc::new(FinalRecognizer::load(
+                        root,
+                        &opts.asr_model_id,
+                    )?));
                 }
                 let result = final_rec
                     .as_ref()
@@ -739,7 +803,11 @@ fn interrupt_and_ask_in_one_breath() {
     let now = Cell::new(Instant::now());
     let mut questions = Vec::new();
     run_session(
-        &root, Mode::Commands, false, &opts, rx,
+        &root,
+        Mode::Commands,
+        false,
+        &opts,
+        rx,
         |accept| {
             for speed in [1.0, 1.18] {
                 for phrase in [
@@ -749,7 +817,8 @@ fn interrupt_and_ask_in_one_breath() {
                 ] {
                     tx.send(ParentCommand::EnterCommands).unwrap();
                     let wave = super::generate(&voice, phrase, speed)?;
-                    let resampler = sherpa_onnx::LinearResampler::create(voice.sample_rate(), 16000).unwrap();
+                    let resampler =
+                        sherpa_onnx::LinearResampler::create(voice.sample_rate(), 16000).unwrap();
                     let mut samples = vec![0.; 8000];
                     samples.extend(resampler.resample(&wave, true));
                     samples.extend(vec![0.; 48000]);
@@ -765,19 +834,29 @@ fn interrupt_and_ask_in_one_breath() {
             if event == "CONTROL:INTERRUPT" {
                 tx.send(ParentCommand::Resume(now.get())).unwrap();
             }
-            if let Some(text) = event.strip_prefix("FINAL:")
+            if let Some(text) = event
+                .strip_prefix("FINAL:")
                 .or_else(|| event.strip_prefix("CONTROL:FOLLOWUP:"))
             {
-                questions.push(normalize_phrase(text).replace("nine", "9").replace("eight", "8"));
+                questions.push(
+                    normalize_phrase(text)
+                        .replace("nine", "9")
+                        .replace("eight", "8"),
+                );
             }
         },
-    ).unwrap();
+    )
+    .unwrap();
     let expected = [
         "what is 9 plus 8",
         "what is the capital of italy",
         "what is the opposite of north",
     ];
-    assert_eq!(questions, expected.repeat(2), "Each cue must produce exactly one complete question");
+    assert_eq!(
+        questions,
+        expected.repeat(2),
+        "Each cue must produce exactly one complete question"
+    );
 }
 
 #[cfg(test)]
@@ -817,15 +896,24 @@ mod tests {
         let idle = std::cell::Cell::new(false);
         let mut events = Vec::new();
         run_session(
-            &root, Mode::Listening, true, &ListenOptions::default(), rx,
+            &root,
+            Mode::Listening,
+            true,
+            &ListenOptions::default(),
+            rx,
             |accept| {
                 let mut now = Instant::now();
                 for _ in 0..6000 {
                     now += Duration::from_millis(10);
                     accept(16000, &[0.; 160], now)?;
-                    if idle.get() { break; }
+                    if idle.get() {
+                        break;
+                    }
                 }
-                assert!(idle.get(), "silence should return hands-free to wake-word standby");
+                assert!(
+                    idle.get(),
+                    "silence should return hands-free to wake-word standby"
+                );
                 tx.send(ParentCommand::EnterCommands).unwrap();
                 accept(16000, &[0.; 160], now)?;
                 tx.send(ParentCommand::Resume(now)).unwrap();
@@ -833,11 +921,17 @@ mod tests {
                 Ok(())
             },
             |line| {
-                if line == "CONTROL:IDLE" { idle.set(true); }
+                if line == "CONTROL:IDLE" {
+                    idle.set(true);
+                }
                 events.push(line.to_owned());
             },
-        ).unwrap();
-        assert_eq!(events, ["READY", "CONTROL:IDLE", "CONTROL:AWAKE", "STOPPED"]);
+        )
+        .unwrap();
+        assert_eq!(
+            events,
+            ["READY", "CONTROL:IDLE", "CONTROL:AWAKE", "STOPPED"]
+        );
     }
 
     #[test]
@@ -889,12 +983,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&events[..2], ["READY", "CONTROL:AWAKE"]);
-        let levels: Vec<_> = events.iter()
+        let levels: Vec<_> = events
+            .iter()
             .filter_map(|e| e.strip_prefix("LEVEL:")?.parse::<u8>().ok())
             .collect();
         assert!(levels.len() >= 4 && levels.iter().min() < levels.iter().max());
         assert!(levels.iter().all(|v| (1..=100).contains(v)));
-        assert!(events.iter().any(|e| e.to_lowercase().starts_with("final:first words")));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.to_lowercase().starts_with("final:first words"))
+        );
         assert!(events.contains(&"CONTROL:INTERRUPT".to_string()));
         assert!(events.contains(&"CONTROL:SLEEP".to_string()));
         assert!(events.contains(&"CONTROL:END".to_string()));
@@ -949,9 +1048,15 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(&events[..2], ["READY", "CONTROL:AWAKE"], "Hey G should wake: {events:?}");
+        assert_eq!(
+            &events[..2],
+            ["READY", "CONTROL:AWAKE"],
+            "Hey G should wake: {events:?}"
+        );
         assert!(
-            events.iter().any(|e| e.to_lowercase().contains("downloads")),
+            events
+                .iter()
+                .any(|e| e.to_lowercase().contains("downloads")),
             "Dictated turn should transcribe accurately: {events:?}"
         );
         assert!(
@@ -959,7 +1064,11 @@ mod tests {
             "One more ting should interrupt playback/commands: {events:?}"
         );
         assert!(
-            events.iter().filter(|e| e.as_str() == "CONTROL:AWAKE").count() >= 3,
+            events
+                .iter()
+                .filter(|e| e.as_str() == "CONTROL:AWAKE")
+                .count()
+                >= 3,
             "Hey G, Agent, and Hey Agent should all wake: {events:?}"
         );
         assert!(
@@ -1027,20 +1136,38 @@ mod tests {
         assert_eq!(mode.command("Hey G"), Some("CONTROL:INTERRUPT"));
         assert_eq!(mode.command("...and then hey g"), Some("CONTROL:INTERRUPT"));
         assert_eq!(mode.command("Agent"), Some("CONTROL:INTERRUPT"));
-        assert_eq!(mode.command("...and then hey agent"), Some("CONTROL:INTERRUPT"));
+        assert_eq!(
+            mode.command("...and then hey agent"),
+            Some("CONTROL:INTERRUPT")
+        );
         // Embedded single word "agent" inside a long echoed sentence must NOT self-interrupt!
         assert_eq!(mode.command("I spawned a new coding agent"), None);
         assert_eq!(mode.command("One more ting"), Some("CONTROL:INTERRUPT"));
-        assert_eq!(mode.command("...before you finish one more thing"), Some("CONTROL:INTERRUPT"));
+        assert_eq!(
+            mode.command("...before you finish one more thing"),
+            Some("CONTROL:INTERRUPT")
+        );
         assert_eq!(mode.command("Hold on"), Some("CONTROL:INTERRUPT"));
-        assert_eq!(mode.command("...and then wait a second"), Some("CONTROL:INTERRUPT"));
+        assert_eq!(
+            mode.command("...and then wait a second"),
+            Some("CONTROL:INTERRUPT")
+        );
         assert_eq!(mode.command("Stop talking."), Some("CONTROL:INTERRUPT"));
         assert_eq!(mode.command("Stop"), Some("CONTROL:INTERRUPT"));
         assert_eq!(mode.command("Stop speaking!"), Some("CONTROL:INTERRUPT"));
-        assert_eq!(mode.command("...reading the report stop reading"), Some("CONTROL:INTERRUPT"));
-        assert_eq!(mode.command("...and please be quiet"), Some("CONTROL:INTERRUPT"));
+        assert_eq!(
+            mode.command("...reading the report stop reading"),
+            Some("CONTROL:INTERRUPT")
+        );
+        assert_eq!(
+            mode.command("...and please be quiet"),
+            Some("CONTROL:INTERRUPT")
+        );
         assert_eq!(mode.command("Jenny stop"), Some("CONTROL:INTERRUPT"));
-        assert_eq!(mode.command("...the dealer drew chill out"), Some("CONTROL:END"));
+        assert_eq!(
+            mode.command("...the dealer drew chill out"),
+            Some("CONTROL:END")
+        );
         // Embedded single word "stop" inside a long echoed sentence must NOT self-interrupt!
         assert_eq!(mode.command("click the red button to stop"), None);
         assert!(!mode.accepts_turn());

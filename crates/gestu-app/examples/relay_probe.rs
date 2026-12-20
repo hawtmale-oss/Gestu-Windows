@@ -69,7 +69,9 @@ fn open_from(priv_bytes: &[u8; 32], envelope_b64: &str) -> Result<Vec<u8>, Strin
     let key = session_key(&shared);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "cipher".to_string())?;
     let nonce_ref = Nonce::try_from(nonce).map_err(|_| "nonce".to_string())?;
-    cipher.decrypt(&nonce_ref, ct).map_err(|_| "decrypt".to_string())
+    cipher
+        .decrypt(&nonce_ref, ct)
+        .map_err(|_| "decrypt".to_string())
 }
 
 #[tokio::main]
@@ -88,9 +90,16 @@ async fn main() {
         .send()
         .await
         .expect("pubkey request");
-    assert!(resp.status().is_success(), "pubkey lookup HTTP {}", resp.status());
+    assert!(
+        resp.status().is_success(),
+        "pubkey lookup HTTP {}",
+        resp.status()
+    );
     let v: Value = resp.json().await.expect("pubkey json");
-    let desktop_pub = v["desktop_pubkey"].as_str().expect("desktop_pubkey").to_string();
+    let desktop_pub = v["desktop_pubkey"]
+        .as_str()
+        .expect("desktop_pubkey")
+        .to_string();
     println!("PUBKEY-OK");
 
     // 2. Phone identity + secret, complete pairing.
@@ -103,7 +112,9 @@ async fn main() {
     let secret = hex::encode(secret_bytes);
     let envelope = seal_to(
         &desktop_pub,
-        serde_json::to_vec(&json!({ "secret": secret, "device_id": device_id })).unwrap().as_slice(),
+        serde_json::to_vec(&json!({ "secret": secret, "device_id": device_id }))
+            .unwrap()
+            .as_slice(),
     )
     .expect("seal complete");
     let resp = client
@@ -119,12 +130,21 @@ async fn main() {
         .send()
         .await
         .expect("complete request");
-    assert!(resp.status().is_success(), "complete HTTP {}", resp.status());
+    assert!(
+        resp.status().is_success(),
+        "complete HTTP {}",
+        resp.status()
+    );
     println!("COMPLETE-OK device={device_id}");
 
     // 3. Sealed needs_you command to the desktop inbox.
-    let cmd_env = seal_to(&desktop_pub, serde_json::to_vec(&json!({ "type": "needs_you" })).unwrap().as_slice())
-        .expect("seal cmd");
+    let cmd_env = seal_to(
+        &desktop_pub,
+        serde_json::to_vec(&json!({ "type": "needs_you" }))
+            .unwrap()
+            .as_slice(),
+    )
+    .expect("seal cmd");
     let resp = client
         .post(format!("{BASE}/relay/send"))
         .bearer_auth(&secret)
@@ -150,10 +170,19 @@ async fn main() {
             continue;
         }
         let v: Value = resp.json().await.unwrap_or(Value::Null);
-        let Some(messages) = v.get("messages").and_then(|m| m.as_array()) else { continue };
+        let Some(messages) = v.get("messages").and_then(|m| m.as_array()) else {
+            continue;
+        };
         for msg in messages {
-            let id = msg.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let env_b64 = msg.get("envelope_b64").and_then(|x| x.as_str()).unwrap_or("");
+            let id = msg
+                .get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let env_b64 = msg
+                .get("envelope_b64")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
             if let Ok(opened) = open_from(&priv_bytes, env_b64) {
                 if let Ok(payload) = serde_json::from_slice::<Value>(&opened) {
                     if payload.get("type").and_then(|t| t.as_str()) == Some("needs_you_result") {
@@ -175,7 +204,9 @@ async fn main() {
     println!(
         "REPLY-OK approvals={} awaiting_review={}",
         ny.get("approvals").and_then(|x| x.as_u64()).unwrap_or(99),
-        ny.get("awaiting_review").and_then(|x| x.as_u64()).unwrap_or(99)
+        ny.get("awaiting_review")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(99)
     );
     if !ack_ids.is_empty() {
         let _ = client

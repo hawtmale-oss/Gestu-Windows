@@ -28,8 +28,8 @@ pub use ledgers::{HeartbeatStore, RunLedgerStore, TrustLedgerStore};
 pub use memory::{
     DailyMemoryEntry, DailyMemoryLogStore, MAX_DAILY_LOG_ENTRIES, MAX_DAILY_LOG_ENTRY_CHARS,
     MAX_MEMORY_ENTRIES, MemoryConsentClassifier, MemoryConsentQueueStore, MemoryStore,
-    MemoryWriteDecision, MemoryWriteRequest, MemoryWriteTool, QueuedMemoryProposal,
-    UserTextOrigin, UserTurnContext, fold_for_match,
+    MemoryWriteDecision, MemoryWriteRequest, MemoryWriteTool, QueuedMemoryProposal, UserTextOrigin,
+    UserTurnContext, fold_for_match,
 };
 pub use models::*;
 pub use saved_apps::{MAX_SAVED_INTERACTIVE_APPS, SavedAppsStore, SavedInteractiveApp};
@@ -195,10 +195,16 @@ mod tests {
         assert_eq!(next.current_service_id(), chat);
         assert_eq!(next.local_engine_launch_config(), config);
         assert_eq!(next.local_voice_model(), r"C:\Models\sample.gguf");
-        assert_eq!(next.voice_agent_persona(), "Keep it short. Ask before acting.");
+        assert_eq!(
+            next.voice_agent_persona(),
+            "Keep it short. Ask before acting."
+        );
         next.set_local_voice_model("");
         assert!(s.local_voice_model().is_empty());
-        assert_eq!(next.voice_agent_persona(), "Keep it short. Ask before acting.");
+        assert_eq!(
+            next.voice_agent_persona(),
+            "Keep it short. Ask before acting."
+        );
         next.set_voice_agent_persona(" ");
         assert_eq!(next.voice_agent_persona(), default_persona);
     }
@@ -319,7 +325,10 @@ mod tests {
         assert_eq!(list[1].folder_id.as_deref(), Some("folder-home"));
 
         store.set_conversation_folder("c1", None).unwrap();
-        assert_eq!(store.get_conversation("c1").unwrap().unwrap().folder_id, None);
+        assert_eq!(
+            store.get_conversation("c1").unwrap().unwrap().folder_id,
+            None
+        );
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
@@ -380,12 +389,21 @@ mod tests {
         assert_eq!(saved.lan_api_key, "gestu-lan-hostkey");
         assert_eq!(saved.selected_local_model_id, "qwen3-8b.gguf");
         assert_eq!(saved.model_folders, vec![r"E:\Models".to_string()]);
-        assert_eq!(saved.gpu_layers, LocalEngineLaunchConfig::DEFAULT_GPU_LAYERS);
-        assert_eq!(saved.vram_headroom_mb, LocalEngineLaunchConfig::MAX_VRAM_HEADROOM_MB);
+        assert_eq!(
+            saved.gpu_layers,
+            LocalEngineLaunchConfig::DEFAULT_GPU_LAYERS
+        );
+        assert_eq!(
+            saved.vram_headroom_mb,
+            LocalEngineLaunchConfig::MAX_VRAM_HEADROOM_MB
+        );
         assert_eq!(saved.threads, LocalEngineLaunchConfig::MAX_THREADS);
         assert_eq!(saved.kv_cache_quant, "q4_0");
         assert!(saved.kv_cache_in_ram);
-        assert_eq!(saved.ram_cache_mb, LocalEngineLaunchConfig::MAX_RAM_CACHE_MB);
+        assert_eq!(
+            saved.ram_cache_mb,
+            LocalEngineLaunchConfig::MAX_RAM_CACHE_MB
+        );
         assert_eq!(settings.local_engine_launch_config(), saved);
 
         // Kotlin field alias interop
@@ -399,7 +417,10 @@ mod tests {
         assert_eq!(parsed.server_exe_path, "llama-server.exe");
 
         settings.reset_local_engine_launch_config();
-        assert_eq!(settings.local_engine_launch_config(), LocalEngineLaunchConfig::default());
+        assert_eq!(
+            settings.local_engine_launch_config(),
+            LocalEngineLaunchConfig::default()
+        );
 
         // P0 flags & shared_folders_primary promote helper
         assert!(!settings.total_privacy_mode());
@@ -423,8 +444,14 @@ mod tests {
         assert_eq!(settings.custom_canvas_hex(), "#112233");
 
         settings.set_shared_folders(&[
-            SharedFolderConfig { path: r"C:\Alpha".into(), read_only: false },
-            SharedFolderConfig { path: r"C:\Beta".into(), read_only: true },
+            SharedFolderConfig {
+                path: r"C:\Alpha".into(),
+                read_only: false,
+            },
+            SharedFolderConfig {
+                path: r"C:\Beta".into(),
+                read_only: true,
+            },
         ]);
         assert_eq!(settings.shared_folders_primary().unwrap().path, r"C:\Alpha");
         assert!(settings.promote_shared_folder_primary(r"C:\beta\"));
@@ -460,7 +487,10 @@ mod tests {
 
         // Content capped at MAX_DAILY_LOG_ENTRY_CHARS and list capped at MAX_DAILY_LOG_ENTRIES
         let long_entry = log.append(&"x".repeat(900), &[], Some(day5));
-        assert_eq!(long_entry.content.chars().count(), MAX_DAILY_LOG_ENTRY_CHARS);
+        assert_eq!(
+            long_entry.content.chars().count(),
+            MAX_DAILY_LOG_ENTRY_CHARS
+        );
 
         log.clear();
         for i in 0..(MAX_DAILY_LOG_ENTRIES + 15) {
@@ -563,9 +593,18 @@ mod tests {
 
         let outlook = detect_email_provider("a@outlook.com").expect("outlook");
         assert_eq!(outlook.imap_host, "outlook.office365.com");
-        assert_eq!(detect_email_provider("a@icloud.com").unwrap().imap_host, "imap.mail.me.com");
-        assert_eq!(detect_email_provider("a@yahoo.com").unwrap().imap_host, "imap.mail.yahoo.com");
-        assert_eq!(detect_email_provider("a@fastmail.com").unwrap().imap_host, "imap.fastmail.com");
+        assert_eq!(
+            detect_email_provider("a@icloud.com").unwrap().imap_host,
+            "imap.mail.me.com"
+        );
+        assert_eq!(
+            detect_email_provider("a@yahoo.com").unwrap().imap_host,
+            "imap.mail.yahoo.com"
+        );
+        assert_eq!(
+            detect_email_provider("a@fastmail.com").unwrap().imap_host,
+            "imap.fastmail.com"
+        );
 
         let zoho = detect_email_provider("a@zoho.com").expect("zoho");
         assert_eq!(zoho.smtp_port, 465);
@@ -600,7 +639,10 @@ mod tests {
             smtp_use_starttls: true,
             is_default: false,
         });
-        assert!(acc1.is_default, "first account becomes default automatically");
+        assert!(
+            acc1.is_default,
+            "first account becomes default automatically"
+        );
 
         let redacted = store.list_redacted();
         assert_eq!(redacted.len(), 1);
@@ -655,7 +697,9 @@ mod tests {
             })
         );
         let exact_180 = format!("  {}  ", "é".repeat(MAX_DAILY_FOCUS_TEXT_LEN));
-        let added_180 = store.add_at(&exact_180, 1_700_000_000_000).expect("180 chars ok");
+        let added_180 = store
+            .add_at(&exact_180, 1_700_000_000_000)
+            .expect("180 chars ok");
         assert_eq!(added_180.text.chars().count(), MAX_DAILY_FOCUS_TEXT_LEN);
         assert!(store.remove(&added_180.id));
         assert!(!store.remove("nonexistent-id"));
@@ -680,7 +724,9 @@ mod tests {
 
         let a = store.add_at("  Ship wave 1  ", day1_ms).unwrap();
         let b = store.add_at("Write tests", day1_ms + 1000).unwrap();
-        let c = store.add_at("Carry-over open item", day1_ms + 2000).unwrap();
+        let c = store
+            .add_at("Carry-over open item", day1_ms + 2000)
+            .unwrap();
         assert_eq!(a.text, "Ship wave 1");
 
         // Toggle `a` completed on day1, `b` completed on day2 early, plus a 3rd item completed day2 late
@@ -737,7 +783,10 @@ mod tests {
         );
         // Removing replacement lets us re-open `c`
         assert!(store.remove(&replacement.id));
-        let reopened = store.toggle_at(&c.id, day2_late_ms + 1003).unwrap().unwrap();
+        let reopened = store
+            .toggle_at(&c.id, day2_late_ms + 1003)
+            .unwrap()
+            .unwrap();
         assert!(!reopened.completed);
         assert_eq!(reopened.completed_at_ms, None);
 
@@ -794,7 +843,10 @@ mod tests {
         assert_eq!(all.len(), MAX_SAVED_INTERACTIVE_APPS);
         assert_eq!(all[0].id, "id-35");
         assert_eq!(all.last().unwrap().id, "id-6");
-        assert!(store.get(&first.id).is_none(), "oldest app must be evicted past cap");
+        assert!(
+            store.get(&first.id).is_none(),
+            "oldest app must be evicted past cap"
+        );
 
         // Updating an existing item moves it to front and preserves created_at_ms when omitted (0)
         let updated = store.save_or_update(SavedInteractiveApp {
@@ -859,7 +911,8 @@ mod tests {
         assert_eq!(settings.basalt_exe_path(), r"C:\adamant\bin\basalt.exe");
 
         assert!(settings.safetensors_runtime_cmd().is_empty());
-        settings.set_safetensors_runtime_cmd("  mistralrs-server.exe --port {port} plain -m {model} ");
+        settings
+            .set_safetensors_runtime_cmd("  mistralrs-server.exe --port {port} plain -m {model} ");
         assert_eq!(
             settings.safetensors_runtime_cmd(),
             "mistralrs-server.exe --port {port} plain -m {model}"

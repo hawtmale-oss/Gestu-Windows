@@ -80,7 +80,9 @@ impl ReasoningEffortScale {
         ) {
             return Self::MetaMuseSpark13;
         }
-        if key.starts_with("muse-spark") || key.starts_with("muse-wonder") || key.starts_with("muse-ember")
+        if key.starts_with("muse-spark")
+            || key.starts_with("muse-wonder")
+            || key.starts_with("muse-ember")
         {
             return Self::Default;
         }
@@ -1075,7 +1077,10 @@ pub fn should_use_responses(service: &ServiceDef, credentials: &ServiceCredentia
     if service.protocol != ApiProtocol::Responses {
         return false;
     }
-    service.responses_models.is_empty() || service.responses_models.contains(&credentials.model_id.as_str())
+    service.responses_models.is_empty()
+        || service
+            .responses_models
+            .contains(&credentials.model_id.as_str())
 }
 
 pub fn responses_endpoint(service: &ServiceDef, credentials: &ServiceCredentials) -> String {
@@ -1103,9 +1108,8 @@ pub async fn fetch_models(
     credentials: &ServiceCredentials,
 ) -> Result<Vec<RemoteModelInfo>, LlmError> {
     if service.is_on_device {
-        let discovered = crate::local_llama::discover_gguf_models(
-            &crate::local_llama::default_models_dir(),
-        );
+        let discovered =
+            crate::local_llama::discover_gguf_models(&crate::local_llama::default_models_dir());
         return Ok(discovered
             .into_iter()
             .map(|m| {
@@ -1114,10 +1118,7 @@ pub async fn fetch_models(
                     Some(q) => format!("{q} · {mb} MiB"),
                     None => format!("GGUF · {mb} MiB"),
                 };
-                RemoteModelInfo {
-                    id: m.id,
-                    subtitle,
-                }
+                RemoteModelInfo { id: m.id, subtitle }
             })
             .collect());
     }

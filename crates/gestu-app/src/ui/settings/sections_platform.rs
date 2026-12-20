@@ -1,8 +1,8 @@
 //! Settings Sections: Tools & Permissions, Integrations (Email + MCP + Claude Desktop Import),
 //! Skills, and Developer & Diagnostics (Telemetry -> Stats route, Windows updater, Logs).
 
-use std::collections::{BTreeMap, HashSet};
 use crate::turn_runtime::{read_recover, write_recover};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,9 +27,8 @@ use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::tokens::{GestuRadius, page_header, pill_switch};
 
 use super::components::{
-    BadgeTone, action_pill_icon, card_header, chip_pill, field_label,
-    open_external_url, settings_card_with, status_badge, themed_input_box, toggle_row,
-    toggle_row_compact,
+    BadgeTone, action_pill_icon, card_header, chip_pill, field_label, open_external_url,
+    settings_card_with, status_badge, themed_input_box, toggle_row, toggle_row_compact,
 };
 use super::rail::section_meta;
 use super::search::card_ids;
@@ -218,8 +217,12 @@ pub(super) fn tool_title(id: &str) -> String {
         "open_url" => "Open a link".into(),
         _ => {
             let mut title = id.trim_start_matches("fs_").replace('_', " ");
-            if id.starts_with("fs_") { title.push_str(" · Files"); }
-            if let Some(first) = title.get_mut(..1) { first.make_ascii_uppercase(); }
+            if id.starts_with("fs_") {
+                title.push_str(" · Files");
+            }
+            if let Some(first) = title.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
             title
         }
     }
@@ -237,7 +240,7 @@ fn tool_scope(effect: Option<gestu_tools::registry::ToolEffect>, id: &str) -> &'
             Some(ToolEffect::LocalState) => "Changes local data",
             Some(ToolEffect::World) => "Can take actions",
             None => "Check permissions",
-        }
+        },
     }
 }
 
@@ -250,12 +253,21 @@ pub fn render_tools(
     let confirm_dest = ctrl.settings.confirm_destructive_actions();
     let root_enabled = ctrl.settings.is_root_access_enabled();
     let unattended_root = ctrl.settings.is_unattended_root_allowed();
-    let shell_state = if ctrl.settings.unattended_shell_enabled() { "Allowed until disabled" } else { "Blocked" };
+    let shell_state = if ctrl.settings.unattended_shell_enabled() {
+        "Allowed until disabled"
+    } else {
+        "Blocked"
+    };
     let workspace = ctrl.registry.context.workspace_dir.display().to_string();
     let expiry = ctrl.settings.root_always_allowed_until();
     let elevation = chrono::DateTime::from_timestamp_millis(expiry)
         .filter(|t| *t > chrono::Utc::now())
-        .map(|t| format!("Interactive grant expires {}", t.with_timezone(&chrono::Local).format("%b %d %H:%M")))
+        .map(|t| {
+            format!(
+                "Interactive grant expires {}",
+                t.with_timezone(&chrono::Local).format("%b %d %H:%M")
+            )
+        })
         .unwrap_or_else(|| "No active timed grant".to_string());
     let is_admin = gestu_win::elevation::is_user_admin();
     let trust = ctrl.trust_ledger.entries();
@@ -540,7 +552,11 @@ fn render_browser_automation_card(
 
     let (status_label, status_tone, status_detail) = match probe {
         Some(ref st) if st.connected => (
-            format!("Connected · {} tab{}", st.tabs.len(), if st.tabs.len() == 1 { "" } else { "s" }),
+            format!(
+                "Connected · {} tab{}",
+                st.tabs.len(),
+                if st.tabs.len() == 1 { "" } else { "s" }
+            ),
             BadgeTone::Primary,
             format!("{} listening on 127.0.0.1:{}", st.browser_version, st.port),
         ),
@@ -553,7 +569,11 @@ fn render_browser_automation_card(
         ),
         None => (
             if is_chrome { "Chrome CDP" } else { "WebView2" }.to_string(),
-            if is_chrome { BadgeTone::Primary } else { BadgeTone::Neutral },
+            if is_chrome {
+                BadgeTone::Primary
+            } else {
+                BadgeTone::Neutral
+            },
             if is_chrome {
                 format!(
                     "Ready to attach or auto-launch Chrome on 127.0.0.1:{} (dedicated persistent profile).",
@@ -913,10 +933,12 @@ fn render_email_accounts_card(
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
-                    .child(div().flex_1().min_w(px(220.0)).child(themed_input_box(
-                        palette,
-                        Input::new(&inputs.email_address),
-                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .child(themed_input_box(palette, Input::new(&inputs.email_address))),
+                    )
                     .child(div().flex_1().min_w(px(200.0)).child(themed_input_box(
                         palette,
                         Input::new(&inputs.email_password).mask_toggle(),

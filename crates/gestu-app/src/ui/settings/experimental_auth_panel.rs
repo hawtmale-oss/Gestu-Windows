@@ -223,7 +223,9 @@ fn render_openai_siwc_section(
     );
     let is_active = active_service_id == OPENAI_SIWC_INSTANCE_ID;
     let current_model = {
-        let m = ctrl.settings.instance_effective_model_id(OPENAI_SIWC_INSTANCE_ID);
+        let m = ctrl
+            .settings
+            .instance_effective_model_id(OPENAI_SIWC_INSTANCE_ID);
         if m.is_empty() {
             OPENAI_SIWC_DEFAULT_MODEL.to_string()
         } else {
@@ -737,7 +739,15 @@ mod tests {
             .find(|e| e.card_id == card_ids::DEV_EXPERIMENTAL_AUTH)
             .expect("experimental subscription auth search entry present");
         assert_eq!(entry.section, SettingsSection::Developer);
-        for q in ["experimental", "chatgpt", "codex", "claude", "gemini", "oauth", "subscription"] {
+        for q in [
+            "experimental",
+            "chatgpt",
+            "codex",
+            "claude",
+            "gemini",
+            "oauth",
+            "subscription",
+        ] {
             assert!(
                 section_matches_query(SettingsSection::Developer, "Developer & Diagnostics", q),
                 "query `{q}` should match Developer & Diagnostics"

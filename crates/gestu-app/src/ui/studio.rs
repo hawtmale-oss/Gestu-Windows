@@ -4,8 +4,8 @@
 //! `PromptCustomizerSheet.kt`, `StoryLength.kt`, and `SavedAppsStorage.kt` into a split desktop
 //! workspace with a live `gestu-ui` Preview & Runner pane.
 
-use std::cell::RefCell;
 use crate::turn_runtime::{lock_recover, write_recover};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -111,9 +111,7 @@ fn persist_or_queue_saved_app(app: SavedInteractiveApp) {
             "Saved \"{title}\" to Interactive Studio"
         )));
     } else {
-        lock_recover(&pending_saved_apps()
-            )
-            .push(app);
+        lock_recover(&pending_saved_apps()).push(app);
     }
 }
 
@@ -545,7 +543,12 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
         customization_tags: &[
             CustomizationTag {
                 group: "Loan Type",
-                options: &["Fixed Rate", "Adjustable Rate", "Auto Loan", "Investment Property"],
+                options: &[
+                    "Fixed Rate",
+                    "Adjustable Rate",
+                    "Auto Loan",
+                    "Investment Property",
+                ],
             },
             CustomizationTag {
                 group: "Term",
@@ -594,7 +597,11 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
             },
             CustomizationTag {
                 group: "Splitting",
-                options: &["Equal Split", "Itemized by Seat", "Shared Appetizers + Entrees"],
+                options: &[
+                    "Equal Split",
+                    "Itemized by Seat",
+                    "Shared Appetizers + Entrees",
+                ],
             },
         ],
         offline_demo_json: r#"{
@@ -678,11 +685,18 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
         customization_tags: &[
             CustomizationTag {
                 group: "Language",
-                options: &["French", "Spanish", "Japanese", "German", "Mandarin", "Italian"],
+                options: &[
+                    "French", "Spanish", "Japanese", "German", "Mandarin", "Italian",
+                ],
             },
             CustomizationTag {
                 group: "Level",
-                options: &["Beginner A1", "Intermediate B1", "Advanced C1", "Native Idioms"],
+                options: &[
+                    "Beginner A1",
+                    "Intermediate B1",
+                    "Advanced C1",
+                    "Native Idioms",
+                ],
             },
             CustomizationTag {
                 group: "Topic Focus",
@@ -726,7 +740,12 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
         customization_tags: &[
             CustomizationTag {
                 group: "Focus",
-                options: &["RegEx & Strings", "JSON & APIs", "SQL Query Builder", "DevOps & Shell"],
+                options: &[
+                    "RegEx & Strings",
+                    "JSON & APIs",
+                    "SQL Query Builder",
+                    "DevOps & Shell",
+                ],
             },
             CustomizationTag {
                 group: "Target Runtime",
@@ -1307,7 +1326,9 @@ pub fn build_adaptive_whiteboard_prompt(
         "Open an Interactive AI Adaptive Whiteboard (Co-Design Studio) in gestu-ui BEFORE launching the final experience. ",
     );
     if let Some(t) = seed_title.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!("We are adapting and expanding the concept: \"{t}\". "));
+        out.push_str(&format!(
+            "We are adapting and expanding the concept: \"{t}\". "
+        ));
     }
     if let Some(p) = seed_prompt.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str(&format!("Base concept: {p} "));
@@ -1325,16 +1346,17 @@ pub fn compose_customized_prompt(
 ) -> String {
     let mut out = String::from(template.prompt);
     if !selected.is_empty() {
-        let pairs: Vec<String> = selected
-            .iter()
-            .map(|(k, v)| format!("{k}: {v}"))
-            .collect();
+        let pairs: Vec<String> = selected.iter().map(|(k, v)| format!("{k}: {v}")).collect();
         out.push_str(" Custom configuration: ");
         out.push_str(&pairs.join(", "));
         out.push('.');
     }
     if let Some(len) = story_length {
-        out.push_str(&format!(" Story length ({}): {}", len.key(), len.direction()));
+        out.push_str(&format!(
+            " Story length ({}): {}",
+            len.key(),
+            len.direction()
+        ));
     }
     out
 }
@@ -1438,7 +1460,11 @@ thread_local! {
     static CUSTOMIZER_PROMPT_ENTITY: RefCell<Option<(String, Entity<TextareaState>)>> = const { RefCell::new(None) };
 }
 
-fn launch_studio_prompt_in_chat(ctrl: &Arc<AppController>, prompt: String, app: &mut gpui_kit::App) {
+fn launch_studio_prompt_in_chat(
+    ctrl: &Arc<AppController>,
+    prompt: String,
+    app: &mut gpui_kit::App,
+) {
     let trimmed = prompt.trim();
     if trimmed.is_empty() {
         return;
@@ -1556,8 +1582,7 @@ pub fn render_studio(
                             mode == StudioMode::DashboardsAndTools,
                             palette,
                             |app| {
-                                lock_recover(&studio_state()).mode =
-                                    StudioMode::DashboardsAndTools;
+                                lock_recover(&studio_state()).mode = StudioMode::DashboardsAndTools;
                                 app.refresh_windows();
                             },
                         ))
@@ -1568,8 +1593,7 @@ pub fn render_studio(
                             mode == StudioMode::RoleplayAndStories,
                             palette,
                             |app| {
-                                lock_recover(&studio_state()).mode =
-                                    StudioMode::RoleplayAndStories;
+                                lock_recover(&studio_state()).mode = StudioMode::RoleplayAndStories;
                                 app.refresh_windows();
                             },
                         ))
@@ -1580,8 +1604,7 @@ pub fn render_studio(
                             mode == StudioMode::SavedLibrary,
                             palette,
                             |app| {
-                                lock_recover(&studio_state()).mode =
-                                    StudioMode::SavedLibrary;
+                                lock_recover(&studio_state()).mode = StudioMode::SavedLibrary;
                                 app.refresh_windows();
                             },
                         )),
@@ -1612,9 +1635,7 @@ pub fn render_studio(
                             if let Some(tpl) =
                                 STUDIO_TEMPLATES.iter().find(|t| t.id == cust.template_id)
                             {
-                                el.child(render_customizer_panel(
-                                    ctrl, palette, cx_app, tpl, &cust,
-                                ))
+                                el.child(render_customizer_panel(ctrl, palette, cx_app, tpl, &cust))
                             } else {
                                 el
                             }
@@ -1628,13 +1649,10 @@ pub fn render_studio(
                                 playground_budget,
                             )
                             .into_any_element(),
-                            StudioMode::RoleplayAndStories => render_roleplay_mode(
-                                ctrl,
-                                palette,
-                                cx_app,
-                                &blank_roleplay_seed,
-                            )
-                            .into_any_element(),
+                            StudioMode::RoleplayAndStories => {
+                                render_roleplay_mode(ctrl, palette, cx_app, &blank_roleplay_seed)
+                                    .into_any_element()
+                            }
                             StudioMode::SavedLibrary => render_saved_library_mode(
                                 ctrl,
                                 palette,
@@ -2241,10 +2259,7 @@ fn render_roleplay_mode(
                 argb_to_hsla(palette.on_background)
             })
             .on_mouse_down(MouseButton::Left, move |_, window, app| {
-                let initial = lock_recover(&studio_state()
-                    )
-                    .blank_roleplay_seed
-                    .clone();
+                let initial = lock_recover(&studio_state()).blank_roleplay_seed.clone();
                 let ent = app.new(|cx_in| {
                     let mut s = InputState::new(window, cx_in)
                         .placeholder("Describe your setting, protagonist, or twist...");
@@ -2449,11 +2464,7 @@ fn render_template_grid(
     let line = hairline(palette);
     let mut col = div().w_full().flex().flex_col().gap(px(GestuSpacing::MD));
     for chunk in templates.chunks(2) {
-        let mut row = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .gap(px(GestuSpacing::MD));
+        let mut row = div().w_full().flex().flex_row().gap(px(GestuSpacing::MD));
         for tpl in chunk {
             let t_demo = *tpl;
             let t_cust = *tpl;
@@ -2660,7 +2671,10 @@ fn render_customizer_panel(
         let seed_prompt = cust.prompt_text.clone();
         let tid = tpl.id.to_string();
         div()
-            .id(SharedString::from(format!("studio-cust-prompt-init-{}", tpl.id)))
+            .id(SharedString::from(format!(
+                "studio-cust-prompt-init-{}",
+                tpl.id
+            )))
             .w_full()
             .cursor_text()
             .rounded(px(GestuRadius::CONTROL))
@@ -2672,8 +2686,7 @@ fn render_customizer_panel(
             .line_height(px(18.0))
             .text_color(argb_to_hsla(palette.on_background))
             .on_mouse_down(MouseButton::Left, move |_, window, app| {
-                let text = lock_recover(&studio_state()
-                    )
+                let text = lock_recover(&studio_state())
                     .customizer
                     .as_ref()
                     .map(|c| c.prompt_text.clone())
@@ -2968,70 +2981,69 @@ fn render_customizer_panel(
                             .text_color(argb_to_hsla(palette.primary))
                             .child("Story Length"),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(6.0))
-                            .children(StoryLength::ALL.iter().copied().map(|len| {
-                                let is_sel = cust.story_length == len;
-                                div()
-                                    .id(SharedString::from(format!("studio-story-len-{}", len.key())))
-                                    .cursor_pointer()
-                                    .px(px(11.0))
-                                    .py(px(5.0))
-                                    .rounded(px(GestuRadius::CHIP))
-                                    .bg(if is_sel {
-                                        argb_to_hsla(palette.secondary_container)
-                                    } else {
-                                        argb_to_hsla(palette.surface_container)
-                                    })
-                                    .border_1()
-                                    .border_color(if is_sel {
-                                        argb_alpha(palette.secondary, 0.50)
-                                    } else {
-                                        line
-                                    })
-                                    .text_size(px(11.5))
-                                    .font_weight(if is_sel {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_sel {
-                                        argb_to_hsla(palette.on_secondary_container)
-                                    } else {
-                                        argb_to_hsla(palette.on_background)
-                                    })
-                                    .on_click(move |_, window, app| {
-                                        let next_prompt = {
-                                            let mut st = lock_recover(&studio_state());
-                                            if let Some(c) = st.customizer.as_mut() {
-                                                c.story_length = len;
-                                                c.prompt_text = compose_customized_prompt(
-                                                    tpl,
-                                                    &c.selected_options,
-                                                    Some(len),
-                                                );
-                                                Some(c.prompt_text.clone())
-                                            } else {
-                                                None
-                                            }
-                                        };
-                                        if let Some(p) = next_prompt {
-                                            CUSTOMIZER_PROMPT_ENTITY.with(|slot| {
-                                                if let Some((_, ent)) = slot.borrow().as_ref() {
-                                                    ent.update(app, |s, cx_in| {
-                                                        s.set_value(p, window, cx_in)
-                                                    });
-                                                }
-                                            });
+                    .child(div().flex().flex_row().gap(px(6.0)).children(
+                        StoryLength::ALL.iter().copied().map(|len| {
+                            let is_sel = cust.story_length == len;
+                            div()
+                                .id(SharedString::from(format!(
+                                    "studio-story-len-{}",
+                                    len.key()
+                                )))
+                                .cursor_pointer()
+                                .px(px(11.0))
+                                .py(px(5.0))
+                                .rounded(px(GestuRadius::CHIP))
+                                .bg(if is_sel {
+                                    argb_to_hsla(palette.secondary_container)
+                                } else {
+                                    argb_to_hsla(palette.surface_container)
+                                })
+                                .border_1()
+                                .border_color(if is_sel {
+                                    argb_alpha(palette.secondary, 0.50)
+                                } else {
+                                    line
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_sel {
+                                    argb_to_hsla(palette.on_secondary_container)
+                                } else {
+                                    argb_to_hsla(palette.on_background)
+                                })
+                                .on_click(move |_, window, app| {
+                                    let next_prompt = {
+                                        let mut st = lock_recover(&studio_state());
+                                        if let Some(c) = st.customizer.as_mut() {
+                                            c.story_length = len;
+                                            c.prompt_text = compose_customized_prompt(
+                                                tpl,
+                                                &c.selected_options,
+                                                Some(len),
+                                            );
+                                            Some(c.prompt_text.clone())
+                                        } else {
+                                            None
                                         }
-                                        app.refresh_windows();
-                                    })
-                                    .child(len.label())
-                            })),
-                    ),
+                                    };
+                                    if let Some(p) = next_prompt {
+                                        CUSTOMIZER_PROMPT_ENTITY.with(|slot| {
+                                            if let Some((_, ent)) = slot.borrow().as_ref() {
+                                                ent.update(app, |s, cx_in| {
+                                                    s.set_value(p, window, cx_in)
+                                                });
+                                            }
+                                        });
+                                    }
+                                    app.refresh_windows();
+                                })
+                                .child(len.label())
+                        }),
+                    )),
             )
         })
         // Editable Prompt Preview
@@ -3107,10 +3119,8 @@ fn render_customizer_panel(
                                 })
                                 .unwrap_or_else(|| fallback_prompt_wb.clone());
                             lock_recover(&studio_state()).customizer = None;
-                            let wb = build_adaptive_whiteboard_prompt(
-                                Some(tpl.title),
-                                Some(&current),
-                            );
+                            let wb =
+                                build_adaptive_whiteboard_prompt(Some(tpl.title), Some(&current));
                             launch_studio_prompt_in_chat(&ctrl_wb, wb, app);
                         })
                         .child("Adapt in Whiteboard"),
@@ -3193,20 +3203,20 @@ fn render_saved_library_mode(
 
     let mut col = div().w_full().flex().flex_col().gap(px(GestuSpacing::MD));
     for chunk in apps.chunks(2) {
-        let mut row = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .gap(px(GestuSpacing::MD));
+        let mut row = div().w_full().flex().flex_row().gap(px(GestuSpacing::MD));
         for saved in chunk {
-            let has_widget = saved.widget_html.as_deref().is_some_and(|h| !h.trim().is_empty());
+            let has_widget = saved
+                .widget_html
+                .as_deref()
+                .is_some_and(|h| !h.trim().is_empty());
             let is_confirming = confirm_delete_id == Some(saved.id.as_str());
-            let ts_label = DateTime::from_timestamp_millis(saved.updated_at_ms.max(saved.created_at_ms))
-                .map(|dt| {
-                    let local: DateTime<Local> = dt.into();
-                    local.format("%Y-%m-%d %H:%M").to_string()
-                })
-                .unwrap_or_default();
+            let ts_label =
+                DateTime::from_timestamp_millis(saved.updated_at_ms.max(saved.created_at_ms))
+                    .map(|dt| {
+                        let local: DateTime<Local> = dt.into();
+                        local.format("%Y-%m-%d %H:%M").to_string()
+                    })
+                    .unwrap_or_default();
 
             let run_app = saved.clone();
             let open_html = saved.widget_html.clone();
@@ -3265,7 +3275,11 @@ fn render_saved_library_mode(
                                             } else {
                                                 argb_to_hsla(palette.on_primary_container)
                                             })
-                                            .child(if has_widget { "LIVE WIDGET" } else { "GESTU-UI" }),
+                                            .child(if has_widget {
+                                                "LIVE WIDGET"
+                                            } else {
+                                                "GESTU-UI"
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -3305,7 +3319,10 @@ fn render_saved_library_mode(
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("studio-saved-run-{}", saved.id)))
+                                    .id(SharedString::from(format!(
+                                        "studio-saved-run-{}",
+                                        saved.id
+                                    )))
                                     .cursor_pointer()
                                     .px(px(10.0))
                                     .py(px(5.0))
@@ -3381,7 +3398,10 @@ fn render_saved_library_mode(
                             })
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("studio-saved-copy-{}", saved.id)))
+                                    .id(SharedString::from(format!(
+                                        "studio-saved-copy-{}",
+                                        saved.id
+                                    )))
                                     .cursor_pointer()
                                     .px(px(8.0))
                                     .py(px(5.0))
@@ -3400,9 +3420,10 @@ fn render_saved_library_mode(
                                         app.write_to_clipboard(ClipboardItem::new_string(
                                             copy_src.clone(),
                                         ));
-                                        let _ = ctrl_copy.ui_tx.send(UiNotification::StatusMessage(
-                                            format!("Copied source for \"{title_copy}\""),
-                                        ));
+                                        let _ =
+                                            ctrl_copy.ui_tx.send(UiNotification::StatusMessage(
+                                                format!("Copied source for \"{title_copy}\""),
+                                            ));
                                     })
                                     .child(icon(
                                         IconName::Copy,
@@ -3428,16 +3449,18 @@ fn render_saved_library_mode(
                                     .on_click(move |_, _, app| {
                                         let store = SavedAppsStore::new(ctrl_del.settings.clone());
                                         store.remove(&del_id);
-                                        lock_recover(&studio_state()
-                                            )
-                                            .confirm_delete_saved_id = None;
+                                        lock_recover(&studio_state()).confirm_delete_saved_id =
+                                            None;
                                         app.refresh_windows();
                                     })
                                     .child("Confirm Delete?")
                                     .into_any_element()
                             } else {
                                 div()
-                                    .id(SharedString::from(format!("studio-saved-del-{}", saved.id)))
+                                    .id(SharedString::from(format!(
+                                        "studio-saved-del-{}",
+                                        saved.id
+                                    )))
                                     .cursor_pointer()
                                     .px(px(8.0))
                                     .py(px(5.0))
@@ -3446,9 +3469,8 @@ fn render_saved_library_mode(
                                     .text_size(px(11.5))
                                     .text_color(argb_to_hsla(palette.on_surface_variant))
                                     .on_click(move |_, _, app| {
-                                        lock_recover(&studio_state()
-                                            )
-                                            .confirm_delete_saved_id = Some(ask_id.clone());
+                                        lock_recover(&studio_state()).confirm_delete_saved_id =
+                                            Some(ask_id.clone());
                                         app.refresh_windows();
                                     })
                                     .child("Delete")
@@ -4006,7 +4028,10 @@ mod tests {
             .count();
 
         assert_eq!(story_count, 9, "expected 9 roleplay & story templates");
-        assert!(dash_tool_count >= 8, "expected 8+ dashboard & tool templates");
+        assert!(
+            dash_tool_count >= 8,
+            "expected 8+ dashboard & tool templates"
+        );
 
         assert!(
             parse_gestu_ui(REACTIVE_PLAYGROUND_DEMO_JSON).is_some(),
@@ -4033,7 +4058,10 @@ mod tests {
             .find(|t| t.id == "adventure_survival")
             .expect("survival story");
         let mut opts = BTreeMap::new();
-        opts.insert("Biome & Hazard".to_string(), "Sub-Zero Alpine Blizzard (-14°F)".to_string());
+        opts.insert(
+            "Biome & Hazard".to_string(),
+            "Sub-Zero Alpine Blizzard (-14°F)".to_string(),
+        );
         opts.insert("Companion".to_string(), "Solo Survivor".to_string());
 
         let composed = compose_customized_prompt(story, &opts, Some(StoryLength::Short));

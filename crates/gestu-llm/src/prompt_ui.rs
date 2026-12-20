@@ -92,7 +92,9 @@ pub fn live_widget_section() -> String {
     s.push_str("- Single file, offline: inline <style>/<script> only; no external URLs/CDNs, fetch/XHR/WS, storage, window.open, or workers. Close every tag.\n");
     s.push_str("- Theme/base CSS provided for button, input, select, range, table, .card, .row, .grid, .stat (.v, .l), .pill, .muted. Vars: --g-gold, --g-frost, --g-sage, --g-coral, --g-violet, --g-ink, --g-ink-2, --g-ink-3, --g-surface, --g-surface-2, --g-line. No page background, outer border, or outer margins; design for ~640px width.\n");
     s.push_str("Runtime API:\n");
-    s.push_str("- `const s = Gestu.state({rate: 5}, s => { ... })` — reactive store (1 render/frame).\n");
+    s.push_str(
+        "- `const s = Gestu.state({rate: 5}, s => { ... })` — reactive store (1 render/frame).\n",
+    );
     s.push_str("- `<input type=\"range\" data-bind=\"rate\" ...>` (2-way bind); `<span data-text=\"rate\" data-format=\"1|compact\" data-prefix=\"$\" data-suffix=\"%\"></span>`.\n");
     s.push_str("- `new Chart(el, {type, data:{labels, datasets:[{label, data, fill, borderDash}]}, options:{plugins:{title:{text}}, scales:{y:{min, max}}}})` — Chart.js-compatible (line/bar/scatter/pie/doughnut); mutate `chart.data` + `chart.update()`.\n");
     s.push_str("- `Gestu.send(\"text\")` (from user button click), `Gestu.format(n, d)`, `Gestu.compact(n)`.\n");
@@ -114,7 +116,9 @@ fn component_catalog(vector_art: bool) -> String {
     s.push_str("- select / radio_group: {\"type\":\"select\",\"id\":\"...\",\"label\":\"...\",\"options\":[\"A\",\"B\"],\"selected\":\"A\"} (prefer `choice`)\n");
     s.push_str("- slider: {\"type\":\"slider\",\"id\":\"...\",\"label\":\"...\",\"value\":50,\"min\":0,\"max\":100,\"step\":10}\n");
     s.push_str("- chip_group: {\"type\":\"chip_group\",\"id\":\"...\",\"chips\":[{\"label\":\"Tag\",\"value\":\"tag\"}],\"selection\":\"single|multi|none\"}\n");
-    s.push_str("- list: {\"type\":\"list\",\"items\":[...],\"ordered\":false} (no manual bullets)\n");
+    s.push_str(
+        "- list: {\"type\":\"list\",\"items\":[...],\"ordered\":false} (no manual bullets)\n",
+    );
     s.push_str("- table: {\"type\":\"table\",\"headers\":[...],\"rows\":[[...]]} (short cells)\n");
     s.push_str("- grid: {\"type\":\"grid\",\"columns\":2,\"children\":[...]}\n");
     s.push_str("- chart: {\"type\":\"chart\",\"title\":\"...\",\"chartType\":\"bar\",\"labels\":[...],\"values\":[...],\"color\":\"primary|secondary|error\"}\n");
@@ -126,7 +130,9 @@ fn component_catalog(vector_art: bool) -> String {
     s.push_str("- tabs: {\"type\":\"tabs\",\"tabs\":[{\"label\":\"Tab 1\",\"children\":[...]}],\"selectedIndex\":0}\n");
     s.push_str("- accordion: {\"type\":\"accordion\",\"title\":\"...\",\"children\":[...],\"expanded\":false}\n");
     s.push_str("- quote: {\"type\":\"quote\",\"text\":\"...\",\"source\":\"Author\"}\n");
-    s.push_str("- badge: {\"type\":\"badge\",\"value\":\"3\",\"color\":\"primary|secondary|error\"}\n");
+    s.push_str(
+        "- badge: {\"type\":\"badge\",\"value\":\"3\",\"color\":\"primary|secondary|error\"}\n",
+    );
     s.push_str("- stat: {\"type\":\"stat\",\"id\":\"...\",\"value\":\"$1,234\",\"label\":\"Revenue\",\"description\":\"+12%\"}\n");
     s.push_str("- avatar: {\"type\":\"avatar\",\"name\":\"John Doe\",\"size\":40}\n\n");
     s.push_str("Actions (buttons, countdown):\n");
@@ -162,18 +168,15 @@ mod tests {
             section.len()
         );
         assert!(section.contains("help choose/pick between options"));
-        assert!(section.contains("reply directly with a brief intro line followed by a `gestu-ui` choice card"));
+        assert!(section.contains(
+            "reply directly with a brief intro line followed by a `gestu-ui` choice card"
+        ));
         assert!(section.contains("instead of a plain markdown table or bullet list"));
 
         // Extract and validate the embedded 1-shot ```gestu-ui JSON example.
-        let start = section
-            .find("```gestu-ui\n")
-            .expect("gestu-ui fence start")
-            + "```gestu-ui\n".len();
-        let end = section[start..]
-            .find("\n```")
-            .expect("gestu-ui fence end")
-            + start;
+        let start =
+            section.find("```gestu-ui\n").expect("gestu-ui fence start") + "```gestu-ui\n".len();
+        let end = section[start..].find("\n```").expect("gestu-ui fence end") + start;
         let json_str = &section[start..end];
         let parsed: serde_json::Value =
             serde_json::from_str(json_str).expect("1-shot choice card example must be valid JSON");

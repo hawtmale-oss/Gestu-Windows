@@ -32,35 +32,45 @@ const MAX_SESSION_OUTPUT_CHARS: usize = 32_000;
 
 /// Bound each read even if a tool writes a huge line (minified JSON, logs,
 /// Console.Write). Consume all bytes and keep both ends of the response.
-async fn read_session_output<R:tokio::io::AsyncBufRead+Unpin>(
-    reader:&mut R,marker:&str
-) -> Result<(String,i32,bool),String> {
+async fn read_session_output<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    marker: &str,
+) -> Result<(String, i32, bool), String> {
     use tokio::io::AsyncReadExt;
-    let mut buffer=Vec::with_capacity(8192);
-    let mut head=Vec::new();
-    let mut tail=VecDeque::new();
-    let mut total=0usize;
-    let mut at_start=true;
+    let mut buffer = Vec::with_capacity(8192);
+    let mut head = Vec::new();
+    let mut tail = VecDeque::new();
+    let mut total = 0usize;
+    let mut at_start = true;
     loop {
         buffer.clear();
-        let n=(&mut *reader).take(8192).read_until(b'\n',&mut buffer).await
-            .map_err(|e|format!("Failed reading persistent PowerShell stdout: {e}"))?;
-        if n==0{return Err("Persistent PowerShell session exited unexpectedly".into())}
-        if at_start && let Some(bytes)=buffer.strip_prefix(marker.as_bytes()){
-            let code=String::from_utf8_lossy(bytes).trim().parse::<i32>()
-                .map_err(|_|"Invalid PowerShell completion code".to_string())?;
-            let truncated=total>head.len()+tail.len();
-            if truncated { head.extend_from_slice(b"\n[... middle of output omitted ...]\n"); }
-            head.extend(tail);
-            let text=String::from_utf8_lossy(&head);
-            return Ok((text.trim_end_matches(['\r','\n']).into(),code,truncated))
+        let n = (&mut *reader)
+            .take(8192)
+            .read_until(b'\n', &mut buffer)
+            .await
+            .map_err(|e| format!("Failed reading persistent PowerShell stdout: {e}"))?;
+        if n == 0 {
+            return Err("Persistent PowerShell session exited unexpectedly".into());
         }
-        at_start=buffer.ends_with(b"\n");
-        total=total.saturating_add(n);
-        let take=(MAX_SESSION_OUTPUT_CHARS/4-head.len()).min(n);
+        if at_start && let Some(bytes) = buffer.strip_prefix(marker.as_bytes()) {
+            let code = String::from_utf8_lossy(bytes)
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| "Invalid PowerShell completion code".to_string())?;
+            let truncated = total > head.len() + tail.len();
+            if truncated {
+                head.extend_from_slice(b"\n[... middle of output omitted ...]\n");
+            }
+            head.extend(tail);
+            let text = String::from_utf8_lossy(&head);
+            return Ok((text.trim_end_matches(['\r', '\n']).into(), code, truncated));
+        }
+        at_start = buffer.ends_with(b"\n");
+        total = total.saturating_add(n);
+        let take = (MAX_SESSION_OUTPUT_CHARS / 4 - head.len()).min(n);
         head.extend_from_slice(&buffer[..take]);
         tail.extend(buffer[take..].iter().copied());
-        tail.drain(..tail.len().saturating_sub(MAX_SESSION_OUTPUT_CHARS*3/4));
+        tail.drain(..tail.len().saturating_sub(MAX_SESSION_OUTPUT_CHARS * 3 / 4));
     }
 }
 const MAX_JOB_LOG_LINES: usize = 500;
@@ -211,7 +221,10 @@ pub fn parse_patch(patch: &str) -> Result<Vec<PatchOperation>, PatchError> {
     Ok(operations)
 }
 
-fn ensure_update_complete(op: Option<&PatchOperation>, line_number: usize) -> Result<(), PatchError> {
+fn ensure_update_complete(
+    op: Option<&PatchOperation>,
+    line_number: usize,
+) -> Result<(), PatchError> {
     if let Some(PatchOperation::Update {
         path,
         line_number: op_line,
@@ -417,7 +430,8 @@ pub fn apply_update_hunks(
     let mut search_start = 0usize;
     for hunk in hunks {
         if let Some(ctx) = &hunk.context
-            && let Some(ctx_idx) = find_line_sequence(&lines, std::slice::from_ref(ctx), search_start, false)
+            && let Some(ctx_idx) =
+                find_line_sequence(&lines, std::slice::from_ref(ctx), search_start, false)
         {
             search_start = ctx_idx;
         }
@@ -432,8 +446,9 @@ pub fn apply_update_hunks(
             continue;
         }
 
-        let match_idx = find_line_sequence(&lines, &hunk.old_lines, search_start, hunk.is_end_of_file)
-            .or_else(|| find_line_sequence(&lines, &hunk.old_lines, 0, hunk.is_end_of_file));
+        let match_idx =
+            find_line_sequence(&lines, &hunk.old_lines, search_start, hunk.is_end_of_file)
+                .or_else(|| find_line_sequence(&lines, &hunk.old_lines, 0, hunk.is_end_of_file));
         let Some(idx) = match_idx else {
             let preview = hunk
                 .old_lines
@@ -449,7 +464,10 @@ pub fn apply_update_hunks(
             });
         };
 
-        lines.splice(idx..idx + hunk.old_lines.len(), hunk.new_lines.iter().cloned());
+        lines.splice(
+            idx..idx + hunk.old_lines.len(),
+            hunk.new_lines.iter().cloned(),
+        );
         search_start = idx + hunk.new_lines.len();
     }
 
@@ -582,7 +600,9 @@ pub fn apply_patch_to_dir(
                 content,
             } => {
                 let target = resolve_contained_path(&root_canon, &path, line_number)?;
-                if virtual_exists(&virtual_fs, &target) || (!virtual_fs.contains_key(&target) && target.exists()) {
+                if virtual_exists(&virtual_fs, &target)
+                    || (!virtual_fs.contains_key(&target) && target.exists())
+                {
                     return Err(PatchError::Apply {
                         path,
                         line_number,
@@ -786,7 +806,11 @@ fn resolve_contained_path(
 
     let root_key = canonical_path_key(root_canon);
     let clean_key = canonical_path_key(&clean);
-    let prefix = format!("{}{}", root_key.trim_end_matches(['\\', '/']), std::path::MAIN_SEPARATOR);
+    let prefix = format!(
+        "{}{}",
+        root_key.trim_end_matches(['\\', '/']),
+        std::path::MAIN_SEPARATOR
+    );
     if clean_key != root_key && !clean_key.starts_with(&prefix) {
         return Err(PatchError::Apply {
             path: rel.to_string(),
@@ -810,7 +834,11 @@ fn resolve_contained_path(
         if let Ok(meta) = fs::symlink_metadata(&ancestor)
             && meta.file_type().is_symlink()
         {
-            return Err(PatchError::Apply { path: rel.to_string(), line_number, reason: "Dangling symlink not allowed".into() });
+            return Err(PatchError::Apply {
+                path: rel.to_string(),
+                line_number,
+                reason: "Dangling symlink not allowed".into(),
+            });
         }
         if !ancestor.pop() {
             break;
@@ -819,7 +847,11 @@ fn resolve_contained_path(
     if let Ok(canon) = fs::canonicalize(&ancestor) {
         let ck = canonical_path_key(&canon);
         if ck != root_key && !ck.starts_with(&prefix) {
-            return Err(PatchError::Apply { path: rel.to_string(), line_number, reason: "Symlink resolves outside workspace root".into() });
+            return Err(PatchError::Apply {
+                path: rel.to_string(),
+                line_number,
+                reason: "Symlink resolves outside workspace root".into(),
+            });
         }
         if ancestor == clean {
             return Ok(canon);
@@ -1018,7 +1050,11 @@ impl PersistentPowerShellSession {
         self.child_pid
     }
 
-    pub async fn run(&self, command: &str, timeout: Duration) -> Result<ShellCommandResult, String> {
+    pub async fn run(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<ShellCommandResult, String> {
         let mut io_guard = self.io.lock().await;
         let Some(inner) = io_guard.as_mut() else {
             return Err("Persistent PowerShell session is closed".to_string());
@@ -1049,7 +1085,10 @@ impl PersistentPowerShellSession {
             .await
             .map_err(|e| format!("Failed flushing persistent PowerShell stdin: {e}"))?;
 
-        let read_res = tokio::time::timeout(timeout,read_session_output(&mut inner.stdout,&marker_prefix))
+        let read_res = tokio::time::timeout(
+            timeout,
+            read_session_output(&mut inner.stdout, &marker_prefix),
+        )
         .await;
 
         match read_res {
@@ -1598,7 +1637,11 @@ pub fn discover_workspace_instructions(workspace_dir: &Path) -> Vec<WorkspaceIns
         };
         let remaining = TOTAL_CAP_BYTES.saturating_sub(total_bytes);
         let cap = (MAX_INSTRUCTION_FILE_BYTES as usize).min(remaining);
-        let slice = if bytes.len() > cap { &bytes[..cap] } else { &bytes };
+        let slice = if bytes.len() > cap {
+            &bytes[..cap]
+        } else {
+            &bytes
+        };
         let text = String::from_utf8_lossy(slice).trim().to_string();
         if !text.is_empty() {
             total_bytes += text.len();
@@ -1623,7 +1666,10 @@ pub fn discover_workspace_instructions(workspace_dir: &Path) -> Vec<WorkspaceIns
         };
         let candidates = [
             ("GESTU.md", dir.join("GESTU.md")),
-            (".gestu-harness/GESTU.md", dir.join(".gestu-harness").join("GESTU.md")),
+            (
+                ".gestu-harness/GESTU.md",
+                dir.join(".gestu-harness").join("GESTU.md"),
+            ),
             ("AGENTS.md", dir.join("AGENTS.md")),
             ("AGENTS.override.md", dir.join("AGENTS.override.md")),
             ("CLAUDE.md", dir.join("CLAUDE.md")),
@@ -1647,10 +1693,7 @@ pub fn discover_workspace_instructions(workspace_dir: &Path) -> Vec<WorkspaceIns
                 .collect();
             rule_files.sort();
             for rf in rule_files {
-                let fname = rf
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("rule.md");
+                let fname = rf.file_name().and_then(|s| s.to_str()).unwrap_or("rule.md");
                 try_push(format!("{prefix}.claude/rules/{fname}"), rf);
             }
         }
@@ -1665,7 +1708,12 @@ pub fn render_workspace_instructions(workspace_dir: &Path) -> Option<String> {
     }
     let sections: Vec<String> = docs
         .into_iter()
-        .map(|doc| format!("## Workspace Instructions ({})\n{}", doc.file_name, doc.content))
+        .map(|doc| {
+            format!(
+                "## Workspace Instructions ({})\n{}",
+                doc.file_name, doc.content
+            )
+        })
         .collect();
     Some(sections.join("\n\n"))
 }
@@ -1675,8 +1723,10 @@ mod tests {
     use super::*;
 
     fn temp_root(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("gestu-harness-{name}-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!(
+            "gestu-harness-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1726,7 +1776,9 @@ mod tests {
         let outside_missing = tmp.join("outside_missing");
         let link = root.join("dangling");
         if !make_junction(&link, &outside_missing) || link.exists() {
-            eprintln!("SKIPPED: dangling_intermediate_junction_rejected — mklink /J unavailable or junction not dangling; case NOT exercised");
+            eprintln!(
+                "SKIPPED: dangling_intermediate_junction_rejected — mklink /J unavailable or junction not dangling; case NOT exercised"
+            );
             remove_junction(&link);
             let _ = fs::remove_dir_all(&tmp);
             return;
@@ -1765,7 +1817,9 @@ mod tests {
         let missing_target = tmp.join("missing_target");
         let link = root.join("dangling_leaf");
         if !make_junction(&link, &missing_target) || link.exists() {
-            eprintln!("SKIPPED: dangling_leaf_junction_rejected — mklink /J unavailable or junction not dangling; case NOT exercised");
+            eprintln!(
+                "SKIPPED: dangling_leaf_junction_rejected — mklink /J unavailable or junction not dangling; case NOT exercised"
+            );
             remove_junction(&link);
             let _ = fs::remove_dir_all(&tmp);
             return;
@@ -1798,7 +1852,9 @@ mod tests {
         let root_canon = fs::canonicalize(&root).unwrap();
         let link = root.join("link");
         if !make_junction(&link, &real) {
-            eprintln!("SKIPPED: existing_junction_inside_root_still_ok — mklink /J unavailable; case NOT exercised");
+            eprintln!(
+                "SKIPPED: existing_junction_inside_root_still_ok — mklink /J unavailable; case NOT exercised"
+            );
             remove_junction(&link);
             let _ = fs::remove_dir_all(&tmp);
             return;
@@ -1833,7 +1889,9 @@ mod tests {
         let root_canon = fs::canonicalize(&root).unwrap();
         let link = root.join("link");
         if !make_junction(&link, &outside) {
-            eprintln!("SKIPPED: existing_junction_outside_root_rejected — mklink /J unavailable; case NOT exercised");
+            eprintln!(
+                "SKIPPED: existing_junction_outside_root_rejected — mklink /J unavailable; case NOT exercised"
+            );
             remove_junction(&link);
             let _ = fs::remove_dir_all(&tmp);
             return;
@@ -1859,7 +1917,8 @@ mod tests {
         assert!(resolve_contained_path(&root_canon, "a/b/c/new.txt", 1).is_ok());
 
         let patch = "*** Begin Patch\n*** Add File: a/b/c/new.txt\n+hello\n*** End Patch";
-        let summary = apply_patch_to_dir(&root, patch, None).expect("normal nested apply must succeed");
+        let summary =
+            apply_patch_to_dir(&root, patch, None).expect("normal nested apply must succeed");
         assert_eq!(summary.added, vec!["a/b/c/new.txt".to_string()]);
         assert_eq!(
             fs::read_to_string(root.join("a/b/c/new.txt")).unwrap(),

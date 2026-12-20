@@ -1,6 +1,6 @@
 use std::fs;
 mod files;
-use crate::turn_runtime::{write_recover, read_recover};
+use crate::turn_runtime::{read_recover, write_recover};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -20,9 +20,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Entity, FontStyle, FontWeight, HighlightStyle,
     InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledText, Window, div,
-    prelude::FluentBuilder as _,
-    px,
+    StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder as _, px,
 };
 use uuid::Uuid;
 
@@ -30,8 +28,7 @@ use crate::icons::{IconName, icon};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::markdown::{SyntaxTokenKind, highlight_code, render_markdown};
 use crate::ui::tokens::{
-    GestuRadius, GestuSemantics, GestuSpacing, accent_rule, bar_hairline, card_plate,
-    row_icon_tile,
+    GestuRadius, GestuSemantics, GestuSpacing, accent_rule, bar_hairline, card_plate, row_icon_tile,
 };
 
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
@@ -141,8 +138,7 @@ pub type HarnessRefreshCallback = Arc<dyn Fn() + Send + Sync>;
 /// S16-editor: shell-provided gated-save hook for the Files preview
 /// `(path, edited_content, window, app)`. The shell spawns
 /// `AppController::save_harness_file` on the ctrl runtime.
-pub type HarnessSavePreviewCallback =
-    Arc<dyn Fn(String, String, &mut Window, &mut App) + 'static>;
+pub type HarnessSavePreviewCallback = Arc<dyn Fn(String, String, &mut Window, &mut App) + 'static>;
 
 /// Thread-safe state backing the 3-pane Native Rust Gestu Harness workspace.
 pub struct HarnessWorkspaceState {
@@ -185,8 +181,7 @@ pub struct HarnessWorkspaceState {
     on_agent_prompt: RwLock<Option<AgentPromptCallback>>,
     on_refresh: RwLock<Option<HarnessRefreshCallback>>,
     /// S50: notified on sandbox-mode changes so the controller can persist.
-    on_sandbox_mode_change:
-        RwLock<Option<Arc<dyn Fn(HarnessSandboxMode) + Send + Sync>>>,
+    on_sandbox_mode_change: RwLock<Option<Arc<dyn Fn(HarnessSandboxMode) + Send + Sync>>>,
 }
 
 /// S15: split-preview width bounds (px) for the center split divider drag.
@@ -507,14 +502,12 @@ impl HarnessWorkspaceState {
         if text.trim().is_empty() {
             return;
         }
-        write_recover(&self.transcript
-            )
-            .push(HarnessTranscriptEntry {
-                id: Uuid::new_v4().to_string(),
-                role,
-                content: text,
-                timestamp_epoch_ms: Utc::now().timestamp_millis(),
-            });
+        write_recover(&self.transcript).push(HarnessTranscriptEntry {
+            id: Uuid::new_v4().to_string(),
+            role,
+            content: text,
+            timestamp_epoch_ms: Utc::now().timestamp_millis(),
+        });
         self.trigger_refresh();
     }
 
@@ -668,7 +661,10 @@ impl HarnessWorkspaceState {
     pub fn open_file_preview(&self, path: &Path) {
         use std::io::Read;
         let mut bytes = Vec::new();
-        if fs::File::open(path).and_then(|f| f.take(MAX_PREVIEW_BYTES as u64 + 1).read_to_end(&mut bytes)).is_err() {
+        if fs::File::open(path)
+            .and_then(|f| f.take(MAX_PREVIEW_BYTES as u64 + 1).read_to_end(&mut bytes))
+            .is_err()
+        {
             self.files.notice("Unable to open this file.");
             self.append_transcript(
                 HarnessEntryRole::System,
@@ -855,7 +851,10 @@ impl HarnessWorkspaceState {
 
         if let Some(rest) = strip_command(trimmed, "/todos") {
             let arg = rest.trim();
-            if let Some(title) = arg.strip_prefix("add ").map(str::trim).filter(|s| !s.is_empty())
+            if let Some(title) = arg
+                .strip_prefix("add ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 let next_num = self.goal_state().items.len() + 1;
                 let item = HarnessTodoItem {
@@ -881,7 +880,11 @@ impl HarnessWorkspaceState {
 
         if let Some(rest) = strip_command(trimmed, "/jobs") {
             let arg = rest.trim();
-            if let Some(id) = arg.strip_prefix("kill ").map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(id) = arg
+                .strip_prefix("kill ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let msg = match self.jobs.kill(id) {
                     Ok(true) => format!("Terminated background job `{id}`."),
                     Ok(false) => format!("Background job `{id}` had already exited."),
@@ -932,7 +935,9 @@ impl HarnessWorkspaceState {
         }
 
         let prompt_to_send = if self.plan_mode() {
-            format!("[Plan Mode: propose a concise step-by-step plan before editing files]\n{trimmed}")
+            format!(
+                "[Plan Mode: propose a concise step-by-step plan before editing files]\n{trimmed}"
+            )
         } else {
             trimmed.to_string()
         };
@@ -992,7 +997,7 @@ impl HarnessWorkspaceState {
             return;
         }
 
-        *write_recover(&self.terminal_elapsed)=0;
+        *write_recover(&self.terminal_elapsed) = 0;
         *write_recover(&self.terminal_running) = true;
         self.trigger_refresh();
 
@@ -1013,11 +1018,11 @@ impl HarnessWorkspaceState {
             }
 
             let run_res = if let Some(session) = slot.as_ref() {
-                let started=std::time::Instant::now();
-                let run=session.run(&cmd,SHELL_COMMAND_TIMEOUT);
+                let started = std::time::Instant::now();
+                let run = session.run(&cmd, SHELL_COMMAND_TIMEOUT);
                 tokio::pin!(run);
                 loop {
-                    tokio::select!{
+                    tokio::select! {
                         result=&mut run=>break result,
                         _=tokio::time::sleep(Duration::from_secs(1))=>{
                             *write_recover(&this.terminal_elapsed)=started.elapsed().as_secs();
@@ -1169,9 +1174,11 @@ fn list_directory_entries(dir: &Path) -> Vec<WorkspaceFileEntry> {
         .collect();
 
     entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
     entries
 }
@@ -1266,8 +1273,13 @@ pub fn render_harness(
     let dirty_before_follow = read_recover(&state.preview_path).is_some()
         && !*read_recover(&state.preview_truncated)
         && read_recover(&state.preview_editor_synced).is_some()
-        && preview_is_dirty(&read_recover(&state.preview_content), &preview_editor.read(cx_app).value().to_string());
-    if !dirty_before_follow { state.apply_follow(); }
+        && preview_is_dirty(
+            &read_recover(&state.preview_content),
+            &preview_editor.read(cx_app).value().to_string(),
+        );
+    if !dirty_before_follow {
+        state.apply_follow();
+    }
     let active_tab = state.active_tab();
     let sandbox = state.sandbox_mode();
     let plan_mode = state.plan_mode();
@@ -1305,7 +1317,14 @@ pub fn render_harness(
     };
 
     if active_tab == HarnessTab::Files {
-        return files::render(state, palette, win_width_px, preview_editor, preview_dirty, on_save_preview);
+        return files::render(
+            state,
+            palette,
+            win_width_px,
+            preview_editor,
+            preview_dirty,
+            on_save_preview,
+        );
     }
     div()
         .flex_1()
@@ -1342,7 +1361,12 @@ pub fn render_harness(
                 .flex_row()
                 // Keep the file picker reachable even at minimum window width.
                 .when(show_explorer, |el| {
-                    el.child(render_left_explorer_pane(state, palette, line, explorer_width))
+                    el.child(render_left_explorer_pane(
+                        state,
+                        palette,
+                        line,
+                        explorer_width,
+                    ))
                 })
                 // Center Pane: Tabbed Agent / PowerShell / File Preview
                 .child(render_center_pane(
@@ -1363,7 +1387,8 @@ pub fn render_harness(
                 .when(inspector_open, |el| {
                     el.child(render_right_inspector_pane(state, palette, line))
                 }),
-        ).into_any_element()
+        )
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1441,41 +1466,43 @@ fn render_top_bar(
                                 .child(state.active_tab().label()),
                         ),
                 )
-                .when(win_width_px >= 520., |row| row.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(icon(
-                            IconName::FolderOpen,
-                            px(13.5),
-                            argb_to_hsla(palette.secondary),
-                        ))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w(px(160.0))
-                                .truncate()
-                                .whitespace_nowrap()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(argb_to_hsla(palette.on_background))
-                                .child(folder_name),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .font_family("JetBrains Mono")
-                                .text_color(argb_alpha(palette.on_surface_variant, 0.78))
-                                .child(workspace_root.display().to_string()),
-                        ),
-                ))
+                .when(win_width_px >= 520., |row| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon(
+                                IconName::FolderOpen,
+                                px(13.5),
+                                argb_to_hsla(palette.secondary),
+                            ))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(160.0))
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(argb_to_hsla(palette.on_background))
+                                    .child(folder_name),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_family("JetBrains Mono")
+                                    .text_color(argb_alpha(palette.on_surface_variant, 0.78))
+                                    .child(workspace_root.display().to_string()),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id("harness-open-folder")
@@ -1530,227 +1557,235 @@ fn render_top_bar(
                 // Sandbox switcher pill group
                 .when(!compact_topbar, |row| {
                     row.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .p(px(2.0))
-                        .rounded(px(GestuRadius::CONTROL))
-                        .border_1()
-                        .border_color(line)
-                        .bg(argb_to_hsla(palette.surface_container))
-                        .children(HarnessSandboxMode::ALL.iter().copied().map(|mode| {
-                            let active = mode == sandbox;
-                            let st_m = state.clone();
-                            div()
-                                .id(SharedString::from(format!("harness-sb-{mode:?}")))
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(GestuRadius::SMALL))
-                                .when(active, |el| {
-                                    el.bg(argb_to_hsla(palette.secondary_container))
-                                        .text_color(argb_to_hsla(palette.on_secondary_container))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                })
-                                .when(!active, |el| {
-                                    el.text_color(argb_to_hsla(palette.on_surface_variant))
-                                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
-                                })
-                                .text_size(px(11.5))
-                                .on_click(move |_, _, cx| {
-                                    st_m.set_sandbox_mode(mode);
-                                    cx.refresh_windows();
-                                })
-                                .child(mode.label())
-                        })),
-                )
-                // Plan Mode toggle
-                .child(
-                    div()
-                        .id("harness-plan-toggle")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .border_1()
-                        .border_color(if plan_mode {
-                            argb_alpha(palette.secondary, 0.55)
-                        } else {
-                            line
-                        })
-                        .bg(if plan_mode {
-                            argb_to_hsla(palette.secondary_container)
-                        } else {
-                            argb_to_hsla(palette.surface_container)
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(11.5))
-                        .font_weight(if plan_mode {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if plan_mode {
-                            argb_to_hsla(palette.on_secondary_container)
-                        } else {
-                            argb_to_hsla(palette.on_surface_variant)
-                        })
-                        .on_click(move |_, _, cx| {
-                            st_plan.toggle_plan_mode();
-                            cx.refresh_windows();
-                        })
-                        .child(icon(
-                            IconName::Compass,
-                            px(13.0),
-                            argb_to_hsla(if plan_mode {
-                                palette.on_secondary_container
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .p(px(2.0))
+                            .rounded(px(GestuRadius::CONTROL))
+                            .border_1()
+                            .border_color(line)
+                            .bg(argb_to_hsla(palette.surface_container))
+                            .children(HarnessSandboxMode::ALL.iter().copied().map(|mode| {
+                                let active = mode == sandbox;
+                                let st_m = state.clone();
+                                div()
+                                    .id(SharedString::from(format!("harness-sb-{mode:?}")))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(GestuRadius::SMALL))
+                                    .when(active, |el| {
+                                        el.bg(argb_to_hsla(palette.secondary_container))
+                                            .text_color(argb_to_hsla(
+                                                palette.on_secondary_container,
+                                            ))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .when(!active, |el| {
+                                        el.text_color(argb_to_hsla(palette.on_surface_variant))
+                                            .hover(|s| {
+                                                s.bg(argb_to_hsla(palette.surface_container_high))
+                                            })
+                                    })
+                                    .text_size(px(11.5))
+                                    .on_click(move |_, _, cx| {
+                                        st_m.set_sandbox_mode(mode);
+                                        cx.refresh_windows();
+                                    })
+                                    .child(mode.label())
+                            })),
+                    )
+                    // Plan Mode toggle
+                    .child(
+                        div()
+                            .id("harness-plan-toggle")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .border_1()
+                            .border_color(if plan_mode {
+                                argb_alpha(palette.secondary, 0.55)
                             } else {
-                                palette.on_surface_variant
-                            }),
-                        ))
-                        .child(if plan_mode { "Plan: ON" } else { "Plan Mode" }),
-                )
-                // Follow toggle (S9e): preview jumps to each file the agent touches
-                .child(
-                    div()
-                        .id("harness-follow-toggle")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .border_1()
-                        .border_color(if follow_enabled {
-                            argb_alpha(palette.secondary, 0.55)
-                        } else {
-                            line
-                        })
-                        .bg(if follow_enabled {
-                            argb_to_hsla(palette.secondary_container)
-                        } else {
-                            argb_to_hsla(palette.surface_container)
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(11.5))
-                        .font_weight(if follow_enabled {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if follow_enabled {
-                            argb_to_hsla(palette.on_secondary_container)
-                        } else {
-                            argb_to_hsla(palette.on_surface_variant)
-                        })
-                        .on_click(move |_, _, cx| {
-                            let next = !st_follow.follow_enabled();
-                            st_follow.set_follow_enabled(next);
-                            cx.refresh_windows();
-                        })
-                        .child(icon(
-                            IconName::Eye,
-                            px(13.0),
-                            argb_to_hsla(if follow_enabled {
-                                palette.on_secondary_container
+                                line
+                            })
+                            .bg(if plan_mode {
+                                argb_to_hsla(palette.secondary_container)
                             } else {
-                                palette.on_surface_variant
-                            }),
-                        ))
-                        .child(if follow_enabled { "Follow: ON" } else { "Follow" }),
-                )
-                // Split toggle (S14): Agent + Files side by side in center pane
-                .child(
-                    div()
-                        .id("harness-split-toggle")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .border_1()
-                        .border_color(if split_on {
-                            argb_alpha(palette.secondary, 0.55)
-                        } else {
-                            line
-                        })
-                        .bg(if split_on {
-                            argb_to_hsla(palette.secondary_container)
-                        } else {
-                            argb_to_hsla(palette.surface_container)
-                        })
-                        .text_size(px(11.5))
-                        .font_weight(if split_on {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if split_on {
-                            argb_to_hsla(palette.on_secondary_container)
-                        } else {
-                            argb_to_hsla(palette.on_surface_variant)
-                        })
-                        .on_click({
-                            let st_split = state.clone();
-                            move |_, _, cx| {
-                                let next = !st_split.center_split();
-                                st_split.set_center_split(next);
+                                argb_to_hsla(palette.surface_container)
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .font_weight(if plan_mode {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if plan_mode {
+                                argb_to_hsla(palette.on_secondary_container)
+                            } else {
+                                argb_to_hsla(palette.on_surface_variant)
+                            })
+                            .on_click(move |_, _, cx| {
+                                st_plan.toggle_plan_mode();
                                 cx.refresh_windows();
-                            }
-                        })
-                        .child(if split_on { "Split: ON" } else { "Split" }),
-                )
-                // Inspector toggle
-                .child(
-                    div()
-                        .id("harness-inspector-toggle")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(GestuRadius::SMALL))
-                        .border_1()
-                        .border_color(line)
-                        .bg(if inspector_open {
-                            argb_to_hsla(palette.surface_container_high)
-                        } else {
-                            argb_to_hsla(palette.surface_container)
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(11.5))
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .on_click(move |_, _, cx| {
-                            st_insp.toggle_inspector();
-                            cx.refresh_windows();
-                        })
-                        .child(icon(
-                            if inspector_open {
-                                IconName::PanelRightClose
+                            })
+                            .child(icon(
+                                IconName::Compass,
+                                px(13.0),
+                                argb_to_hsla(if plan_mode {
+                                    palette.on_secondary_container
+                                } else {
+                                    palette.on_surface_variant
+                                }),
+                            ))
+                            .child(if plan_mode { "Plan: ON" } else { "Plan Mode" }),
+                    )
+                    // Follow toggle (S9e): preview jumps to each file the agent touches
+                    .child(
+                        div()
+                            .id("harness-follow-toggle")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .border_1()
+                            .border_color(if follow_enabled {
+                                argb_alpha(palette.secondary, 0.55)
                             } else {
-                                IconName::PanelRightOpen
-                            },
-                            px(13.5),
-                            argb_to_hsla(palette.on_surface_variant),
-                        ))
-                        .child("Inspector"),
-                )
-                })
+                                line
+                            })
+                            .bg(if follow_enabled {
+                                argb_to_hsla(palette.secondary_container)
+                            } else {
+                                argb_to_hsla(palette.surface_container)
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .font_weight(if follow_enabled {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if follow_enabled {
+                                argb_to_hsla(palette.on_secondary_container)
+                            } else {
+                                argb_to_hsla(palette.on_surface_variant)
+                            })
+                            .on_click(move |_, _, cx| {
+                                let next = !st_follow.follow_enabled();
+                                st_follow.set_follow_enabled(next);
+                                cx.refresh_windows();
+                            })
+                            .child(icon(
+                                IconName::Eye,
+                                px(13.0),
+                                argb_to_hsla(if follow_enabled {
+                                    palette.on_secondary_container
+                                } else {
+                                    palette.on_surface_variant
+                                }),
+                            ))
+                            .child(if follow_enabled {
+                                "Follow: ON"
+                            } else {
+                                "Follow"
+                            }),
+                    )
+                    // Split toggle (S14): Agent + Files side by side in center pane
+                    .child(
+                        div()
+                            .id("harness-split-toggle")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .border_1()
+                            .border_color(if split_on {
+                                argb_alpha(palette.secondary, 0.55)
+                            } else {
+                                line
+                            })
+                            .bg(if split_on {
+                                argb_to_hsla(palette.secondary_container)
+                            } else {
+                                argb_to_hsla(palette.surface_container)
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(if split_on {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if split_on {
+                                argb_to_hsla(palette.on_secondary_container)
+                            } else {
+                                argb_to_hsla(palette.on_surface_variant)
+                            })
+                            .on_click({
+                                let st_split = state.clone();
+                                move |_, _, cx| {
+                                    let next = !st_split.center_split();
+                                    st_split.set_center_split(next);
+                                    cx.refresh_windows();
+                                }
+                            })
+                            .child(if split_on { "Split: ON" } else { "Split" }),
+                    )
+                    // Inspector toggle
+                    .child(
+                        div()
+                            .id("harness-inspector-toggle")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(GestuRadius::SMALL))
+                            .border_1()
+                            .border_color(line)
+                            .bg(if inspector_open {
+                                argb_to_hsla(palette.surface_container_high)
+                            } else {
+                                argb_to_hsla(palette.surface_container)
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .text_color(argb_to_hsla(palette.on_background))
+                            .on_click(move |_, _, cx| {
+                                st_insp.toggle_inspector();
+                                cx.refresh_windows();
+                            })
+                            .child(icon(
+                                if inspector_open {
+                                    IconName::PanelRightClose
+                                } else {
+                                    IconName::PanelRightOpen
+                                },
+                                px(13.5),
+                                argb_to_hsla(palette.on_surface_variant),
+                            ))
+                            .child("Inspector"),
+                    )
+                }),
         )
 }
 
@@ -1795,7 +1830,11 @@ fn render_left_explorer_pane(
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child(if width_px < 190. { "FILES" } else { "WORKSPACE FILES" }),
+                        .child(if width_px < 190. {
+                            "FILES"
+                        } else {
+                            "WORKSPACE FILES"
+                        }),
                 )
                 .child(
                     div()
@@ -2108,7 +2147,6 @@ fn render_center_pane(
     prompt_has_text: bool,
     term_has_text: bool,
 ) -> impl IntoElement {
-
     div()
         .flex_1()
         .min_w_0()
@@ -2247,8 +2285,8 @@ fn render_agent_tab(
     let goal_paused = state.goal_paused();
     let entries = state.transcript();
     let (done, total) = goal.progress();
-    let is_fresh_workspace = entries.is_empty()
-        || (entries.len() == 1 && entries[0].role == HarnessEntryRole::System);
+    let is_fresh_workspace =
+        entries.is_empty() || (entries.len() == 1 && entries[0].role == HarnessEntryRole::System);
 
     let st_pause = state.clone();
     let st_clear_goal = state.clone();
@@ -2804,7 +2842,10 @@ fn render_powershell_tab(
                                     .whitespace_nowrap()
                                     .text_size(px(11.0))
                                     .text_color(argb_to_hsla(palette.primary))
-                                    .child(format!("Running · {}s", *read_recover(&state.terminal_elapsed))),
+                                    .child(format!(
+                                        "Running · {}s",
+                                        *read_recover(&state.terminal_elapsed)
+                                    )),
                             )
                         }),
                 )
@@ -3000,7 +3041,10 @@ fn render_file_preview_tab(
     let save_path = path_str.clone();
     let stacked = width < 500.;
     let file_label = if stacked {
-        path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     } else {
         path_str
     };
@@ -3107,14 +3151,8 @@ fn render_file_preview_tab(
                                     if !can_save {
                                         return;
                                     }
-                                    let edited =
-                                        pe_save.read(cx).value().to_string();
-                                    on_save_preview(
-                                        save_path.clone(),
-                                        edited,
-                                        window,
-                                        cx,
-                                    );
+                                    let edited = pe_save.read(cx).value().to_string();
+                                    on_save_preview(save_path.clone(), edited, window, cx);
                                     cx.refresh_windows();
                                 })
                                 .child("Save"),
@@ -3607,7 +3645,10 @@ mod tests {
         let b = PathBuf::from("b.rs");
         assert_eq!(follow_target(&[], None), None);
         assert_eq!(follow_target(&[a.clone()], None), Some(a.clone()));
-        assert_eq!(follow_target(&[a.clone(), b.clone()], Some(&a)), Some(b.clone()));
+        assert_eq!(
+            follow_target(&[a.clone(), b.clone()], Some(&a)),
+            Some(b.clone())
+        );
         assert_eq!(follow_target(&[a.clone(), b.clone()], Some(&b)), None);
     }
 
@@ -3710,7 +3751,12 @@ mod tests {
 
         let state = HarnessWorkspaceState::new(dir.clone(), rt.handle().clone());
         assert_eq!(state.instructions().len(), 1);
-        assert!(state.directory_entries().iter().any(|e| e.name == "main.rs"));
+        assert!(
+            state
+                .directory_entries()
+                .iter()
+                .any(|e| e.name == "main.rs")
+        );
 
         // /goal sets objective
         assert!(matches!(

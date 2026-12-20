@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use gestu_storage::settings::AppSettings;
 use gestu_win::debug_server::DebugBridge;
 use rand::Rng;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -34,7 +35,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::AbortHandle;
 use tokio_rustls::{TlsAcceptor, rustls};
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 pub const MOBILE_PORT_FILENAME: &str = "mobile.port";
 pub const PAIR_WINDOW_SECS: u64 = 180;
@@ -206,12 +206,7 @@ pub fn start_pairing(
         }
         let _ = std::fs::create_dir_all(&data_dir);
         let port_file = data_dir.join(MOBILE_PORT_FILENAME);
-        if std::fs::write(
-            &port_file,
-            format!("PORT={port}\nIP={ip}\nTLS=1\n"),
-        )
-        .is_ok()
-        {
+        if std::fs::write(&port_file, format!("PORT={port}\nIP={ip}\nTLS=1\n")).is_ok() {
             gestu_win::file_acl::tighten_private_file_acl(&port_file);
         }
         let state = Arc::new(ServerState {
@@ -226,7 +221,9 @@ pub fn start_pairing(
                 let accepted = listener.accept().await;
                 match accepted {
                     Ok((stream, _)) => {
-                        let Ok(permit) = capacity.clone().try_acquire_owned() else { continue };
+                        let Ok(permit) = capacity.clone().try_acquire_owned() else {
+                            continue;
+                        };
                         let st = state.clone();
                         let acceptor = tls.clone();
                         tokio::spawn(async move {
@@ -271,12 +268,7 @@ pub fn start_pairing(
             // Lock order window -> abort is safe: no other path
             // holds abort while taking window.
             let mut window_guard = closer_pairing.window.lock().await;
-            if should_close_listener(
-                window_guard.as_ref(),
-                &closer_code,
-                expires,
-                Instant::now(),
-            ) {
+            if should_close_listener(window_guard.as_ref(), &closer_code, expires, Instant::now()) {
                 *window_guard = None;
                 let mut abort_slot = closer_pairing.abort.lock().await;
                 if let Some(handle) = abort_slot.take() {
@@ -297,17 +289,24 @@ pub fn start_pairing(
 
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>, tls: TlsAcceptor) {
     let _ = stream.set_nodelay(true);
-    let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await else {
+    let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await
+    else {
         return;
     };
-    let Ok(request) = tokio::time::timeout(Duration::from_secs(10), read_request(&mut stream)).await else {
+    let Ok(request) =
+        tokio::time::timeout(Duration::from_secs(10), read_request(&mut stream)).await
+    else {
         return;
     };
     let (status, body) = match request {
         Some(req) => route(&req, &state).await,
         None => (400, json!({ "error": "bad request" }).to_string()),
     };
-    let _ = tokio::time::timeout(Duration::from_secs(10), write_response(&mut stream, status, &body)).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        write_response(&mut stream, status, &body),
+    )
+    .await;
 }
 
 #[derive(Debug)]
@@ -381,16 +380,14 @@ async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -
 fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
-        if k == key {
-            Some(v.to_string())
-        } else {
-            None
-        }
+        if k == key { Some(v.to_string()) } else { None }
     })
 }
 
 fn bearer_token(auth: &Option<String>) -> Option<String> {
-    auth.as_deref()?.strip_prefix("Bearer ").map(|t| t.trim().to_string())
+    auth.as_deref()?
+        .strip_prefix("Bearer ")
+        .map(|t| t.trim().to_string())
 }
 
 fn authed(state: &ServerState, auth: &Option<String>) -> bool {
@@ -432,14 +429,20 @@ async fn route(req: &Request, state: &Arc<ServerState>) -> (u16, String) {
         ),
         ("GET", "/tasks") => {
             let pid = query_param(&req.query, "project_id").unwrap_or_default();
-            (200, json!({ "ok": true, "tasks": bridge.tasks(&pid) }).to_string())
+            (
+                200,
+                json!({ "ok": true, "tasks": bridge.tasks(&pid) }).to_string(),
+            )
         }
         ("POST", "/dispatch") => {
             let v: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
             let pid = v.get("project_id").and_then(|x| x.as_str()).unwrap_or("");
             let prompt = v.get("prompt").and_then(|x| x.as_str()).unwrap_or("");
             let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("");
-            let preset = v.get("preset").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let preset = v
+                .get("preset")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
             match bridge.start_dispatch(pid, title, prompt, preset) {
                 Ok(task_id) => (202, json!({ "ok": true, "task_id": task_id }).to_string()),
                 Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
@@ -462,10 +465,7 @@ async fn route(req: &Request, state: &Arc<ServerState>) -> (u16, String) {
                 })
                 .unwrap_or_default();
             let result = if gate == "plan" && approved && !edited_steps.is_empty() {
-                let edited_title = v
-                    .get("edited_title")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
+                let edited_title = v.get("edited_title").and_then(|x| x.as_str()).unwrap_or("");
                 bridge.approve_edited(gate, id, edited_title, edited_steps)
             } else {
                 bridge.approve(gate, id, approved)
@@ -489,7 +489,10 @@ async fn handle_pair(req: &Request, state: &Arc<ServerState>) -> (u16, String) {
         .to_string();
     let mut guard = state.pairing.window.lock().await;
     // A handshake begun on a previous listener cannot consume the new window.
-    if guard.as_ref().is_none_or(|w| w.expires != state.window_expires) {
+    if guard
+        .as_ref()
+        .is_none_or(|w| w.expires != state.window_expires)
+    {
         return (404, json!({ "error": "pairing window closed" }).to_string());
     }
     let Some(mut window) = guard.take() else {
@@ -499,7 +502,9 @@ async fn handle_pair(req: &Request, state: &Arc<ServerState>) -> (u16, String) {
         PairOutcome::Success => {
             // One-shot: window consumed.
             let token = gen_token();
-            let device = state.settings.add_paired_device(&device_name, &hash_token(&token));
+            let device = state
+                .settings
+                .add_paired_device(&device_name, &hash_token(&token));
             (
                 200,
                 json!({ "ok": true, "token": token, "device_id": device.id }).to_string(),
@@ -516,7 +521,11 @@ async fn handle_pair(req: &Request, state: &Arc<ServerState>) -> (u16, String) {
     }
 }
 
-async fn write_response(stream: &mut tokio_rustls::server::TlsStream<TcpStream>, status: u16, body: &str) {
+async fn write_response(
+    stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    status: u16,
+    body: &str,
+) {
     let status_text = match status {
         200 => "OK",
         202 => "Accepted",
@@ -560,13 +569,19 @@ mod tests {
         );
         // Exhaust attempts: 4 more wrongs close it.
         for _ in 0..3 {
-            assert!(matches!(pair_attempt(&mut w, "000000", now), PairOutcome::Wrong { .. }));
+            assert!(matches!(
+                pair_attempt(&mut w, "000000", now),
+                PairOutcome::Wrong { .. }
+            ));
         }
         assert_eq!(pair_attempt(&mut w, "000000", now), PairOutcome::Closed);
         // Correct code after close still closed; expired window closed.
         assert_eq!(pair_attempt(&mut w, "123456", now), PairOutcome::Closed);
         let mut expired = window(0, 0);
-        assert_eq!(pair_attempt(&mut expired, "123456", Instant::now()), PairOutcome::Closed);
+        assert_eq!(
+            pair_attempt(&mut expired, "123456", Instant::now()),
+            PairOutcome::Closed
+        );
     }
 
     #[test]
@@ -660,32 +675,59 @@ mod tests {
 
     struct FakeBridge;
     impl DebugBridge for FakeBridge {
-        fn snapshot_state(&self) -> Value { json!({}) }
-        fn active_route(&self) -> String { "chat".into() }
-        fn navigate(&self, _r: &str) -> Result<(), String> { Ok(()) }
-        fn set_theme(&self, _t: &str) -> Result<(), String> { Ok(()) }
-        fn list_conversations(&self) -> Value { json!([]) }
-        fn invoke_tool(&self, _n: &str, _a: Value) -> Value { json!({}) }
+        fn snapshot_state(&self) -> Value {
+            json!({})
+        }
+        fn active_route(&self) -> String {
+            "chat".into()
+        }
+        fn navigate(&self, _r: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_theme(&self, _t: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn list_conversations(&self) -> Value {
+            json!([])
+        }
+        fn invoke_tool(&self, _n: &str, _a: Value) -> Value {
+            json!({})
+        }
         fn request_quit(&self) {}
         fn needs_you(&self) -> Value {
             json!({ "ok": true, "approvals": 1, "awaiting_review": 0, "pending": [] })
         }
     }
 
-    async fn raw_request(connector: &tokio_rustls::TlsConnector, port: u16, req: &str) -> (u16, String) {
-        let socket = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
-        let mut s = connector.connect("127.0.0.1".try_into().unwrap(), socket).await.expect("TLS");
+    async fn raw_request(
+        connector: &tokio_rustls::TlsConnector,
+        port: u16,
+        req: &str,
+    ) -> (u16, String) {
+        let socket = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let mut s = connector
+            .connect("127.0.0.1".try_into().unwrap(), socket)
+            .await
+            .expect("TLS");
         s.write_all(req.as_bytes()).await.expect("write");
         let mut resp = Vec::new();
         s.read_to_end(&mut resp).await.expect("read");
         let text = String::from_utf8_lossy(&resp).into_owned();
-        let status: u16 = text.split_whitespace().nth(1).and_then(|x| x.parse().ok()).expect("status line");
+        let status: u16 = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|x| x.parse().ok())
+            .expect("status line");
         let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
         (status, body)
     }
 
     fn post(path: &str, token: Option<&str>, body: &str) -> String {
-        let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
         format!(
             "POST {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -747,7 +789,8 @@ mod tests {
             let config = rustls::ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),
             ))
-            .with_safe_default_protocol_versions().unwrap()
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
             tokio_rustls::TlsConnector::from(Arc::new(config))
@@ -775,29 +818,59 @@ mod tests {
 
         // Neither plain HTTP nor a mismatched TLS peer can spend a code attempt.
         let mut plain = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        plain.write_all(b"GET /needs-you HTTP/1.1\r\n\r\n").await.unwrap();
+        plain
+            .write_all(b"GET /needs-you HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
         let mut bytes = Vec::new();
         let _ = plain.read_to_end(&mut bytes).await;
         assert!(!bytes.starts_with(b"HTTP/"));
         let socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        assert!(connector_for(other_cert)
-            .connect("127.0.0.1".try_into().unwrap(), socket).await.is_err());
+        assert!(
+            connector_for(other_cert)
+                .connect("127.0.0.1".try_into().unwrap(), socket)
+                .await
+                .is_err()
+        );
         assert_eq!(pairing.window.lock().await.as_ref().unwrap().attempts, 0);
 
         // No token -> 401 on protected route.
-        let (status, _) = raw_request(&connector, port, "GET /needs-you HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+        let (status, _) = raw_request(
+            &connector,
+            port,
+            "GET /needs-you HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert_eq!(status, 401);
         // Wrong code -> 401 with remaining attempts.
-        let (status, body) = raw_request(&connector, port, &post("/pair", None, r#"{"code":"000000","device_name":"Pixel"}"#)).await;
+        let (status, body) = raw_request(
+            &connector,
+            port,
+            &post("/pair", None, r#"{"code":"000000","device_name":"Pixel"}"#),
+        )
+        .await;
         assert_eq!(status, 401, "{body}");
         assert!(body.contains("attempts_remaining"), "{body}");
         // Right code -> token issued (window consumed).
-        let (status, body) = raw_request(&connector, port, &post("/pair", None, r#"{"code":"654321","device_name":"Pixel"}"#)).await;
+        let (status, body) = raw_request(
+            &connector,
+            port,
+            &post("/pair", None, r#"{"code":"654321","device_name":"Pixel"}"#),
+        )
+        .await;
         assert_eq!(status, 200, "{body}");
-        let token = serde_json::from_str::<Value>(&body).unwrap()["token"].as_str().unwrap().to_string();
+        let token = serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!(token.len(), 64);
         // Re-pair with same code -> window closed 404.
-        let (status, _) = raw_request(&connector, port, &post("/pair", None, r#"{"code":"654321","device_name":"Again"}"#)).await;
+        let (status, _) = raw_request(
+            &connector,
+            port,
+            &post("/pair", None, r#"{"code":"654321","device_name":"Again"}"#),
+        )
+        .await;
         assert_eq!(status, 404);
         // Authed needs-you works; bad token does not.
         let (status, body) = raw_request(
@@ -819,10 +892,7 @@ mod tests {
         // S23: newly paired token carries the 90-day expiry.
         assert_eq!(
             devices[0].expires_at_epoch_ms,
-            Some(
-                devices[0].created_at_epoch_ms
-                    + gestu_storage::models::TOKEN_LIFETIME_MS
-            )
+            Some(devices[0].created_at_epoch_ms + gestu_storage::models::TOKEN_LIFETIME_MS)
         );
 
         server.abort();

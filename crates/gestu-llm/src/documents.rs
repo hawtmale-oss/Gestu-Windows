@@ -11,7 +11,9 @@ use std::path::Path;
 
 use calamine::{Data, Reader as CalamineReader, open_workbook_auto_from_rs};
 use image::{ImageBuffer, Rgba, codecs::jpeg::JpegEncoder};
-use lopdf::{Document as LopdfDocument, Object as PdfObject, ObjectId as PdfObjectId, StringFormat};
+use lopdf::{
+    Document as LopdfDocument, Object as PdfObject, ObjectId as PdfObjectId, StringFormat,
+};
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event as XmlEvent;
 use rust_xlsxwriter::{Format as XlsxFormat, Formula as XlsxFormula, Workbook as XlsxWorkbook};
@@ -82,7 +84,12 @@ impl DocumentFormat {
 
 /// Canonical MIME type for Microsoft Office, OpenDocument, and Adobe file extensions.
 pub fn mime_type_for_extension(ext: &str) -> Option<&'static str> {
-    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+    match ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "pdf" => Some("application/pdf"),
         "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
         "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
@@ -272,9 +279,9 @@ fn unescape_xml(s: &str) -> String {
                 "quot" => Some('"'),
                 "apos" => Some('\''),
                 "nbsp" => Some(' '),
-                e if e.starts_with("#x") || e.starts_with("#X") => {
-                    u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32)
-                }
+                e if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32),
                 e if e.starts_with('#') => e[1..].parse::<u32>().ok().and_then(char::from_u32),
                 _ => None,
             };
@@ -529,8 +536,8 @@ fn format_markdown_table(rows: &[Vec<String>]) -> String {
 }
 
 fn extract_docx(bytes: &[u8]) -> Result<ExtractedDocument, String> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| format!("Invalid .docx archive: {e}"))?;
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Invalid .docx archive: {e}"))?;
 
     let props = read_zip_string(&mut archive, "docProps/core.xml")
         .map(|x| parse_ooxml_core_props(&x))
@@ -750,8 +757,8 @@ fn slide_number_from_path(name: &str, prefix: &str) -> Option<u32> {
 }
 
 fn extract_pptx(bytes: &[u8]) -> Result<ExtractedDocument, String> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| format!("Invalid .pptx archive: {e}"))?;
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Invalid .pptx archive: {e}"))?;
     let props = read_zip_string(&mut archive, "docProps/core.xml")
         .map(|x| parse_ooxml_core_props(&x))
         .unwrap_or_else(|| json!({}));
@@ -972,9 +979,7 @@ fn extract_rtf(bytes: &[u8]) -> Result<ExtractedDocument, String> {
                             "u" => {
                                 if let Some(n) = num {
                                     let cp = if n < 0 { (n + 65536) as u32 } else { n as u32 };
-                                    if !skipping
-                                        && let Some(ch) = char::from_u32(cp)
-                                    {
+                                    if !skipping && let Some(ch) = char::from_u32(cp) {
                                         out.push(ch);
                                     }
                                     // Skip replacement fallback chars after \uN.
@@ -1271,9 +1276,11 @@ fn inspect_pdf_metadata(bytes: &[u8]) -> Value {
 }
 
 fn extract_pdf_text_guarded(bytes: &[u8]) -> Result<String, String> {
-    catch_unwind(AssertUnwindSafe(|| pdf_extract::extract_text_from_mem(bytes)))
-        .map_err(|_| "PDF parser panicked on malformed structure".to_string())?
-        .map_err(|e| format!("PDF text extraction failed: {e}"))
+    catch_unwind(AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem(bytes)
+    }))
+    .map_err(|_| "PDF parser panicked on malformed structure".to_string())?
+    .map_err(|e| format!("PDF text extraction failed: {e}"))
 }
 
 fn extract_pdf(bytes: &[u8]) -> Result<ExtractedDocument, String> {
@@ -1397,7 +1404,8 @@ fn extract_psd(bytes: &[u8]) -> Result<ExtractedDocument, String> {
     }
 
     // Render flattened composite to a ≤1024px JPEG preview for vision-capable models.
-    let preview_jpeg = if width > 0 && height > 0 && (width as u64) * (height as u64) <= 64_000_000 {
+    let preview_jpeg = if width > 0 && height > 0 && (width as u64) * (height as u64) <= 64_000_000
+    {
         let rgba = psd.rgba();
         ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba).and_then(|buf| {
             let dyn_img = image::DynamicImage::ImageRgba8(buf);
@@ -1500,7 +1508,9 @@ fn extract_idml(bytes: &[u8]) -> Result<ExtractedDocument, String> {
 fn extract_xmp_packet(bytes: &[u8]) -> Option<String> {
     let start_pat = b"<x:xmpmeta";
     let end_pat = b"</x:xmpmeta>";
-    let start = bytes.windows(start_pat.len()).position(|w| w == start_pat)?;
+    let start = bytes
+        .windows(start_pat.len())
+        .position(|w| w == start_pat)?;
     let end_rel = bytes[start..]
         .windows(end_pat.len())
         .position(|w| w == end_pat)?;
@@ -1799,7 +1809,11 @@ pub fn create_docx_bytes(spec: &DocxSpec) -> Result<Vec<u8>, String> {
             for (r_idx, row) in table.iter().enumerate() {
                 body.push_str("<w:tr>");
                 for cell in row {
-                    let bold = if r_idx == 0 { "<w:rPr><w:b/></w:rPr>" } else { "" };
+                    let bold = if r_idx == 0 {
+                        "<w:rPr><w:b/></w:rPr>"
+                    } else {
+                        ""
+                    };
                     body.push_str(&format!(
                         "<w:tc><w:p><w:r>{bold}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
                         escape_xml(cell)
@@ -1853,7 +1867,9 @@ pub fn create_docx_bytes(spec: &DocxSpec) -> Result<Vec<u8>, String> {
             .write_all(data)
             .map_err(|e| format!("ZIP write error: {e}"))?;
     }
-    let cursor = writer.finish().map_err(|e| format!("ZIP finish error: {e}"))?;
+    let cursor = writer
+        .finish()
+        .map_err(|e| format!("ZIP finish error: {e}"))?;
     Ok(cursor.into_inner())
 }
 
@@ -1882,9 +1898,7 @@ pub fn fill_docx_template_bytes(
         let is_word_xml = name == "word/document.xml"
             || (name.starts_with("word/header") && name.ends_with(".xml"))
             || (name.starts_with("word/footer") && name.ends_with(".xml"));
-        if is_word_xml
-            && let Ok(mut xml) = String::from_utf8(buf.clone())
-        {
+        if is_word_xml && let Ok(mut xml) = String::from_utf8(buf.clone()) {
             for (k, v) in replacements {
                 let needle = if k.starts_with("{{") && k.ends_with("}}") {
                     k.clone()
@@ -1907,7 +1921,9 @@ pub fn fill_docx_template_bytes(
             .write_all(&buf)
             .map_err(|e| format!("ZIP write_all error: {e}"))?;
     }
-    let cursor = writer.finish().map_err(|e| format!("ZIP finish error: {e}"))?;
+    let cursor = writer
+        .finish()
+        .map_err(|e| format!("ZIP finish error: {e}"))?;
     Ok((cursor.into_inner(), count))
 }
 
@@ -2032,7 +2048,9 @@ pub fn create_pdf_bytes(spec: &PdfCreateSpec) -> Result<Vec<u8>, String> {
     let page_count = pages_streams.len();
     let mut objs: Vec<String> = Vec::with_capacity(4 + page_count * 2);
     objs.push("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".into());
-    let kids: Vec<String> = (0..page_count).map(|i| format!("{} 0 R", 5 + 2 * i)).collect();
+    let kids: Vec<String> = (0..page_count)
+        .map(|i| format!("{} 0 R", 5 + 2 * i))
+        .collect();
     objs.push(format!(
         "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
         kids.join(" "),
@@ -2210,8 +2228,16 @@ mod tests {
 
         let extracted = extract_document_from_bytes(&bytes, Some("report.docx"), "", None).unwrap();
         assert_eq!(extracted.format, DocumentFormat::Docx);
-        assert!(extracted.text.contains("# Q4 Operations Report"), "{}", extracted.text);
-        assert!(extracted.text.contains("| Department | Hours Saved |"), "{}", extracted.text);
+        assert!(
+            extracted.text.contains("# Q4 Operations Report"),
+            "{}",
+            extracted.text
+        );
+        assert!(
+            extracted.text.contains("| Department | Hours Saved |"),
+            "{}",
+            extracted.text
+        );
         assert!(extracted.text.contains("{{client_name}}"));
 
         let (filled, hits) = fill_docx_template_bytes(
@@ -2241,7 +2267,11 @@ mod tests {
         .unwrap();
         let extracted = extract_document_from_bytes(&bytes, Some("ledger.xlsx"), "", None).unwrap();
         assert_eq!(extracted.format, DocumentFormat::Xlsx);
-        assert!(extracted.text.contains("## Sheet: Invoices"), "{}", extracted.text);
+        assert!(
+            extracted.text.contains("## Sheet: Invoices"),
+            "{}",
+            extracted.text
+        );
         assert!(extracted.text.contains("Contoso"));
         assert!(extracted.text.contains("1250.5"));
     }
@@ -2253,7 +2283,8 @@ mod tests {
         let opts = SimpleFileOptions::default();
         ppt.start_file("ppt/slides/slide1.xml", opts).unwrap();
         ppt.write_all(b"<p:sld xmlns:p=\"urn:p\" xmlns:a=\"urn:a\"><a:p><a:r><a:t>Executive Deck</a:t></a:r></a:p></p:sld>").unwrap();
-        ppt.start_file("ppt/notesSlides/notesSlide1.xml", opts).unwrap();
+        ppt.start_file("ppt/notesSlides/notesSlide1.xml", opts)
+            .unwrap();
         ppt.write_all(b"<p:notes xmlns:p=\"urn:p\" xmlns:a=\"urn:a\"><a:p><a:r><a:t>Emphasize ROI</a:t></a:r></a:p></p:notes>").unwrap();
         let ppt_bytes = ppt.finish().unwrap().into_inner();
         let ppt_doc = extract_document_from_bytes(&ppt_bytes, Some("deck.pptx"), "", None).unwrap();
@@ -2265,7 +2296,8 @@ mod tests {
         idml.start_file("Stories/Story_u1.xml", opts).unwrap();
         idml.write_all(b"<idPkg:Story><Story><ParagraphStyleRange><CharacterStyleRange><Content>Brand Brochure 2026</Content></CharacterStyleRange></ParagraphStyleRange></Story></idPkg:Story>").unwrap();
         let idml_bytes = idml.finish().unwrap().into_inner();
-        let idml_doc = extract_document_from_bytes(&idml_bytes, Some("flyer.idml"), "", None).unwrap();
+        let idml_doc =
+            extract_document_from_bytes(&idml_bytes, Some("flyer.idml"), "", None).unwrap();
         assert!(idml_doc.text.contains("Brand Brochure 2026"));
 
         // RTF

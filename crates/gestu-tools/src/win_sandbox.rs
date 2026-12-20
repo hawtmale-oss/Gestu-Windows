@@ -190,7 +190,14 @@ pub fn build_sanitized_env(
     }
     if let Some(tmp) = sandbox_temp {
         let s = tmp.display().to_string();
-        for key in ["TEMP", "TMP", "USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA"] {
+        for key in [
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "HOME",
+            "LOCALAPPDATA",
+            "APPDATA",
+        ] {
             // Remove case-variant keys on Windows before inserting canonical value.
             out.retain(|ek, _| !ek.eq_ignore_ascii_case(key));
             out.insert(key.to_string(), s.clone());
@@ -607,7 +614,9 @@ pub mod imp {
                 {
                     let err = GetLastError();
                     CloseHandle(h);
-                    return Err(format!("SetInformationJobObject(ExtendedLimit) failed: {err}"));
+                    return Err(format!(
+                        "SetInformationJobObject(ExtendedLimit) failed: {err}"
+                    ));
                 }
                 let ui = JobObjectBasicUiRestrictions {
                     ui_restrictions_class: JOB_OBJECT_UILIMIT_ALL,
@@ -621,7 +630,9 @@ pub mod imp {
                 {
                     let err = GetLastError();
                     CloseHandle(h);
-                    return Err(format!("SetInformationJobObject(UIRestrictions) failed: {err}"));
+                    return Err(format!(
+                        "SetInformationJobObject(UIRestrictions) failed: {err}"
+                    ));
                 }
                 Ok(Self(h))
             }
@@ -701,7 +712,7 @@ pub mod imp {
     }
 
     fn read_head_tail_sync(mut file: File, cap_bytes: usize) -> (Vec<u8>, bool) {
-        let count=crate::progress::current();
+        let count = crate::progress::current();
         let head_cap = (cap_bytes / 4).max(512).min(cap_bytes);
         let tail_cap = cap_bytes.saturating_sub(head_cap);
         let mut head = Vec::with_capacity(head_cap.min(8192));
@@ -796,7 +807,10 @@ pub mod imp {
                     hr2 as u32
                 ));
             }
-            Err(format!("CreateAppContainerProfile failed: 0x{:08X}", hr as u32))
+            Err(format!(
+                "CreateAppContainerProfile failed: 0x{:08X}",
+                hr as u32
+            ))
         }
     }
 
@@ -895,10 +909,12 @@ pub mod imp {
         let out_file = unsafe { File::from_raw_handle(out_r as *mut std::ffi::c_void) };
         let err_file = unsafe { File::from_raw_handle(err_r as *mut std::ffi::c_void) };
 
-        let count=crate::progress::current();
-        let err_count=count.clone();
-        let out_thread = std::thread::spawn(move || count.run(||read_head_tail_sync(out_file, max_stdout)));
-        let err_thread = std::thread::spawn(move || err_count.run(||read_head_tail_sync(err_file, max_stderr)));
+        let count = crate::progress::current();
+        let err_count = count.clone();
+        let out_thread =
+            std::thread::spawn(move || count.run(|| read_head_tail_sync(out_file, max_stdout)));
+        let err_thread =
+            std::thread::spawn(move || err_count.run(|| read_head_tail_sync(err_file, max_stderr)));
 
         let start = Instant::now();
         let mut timed_out = false;
@@ -963,10 +979,11 @@ pub mod imp {
     ) -> Result<SandboxedShellResult, String> {
         let ps_exe = std::env::var("SystemRoot")
             .map(|sr| format!(r"{sr}\System32\WindowsPowerShell\v1.0\powershell.exe"))
-            .unwrap_or_else(|_| r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into());
-        let cmdline = format!(
-            "\"{ps_exe}\" -NoProfile -NonInteractive -EncodedCommand {encoded_cmd}"
-        );
+            .unwrap_or_else(|_| {
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into()
+            });
+        let cmdline =
+            format!("\"{ps_exe}\" -NoProfile -NonInteractive -EncodedCommand {encoded_cmd}");
         let mut cmdline_w = to_wide_str(&cmdline);
         let cwd_w = to_wide(cwd.as_os_str());
         let job = OwnedJob::create_hardened()?;
@@ -1082,17 +1099,23 @@ pub mod imp {
                 let scratch_dir = std::env::temp_dir()
                     .join(format!("gestu-ac-tmp-{}", uuid::Uuid::new_v4().simple()));
                 std::fs::create_dir_all(&scratch_dir).map_err(|e| {
-                    unsafe { FreeSid(ac_sid); }
+                    unsafe {
+                        FreeSid(ac_sid);
+                    }
                     format!("Failed to create sandbox temp dir: {e}")
                 })?;
                 let _ephemeral = EphemeralDir(scratch_dir.clone());
 
                 if let Err(e) = grant_sid_dir_access(cwd, ac_sid, FILE_ALL_ACCESS) {
-                    unsafe { FreeSid(ac_sid); }
+                    unsafe {
+                        FreeSid(ac_sid);
+                    }
                     return Err(e);
                 }
                 if let Err(e) = grant_sid_dir_access(&scratch_dir, ac_sid, FILE_ALL_ACCESS) {
-                    unsafe { FreeSid(ac_sid); }
+                    unsafe {
+                        FreeSid(ac_sid);
+                    }
                     return Err(e);
                 }
 
@@ -1248,8 +1271,8 @@ pub mod imp {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn resolves_sandbox_mode_strictness_rules() {
@@ -1346,10 +1369,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn kernel_appcontainer_allows_workspace_write_and_blocks_outside_and_network() {
-        let ws = std::env::temp_dir().join(format!(
-            "gestu-ac-ws-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let ws =
+            std::env::temp_dir().join(format!("gestu-ac-ws-{}", uuid::Uuid::new_v4().simple()));
         let outside_dir = std::env::temp_dir().join(format!(
             "gestu-ac-outside-{}",
             uuid::Uuid::new_v4().simple()
@@ -1397,7 +1418,10 @@ mod tests {
             out.contains("NET=BLOCKED"),
             "AppContainer with 0 capabilities must block outbound TCP; stdout={out:?} stderr={err:?}"
         );
-        assert_eq!(std::fs::read_to_string(&inside_file).unwrap(), "INSIDE_WRITE_OK");
+        assert_eq!(
+            std::fs::read_to_string(&inside_file).unwrap(),
+            "INSIDE_WRITE_OK"
+        );
         assert!(!outside_file.exists(), "outside escape file must not exist");
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&outside_dir);

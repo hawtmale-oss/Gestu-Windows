@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use gestu_llm::local_engines::{
     SafeTensorsRuntime, discover_safetensors_runtime, find_basalt_executable,
 };
-use gestu_llm::{HardwareAdvisor, HardwareTier};
 use gestu_llm::local_llama::{
     LlamaRuntimeBackend, LocalEngineState, LocalEngineStatusSnapshot, detect_lan_ipv4,
     find_llama_server_executable, generate_lan_api_key, install_latest_llama_server,
@@ -21,10 +20,12 @@ use gestu_llm::local_models::{
     LocalModelFormat, find_sibling_basalt_pack, parse_safetensors_config,
     requires_basalt_delegation,
 };
+use gestu_llm::{HardwareAdvisor, HardwareTier};
 use gestu_storage::models::LocalEngineLaunchConfig;
 use gpui_kit::component::input::Input;
 use gpui_kit::{
-    Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+    Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::icons::{IconName, icon};
@@ -183,11 +184,7 @@ impl ModelFitPreview {
             .unwrap_or_else(|| "Checking available memory…".into())
     }
 
-    fn request(
-        ctrl: &AppController,
-        fit: &Arc<RwLock<Option<Self>>>,
-        path: Option<PathBuf>,
-    ) {
+    fn request(ctrl: &AppController, fit: &Arc<RwLock<Option<Self>>>, path: Option<PathBuf>) {
         let mut state = write_recover(fit);
         if state.as_ref().is_some_and(|p| p.report.is_none()) {
             return;
@@ -228,7 +225,11 @@ impl HardwareReportPreview {
         ctrl: &AppController,
         slot: &Arc<RwLock<Option<Self>>>,
         force: bool,
-    ) -> Option<(Option<Result<HardwareAdvisor, String>>, Option<String>, bool)> {
+    ) -> Option<(
+        Option<Result<HardwareAdvisor, String>>,
+        Option<String>,
+        bool,
+    )> {
         let should_spawn = {
             let mut guard = write_recover(slot);
             match guard.as_mut() {
@@ -278,7 +279,14 @@ impl HardwareReportPreview {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LocalSection { Session, Voice, Hub, Models, Hardware, Engines }
+enum LocalSection {
+    Session,
+    Voice,
+    Hub,
+    Models,
+    Hardware,
+    Engines,
+}
 
 fn local_sections(has_chat: bool, has_session: bool) -> Vec<LocalSection> {
     use LocalSection::*;
@@ -346,26 +354,28 @@ pub fn render_local_ai(
     let cfg = ctrl.settings.local_engine_launch_config();
     let selected_path = ctrl.selected_local_model_path();
 
-    let matched_model = models.iter().find(|m| match (&selected_path, &m.file_path) {
-        (Some(sel), Some(p)) => {
-            sel == p || std::fs::canonicalize(sel).ok() == std::fs::canonicalize(p).ok()
-        }
-        _ => !cfg.selected_local_model_id.is_empty() && cfg.selected_local_model_id == m.id,
-    });
-    let selected_format = matched_model.map(|m| LocalModelFormat::from_str_lossy(&m.format));
-    let selected_label = matched_model
-        .map(|m| m.display_name.clone())
-        .or_else(|| {
-            selected_path
-                .as_deref()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .map(str::to_string)
+    let matched_model = models
+        .iter()
+        .find(|m| match (&selected_path, &m.file_path) {
+            (Some(sel), Some(p)) => {
+                sel == p || std::fs::canonicalize(sel).ok() == std::fs::canonicalize(p).ok()
+            }
+            _ => !cfg.selected_local_model_id.is_empty() && cfg.selected_local_model_id == m.id,
         });
+    let selected_format = matched_model.map(|m| LocalModelFormat::from_str_lossy(&m.format));
+    let selected_label = matched_model.map(|m| m.display_name.clone()).or_else(|| {
+        selected_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+    });
     let effective_engine = resolve_selected_engine(selected_path.as_deref(), selected_format);
 
-    let has_session = selected_path.is_some() || ctrl.local_voice_selected()
-        || ctrl.local_load_issue().is_some() || ctrl.local_load_elapsed().is_some()
+    let has_session = selected_path.is_some()
+        || ctrl.local_voice_selected()
+        || ctrl.local_load_issue().is_some()
+        || ctrl.local_load_elapsed().is_some()
         || can_unload(ctrl.local_llama.status_snapshot().state);
     let sections = local_sections(selected_path.is_some(), has_session);
 
@@ -380,11 +390,20 @@ pub fn render_local_ai(
             LocalSection::Voice => voice_model_card(ctrl, palette, inputs, &models),
             LocalSection::Hub => super::hub::card(ctrl, palette, inputs, selected_path.is_some()),
             LocalSection::Models => render_local_models_card(
-                ctrl, palette, inputs, &models, selected_path.as_deref(), &cfg,
+                ctrl,
+                palette,
+                inputs,
+                &models,
+                selected_path.as_deref(),
+                &cfg,
             ),
             LocalSection::Hardware => render_system_capabilities_card(ctrl, palette, inputs),
             LocalSection::Engines => render_local_engines_card(
-                ctrl, palette, inputs, effective_engine, selected_label.as_deref(),
+                ctrl,
+                palette,
+                inputs,
+                effective_engine,
+                selected_label.as_deref(),
             ),
         }))
 }
@@ -392,24 +411,45 @@ pub fn render_local_ai(
 fn local_session(ctrl: &Arc<AppController>, p: &GestuPalette, chat_path: Option<&Path>) -> Div {
     let chat = ctrl.local_chat_selected();
     let voice = ctrl.local_voice_selected();
-    let status = if voice {ctrl.voice_llama.status_snapshot()} else {ctrl.local_llama.status_snapshot()};
-    let owner = if chat {"Chat"} else if voice {"Voice"} else {"Local models"};
-    let text = if let Some(t)=ctrl.local_load_elapsed() {
-        if chat || voice {format!("{owner} · Switching models · {t}s")} else {format!("Unloading · {t}s")}
+    let status = if voice {
+        ctrl.voice_llama.status_snapshot()
+    } else {
+        ctrl.local_llama.status_snapshot()
+    };
+    let owner = if chat {
+        "Chat"
+    } else if voice {
+        "Voice"
+    } else {
+        "Local models"
+    };
+    let text = if let Some(t) = ctrl.local_load_elapsed() {
+        if chat || voice {
+            format!("{owner} · Switching models · {t}s")
+        } else {
+            format!("Unloading · {t}s")
+        }
     } else if !(chat || voice) {
         "Local models unloaded".into()
     } else if status.state == LocalEngineState::Ready {
-        let name=status.active_model_path.as_deref().and_then(Path::file_name)
-            .map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||"Connected".into());
+        let name = status
+            .active_model_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Connected".into());
         format!("{owner} · {name}")
-    } else {format!("{owner} · Not loaded")};
-    let off=ctrl.clone();
-    let vc=ctrl.clone();
-    let cc=ctrl.clone();
-    let chat_path=chat_path.map(Path::to_path_buf);
-    let voice_path=PathBuf::from(ctrl.settings.local_voice_model());
-    let problem=ctrl.local_load_issue().or(status.last_error);
-    settings_card_with(p,false,|card|card.gap(px(9.))
+    } else {
+        format!("{owner} · Not loaded")
+    };
+    let off = ctrl.clone();
+    let vc = ctrl.clone();
+    let cc = ctrl.clone();
+    let chat_path = chat_path.map(Path::to_path_buf);
+    let voice_path = PathBuf::from(ctrl.settings.local_voice_model());
+    let problem = ctrl.local_load_issue().or(status.last_error);
+    settings_card_with(p, false, |card| {
+        card.gap(px(9.))
         .child(card_header(IconName::Cpu,"Local models",Some(
             "Run one local model at a time. Switching unloads the other model. Local background jobs wait while local chat is paused."),p))
         .child(field_label(&text,p))
@@ -426,7 +466,8 @@ fn local_session(ctrl: &Arc<AppController>, p: &GestuPalette, chat_path: Option<
             .when(can_unload(status.state), |el| el.child(chip_pill("session-unload","Unload all",false,p,move |_,cx|{
                 off.unload_all_local();
                 cx.refresh_windows();
-            })))))
+            }))))
+    })
 }
 
 fn voice_model_card(
@@ -446,25 +487,46 @@ fn voice_model_card(
     let choose = ctrl.clone();
     let auto = ctrl.clone();
     let retry = ctrl.clone();
-    let usable = models.iter().filter_map(|m| m.file_path.as_ref())
-        .filter(|p| crate::voice::local::voice_file(p)).collect::<Vec<_>>();
-    let name = Path::new(&selected).file_name().map(|s| s.to_string_lossy().into_owned())
+    let usable = models
+        .iter()
+        .filter_map(|m| m.file_path.as_ref())
+        .filter(|p| crate::voice::local::voice_file(p))
+        .collect::<Vec<_>>();
+    let name = Path::new(&selected)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Automatic".into());
     let (label, tone) = match (enabled, selected.is_empty(), status.state) {
         (false, _, _) => ("Voice agent off".to_string(), BadgeTone::Neutral),
         (_, true, _) => ("Shared".into(), BadgeTone::Neutral),
         _ if !armed => ("Paused".into(), BadgeTone::Neutral),
         _ if ctrl.local_load_elapsed().is_some() => ("Loading…".into(), BadgeTone::Info),
-        (_, _, LocalEngineState::Ready) if status.active_model_id.as_deref() == Some(selected.as_str()) => {
-            let device = if status.active_backend == Some(gestu_llm::local_llama::HardwareBackend::Gpu) { "GPU" } else { "CPU" };
-            (format!("Ready · {device} · {}K", status.context_window_tokens / 1024), BadgeTone::Ok)
+        (_, _, LocalEngineState::Ready)
+            if status.active_model_id.as_deref() == Some(selected.as_str()) =>
+        {
+            let device =
+                if status.active_backend == Some(gestu_llm::local_llama::HardwareBackend::Gpu) {
+                    "GPU"
+                } else {
+                    "CPU"
+                };
+            (
+                format!(
+                    "Ready · {device} · {}K",
+                    status.context_window_tokens / 1024
+                ),
+                BadgeTone::Ok,
+            )
         }
         (_, _, LocalEngineState::Error) => ("Unavailable".into(), BadgeTone::Error),
         (_, _, LocalEngineState::Uninitialized) => ("Not loaded".into(), BadgeTone::Neutral),
         _ => ("Loading…".into(), BadgeTone::Info),
     };
-    settings_card_with(palette, inputs.is_highlighted(card_ids::LOCAL_VOICE), |card| {
-        card.gap(px(12.0))
+    settings_card_with(
+        palette,
+        inputs.is_highlighted(card_ids::LOCAL_VOICE),
+        |card| {
+            card.gap(px(12.0))
             .child(card_header(IconName::AudioLines, "Voice agent model", Some(
                 if selected.is_empty() {
                     "Automatic uses an available local model or your chat provider. Choose a GGUF to keep voice conversations on this PC."
@@ -538,7 +600,8 @@ fn voice_model_card(
                                 });
                         }))))
             })
-    })
+        },
+    )
 }
 
 fn render_system_capabilities_card(
@@ -631,31 +694,23 @@ fn render_system_capabilities_card(
                             ),
                     )
                     .child(field_label("Best-Fit Models For This System:", palette))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .children(adv.recommended_models.into_iter().map(|item| {
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(argb_to_hsla(palette.on_background))
-                                    .child(format!("• {item}"))
-                            })),
-                    )
+                    .child(div().flex().flex_col().gap(px(4.0)).children(
+                        adv.recommended_models.into_iter().map(|item| {
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(argb_to_hsla(palette.on_background))
+                                .child(format!("• {item}"))
+                        }),
+                    ))
                     .child(field_label("Runtime & Auto-Sizing Profile:", palette))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .children(adv.capabilities.into_iter().map(|item| {
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(argb_to_hsla(palette.on_surface_variant))
-                                    .child(format!("• {item}"))
-                            })),
-                    );
+                    .child(div().flex().flex_col().gap(px(4.0)).children(
+                        adv.capabilities.into_iter().map(|item| {
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child(format!("• {item}"))
+                        }),
+                    ));
             }
             Some((Some(Err(err)), _, _)) => {
                 inner = inner.child(
@@ -1274,12 +1329,7 @@ fn render_local_engines_card(
                 let status = ctrl.local_llama.status_snapshot();
                 let show_status = status.state != LocalEngineState::Uninitialized;
                 return card
-                    .child(card_header(
-                        IconName::Cpu,
-                        &title,
-                        Some(&subtitle),
-                        palette,
-                    ))
+                    .child(card_header(IconName::Cpu, &title, Some(&subtitle), palette))
                     .when(show_status, |el| {
                         el.child(render_engine_status_strip(ctrl, status, palette))
                     });
@@ -1298,12 +1348,12 @@ fn render_local_engines_card(
                     .items_start()
                     .justify_between()
                     .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(card_header(IconName::Cpu, &title, Some(&subtitle), palette)),
-                    )
+                    .child(div().flex_1().min_w_0().child(card_header(
+                        IconName::Cpu,
+                        &title,
+                        Some(&subtitle),
+                        palette,
+                    )))
                     .child(action_pill_icon(
                         "local-engines-rescan",
                         Some(IconName::RefreshCw),
@@ -1343,8 +1393,12 @@ fn render_local_engines_card(
             let probe = get_or_refresh_probe(ctrl, inputs);
             match engine {
                 SelectedLocalEngine::None => card,
-                SelectedLocalEngine::Gguf => render_gguf_engine_body(card, ctrl, palette, inputs, &probe),
-                SelectedLocalEngine::Basalt => render_basalt_engine_body(card, ctrl, palette, inputs, &probe),
+                SelectedLocalEngine::Gguf => {
+                    render_gguf_engine_body(card, ctrl, palette, inputs, &probe)
+                }
+                SelectedLocalEngine::Basalt => {
+                    render_basalt_engine_body(card, ctrl, palette, inputs, &probe)
+                }
                 SelectedLocalEngine::SafeTensors => {
                     render_safetensors_engine_body(card, ctrl, palette, inputs, &probe)
                 }
@@ -1377,17 +1431,9 @@ fn render_gguf_engine_body(
         (LocalEngineLaunchConfig::KV_QUANT_Q8_0, "q8_0 (Balanced)"),
         (LocalEngineLaunchConfig::KV_QUANT_Q4_0, "q4_0 (Low VRAM)"),
     ];
-    let headroom_presets: &[(i32, &str)] = &[
-        (1536, "1.5 GiB"),
-        (2048, "2 GiB"),
-        (4096, "4 GiB"),
-    ];
-    let ram_cache_presets: &[(i32, &str)] = &[
-        (0, "Off"),
-        (4096, "4 GB"),
-        (8192, "8 GB"),
-        (12288, "12 GB"),
-    ];
+    let headroom_presets: &[(i32, &str)] = &[(1536, "1.5 GiB"), (2048, "2 GiB"), (4096, "4 GiB")];
+    let ram_cache_presets: &[(i32, &str)] =
+        &[(0, "Off"), (4096, "4 GB"), (8192, "8 GB"), (12288, "12 GB")];
     let moe_presets: &[(i32, &str)] = &[
         (0, "Auto"),
         (-1, "All Experts in RAM (-cmoe)"),
@@ -1395,13 +1441,7 @@ fn render_gguf_engine_body(
         (16, "First 16 in RAM"),
         (24, "First 24 in RAM"),
     ];
-    let thread_presets: &[(i32, &str)] = &[
-        (0, "Auto"),
-        (4, "4"),
-        (8, "8"),
-        (12, "12"),
-        (16, "16"),
-    ];
+    let thread_presets: &[(i32, &str)] = &[(0, "Auto"), (4, "4"), (8, "8"), (12, "12"), (16, "16")];
     let idle_presets: &[(i32, &str)] = &[
         (0, "Never"),
         (5, "5 min"),

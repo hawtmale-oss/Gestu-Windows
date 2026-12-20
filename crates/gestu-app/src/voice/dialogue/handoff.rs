@@ -116,7 +116,8 @@ pub(super) fn asks_for_choice(s: &str) -> bool {
 pub(super) fn internal_record(s: &str) -> bool {
     let start = s.trim_start();
     start.starts_with("Sent for work, completion unconfirmed:")
-        || start.starts_with('{') || start.starts_with("```json")
+        || start.starts_with('{')
+        || start.starts_with("```json")
 }
 
 /// Only an explicit approval in an existing spoken discussion can use a
@@ -130,11 +131,17 @@ pub(super) fn approved(answer: &str, utterance: &str) -> Route {
         }
         // A generated approval suffix is routing metadata, not another
         // document for the main model to locate or a new permission.
-        let task = [" with the latest approval", " with the user's approval", " as approved",
-            " using the latest corrections from the conversation", " using the latest corrections"]
-            .iter().find_map(|suffix| task.trim_end_matches('.').strip_suffix(suffix))
-            .map(|clean| clean.trim_end_matches([' ', ',']))
-            .unwrap_or(task);
+        let task = [
+            " with the latest approval",
+            " with the user's approval",
+            " as approved",
+            " using the latest corrections from the conversation",
+            " using the latest corrections",
+        ]
+        .iter()
+        .find_map(|suffix| task.trim_end_matches('.').strip_suffix(suffix))
+        .map(|clean| clean.trim_end_matches([' ', ',']))
+        .unwrap_or(task);
         if task.split_whitespace().count() < 4 || confirmation(task) {
             return Route::Clarify;
         }
@@ -216,15 +223,26 @@ mod tests {
 
     #[test]
     fn plain_approval_keeps_windows_paths_and_rejects_vague_or_unfinished_tasks() {
-        let Route::Forward(task) = approved(r"[WORK] Save the draft to D:\Review\Draft.csv", "go ahead") else { panic!() };
+        let Route::Forward(task) =
+            approved(r"[WORK] Save the draft to D:\Review\Draft.csv", "go ahead")
+        else {
+            panic!()
+        };
         assert!(task.starts_with(r"Save the draft to D:\Review\Draft.csv"));
         assert!(task.contains("approved this step"));
         let Route::Forward(brief) = approved(
-            "[WORK] Draft the notice for Thursday, with the latest approval.", "go ahead"
-        ) else { panic!() };
+            "[WORK] Draft the notice for Thursday, with the latest approval.",
+            "go ahead",
+        ) else {
+            panic!()
+        };
         assert!(brief.starts_with("Draft the notice for Thursday\n"));
         assert!(!brief.contains("latest approval"));
-        for reply in ["[WORK] Go ahead", "[WORK] Should I choose the second?", "[WORK] {"] {
+        for reply in [
+            "[WORK] Go ahead",
+            "[WORK] Should I choose the second?",
+            "[WORK] {",
+        ] {
             assert!(matches!(approved(reply, "go ahead"), Route::Clarify));
         }
     }
@@ -235,7 +253,11 @@ mod tests {
         assert!(asks_for_choice("Which one should I use?"));
         assert!(!asks_for_choice("Prepare the notes for tomorrow?"));
         assert!(matches!(
-            resolve("Sent for work, completion unconfirmed: Create a document", "go ahead", true),
+            resolve(
+                "Sent for work, completion unconfirmed: Create a document",
+                "go ahead",
+                true
+            ),
             Route::Clarify
         ));
     }

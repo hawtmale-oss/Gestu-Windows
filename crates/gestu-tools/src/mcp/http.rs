@@ -62,7 +62,9 @@ impl HttpMcpClient {
             method: "notifications/initialized",
             params: None,
         };
-        let _ = self.post_json(&serde_json::to_value(notif).unwrap_or(json!({}))).await;
+        let _ = self
+            .post_json(&serde_json::to_value(notif).unwrap_or(json!({})))
+            .await;
         Ok(())
     }
 
@@ -88,7 +90,11 @@ impl HttpMcpClient {
         serde_json::from_value(val).map_err(|e| format!("Invalid tools/call result: {e}"))
     }
 
-    async fn send_request(&self, method: &str, params: Option<Value>) -> Result<JsonRpcResponse, String> {
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<JsonRpcResponse, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let req = JsonRpcRequest {
             jsonrpc: "2.0",
@@ -117,13 +123,21 @@ impl HttpMcpClient {
             req = req.header(k.as_str(), v.as_str());
         }
         let resp = req.send().await.map_err(|e| e.to_string())?;
-        if let Some(sid) = resp.headers().get("Mcp-Session-Id").and_then(|v| v.to_str().ok()) {
+        if let Some(sid) = resp
+            .headers()
+            .get("Mcp-Session-Id")
+            .and_then(|v| v.to_str().ok())
+        {
             *self.session_id.lock().await = Some(sid.to_string());
         }
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(format!("HTTP {}: {}", status.as_u16(), text.chars().take(240).collect::<String>()));
+            return Err(format!(
+                "HTTP {}: {}",
+                status.as_u16(),
+                text.chars().take(240).collect::<String>()
+            ));
         }
         Ok(text)
     }

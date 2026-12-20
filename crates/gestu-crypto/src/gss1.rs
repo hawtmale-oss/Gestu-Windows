@@ -9,8 +9,8 @@ use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW
 use windows::core::PCWSTR;
 use zeroize::Zeroizing;
 
-use crate::{SettingsBatch, SettingsStore, read_recover, write_recover};
 use crate::dpapi::{CryptoError, dpapi_protect, dpapi_unprotect};
+use crate::{SettingsBatch, SettingsStore, read_recover, write_recover};
 
 pub const MAGIC: [u8; 4] = *b"GSS1";
 pub const GCM_IV_BYTES: usize = 12;
@@ -85,11 +85,9 @@ impl DpapiSettings {
         let nonce: Nonce<aes_gcm::aes::cipher::consts::U12> = iv
             .try_into()
             .map_err(|_| CryptoError::UnreadableStore("invalid GCM IV length".into()))?;
-        let plain = Zeroizing::new(
-            cipher
-                .decrypt(&nonce, ciphertext)
-                .map_err(|_| CryptoError::UnreadableStore("secure.bin failed authentication".into()))?,
-        );
+        let plain = Zeroizing::new(cipher.decrypt(&nonce, ciphertext).map_err(|_| {
+            CryptoError::UnreadableStore("secure.bin failed authentication".into())
+        })?);
         let decoded = decode_records(&plain)?;
         Ok(Self {
             data_file,
@@ -193,26 +191,26 @@ impl SettingsStore for DpapiSettings {
         let _disk_guard = self.persist_lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut next = {
             let current = read_recover(&self.values);
-            if !expected.matches(&current) { return false; }
+            if !expected.matches(&current) {
+                return false;
+            }
             current.clone()
         };
         changes.apply(&mut next);
         // Readers retain the previous complete record until atomic replacement succeeds.
-        if self.persist_locked(&next).is_err() { return false; }
+        if self.persist_locked(&next).is_err() {
+            return false;
+        }
         *write_recover(&self.values) = next;
         true
     }
 
     fn keys(&self) -> Vec<String> {
-        read_recover(&self.values)
-            .keys()
-            .cloned()
-            .collect()
+        read_recover(&self.values).keys().cloned().collect()
     }
 
     fn has_key(&self, key: &str) -> bool {
-        read_recover(&self.values)
-            .contains_key(key)
+        read_recover(&self.values).contains_key(key)
     }
 
     fn remove(&self, key: &str) {
@@ -333,20 +331,19 @@ impl SettingsStore for DpapiSettings {
 /// Encodes records in exact Java `ByteBuffer` big-endian layout:
 /// `count(u32_be) || (key_len(u32_be) || utf8_key || val_len(u32_be) || utf8_val)*`.
 pub fn encode_records(map: &IndexMap<String, String>) -> Result<Vec<u8>, CryptoError> {
-    let total_bytes: usize = 4
-        + map
-            .iter()
-            .map(|(k, v)| 8 + k.len() + v.len())
-            .sum::<usize>();
+    let total_bytes: usize = 4 + map
+        .iter()
+        .map(|(k, v)| 8 + k.len() + v.len())
+        .sum::<usize>();
     let mut buf = Vec::with_capacity(total_bytes);
     let count = u32::try_from(map.len())
         .map_err(|_| CryptoError::Crypto("record count exceeds u32".into()))?;
     buf.extend_from_slice(&count.to_be_bytes());
     for (k, v) in map {
-        let k_len = u32::try_from(k.len())
-            .map_err(|_| CryptoError::Crypto("key exceeds u32".into()))?;
-        let v_len = u32::try_from(v.len())
-            .map_err(|_| CryptoError::Crypto("value exceeds u32".into()))?;
+        let k_len =
+            u32::try_from(k.len()).map_err(|_| CryptoError::Crypto("key exceeds u32".into()))?;
+        let v_len =
+            u32::try_from(v.len()).map_err(|_| CryptoError::Crypto("value exceeds u32".into()))?;
         buf.extend_from_slice(&k_len.to_be_bytes());
         buf.extend_from_slice(k.as_bytes());
         buf.extend_from_slice(&v_len.to_be_bytes());

@@ -258,9 +258,30 @@ fn extract_context_tokens(user_prompt: Option<&str>, workspace_hint: Option<&str
             if t.len() >= 3
                 && !matches!(
                     t.as_str(),
-                    "the" | "and" | "for" | "with" | "this" | "that" | "from" | "have" | "what"
-                        | "when" | "where" | "into" | "your" | "about" | "just" | "can" | "not"
-                        | "are" | "you" | "please" | "help" | "make" | "does" | "users"
+                    "the"
+                        | "and"
+                        | "for"
+                        | "with"
+                        | "this"
+                        | "that"
+                        | "from"
+                        | "have"
+                        | "what"
+                        | "when"
+                        | "where"
+                        | "into"
+                        | "your"
+                        | "about"
+                        | "just"
+                        | "can"
+                        | "not"
+                        | "are"
+                        | "you"
+                        | "please"
+                        | "help"
+                        | "make"
+                        | "does"
+                        | "users"
                 )
                 && !tokens.contains(&t)
             {
@@ -272,15 +293,15 @@ fn extract_context_tokens(user_prompt: Option<&str>, workspace_hint: Option<&str
 }
 
 fn truncate_memory_display(content: &str, max_chars: usize) -> String {
-    let single_line = content
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single_line = content.split_whitespace().collect::<Vec<_>>().join(" ");
     let count = single_line.chars().count();
     if count <= max_chars {
         single_line
     } else {
-        let mut cut: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+        let mut cut: String = single_line
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
         cut.push('…');
         cut
     }
@@ -637,13 +658,17 @@ mod tests {
         // Direct-answer / no-unnecessary-web-search rule.
         assert!(local.contains("Only call `web_search` or `web_fetch` when the user asks for live, current, or time-sensitive facts"));
         assert!(local.contains("answer DIRECTLY from your knowledge — do NOT call web tools"));
-        assert!(local.contains("NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget"));
+        assert!(local.contains(
+            "NEVER call file, web, memory, or tool-search tools to look up Gestu UI/card/widget"
+        ));
         assert!(local.contains("For arithmetic use the `calculate` tool"));
         assert!(local.contains("NEVER call `execute_shell_command`, PowerShell, or Python"));
         assert!(local.contains("no tools, Python or PowerShell needed"));
 
         // Choice-card trigger + valid 1-shot JSON example.
-        assert!(local.contains("reply directly with a brief intro line followed by a `gestu-ui` choice card"));
+        assert!(local.contains(
+            "reply directly with a brief intro line followed by a `gestu-ui` choice card"
+        ));
         assert!(local.contains("```gestu-ui"));
         assert!(local.contains("\"type\":\"choice\""));
         assert!(local.contains("Choose a hike"));
@@ -683,17 +708,39 @@ mod tests {
             source: None,
         };
         let general = vec![
-            mk("olg_three_card_poker", "Duplicate playbook that lives in SKILL.md", MemoryCategory::General),
+            mk(
+                "olg_three_card_poker",
+                "Duplicate playbook that lives in SKILL.md",
+                MemoryCategory::General,
+            ),
             mk("gestu_projects", &"x".repeat(450), MemoryCategory::General),
         ];
-        let prefs = vec![
-            mk("blackjack_human_pacing", "Prefer natural pacing", MemoryCategory::Preference),
-        ];
+        let prefs = vec![mk(
+            "blackjack_human_pacing",
+            "Prefer natural pacing",
+            MemoryCategory::Preference,
+        )];
         let learnings = vec![
-            mk("rust_borrow_tip", "Use Arc for cross-thread sharing", MemoryCategory::Learning),
-            mk("hltv_workflow", "HLTV stats match URLs", MemoryCategory::Learning),
-            mk("cooking_pasta", "Salt water generously", MemoryCategory::Learning),
-            mk("garden_soil", "Use compost in spring", MemoryCategory::Learning),
+            mk(
+                "rust_borrow_tip",
+                "Use Arc for cross-thread sharing",
+                MemoryCategory::Learning,
+            ),
+            mk(
+                "hltv_workflow",
+                "HLTV stats match URLs",
+                MemoryCategory::Learning,
+            ),
+            mk(
+                "cooking_pasta",
+                "Salt water generously",
+                MemoryCategory::Learning,
+            ),
+            mk(
+                "garden_soil",
+                "Use compost in spring",
+                MemoryCategory::Learning,
+            ),
             mk("travel_packing", "Bring adapters", MemoryCategory::Learning),
         ];
         let installed = vec!["olg-three-card-poker".to_string(), "blackjack".to_string()];
@@ -754,7 +801,9 @@ mod tests {
             .find("## Tool Catalog (not loaded yet)")
             .expect("tool catalog present");
         let learnings_pos = prompt.find("## Learnings").expect("learnings present");
-        let loaded_pos = prompt.find("## Loaded Tools").expect("loaded tools present");
+        let loaded_pos = prompt
+            .find("## Loaded Tools")
+            .expect("loaded tools present");
         assert!(
             catalog_pos < learnings_pos,
             "static Tool Catalog ({catalog_pos}) must come before volatile Learnings ({learnings_pos})"

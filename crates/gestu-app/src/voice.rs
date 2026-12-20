@@ -2,9 +2,9 @@
 //! labels feed the progress channel. Final responses supersede progress.
 
 mod dialogue;
-mod readback;
 pub(crate) mod local;
 pub(crate) mod overlay;
+mod readback;
 pub use dialogue::Dialogue;
 
 use std::path::PathBuf;
@@ -198,18 +198,24 @@ impl LiveProgress {
         let line = clean.trim();
         self.public = spoken_update(text, line).map(|s| (now, s));
         self.finished = false;
-        if line.is_empty() { return; }
+        if line.is_empty() {
+            return;
+        }
         // Do not truncate an unfinished sentence into a misleading instruction.
         let next = if line.chars().count() <= 160 {
             Some(line)
         } else {
-            line.split_inclusive(['.', '!', '?']).next().filter(|s| s.chars().count() <= 160)
+            line.split_inclusive(['.', '!', '?'])
+                .next()
+                .filter(|s| s.chars().count() <= 160)
         };
         self.latest = next.map(str::to_owned);
     }
 
     pub fn push_tool(&mut self, name: &str) {
-        if name.trim().is_empty() { return; }
+        if name.trim().is_empty() {
+            return;
+        }
         let activity = humanize_tool_name(name);
         // Unknown identifiers and arguments aren't suitable for speech.
         if activity != name.to_ascii_lowercase().replace(['_', '-'], " ") {
@@ -230,8 +236,12 @@ impl LiveProgress {
     /// Deliver one fresh public sentence. Long-running operations get a
     /// fallback only while still active. Never recite a backlog of tool calls.
     pub fn conversational_line(&mut self, now: Instant, running: Option<&str>) -> Option<String> {
-        if self.finished || now < self.next_allowed { return None; }
-        let line = self.public.take()
+        if self.finished || now < self.next_allowed {
+            return None;
+        }
+        let line = self
+            .public
+            .take()
             .filter(|(when, _)| now.saturating_duration_since(*when) <= Duration::from_secs(6))
             .map(|(_, line)| line)
             .or_else(|| {
@@ -241,17 +251,25 @@ impl LiveProgress {
                     .then(|| format!("I'm {activity}."))
             })?;
         let key = line.trim_end_matches(['.', '!', '?']).to_lowercase();
-        if self.recent.contains(&key) { return None; }
-        if self.recent.len() == 4 { self.recent.pop_front(); }
+        if self.recent.contains(&key) {
+            return None;
+        }
+        if self.recent.len() == 4 {
+            self.recent.pop_front();
+        }
         self.recent.push_back(key);
         self.next_allowed = now + Duration::from_secs(7);
         Some(line)
     }
 
     pub fn take_line(&mut self, now: Instant) -> Option<String> {
-        if now < self.next_allowed { return None; }
+        if now < self.next_allowed {
+            return None;
+        }
         let line = self.latest.take()?;
-        if line == self.last_spoken { return None; }
+        if line == self.last_spoken {
+            return None;
+        }
         self.last_spoken = line.clone();
         self.next_allowed = now + Duration::from_secs(7);
         Some(line)
@@ -260,16 +278,24 @@ impl LiveProgress {
 
 fn spoken_update(text: &str, clean: &str) -> Option<String> {
     let raw = text.trim();
-    if raw.is_empty() || raw.starts_with(['|', '#', '{', '[', '>', '-'])
+    if raw.is_empty()
+        || raw.starts_with(['|', '#', '{', '[', '>', '-'])
         || raw.contains('`')
-        || raw.contains("\\") || raw.contains("://") || raw.contains("[WORK]")
-        || raw.contains("~~~") || raw.contains("](") || raw.contains('<') {
+        || raw.contains("\\")
+        || raw.contains("://")
+        || raw.contains("[WORK]")
+        || raw.contains("~~~")
+        || raw.contains("](")
+        || raw.contains('<')
+    {
         return None;
     }
     let sentence = dialogue::first_sentence(clean).unwrap_or(clean);
-    (sentence.ends_with(['.', '!', '?']) && !sentence.ends_with("...")
+    (sentence.ends_with(['.', '!', '?'])
+        && !sentence.ends_with("...")
         && sentence.split_whitespace().count() >= 3
-        && sentence.chars().count() <= 170).then(|| sentence.to_owned())
+        && sentence.chars().count() <= 170)
+        .then(|| sentence.to_owned())
 }
 
 /// Maximum consecutive silent STT restarts before hands-free voice mode stops cleanly.
@@ -314,7 +340,9 @@ pub fn silent_restart_backoff(consecutive_attempt: usize) -> Option<Duration> {
     if consecutive_attempt == 0 || consecutive_attempt > MAX_SILENT_VOICE_RESTARTS {
         return None;
     }
-    Some(Duration::from_millis(300 * (1u64 << (consecutive_attempt - 1))))
+    Some(Duration::from_millis(
+        300 * (1u64 << (consecutive_attempt - 1)),
+    ))
 }
 
 /// Determines whether an appended message should be auto-spoken, returning sanitized natural prose
@@ -450,8 +478,7 @@ impl VoiceCapture {
     /// flag and returns `true` iff this utterance should be dispatched to the active model.
     pub fn try_claim_persistent_turn(&self) -> bool {
         self.processing.store(false, Ordering::SeqCst);
-        if self.waiting.load(Ordering::SeqCst)
-            || self.turn_dispatched.swap(true, Ordering::SeqCst)
+        if self.waiting.load(Ordering::SeqCst) || self.turn_dispatched.swap(true, Ordering::SeqCst)
         {
             return false;
         }
@@ -462,7 +489,9 @@ impl VoiceCapture {
     /// Returns whether a persistent-mic worker currently in `Commands` mode should be resumed to
     /// `Listening`. A user speaking or being transcribed must never be reset.
     pub fn take_resume_needed(&self) -> bool {
-        if self.waiting.load(Ordering::SeqCst) || self.user_has_floor() { return false; }
+        if self.waiting.load(Ordering::SeqCst) || self.user_has_floor() {
+            return false;
+        }
         self.turn_dispatched.swap(false, Ordering::SeqCst)
     }
 
@@ -550,7 +579,9 @@ pub fn is_end_phrase(text: &str) -> bool {
 
 impl AppController {
     pub fn speech_voice(&self) -> String {
-        let choice = self.settings.get_string(gestu_storage::settings::KEY_TTS_VOICE);
+        let choice = self
+            .settings
+            .get_string(gestu_storage::settings::KEY_TTS_VOICE);
         if let Some(ref raw) = choice {
             if let Some(sel) = catalog::parse_selection(raw) {
                 if store::is_installed(&self.data_dir, sel.voice) {
@@ -583,10 +614,12 @@ impl AppController {
         let sel = catalog::parse_selection(&raw)?;
         if self.is_sherpa_voice_locked(sel.voice.id) {
             let jenny = catalog::by_id(catalog::FREE_VOICE_ID)?;
-            return store::is_installed(&self.data_dir, jenny).then_some(catalog::SherpaSelection {
-                voice: jenny,
-                speaker_index: 0,
-            });
+            return store::is_installed(&self.data_dir, jenny).then_some(
+                catalog::SherpaSelection {
+                    voice: jenny,
+                    speaker_index: 0,
+                },
+            );
         }
         store::is_installed(&self.data_dir, sel.voice).then_some(sel)
     }
@@ -680,7 +713,10 @@ impl AppController {
         let this = Arc::clone(self);
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(|| {
-                (audio::list_input_devices(), audio::default_input_device_name())
+                (
+                    audio::list_input_devices(),
+                    audio::default_input_device_name(),
+                )
             })
             .await;
             if let Ok((devices, default_dev)) = res {
@@ -751,7 +787,10 @@ impl AppController {
             let msg = match result {
                 Ok(()) => {
                     this.settings.set_stt_asr_model(model.id);
-                    format!("{} is installed and active for voice input.", model.display_name)
+                    format!(
+                        "{} is installed and active for voice input.",
+                        model.display_name
+                    )
                 }
                 Err(e) => e,
             };
@@ -815,7 +854,9 @@ impl AppController {
             }
             *active = Some(voice.id.to_string());
         }
-        self.speech_pack.voice_cancel.store(false, Ordering::Release);
+        self.speech_pack
+            .voice_cancel
+            .store(false, Ordering::Release);
         self.speech_pack.voice_percent.store(0, Ordering::Release);
         let _ = self.ui_tx.send(UiNotification::Refresh);
 
@@ -859,8 +900,7 @@ impl AppController {
             .is_some_and(|sel| sel.voice.id == voice.id)
         {
             self.end_voice_session();
-            if self.speech_pack.ready.load(Ordering::Acquire)
-                && voice.id != catalog::FREE_VOICE_ID
+            if self.speech_pack.ready.load(Ordering::Acquire) && voice.id != catalog::FREE_VOICE_ID
             {
                 self.settings.set_tts_voice(JENNY_LABEL);
             } else {
@@ -910,9 +950,8 @@ impl AppController {
         } else {
             voice.display_name.to_string()
         };
-        let sample = format!(
-            "Hello, I'm {speaker_lbl}. What are your top three priorities for today?"
-        );
+        let sample =
+            format!("Hello, I'm {speaker_lbl}. What are your top three priorities for today?");
         let tts = self.tts.clone();
         let ui_tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
@@ -1000,7 +1039,9 @@ impl AppController {
             return String::new();
         }
         if readback::speak_directly(raw_text, visible.is_some())
-            || !self.settings.voice_conversational_agent() || !needs_voice_agent_rewrite(raw_text) {
+            || !self.settings.voice_conversational_agent()
+            || !needs_voice_agent_rewrite(raw_text)
+        {
             return fallback;
         }
 
@@ -1009,7 +1050,10 @@ impl AppController {
         };
         // A spoken result can use the built-in cleaner immediately while the
         // dedicated model is answering a question or loading for the first time.
-        if route.local && (self.voice_llama.is_busy() || self.voice_llama.status_snapshot().state != LocalEngineState::Ready) {
+        if route.local
+            && (self.voice_llama.is_busy()
+                || self.voice_llama.status_snapshot().state != LocalEngineState::Ready)
+        {
             return fallback;
         }
 
@@ -1017,7 +1061,10 @@ impl AppController {
         let task_ctx = self.active_voice_task_context();
         let prior = self.dialogue.recent_speech();
         let sys_prompt = build_voice_narrator_system_prompt(
-            &persona, task_ctx.as_deref(), prior.as_deref(), false,
+            &persona,
+            task_ctx.as_deref(),
+            prior.as_deref(),
+            false,
         );
 
         let source_excerpt: String = raw_text.chars().take(4_500).collect();
@@ -1079,7 +1126,9 @@ impl AppController {
     /// away so the user can give their next command or steer an active agent turn seamlessly.
     pub fn interrupt_and_listen(self: &Arc<Self>) {
         self.dialogue.interrupt_speech();
-        if !self.settings.voice_conversational_agent() { gestu_llm::control::interrupt(); }
+        if !self.settings.voice_conversational_agent() {
+            gestu_llm::control::interrupt();
+        }
         self.cancel_playback();
         write_recover(&self.voice_live_status).clear();
         if !self.voice_mode() {
@@ -1089,7 +1138,10 @@ impl AppController {
         self.capture.processing.store(false, Ordering::SeqCst);
         self.capture.turn_dispatched.store(false, Ordering::SeqCst);
         self.capture.hearing_user.store(false, Ordering::SeqCst);
-        self.capture.ready.store(std::env::var("GESTU_FAKE_STT").as_deref()==Ok("1"), Ordering::SeqCst);
+        self.capture.ready.store(
+            std::env::var("GESTU_FAKE_STT").as_deref() == Ok("1"),
+            Ordering::SeqCst,
+        );
         self.capture.barge_in.store(true, Ordering::SeqCst);
         if self.capture.persistent_mic.load(Ordering::SeqCst)
             && self.is_dictating.load(Ordering::SeqCst)
@@ -1249,7 +1301,9 @@ impl AppController {
         self.voice_silent_restarts.store(0, Ordering::SeqCst);
         let persistent = hands_free || self.speech_pack.ready.load(Ordering::Acquire);
         self.capture.hands_free.store(hands_free, Ordering::SeqCst);
-        self.capture.persistent_mic.store(persistent, Ordering::SeqCst);
+        self.capture
+            .persistent_mic
+            .store(persistent, Ordering::SeqCst);
         self.capture.waiting.store(hands_free, Ordering::SeqCst);
         self.capture.barge_in.store(false, Ordering::SeqCst);
         self.voice_mode.store(true, Ordering::SeqCst);
@@ -1271,19 +1325,26 @@ impl AppController {
 
     /// Reopen the conversation after audio ends, including a mid-turn progress update.
     pub fn hand_back_voice(self: &Arc<Self>) {
-        if !self.voice_mode() || self.capture.waiting.load(Ordering::SeqCst)
-            || read_recover(&self.is_speaking_msg_id).is_some() || self.capture.user_has_floor() { return; }
-        self.capture.playback_finished(self.is_streaming.load(Ordering::SeqCst));
+        if !self.voice_mode()
+            || self.capture.waiting.load(Ordering::SeqCst)
+            || read_recover(&self.is_speaking_msg_id).is_some()
+            || self.capture.user_has_floor()
+        {
+            return;
+        }
+        self.capture
+            .playback_finished(self.is_streaming.load(Ordering::SeqCst));
         self.resume_voice_listening();
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
     pub fn resume_voice_listening(self: &Arc<Self>) {
-        if self.dialogue.busy() { return; }
+        if self.dialogue.busy() {
+            return;
+        }
         if !self.voice_mode()
             || read_recover(&self.is_speaking_msg_id).is_some()
-            || (self.is_streaming.load(Ordering::SeqCst)
-                && !self.can_listen_while_working())
+            || (self.is_streaming.load(Ordering::SeqCst) && !self.can_listen_while_working())
         {
             return;
         }
@@ -1315,8 +1376,12 @@ impl AppController {
     /// A verified interruption with an attached question. The recognizer
     /// stays in command mode for the answer, avoiding a second mic reset.
     pub(crate) fn take_spoken_interruption(self: &Arc<Self>, text: &str) {
-        if !self.voice_mode() || self.capture.waiting.load(Ordering::SeqCst) { return; }
-        if !self.dialogue_enabled() { gestu_llm::control::interrupt(); }
+        if !self.voice_mode() || self.capture.waiting.load(Ordering::SeqCst) {
+            return;
+        }
+        if !self.dialogue_enabled() {
+            gestu_llm::control::interrupt();
+        }
         self.dialogue.interrupt_speech();
         self.cancel_playback();
         self.capture.turn_dispatched.store(false, Ordering::SeqCst);
@@ -1332,8 +1397,13 @@ impl AppController {
         }
         self.capture.processing.store(false, Ordering::SeqCst);
         self.capture.hearing_user.store(false, Ordering::SeqCst);
-        if matches!(text.trim().trim_end_matches(['.','!','?']).to_ascii_lowercase().as_str(),
-            "stop control" | "stop controlling" | "stop computer control" | "pause control") {
+        if matches!(
+            text.trim()
+                .trim_end_matches(['.', '!', '?'])
+                .to_ascii_lowercase()
+                .as_str(),
+            "stop control" | "stop controlling" | "stop computer control" | "pause control"
+        ) {
             gestu_llm::control::interrupt();
             self.capture.turn_dispatched.store(true, Ordering::SeqCst);
             self.hand_back_voice();
@@ -1346,8 +1416,11 @@ impl AppController {
         if (read_recover(&self.is_speaking_msg_id).is_some() || self.dialogue.busy())
             && let Some(rest) = gestu_win::speech::interruption_remainder(text)
         {
-            if rest.is_empty() { self.interrupt_and_listen(); }
-            else { self.take_spoken_interruption(rest); }
+            if rest.is_empty() {
+                self.interrupt_and_listen();
+            } else {
+                self.take_spoken_interruption(rest);
+            }
             return true;
         }
         self.voice_silent_restarts.store(0, Ordering::SeqCst);
@@ -1357,7 +1430,9 @@ impl AppController {
             if !self.capture.try_claim_persistent_turn() {
                 return true;
             }
-            if self.start_dialogue(text) { return true; }
+            if self.start_dialogue(text) {
+                return true;
+            }
             self.send_composer_message(text.to_string());
             // If send_composer_message returned without starting a turn (e.g. a synchronous
             // local slash command or setup guard), hand the floor back immediately.
@@ -1372,7 +1447,9 @@ impl AppController {
         self.stt.stop();
         self.is_dictating.store(false, Ordering::SeqCst);
         *write_recover(&self.dictation_partial) = String::new();
-        if !self.start_dialogue(text) { self.send_composer_message(text.to_string()); }
+        if !self.start_dialogue(text) {
+            self.send_composer_message(text.to_string());
+        }
         true
     }
 
@@ -1420,7 +1497,8 @@ impl AppController {
                     tokio::time::sleep(delay).await;
                     if this.voice_mode()
                         && !this.is_dictating.load(Ordering::SeqCst)
-                        && (!this.is_streaming.load(Ordering::SeqCst) || this.can_listen_while_working())
+                        && (!this.is_streaming.load(Ordering::SeqCst)
+                            || this.can_listen_while_working())
                         && read_recover(&this.is_speaking_msg_id).is_none()
                     {
                         this.resume_voice_listening();
@@ -1558,11 +1636,26 @@ mod tests {
 
     #[test]
     fn voice_phase_never_claims_listening_when_mic_is_stopped() {
-        assert_eq!(compute_voice_phase(false, false, false, true), VoicePhase::Off);
-        assert_eq!(compute_voice_phase(true, true, true, true), VoicePhase::Speaking);
-        assert_eq!(compute_voice_phase(true, false, true, false), VoicePhase::Thinking);
-        assert_eq!(compute_voice_phase(true, false, false, true), VoicePhase::Listening);
-        assert_eq!(compute_voice_phase(true, false, false, false), VoicePhase::Off);
+        assert_eq!(
+            compute_voice_phase(false, false, false, true),
+            VoicePhase::Off
+        );
+        assert_eq!(
+            compute_voice_phase(true, true, true, true),
+            VoicePhase::Speaking
+        );
+        assert_eq!(
+            compute_voice_phase(true, false, true, false),
+            VoicePhase::Thinking
+        );
+        assert_eq!(
+            compute_voice_phase(true, false, false, true),
+            VoicePhase::Listening
+        );
+        assert_eq!(
+            compute_voice_phase(true, false, false, false),
+            VoicePhase::Off
+        );
     }
 
     #[test]
@@ -1646,22 +1739,54 @@ mod tests {
         let mut acc = LiveProgress::new(start);
         acc.push_intermediate_commentary("I found three invoices.");
         acc.push_tool("execute_shell_command");
-        assert_eq!(acc.conversational_line(start + Duration::from_secs(3), None).as_deref(),
-             Some("I found three invoices."));
+        assert_eq!(
+            acc.conversational_line(start + Duration::from_secs(3), None)
+                .as_deref(),
+            Some("I found three invoices.")
+        );
         acc.push_intermediate_commentary("An older discovery is waiting.");
-        assert!(acc.conversational_line(start + Duration::from_secs(5), None).is_none());
-        assert!(acc.conversational_line(start + Duration::from_secs(12), None).is_none());
-        assert!(acc.conversational_line(start + Duration::from_secs(13), Some("unknown_api")).is_none());
-        assert_eq!(acc.conversational_line(start + Duration::from_secs(14), Some("execute_shell_command")).as_deref(),Some("I'm running a command."));
+        assert!(
+            acc.conversational_line(start + Duration::from_secs(5), None)
+                .is_none()
+        );
+        assert!(
+            acc.conversational_line(start + Duration::from_secs(12), None)
+                .is_none()
+        );
+        assert!(
+            acc.conversational_line(start + Duration::from_secs(13), Some("unknown_api"))
+                .is_none()
+        );
+        assert_eq!(
+            acc.conversational_line(
+                start + Duration::from_secs(14),
+                Some("execute_shell_command")
+            )
+            .as_deref(),
+            Some("I'm running a command.")
+        );
         acc.clear_pending();
-        assert!(acc.conversational_line(start + Duration::from_secs(24), Some("web_search")).is_none());
+        assert!(
+            acc.conversational_line(start + Duration::from_secs(24), Some("web_search"))
+                .is_none()
+        );
     }
 
     #[test]
     fn dialogue_progress_is_short_and_keeps_numbers_together() {
         let check = |s: &str| spoken_update(s, &gestu_win::tts::prepare_conversational_speech(s));
-        assert_eq!(check("The total is 3.25 dollars. I will compare that.").as_deref(), Some("The total is 3.25 dollars."));
-        for text in ["I'm still checking", "[WORK]", "See https://example.org.", "Use `dir` here.", "~~~", "| data |"] {
+        assert_eq!(
+            check("The total is 3.25 dollars. I will compare that.").as_deref(),
+            Some("The total is 3.25 dollars.")
+        );
+        for text in [
+            "I'm still checking",
+            "[WORK]",
+            "See https://example.org.",
+            "Use `dir` here.",
+            "~~~",
+            "| data |",
+        ] {
             assert!(check(text).is_none());
         }
     }
@@ -1678,7 +1803,10 @@ mod tests {
         acc.push_tool("desktop_ui_tree");
         assert!(acc.take_line(start + Duration::from_secs(11)).is_none());
         acc.push_intermediate_commentary("I found the budget.");
-        assert_eq!(acc.take_line(start + Duration::from_secs(11)).unwrap(), "I found the budget.");
+        assert_eq!(
+            acc.take_line(start + Duration::from_secs(11)).unwrap(),
+            "I found the budget."
+        );
         acc.push_tool("desktop_click");
         acc.clear_pending();
         assert!(acc.take_line(start + Duration::from_secs(20)).is_none());
@@ -1717,7 +1845,7 @@ mod tests {
 
     #[test]
     fn playback_handoffs_survive_final_replacement_and_sleep() {
-        let mic=VoiceCapture::default();
+        let mic = VoiceCapture::default();
         mic.persistent_mic.store(true, Ordering::SeqCst);
         mic.mark_ready(false);
         mic.playback_started();
@@ -1727,7 +1855,7 @@ mod tests {
         assert!(mic.take_resume_needed());
         assert!(!mic.take_resume_needed());
         mic.mark_ready(true);
-        assert_eq!(mic.phase(VoicePhase::Listening),VoicePhase::Listening);
+        assert_eq!(mic.phase(VoicePhase::Listening), VoicePhase::Listening);
         mic.playback_started();
         mic.waiting.store(true, Ordering::SeqCst);
         mic.playback_finished(true);

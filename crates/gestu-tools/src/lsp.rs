@@ -110,7 +110,9 @@ impl LspLanguage {
     fn root_markers(self) -> &'static [&'static str] {
         match self {
             Self::Rust => &["Cargo.toml"],
-            Self::TypeScript | Self::JavaScript => &["tsconfig.json", "jsconfig.json", "package.json"],
+            Self::TypeScript | Self::JavaScript => {
+                &["tsconfig.json", "jsconfig.json", "package.json"]
+            }
             Self::Python => &["pyproject.toml", "pyrightconfig.json", "setup.py"],
             Self::Go => &["go.mod"],
             Self::Cpp => &["compile_commands.json", "CMakeLists.txt"],
@@ -218,9 +220,8 @@ pub fn detect_installed_servers() -> Vec<Value> {
 }
 
 fn path_to_uri(path: &Path) -> Result<String, String> {
-    let clean = strip_windows_verbatim(
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-    );
+    let clean =
+        strip_windows_verbatim(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
     Url::from_file_path(&clean)
         .map(|u| u.to_string())
         .map_err(|_| format!("Cannot convert path to file URI: {}", clean.display()))
@@ -569,9 +570,17 @@ impl LspClient {
         write_lsp_message(&self.stdin, &msg).await
     }
 
-    async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         if !self.is_alive() {
-            return Err(format!("LSP server '{}' is no longer running.", self.server_name));
+            return Err(format!(
+                "LSP server '{}' is no longer running.",
+                self.server_name
+            ));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -607,7 +616,11 @@ impl LspClient {
     }
 
     /// Ensures `file_path` is opened and synchronized with current on-disk contents.
-    async fn sync_document(&self, file_path: &Path, lang: LspLanguage) -> Result<(String, String), String> {
+    async fn sync_document(
+        &self,
+        file_path: &Path,
+        lang: LspLanguage,
+    ) -> Result<(String, String), String> {
         let uri = path_to_uri(file_path)?;
         let text = std::fs::read_to_string(file_path)
             .map_err(|e| format!("Failed to read '{}': {e}", file_path.display()))?;
@@ -684,14 +697,14 @@ impl LspClient {
             let call_timeout = remaining.clamp(Duration::from_secs(3), Duration::from_secs(15));
             match self.request(method, params.clone(), call_timeout).await {
                 Ok(val) => {
-                    let is_empty = val.is_null()
-                        || val.as_array().is_some_and(|a| a.is_empty());
-                    let cold_still_warming =
-                        !self.indexing_done.load(Ordering::SeqCst) || start.elapsed() < min_cold_retry;
+                    let is_empty = val.is_null() || val.as_array().is_some_and(|a| a.is_empty());
+                    let cold_still_warming = !self.indexing_done.load(Ordering::SeqCst)
+                        || start.elapsed() < min_cold_retry;
                     if !is_empty || !cold_still_warming || start.elapsed() >= budget {
                         return Ok(val);
                     }
-                    let wait = Duration::from_millis(450).min(budget.saturating_sub(start.elapsed()));
+                    let wait =
+                        Duration::from_millis(450).min(budget.saturating_sub(start.elapsed()));
                     if wait.is_zero() {
                         return Ok(val);
                     }
@@ -917,7 +930,9 @@ fn format_lsp_locations(val: &Value, workspace: &Path) -> Vec<Value> {
                 .ok()
                 .and_then(|txt| {
                     let lines: Vec<&str> = txt.lines().collect();
-                    lines.get(start_line).map(|l| l.trim().chars().take(200).collect::<String>())
+                    lines
+                        .get(start_line)
+                        .map(|l| l.trim().chars().take(200).collect::<String>())
                 })
                 .unwrap_or_default();
             (display_rel_path(&p, workspace), snippet)
@@ -1116,7 +1131,11 @@ async fn compiler_fallback_diagnostics(
     let (program, args): (&str, Vec<String>) = match lang {
         LspLanguage::Rust => (
             "cargo",
-            vec!["check".into(), "--message-format=json".into(), "--quiet".into()],
+            vec![
+                "check".into(),
+                "--message-format=json".into(),
+                "--quiet".into(),
+            ],
         ),
         LspLanguage::Python => {
             let Some(fp) = file_path else {
@@ -1165,7 +1184,10 @@ async fn compiler_fallback_diagnostics(
                 && v.get("reason").and_then(|r| r.as_str()) == Some("compiler-message")
                 && let Some(msg) = v.get("message")
             {
-                let level = msg.get("level").and_then(|l| l.as_str()).unwrap_or("warning");
+                let level = msg
+                    .get("level")
+                    .and_then(|l| l.as_str())
+                    .unwrap_or("warning");
                 let text = msg.get("message").and_then(|m| m.as_str()).unwrap_or("");
                 let code = msg
                     .get("code")
@@ -1312,10 +1334,12 @@ impl Tool for LspDiagnosticsTool {
                     }
                     Err(e) => json!({ "success": false, "error": e }),
                 },
-                Err(_) => match compiler_fallback_diagnostics(Some(&file_path), &root, lang).await {
-                    Ok(v) => v,
-                    Err(e) => json!({ "success": false, "error": e }),
-                },
+                Err(_) => {
+                    match compiler_fallback_diagnostics(Some(&file_path), &root, lang).await {
+                        Ok(v) => v,
+                        Err(e) => json!({ "success": false, "error": e }),
+                    }
+                }
             }
         })
     }
@@ -1353,7 +1377,10 @@ impl Tool for LspDefinitionTool {
         Box::pin(async move {
             let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let character = args.get("character").and_then(|v| v.as_u64()).map(|c| c as u32);
+            let character = args
+                .get("character")
+                .and_then(|v| v.as_u64())
+                .map(|c| c as u32);
             let symbol = args.get("symbol").and_then(|v| v.as_str());
             let file_path = match resolve_workspace_file(&ctx.workspace_dir, raw) {
                 Ok(p) => p,
@@ -1437,7 +1464,10 @@ impl Tool for LspReferencesTool {
         Box::pin(async move {
             let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let character = args.get("character").and_then(|v| v.as_u64()).map(|c| c as u32);
+            let character = args
+                .get("character")
+                .and_then(|v| v.as_u64())
+                .map(|c| c as u32);
             let symbol = args.get("symbol").and_then(|v| v.as_str());
             let include_decl = args
                 .get("include_declaration")
@@ -1525,7 +1555,10 @@ impl Tool for LspHoverTool {
         Box::pin(async move {
             let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let character = args.get("character").and_then(|v| v.as_u64()).map(|c| c as u32);
+            let character = args
+                .get("character")
+                .and_then(|v| v.as_u64())
+                .map(|c| c as u32);
             let symbol = args.get("symbol").and_then(|v| v.as_str());
             let file_path = match resolve_workspace_file(&ctx.workspace_dir, raw) {
                 Ok(p) => p,
@@ -1701,7 +1734,10 @@ impl Tool for LspSymbolsTool {
                                     item.get("kind").and_then(|k| k.as_u64()).unwrap_or(0),
                                 );
                                 let loc = item.get("location");
-                                let uri = loc.and_then(|l| l.get("uri")).and_then(|u| u.as_str()).unwrap_or("");
+                                let uri = loc
+                                    .and_then(|l| l.get("uri"))
+                                    .and_then(|u| u.as_str())
+                                    .unwrap_or("");
                                 let line = loc
                                     .and_then(|l| l.get("range"))
                                     .and_then(|r| r.get("start"))
@@ -1764,10 +1800,22 @@ mod tests {
 
     #[test]
     fn detects_languages_and_installed_servers_cleanly() {
-        assert_eq!(LspLanguage::from_path(Path::new("src/main.rs")), Some(LspLanguage::Rust));
-        assert_eq!(LspLanguage::from_path(Path::new("app.tsx")), Some(LspLanguage::TypeScript));
-        assert_eq!(LspLanguage::from_path(Path::new("mod.py")), Some(LspLanguage::Python));
-        assert_eq!(LspLanguage::from_path(Path::new("srv.go")), Some(LspLanguage::Go));
+        assert_eq!(
+            LspLanguage::from_path(Path::new("src/main.rs")),
+            Some(LspLanguage::Rust)
+        );
+        assert_eq!(
+            LspLanguage::from_path(Path::new("app.tsx")),
+            Some(LspLanguage::TypeScript)
+        );
+        assert_eq!(
+            LspLanguage::from_path(Path::new("mod.py")),
+            Some(LspLanguage::Python)
+        );
+        assert_eq!(
+            LspLanguage::from_path(Path::new("srv.go")),
+            Some(LspLanguage::Go)
+        );
         let servers = detect_installed_servers();
         assert_eq!(servers.len(), 5);
     }
@@ -1776,7 +1824,11 @@ mod tests {
     async fn lsp_jsonrpc_framing_round_trip() {
         let payload = json!({ "jsonrpc": "2.0", "id": 7, "result": { "ok": true } });
         let body = serde_json::to_vec(&payload).unwrap();
-        let framed = format!("Content-Length: {}\r\n\r\n{}", body.len(), String::from_utf8(body).unwrap());
+        let framed = format!(
+            "Content-Length: {}\r\n\r\n{}",
+            body.len(),
+            String::from_utf8(body).unwrap()
+        );
         let mut cursor = tokio::io::BufReader::new(std::io::Cursor::new(framed.into_bytes()));
         let parsed = read_lsp_message(&mut cursor).await.unwrap().unwrap();
         assert_eq!(parsed["id"], 7);
@@ -1788,7 +1840,8 @@ mod tests {
         if find_lsp_binary("rust-analyzer").is_none() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("gestu-lsp-ra-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("gestu-lsp-ra-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(
             dir.join("Cargo.toml"),
@@ -1807,7 +1860,10 @@ mod tests {
             .await
             .expect("rust-analyzer starts cleanly");
         let file = dir.join("src/lib.rs");
-        let (uri, text) = client.sync_document(&file, LspLanguage::Rust).await.unwrap();
+        let (uri, text) = client
+            .sync_document(&file, LspLanguage::Rust)
+            .await
+            .unwrap();
 
         // 1. Document symbols
         let syms = client

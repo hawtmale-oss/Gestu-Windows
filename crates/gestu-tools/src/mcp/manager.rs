@@ -132,28 +132,33 @@ impl McpServerManager {
                     for t in tools {
                         let tool_name_raw = t.name.clone();
                         let namespaced = sanitize_mcp_tool_name(&cfg.name, &tool_name_raw);
-                        let desc = t.description.unwrap_or_else(|| format!("MCP tool {tool_name_raw} from {}", cfg.name));
-                        let params = t.input_schema.unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                        let desc = t.description.unwrap_or_else(|| {
+                            format!("MCP tool {tool_name_raw} from {}", cfg.name)
+                        });
+                        let params = t
+                            .input_schema
+                            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
                         let h = handle_arc.clone();
-                        let runner: crate::registry::ToolRunner =
-                            Arc::new(move |args: Value| {
-                                let h2 = h.clone();
-                                let tn = tool_name_raw.clone();
-                                Box::pin(async move {
-                                    let res = match h2.as_ref() {
-                                        ClientHandle::Http(c) => c.call_tool(&tn, args).await,
-                                        ClientHandle::Stdio(s) => s.call_tool(&tn, args).await,
-                                    };
-                                    match res {
-                                        Ok(ok) => json!({
-                                            "success": !ok.is_error,
-                                            "isError": ok.is_error,
-                                            "content": ok.as_text(),
-                                        }),
-                                        Err(e) => json!({ "success": false, "isError": true, "error": e }),
+                        let runner: crate::registry::ToolRunner = Arc::new(move |args: Value| {
+                            let h2 = h.clone();
+                            let tn = tool_name_raw.clone();
+                            Box::pin(async move {
+                                let res = match h2.as_ref() {
+                                    ClientHandle::Http(c) => c.call_tool(&tn, args).await,
+                                    ClientHandle::Stdio(s) => s.call_tool(&tn, args).await,
+                                };
+                                match res {
+                                    Ok(ok) => json!({
+                                        "success": !ok.is_error,
+                                        "isError": ok.is_error,
+                                        "content": ok.as_text(),
+                                    }),
+                                    Err(e) => {
+                                        json!({ "success": false, "isError": true, "error": e })
                                     }
-                                })
-                            });
+                                }
+                            })
+                        });
                         all_dynamic.push(Arc::new(DynamicTool {
                             id: namespaced.clone(),
                             server_name: cfg.name.clone(),
@@ -236,7 +241,13 @@ impl McpServerManager {
 pub fn sanitize_mcp_tool_name(server: &str, tool: &str) -> String {
     let clean = |s: &str| -> String {
         s.chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
             .collect::<String>()
             .trim_matches('_')
             .to_string()

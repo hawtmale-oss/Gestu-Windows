@@ -11,9 +11,7 @@ use reqwest::Client;
 use tokio::sync::watch;
 
 use crate::catalog::{ApiProtocol, ServiceDef, should_use_responses};
-use crate::local_llama::{
-    LlamaLaunchConfig, LocalLlamaEngine, stream_llama_chat_completions,
-};
+use crate::local_llama::{LlamaLaunchConfig, LocalLlamaEngine, stream_llama_chat_completions};
 use crate::stream::{
     FREE_MONTHLY_OUTPUT_TOKENS, LlmError, PRO_MONTHLY_INCLUDED_TOKENS, QuotaStatus,
     ServiceCredentials, StreamEvent, StreamingChatResponse, ToolSchema,

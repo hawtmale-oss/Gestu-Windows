@@ -1,6 +1,6 @@
 //! A short-lived, tool-free conversation alongside the active work turn.
-mod handoff;
 mod context;
+mod handoff;
 mod phrasing;
 use super::*;
 use gestu_llm::engine::TurnEvent;
@@ -124,12 +124,20 @@ impl Dialogue {
         if request.trim().is_empty() || visible.trim().is_empty() {
             return;
         }
-        let pending = format!("Sent for work, completion unconfirmed: {}", excerpt(request, 1000));
+        let pending = format!(
+            "Sent for work, completion unconfirmed: {}",
+            excerpt(request, 1000)
+        );
         let mut memory = write_recover(&self.memory);
-        if let Some(entry) = memory.iter_mut().rev()
+        if let Some(entry) = memory
+            .iter_mut()
+            .rev()
             .find(|msg| msg.role == ChatRole::Assistant && msg.text() == pending)
         {
-            *entry = line(ChatRole::Assistant, &format!("Main Chat replied: {}", excerpt(visible, 1200)));
+            *entry = line(
+                ChatRole::Assistant,
+                &format!("Main Chat replied: {}", excerpt(visible, 1200)),
+            );
         }
     }
 
@@ -154,7 +162,9 @@ impl Dialogue {
     pub(super) fn ticker_log(&self, last: &mut String) -> Option<Vec<ChatMessage>> {
         let memory = read_recover(&self.memory);
         let newest = memory.last().map_or("", |m| m.id.as_str());
-        if newest == last { return None; }
+        if newest == last {
+            return None;
+        }
         *last = newest.to_owned();
         Some(memory[memory.len().saturating_sub(120)..].to_vec())
     }
@@ -269,21 +279,31 @@ fn direct_work(text: &str) -> bool {
 // Only trim an unspoken trailing prompt after a complete answer. Never
 // remove a standalone clarification or a question offering actual choices.
 fn without_filler(mut answer: String, spoken: &str, memory: &[ChatMessage]) -> String {
-    let Some(question) = answer.trim_end().strip_suffix('?') else { return answer };
-    let Some(end) = question.rfind(['.', '!']) else { return answer };
+    let Some(question) = answer.trim_end().strip_suffix('?') else {
+        return answer;
+    };
+    let Some(end) = question.rfind(['.', '!']) else {
+        return answer;
+    };
     let kept = &answer[..=end];
     let question = question[end + 1..].trim();
     if !kept.starts_with(spoken) || question.contains(" or ") || question.contains('?') {
         return answer;
     }
-    let generic = matches!(question, "What do you think" | "What about you" | "How does that sound");
-    let repeated = question.split_whitespace().count() >= 5 && memory.rchunks_exact(2).take(4).any(|pair| {
-        let previous = pair[1].text();
-        let Some(previous) = previous.trim_end().strip_suffix('?') else { return false };
-        let prior = previous.rsplit(['.', '!', '?']).next().unwrap_or("").trim();
-        prior.split_whitespace().count() >= 5
-            && (question.starts_with(prior) || prior.starts_with(question))
-    });
+    let generic = matches!(
+        question,
+        "What do you think" | "What about you" | "How does that sound"
+    );
+    let repeated = question.split_whitespace().count() >= 5
+        && memory.rchunks_exact(2).take(4).any(|pair| {
+            let previous = pair[1].text();
+            let Some(previous) = previous.trim_end().strip_suffix('?') else {
+                return false;
+            };
+            let prior = previous.rsplit(['.', '!', '?']).next().unwrap_or("").trim();
+            prior.split_whitespace().count() >= 5
+                && (question.starts_with(prior) || prior.starts_with(question))
+        });
     if generic || repeated {
         answer.truncate(kept.len());
     }
@@ -292,9 +312,10 @@ fn without_filler(mut answer: String, spoken: &str, memory: &[ChatMessage]) -> S
 
 pub(super) fn first_sentence(s: &str) -> Option<&str> {
     // Wait for a word boundary so a decimal or partial control token is never spoken.
-    if handoff::internal_record(s) || s.trim_start()
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("[WORK"))
+    if handoff::internal_record(s)
+        || s.trim_start()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("[WORK"))
     {
         return None;
     }
@@ -315,7 +336,12 @@ impl AppController {
     pub(crate) fn dialogue_enabled(&self) -> bool {
         self.voice_mode() && self.settings.voice_conversational_agent()
     }
-    pub(crate) fn speak_worker_result(self: &Arc<Self>, id: String, text: String, session: Option<u64>) {
+    pub(crate) fn speak_worker_result(
+        self: &Arc<Self>,
+        id: String,
+        text: String,
+        session: Option<u64>,
+    ) {
         if !self.voice_mode() {
             if session.is_none() {
                 self.speak_message(id, text);
@@ -323,9 +349,12 @@ impl AppController {
             return;
         }
         if self.dialogue_enabled() {
-            let request = read_recover(&self.chat_messages).iter().rev()
+            let request = read_recover(&self.chat_messages)
+                .iter()
+                .rev()
                 .find(|msg| msg.role == ChatRole::User && !msg.text().trim().is_empty())
-                .map(|msg| msg.text()).unwrap_or_default();
+                .map(|msg| msg.text())
+                .unwrap_or_default();
             let visible = super::readback::visible_reply(&text);
             let text = visible.as_deref().unwrap_or(&text);
             self.dialogue.record_reply(&request, text);
@@ -349,12 +378,16 @@ impl AppController {
         self.play_waiting_result();
     }
     pub(crate) fn play_waiting_result(self: &Arc<Self>) -> bool {
-        if !self.voice_mode() { return false; }
+        if !self.voice_mode() {
+            return false;
+        }
         let owner = write_recover(&self.is_speaking_msg_id);
         if owner.is_some() {
             return false;
         }
-        let Some((id, text)) = self.dialogue.next_speech(&self.capture) else { return false; };
+        let Some((id, text)) = self.dialogue.next_speech(&self.capture) else {
+            return false;
+        };
         self.speak_with_slot(owner, id, text);
         read_recover(&self.is_speaking_msg_id).is_some()
     }
@@ -398,16 +431,18 @@ impl AppController {
         if !self.settings.local_voice_model().is_empty() && !self.local_voice_selected() {
             self.end_voice_session();
             let _ = self.ui_tx.send(UiNotification::StatusMessage(
-                "Local voice is paused. Select Load voice in Local AI.".into()));
+                "Local voice is paused. Select Load voice in Local AI.".into(),
+            ));
             return true;
         }
         let utterance = text.trim().to_owned();
         let has_voice_context = !read_recover(&self.dialogue.memory).is_empty();
         let needs_context =
             handoff::confirmation(text) || (has_voice_context && handoff::refers_back(text));
-        if !needs_context && (!read_recover(&self.pending_attachments).is_empty()
-            || direct_work(text)
-            || (self.active_runtime().is_active() && correction(text)))
+        if !needs_context
+            && (!read_recover(&self.pending_attachments).is_empty()
+                || direct_work(text)
+                || (self.active_runtime().is_active() && correction(text)))
         {
             self.pass_to_worker(text, utterance, "");
             return true;
@@ -447,7 +482,9 @@ impl AppController {
         };
         // The local prompt already has the spoken discussion. Injecting the
         // most recent TTS fragment again can turn a sign-off into a pattern.
-        if !route.local && let Some(heard) = self.dialogue.recent_speech() {
+        if !route.local
+            && let Some(heard) = self.dialogue.recent_speech()
+        {
             context.push_str("\nLast spoken words (resolve follow-ups like 'why that?'): ");
             context.push_str(&heard);
         }
@@ -464,8 +501,9 @@ impl AppController {
         let routing = handoff::ROUTING;
         // A short acceptance belongs to the spoken proposal. Do not offer
         // another candidate from an unrelated chat, progress line or queue.
-        let voice_decision = has_voice_context && (handoff::confirmation(&utterance)
-            || (route.local && context::decision(&utterance)));
+        let voice_decision = has_voice_context
+            && (handoff::confirmation(&utterance)
+                || (route.local && context::decision(&utterance)));
         let persona = self.settings.voice_agent_persona();
         let literal = phrasing::literal(&utterance);
         let stable = format!(
@@ -490,24 +528,35 @@ impl AppController {
         let (prompt, history, open_choice) = {
             let m = read_recover(&self.dialogue.memory);
             if local {
-                let open = handoff::confirmation(&utterance).then(|| m.last().map(|v| v.text())).flatten()
+                let open = handoff::confirmation(&utterance)
+                    .then(|| m.last().map(|v| v.text()))
+                    .flatten()
                     .filter(|s| handoff::asks_for_choice(s));
                 let background = if !rt.is_active() && pending.is_empty() && chat.is_empty() {
                     ""
-                } else { &snapshot };
+                } else {
+                    &snapshot
+                };
                 let instructions = context::rules(&utterance, voice_decision);
                 if voice_decision {
                     let brief = context::spoken_request(&m, &utterance, "", true);
                     (instructions.to_owned(), vec![brief], open)
                 } else {
                     let history = context::conversation(&m, &utterance, background);
-                    let system = format!("Voice assistant persona (describes you):\n{persona}\n\n{instructions}\n{}", context::CONVERSATION);
+                    let system = format!(
+                        "Voice assistant persona (describes you):\n{persona}\n\n{instructions}\n{}",
+                        context::CONVERSATION
+                    );
                     (system, history, open)
                 }
             } else {
                 let mut history = context::automatic(&m);
                 history.push(line(ChatRole::User, &utterance));
-                (format!("{stable}\nSeparate worker snapshot (context only)\n{snapshot}"), history, None)
+                (
+                    format!("{stable}\nSeparate worker snapshot (context only)\n{snapshot}"),
+                    history,
+                    None,
+                )
             }
         };
         let deadline = if !local {
@@ -705,20 +754,32 @@ mod tests {
     #[test]
     fn follow_up_sees_the_actual_reply_only_for_the_matching_request() {
         let d = Dialogue::default();
-        d.remember("Go ahead", "Sent for work, completion unconfirmed: Draft the notice");
+        d.remember(
+            "Go ahead",
+            "Sent for work, completion unconfirmed: Draft the notice",
+        );
         d.record_reply("Unrelated task", "Do not include this.");
         assert!(read_recover(&d.memory)[1].text().contains("unconfirmed"));
         d.remember("What's next?", "Waiting.");
         d.record_reply("Draft the notice", "The club meets at the library.");
-        let prompt = context::spoken_request(&read_recover(&d.memory), "Where do we meet?", "", false).text();
+        let prompt =
+            context::spoken_request(&read_recover(&d.memory), "Where do we meet?", "", false)
+                .text();
         assert!(prompt.contains("Main Chat replied: The club meets at the library."));
         assert!(!prompt.contains("unconfirmed") && !prompt.contains("Unrelated"));
     }
 
     #[test]
     fn drops_only_redundant_unspoken_questions() {
-        assert_eq!(without_filler("Thursday. What do you think?".into(), "Thursday.", &[]), "Thursday.");
-        for text in ["What do you think?", "Thursday. Which time?", "Thursday. What about you?"] {
+        assert_eq!(
+            without_filler("Thursday. What do you think?".into(), "Thursday.", &[]),
+            "Thursday."
+        );
+        for text in [
+            "What do you think?",
+            "Thursday. Which time?",
+            "Thursday. What about you?",
+        ] {
             assert_eq!(without_filler(text.into(), text, &[]), text);
         }
     }
@@ -730,14 +791,25 @@ mod tests {
             line(ChatRole::Assistant, "Okay. What wording should we use?"),
         ];
         let reply = "At seven. What wording should we use for the notice?";
-        assert_eq!(without_filler(reply.into(), "At seven.", &memory), "At seven.");
-        for fresh in ["What wording should we use?", "At seven. What wording should we use, A or B?", "At seven. Where is it?"] {
+        assert_eq!(
+            without_filler(reply.into(), "At seven.", &memory),
+            "At seven."
+        );
+        for fresh in [
+            "What wording should we use?",
+            "At seven. What wording should we use, A or B?",
+            "At seven. Where is it?",
+        ] {
             assert_eq!(without_filler(fresh.into(), "", &memory), fresh);
         }
     }
 
     fn queue(d: &Dialogue, session: Option<u64>, text: &str) {
-        write_recover(&d.results).push_back(Report { id: text.into(), text: text.into(), session });
+        write_recover(&d.results).push_back(Report {
+            id: text.into(),
+            text: text.into(),
+            session,
+        });
     }
 
     #[test]

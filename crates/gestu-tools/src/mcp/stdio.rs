@@ -77,8 +77,9 @@ impl StdioMcpSession {
 
         let pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<JsonRpcResponse>>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let stderr_logs: Arc<std::sync::Mutex<VecDeque<String>>> =
-            Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+        let stderr_logs: Arc<std::sync::Mutex<VecDeque<String>>> = Arc::new(std::sync::Mutex::new(
+            VecDeque::with_capacity(MAX_STDERR_LINES),
+        ));
         let closed = Arc::new(AtomicBool::new(false));
 
         let pending_reader = pending.clone();
@@ -94,9 +95,7 @@ impl StdioMcpSession {
                     && let Some(id) = resp.id.as_ref().and_then(|v| v.as_u64())
                 {
                     let tx = {
-                        let mut map = pending_reader
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut map = pending_reader.lock().unwrap_or_else(|e| e.into_inner());
                         map.remove(&id)
                     };
                     if let Some(sender) = tx {

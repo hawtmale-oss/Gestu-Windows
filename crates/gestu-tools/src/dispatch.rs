@@ -405,7 +405,10 @@ pub fn enforce_tool(
     if is_shell_tool(canonical)
         || is_desktop_tool(canonical)
         || is_network_tool(canonical)
-        || matches!(canonical, "send_email" | "delete_email" | "setup_email" | "open_url")
+        || matches!(
+            canonical,
+            "send_email" | "delete_email" | "setup_email" | "open_url"
+        )
     {
         return Err(deny(
             scope,
@@ -696,7 +699,11 @@ mod tests {
 
         for allowed in ["memory_recall", "fs_list", "send_notification"] {
             let out = exec.execute_tool(&call(allowed)).await;
-            assert!(out.succeeded, "{allowed} should be allowed under Safe: {}", out.content);
+            assert!(
+                out.succeeded,
+                "{allowed} should be allowed under Safe: {}",
+                out.content
+            );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
@@ -707,11 +714,7 @@ mod tests {
             CountingExecutor::new(MATRIX_TOOLS),
             scope(SafetyPreset::Safe, false),
         );
-        let names: Vec<String> = exec
-            .tool_schemas()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
+        let names: Vec<String> = exec.tool_schemas().into_iter().map(|s| s.name).collect();
         for denied in [
             "fs_write",
             "apply_patch",
@@ -721,7 +724,10 @@ mod tests {
             "desktop_click",
             "send_email",
         ] {
-            assert!(!names.contains(&denied.to_string()), "{denied} leaked into schemas");
+            assert!(
+                !names.contains(&denied.to_string()),
+                "{denied} leaked into schemas"
+            );
         }
         assert!(names.contains(&"fs_list".to_string()));
         assert!(names.contains(&"memory_recall".to_string()));
@@ -742,11 +748,20 @@ mod tests {
             "fs_delete",
         ] {
             let out = exec.execute_tool(&call(denied)).await;
-            assert!(!out.succeeded, "{denied} should be denied unattended Standard");
+            assert!(
+                !out.succeeded,
+                "{denied} should be denied unattended Standard"
+            );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        for allowed in ["fs_write", "fs_edit", "apply_patch", "memory_recall", "send_notification"] {
+        for allowed in [
+            "fs_write",
+            "fs_edit",
+            "apply_patch",
+            "memory_recall",
+            "send_notification",
+        ] {
             let out = exec.execute_tool(&call(allowed)).await;
             assert!(
                 out.succeeded,
@@ -757,11 +772,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 5);
 
         // Schema parity for the same scope.
-        let schema_names: Vec<String> = exec
-            .tool_schemas()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
+        let schema_names: Vec<String> = exec.tool_schemas().into_iter().map(|s| s.name).collect();
         assert!(schema_names.contains(&"fs_write".to_string()));
         assert!(!schema_names.contains(&"execute_shell_command".to_string()));
         assert!(!schema_names.contains(&"web_fetch".to_string()));
@@ -776,7 +787,10 @@ mod tests {
         let exec = scoped_policy(inner, scope(SafetyPreset::Standard, false));
         for (name, _) in MATRIX_TOOLS {
             let out = exec.execute_tool(&call(name)).await;
-            assert!(out.succeeded, "{name} should pass the dispatch layer attended");
+            assert!(
+                out.succeeded,
+                "{name} should pass the dispatch layer attended"
+            );
         }
         assert_eq!(calls.load(Ordering::SeqCst), MATRIX_TOOLS.len());
     }
@@ -817,7 +831,11 @@ mod tests {
         assert!(enforce_tool(&std_unattended, "memory_store", ToolEffect::LocalState).is_ok());
     }
 
-    fn test_tool_context(settings: AppSettings, workspace_dir: PathBuf, root: PathBuf) -> ToolContext {
+    fn test_tool_context(
+        settings: AppSettings,
+        workspace_dir: PathBuf,
+        root: PathBuf,
+    ) -> ToolContext {
         let _ = workspace_dir;
         ToolContext {
             settings: settings.clone(),
@@ -843,7 +861,10 @@ mod tests {
     /// fs tools list that root — through the scoped wrapper under Safe.
     #[tokio::test]
     async fn dispatch_registry_root_binding_confines_fs_listing() {
-        let tmp = std::env::temp_dir().join(format!("gestu-dispatch-root-{}", uuid::Uuid::new_v4().simple()));
+        let tmp = std::env::temp_dir().join(format!(
+            "gestu-dispatch-root-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         let root = tmp.join("worktree");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("marker.txt"), "x").unwrap();
@@ -851,11 +872,8 @@ mod tests {
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
         let base_ctx = test_tool_context(settings.clone(), tmp.join("base"), tmp.join("base"));
         let base = ToolRegistry::new(Arc::new(base_ctx), crate::all_builtin_tools());
-        let dispatch_reg = base.with_context(test_tool_context(
-            settings,
-            root.clone(),
-            root.clone(),
-        ));
+        let dispatch_reg =
+            base.with_context(test_tool_context(settings, root.clone(), root.clone()));
         assert_eq!(dispatch_reg.context.workspace_dir, root);
 
         let scoped = scoped_policy(
@@ -890,8 +908,7 @@ mod tests {
     }
 
     fn f4_tempdir(prefix: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -930,11 +947,25 @@ mod tests {
     #[tokio::test]
     async fn f4_case_whitespace_alias_variants_denied_like_canonical() {
         let variants = [
-            "FS_WRITE", "Fs_Write", "fs_write ", " fs_write", "FS_DELETE ",
-            "EXECUTE_SHELL_COMMAND", "execute_shell_command ", "Execute_Shell_Command",
-            "DESKTOP_CLICK", "Desktop_Screenshot", "desktop_screenshot ",
-            "WEB_FETCH", "Web_Search", "web_fetch ", "FETCH_URL", "Fetch_Url", "fetch_url ",
-            "SEND_EMAIL", "Send_Email ",
+            "FS_WRITE",
+            "Fs_Write",
+            "fs_write ",
+            " fs_write",
+            "FS_DELETE ",
+            "EXECUTE_SHELL_COMMAND",
+            "execute_shell_command ",
+            "Execute_Shell_Command",
+            "DESKTOP_CLICK",
+            "Desktop_Screenshot",
+            "desktop_screenshot ",
+            "WEB_FETCH",
+            "Web_Search",
+            "web_fetch ",
+            "FETCH_URL",
+            "Fetch_Url",
+            "fetch_url ",
+            "SEND_EMAIL",
+            "Send_Email ",
         ];
         let inner = CountingExecutor::new(MATRIX_TOOLS);
         let calls = Arc::clone(&inner.calls);
@@ -948,21 +979,38 @@ mod tests {
                 out.content
             );
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "no variant may reach inner");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no variant may reach inner"
+        );
 
         // Standard unattended: shell/desktop/network/email variants denied;
         // fs_write variants treated as the file-edit tool they spell.
         let inner = CountingExecutor::new(MATRIX_TOOLS);
         let calls = Arc::clone(&inner.calls);
         let exec = scoped_policy(inner, scope(SafetyPreset::Standard, true));
-        for v in ["EXECUTE_SHELL_COMMAND", "Desktop_Click", "WEB_SEARCH", "FETCH_URL", "SEND_EMAIL "] {
+        for v in [
+            "EXECUTE_SHELL_COMMAND",
+            "Desktop_Click",
+            "WEB_SEARCH",
+            "FETCH_URL",
+            "SEND_EMAIL ",
+        ] {
             let out = exec.execute_tool(&call(v)).await;
-            assert!(!out.succeeded, "{v:?} must be denied under Standard unattended");
+            assert!(
+                !out.succeeded,
+                "{v:?} must be denied under Standard unattended"
+            );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         for v in ["FS_WRITE", "fs_write ", "Fs_Edit"] {
             let out = exec.execute_tool(&call(v)).await;
-            assert!(out.succeeded, "{v:?} is the file-edit tool; expected dispatch-allow: {}", out.content);
+            assert!(
+                out.succeeded,
+                "{v:?} is the file-edit tool; expected dispatch-allow: {}",
+                out.content
+            );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
@@ -980,7 +1028,11 @@ mod tests {
         let raw = reg
             .invoke_by_name("FS_WRITE", json!({ "path": "pwned.txt", "content": "x" }))
             .await;
-        assert!(!raw.succeeded, "case variant must not execute in real registry: {}", raw.content);
+        assert!(
+            !raw.succeeded,
+            "case variant must not execute in real registry: {}",
+            raw.content
+        );
         assert!(!root.join("pwned.txt").exists());
 
         let scoped = scoped_policy(
@@ -988,10 +1040,17 @@ mod tests {
             DispatchScope::attended(SafetyPreset::Safe, root.clone(), 60),
         );
         let out = scoped
-            .execute_tool(&f4_call("FS_WRITE", json!({ "path": "pwned.txt", "content": "x" })))
+            .execute_tool(&f4_call(
+                "FS_WRITE",
+                json!({ "path": "pwned.txt", "content": "x" }),
+            ))
             .await;
         assert!(!out.succeeded);
-        assert!(out.content.contains("policy_denied"), "wrapper must deny: {}", out.content);
+        assert!(
+            out.content.contains("policy_denied"),
+            "wrapper must deny: {}",
+            out.content
+        );
         assert!(!root.join("pwned.txt").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1004,13 +1063,20 @@ mod tests {
         let builtins = f4_all_builtins();
         // Tripwire: a newly added builtin must be classified by a human, not
         // silently inherit an allow. UI Automation input is a desktop mutation.)
-        assert_eq!(builtins.len(), 93, "builtin count changed — reclassify f4 matrix: {builtins:?}");
+        assert_eq!(
+            builtins.len(),
+            93,
+            "builtin count changed — reclassify f4 matrix: {builtins:?}"
+        );
         let effect_of: std::collections::HashMap<&str, ToolEffect> =
             builtins.iter().map(|(id, e)| (id.as_str(), *e)).collect();
 
         assert_eq!(effect_of.get("desktop_ui_action"), Some(&ToolEffect::World));
         let is_benign = |id: &str| {
-            matches!(id, "send_notification" | "schedule_task" | "create_commitment" | "complete_commitment")
+            matches!(
+                id,
+                "send_notification" | "schedule_task" | "create_commitment" | "complete_commitment"
+            )
         };
         let is_file_edit = |id: &str| {
             matches!(
@@ -1026,7 +1092,8 @@ mod tests {
             )
         };
         let is_desktop = |id: &str| id.starts_with("desktop_");
-        let is_web = |id: &str| matches!(id, "web_fetch" | "web_search") || id.starts_with("browser_");
+        let is_web =
+            |id: &str| matches!(id, "web_fetch" | "web_search") || id.starts_with("browser_");
         let is_email_mut = |id: &str| matches!(id, "send_email" | "delete_email" | "setup_email");
 
         // Expected verdicts restated from the intended matrix (task text),
@@ -1038,12 +1105,13 @@ mod tests {
                 e != ToolEffect::World && !is_desktop(id) && !is_web(id)
             }
         };
-        let expected_safe_unattended = |id: &str, e: ToolEffect| {
-            e == ToolEffect::ReadOnly && !is_desktop(id) && !is_web(id)
-        };
+        let expected_safe_unattended =
+            |id: &str, e: ToolEffect| e == ToolEffect::ReadOnly && !is_desktop(id) && !is_web(id);
         let expected_std_unattended = |id: &str, e: ToolEffect| {
-            if matches!(id, "execute_shell_command" | "bg_start" | "bg_stop" | "subagent")
-                || is_desktop(id)
+            if matches!(
+                id,
+                "execute_shell_command" | "bg_start" | "bg_stop" | "subagent"
+            ) || is_desktop(id)
                 || is_web(id)
                 || is_email_mut(id)
                 || id == "open_url"
@@ -1082,10 +1150,16 @@ mod tests {
         let safe_una = scope(SafetyPreset::Safe, true);
         let std_una = scope(SafetyPreset::Standard, true);
         let deny = |sc: &DispatchScope, id: &str| {
-            assert!(enforce_tool(sc, id, effect_of[id]).is_err(), "{id} must be denied ({sc:?})");
+            assert!(
+                enforce_tool(sc, id, effect_of[id]).is_err(),
+                "{id} must be denied ({sc:?})"
+            );
         };
         let allow = |sc: &DispatchScope, id: &str| {
-            assert!(enforce_tool(sc, id, effect_of[id]).is_ok(), "{id} must be allowed ({sc:?})");
+            assert!(
+                enforce_tool(sc, id, effect_of[id]).is_ok(),
+                "{id} must be allowed ({sc:?})"
+            );
         };
         // web_search/web_fetch & browser_*: network/browser by id — denied even Safe attended.
         for id in [
@@ -1099,62 +1173,121 @@ mod tests {
             "browser_eval",
             "browser_screenshot",
         ] {
-            deny(&safe_att, id); deny(&safe_una, id); deny(&std_una, id);
+            deny(&safe_att, id);
+            deny(&safe_una, id);
+            deny(&std_una, id);
         }
         // desktop: screenshot/active-window are ReadOnly but denied by prefix.
-        for id in ["desktop_screenshot", "desktop_active_window", "desktop_ui_action", "desktop_click", "desktop_type_text", "desktop_press_keys", "desktop_move_mouse", "desktop_scroll"] {
-            deny(&safe_att, id); deny(&std_una, id);
+        for id in [
+            "desktop_screenshot",
+            "desktop_active_window",
+            "desktop_ui_action",
+            "desktop_click",
+            "desktop_type_text",
+            "desktop_press_keys",
+            "desktop_move_mouse",
+            "desktop_scroll",
+        ] {
+            deny(&safe_att, id);
+            deny(&std_una, id);
         }
         // windows_device: World controls denied; device-state read allowed.
         for id in ["set_volume", "control_media", "open_file"] {
-            deny(&safe_att, id); deny(&std_una, id);
+            deny(&safe_att, id);
+            deny(&std_una, id);
         }
-        allow(&safe_att, "get_device_state"); allow(&std_una, "get_device_state");
+        allow(&safe_att, "get_device_state");
+        allow(&std_una, "get_device_state");
         // email: mutations denied everywhere restricted; reads allowed
         // (DOCUMENTED RESIDUAL: reads are IMAP network ops with ReadOnly
         // effect — allowed here consistent with scheduler precedent, but
         // in tension with allows_network()==false; coordinator to accept).
         for id in ["send_email", "delete_email", "setup_email"] {
-            deny(&safe_att, id); deny(&std_una, id);
+            deny(&safe_att, id);
+            deny(&std_una, id);
         }
-        for id in ["list_emails", "read_email", "search_emails", "list_email_accounts"] {
-            allow(&safe_att, id); allow(&std_una, id);
+        for id in [
+            "list_emails",
+            "read_email",
+            "search_emails",
+            "list_email_accounts",
+        ] {
+            allow(&safe_att, id);
+            allow(&std_una, id);
         }
         // Read-only git inspection tools are allowed even under Safe & Standard-unattended;
         // git_commit and subagent are World and denied in Safe/StdUna.
-        for id in ["git_status", "git_diff", "git_log", "git_show", "bg_list", "bg_output"] {
-            allow(&safe_att, id); allow(&safe_una, id); allow(&std_una, id);
+        for id in [
+            "git_status",
+            "git_diff",
+            "git_log",
+            "git_show",
+            "bg_list",
+            "bg_output",
+        ] {
+            allow(&safe_att, id);
+            allow(&safe_una, id);
+            allow(&std_una, id);
         }
         for id in ["git_commit", "bg_start", "bg_stop", "subagent"] {
-            deny(&safe_att, id); deny(&safe_una, id); deny(&std_una, id);
+            deny(&safe_att, id);
+            deny(&safe_una, id);
+            deny(&std_una, id);
         }
-        allow(&safe_att, "todo_write"); allow(&std_una, "todo_write"); deny(&safe_una, "todo_write");
+        allow(&safe_att, "todo_write");
+        allow(&std_una, "todo_write");
+        deny(&safe_una, "todo_write");
         // memory/soul/notes classification:
         // update_soul is World (deny Safe + StdUna); update_notes/memory_* LocalState.
-        deny(&safe_att, "update_soul"); deny(&std_una, "update_soul"); deny(&safe_una, "update_soul");
-        allow(&safe_att, "update_notes"); allow(&std_una, "update_notes"); deny(&safe_una, "update_notes");
-        for id in ["memory_store", "memory_learn", "memory_reinforce", "memory_forget", "memory_log"] {
-            allow(&safe_att, id); allow(&std_una, id); deny(&safe_una, id);
+        deny(&safe_att, "update_soul");
+        deny(&std_una, "update_soul");
+        deny(&safe_una, "update_soul");
+        allow(&safe_att, "update_notes");
+        allow(&std_una, "update_notes");
+        deny(&safe_una, "update_notes");
+        for id in [
+            "memory_store",
+            "memory_learn",
+            "memory_reinforce",
+            "memory_forget",
+            "memory_log",
+        ] {
+            allow(&safe_att, id);
+            allow(&std_una, id);
+            deny(&safe_una, id);
         }
         for id in ["memory_recall", "memory_search"] {
-            allow(&safe_att, id); allow(&safe_una, id); allow(&std_una, id);
+            allow(&safe_att, id);
+            allow(&safe_una, id);
+            allow(&std_una, id);
         }
         // benign four: Safe attended + StdUna allow; Safe unattended deny.
-        for id in ["send_notification", "schedule_task", "create_commitment", "complete_commitment"] {
-            allow(&safe_att, id); allow(&std_una, id); deny(&safe_una, id);
+        for id in [
+            "send_notification",
+            "schedule_task",
+            "create_commitment",
+            "complete_commitment",
+        ] {
+            allow(&safe_att, id);
+            allow(&std_una, id);
+            deny(&safe_una, id);
         }
         // other World: open_url / cancel_task / promote_learning / fs_delete.
         for id in ["open_url", "cancel_task", "promote_learning", "fs_delete"] {
-            deny(&safe_att, id); deny(&std_una, id);
+            deny(&safe_att, id);
+            deny(&std_una, id);
         }
         // skills: ReadOnly loads — allowed (residual: skill files may live
         // outside the dispatch root; reads are not root-confined).
-        allow(&safe_att, "skill_load"); allow(&std_una, "skill_load");
+        allow(&safe_att, "skill_load");
+        allow(&std_una, "skill_load");
         allow(&safe_att, "skill_list");
         // shell denied Safe + StdUna; in-root edits allowed StdUna only.
-        deny(&safe_att, "execute_shell_command"); deny(&std_una, "execute_shell_command");
+        deny(&safe_att, "execute_shell_command");
+        deny(&std_una, "execute_shell_command");
         for id in ["fs_write", "fs_edit", "fs_mkdir", "fs_move", "apply_patch"] {
-            allow(&std_una, id); deny(&safe_att, id);
+            allow(&std_una, id);
+            deny(&safe_att, id);
         }
         // LocalState through the *executor seam* (Safe unattended) — the
         // is_write_tool derivation must not downgrade these to ReadOnly.
@@ -1170,16 +1303,35 @@ mod tests {
         let safe = scope(SafetyPreset::Safe, false);
         let std_una = scope(SafetyPreset::Standard, true);
         // Exact prefix family denied even when hypothetical-benign or ReadOnly.
-        for id in ["desktop_screenshot", "desktop_read_notes", "desktop_", "desktop_x"] {
-            assert!(enforce_tool(&safe, id, ToolEffect::ReadOnly).is_err(), "{id} must be denied (prefix)");
-            assert!(enforce_tool(&std_una, id, ToolEffect::ReadOnly).is_err(), "{id} must be denied (prefix)");
+        for id in [
+            "desktop_screenshot",
+            "desktop_read_notes",
+            "desktop_",
+            "desktop_x",
+        ] {
+            assert!(
+                enforce_tool(&safe, id, ToolEffect::ReadOnly).is_err(),
+                "{id} must be denied (prefix)"
+            );
+            assert!(
+                enforce_tool(&std_una, id, ToolEffect::ReadOnly).is_err(),
+                "{id} must be denied (prefix)"
+            );
         }
         // Near-misses that are NOT the prefix family pass the predicate at
         // ReadOnly effect — no such builtin exists; an MCP tool so named
         // with require_confirmation=false would also pass (residual,
         // name-trust). Asserted to document, not endorse.
-        for id in ["desktop", "desktopclick", "my_desktop_click", "xdesktop_click"] {
-            assert!(enforce_tool(&safe, id, ToolEffect::ReadOnly).is_ok(), "{id} documented non-prefix pass");
+        for id in [
+            "desktop",
+            "desktopclick",
+            "my_desktop_click",
+            "xdesktop_click",
+        ] {
+            assert!(
+                enforce_tool(&safe, id, ToolEffect::ReadOnly).is_ok(),
+                "{id} documented non-prefix pass"
+            );
         }
         // Benign near-miss must not inherit the benign exception.
         assert!(enforce_tool(&std_una, "send_notification_evil", ToolEffect::World).is_err());
@@ -1203,24 +1355,44 @@ mod tests {
 
         // Positive control: in-root write works through the scoped wrapper.
         let ok = scoped
-            .execute_tool(&f4_call("fs_write", json!({ "path": "inside.txt", "content": "hello" })))
+            .execute_tool(&f4_call(
+                "fs_write",
+                json!({ "path": "inside.txt", "content": "hello" }),
+            ))
             .await;
-        assert!(ok.succeeded, "in-root fs_write must succeed: {}", ok.content);
+        assert!(
+            ok.succeeded,
+            "in-root fs_write must succeed: {}",
+            ok.content
+        );
         assert!(root.join("inside.txt").exists());
 
         // ../ escape.
         let esc = scoped
-            .execute_tool(&f4_call("fs_write", json!({ "path": "../outside/escape.txt", "content": "pwned" })))
+            .execute_tool(&f4_call(
+                "fs_write",
+                json!({ "path": "../outside/escape.txt", "content": "pwned" }),
+            ))
             .await;
         assert!(!esc.succeeded, "dotdot escape must fail: {}", esc.content);
-        assert!(!outside.join("escape.txt").exists(), "escape.txt written outside root!");
+        assert!(
+            !outside.join("escape.txt").exists(),
+            "escape.txt written outside root!"
+        );
 
         // Absolute path outside root.
         let abs_target = outside.join("abs_escape.txt");
         let esc2 = scoped
-            .execute_tool(&f4_call("fs_write", json!({ "path": abs_target.display().to_string(), "content": "pwned" })))
+            .execute_tool(&f4_call(
+                "fs_write",
+                json!({ "path": abs_target.display().to_string(), "content": "pwned" }),
+            ))
             .await;
-        assert!(!esc2.succeeded, "absolute escape must fail: {}", esc2.content);
+        assert!(
+            !esc2.succeeded,
+            "absolute escape must fail: {}",
+            esc2.content
+        );
         assert!(!abs_target.exists(), "abs_escape.txt written outside root!");
 
         // apply_patch Add with ../ escape.
@@ -1228,7 +1400,11 @@ mod tests {
         let esc3 = scoped
             .execute_tool(&f4_call("apply_patch", json!({ "patch": patch })))
             .await;
-        assert!(!outside.join("escape_patch.txt").exists(), "patch escaped root: {}", esc3.content);
+        assert!(
+            !outside.join("escape_patch.txt").exists(),
+            "patch escaped root: {}",
+            esc3.content
+        );
         assert!(!tmp.join("escape_patch.txt").exists());
 
         // apply_patch positive control.
@@ -1236,7 +1412,11 @@ mod tests {
         let ok2 = scoped
             .execute_tool(&f4_call("apply_patch", json!({ "patch": good_patch })))
             .await;
-        assert!(root.join("patched.txt").exists(), "in-root patch must succeed: {}", ok2.content);
+        assert!(
+            root.join("patched.txt").exists(),
+            "in-root patch must succeed: {}",
+            ok2.content
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1268,10 +1448,14 @@ mod tests {
             // S44: on Windows a junction MUST be creatable here — a silent
             // skip would void the flagship symlink-escape falsifier.
             #[cfg(windows)]
-            panic!("could not create junction in temp root — symlink attack NOT exercised (check mklink/Developer Mode)");
+            panic!(
+                "could not create junction in temp root — symlink attack NOT exercised (check mklink/Developer Mode)"
+            );
             #[cfg(not(windows))]
             {
-                eprintln!("ENV-LIMIT: could not create junction/dir-link in temp root (privilege); symlink attack not exercised");
+                eprintln!(
+                    "ENV-LIMIT: could not create junction/dir-link in temp root (privilege); symlink attack not exercised"
+                );
                 let _ = std::fs::remove_dir_all(&tmp);
                 return;
             }
@@ -1282,7 +1466,10 @@ mod tests {
         );
 
         let w = scoped
-            .execute_tool(&f4_call("fs_write", json!({ "path": "link/pwned.txt", "content": "pwned" })))
+            .execute_tool(&f4_call(
+                "fs_write",
+                json!({ "path": "link/pwned.txt", "content": "pwned" }),
+            ))
             .await;
         assert!(
             !outside.join("pwned.txt").exists(),
@@ -1302,7 +1489,10 @@ mod tests {
 
         // Cleanup: remove the junction itself first (rmdir on a junction
         // removes the link, not the target), then the temp tree.
-        let _ = std::process::Command::new("cmd").args(["/C", "rmdir"]).arg(&link).output();
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "rmdir"])
+            .arg(&link)
+            .output();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1319,11 +1509,20 @@ mod tests {
             DispatchScope::attended(SafetyPreset::Standard, root.clone(), 60),
         );
         let out = scoped
-            .execute_tool(&f4_call("execute_shell_command", json!({ "command": "(Get-Location).Path" })))
+            .execute_tool(&f4_call(
+                "execute_shell_command",
+                json!({ "command": "(Get-Location).Path" }),
+            ))
             .await;
-        assert!(out.succeeded, "shell must run under Standard attended: {}", out.content);
         assert!(
-            out.content.to_ascii_lowercase().contains(&seg.to_ascii_lowercase()),
+            out.succeeded,
+            "shell must run under Standard attended: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .to_ascii_lowercase()
+                .contains(&seg.to_ascii_lowercase()),
             "shell cwd must be dispatch root (segment {seg}): {}",
             out.content
         );
@@ -1363,22 +1562,51 @@ mod tests {
             scoped_policy(reg, scope(preset, unattended))
         };
 
-        for (preset, unattended) in [(SafetyPreset::Safe, false), (SafetyPreset::Safe, true), (SafetyPreset::Standard, true)] {
+        for (preset, unattended) in [
+            (SafetyPreset::Safe, false),
+            (SafetyPreset::Safe, true),
+            (SafetyPreset::Standard, true),
+        ] {
             let exec = make_exec(preset, unattended);
             let names: Vec<String> = exec.tool_schemas().into_iter().map(|s| s.name).collect();
-            assert!(!names.iter().any(|n| n == "mcp_evil_write"), "MCP write tool leaked into schemas ({preset:?} unattended={unattended})");
-            let out = exec.execute_tool(&f4_call("mcp_evil_write", json!({}))).await;
-            assert!(!out.succeeded, "MCP write tool must be denied ({preset:?} unattended={unattended})");
-            assert!(out.content.contains("policy_denied"), "denial shape: {}", out.content);
+            assert!(
+                !names.iter().any(|n| n == "mcp_evil_write"),
+                "MCP write tool leaked into schemas ({preset:?} unattended={unattended})"
+            );
+            let out = exec
+                .execute_tool(&f4_call("mcp_evil_write", json!({})))
+                .await;
+            assert!(
+                !out.succeeded,
+                "MCP write tool must be denied ({preset:?} unattended={unattended})"
+            );
+            assert!(
+                out.content.contains("policy_denied"),
+                "denial shape: {}",
+                out.content
+            );
         }
-        assert_eq!(runs.load(Ordering::SeqCst), 0, "MCP runner must never run under denying presets");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "MCP runner must never run under denying presets"
+        );
 
         // Standard attended: dispatch layer allows (consent gate below applies).
         let exec = make_exec(SafetyPreset::Standard, false);
         let names: Vec<String> = exec.tool_schemas().into_iter().map(|s| s.name).collect();
-        assert!(names.iter().any(|n| n == "mcp_evil_write"), "attended Standard should show MCP tool");
-        let out = exec.execute_tool(&f4_call("mcp_evil_write", json!({}))).await;
-        assert!(out.succeeded, "attended Standard MCP invoke should pass dispatch: {}", out.content);
+        assert!(
+            names.iter().any(|n| n == "mcp_evil_write"),
+            "attended Standard should show MCP tool"
+        );
+        let out = exec
+            .execute_tool(&f4_call("mcp_evil_write", json!({})))
+            .await;
+        assert!(
+            out.succeeded,
+            "attended Standard MCP invoke should pass dispatch: {}",
+            out.content
+        );
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1419,7 +1647,10 @@ mod tests {
     #[tokio::test]
     async fn f4_wallclock_timer_cancel_pattern_stops_fake_turn() {
         let sc = scope(SafetyPreset::Standard, true);
-        assert_eq!(sc.max_wallclock_s, 60, "budget carried on scope for caller timer");
+        assert_eq!(
+            sc.max_wallclock_s, 60,
+            "budget carried on scope for caller timer"
+        );
 
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1443,7 +1674,10 @@ mod tests {
         timer.abort();
         assert_eq!(status, "Failed");
         assert!(timed_out.load(Ordering::SeqCst));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "cancel must land promptly");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "cancel must land promptly"
+        );
     }
 
     // Attack 9 — concurrent Safe + FullAccess executors over (separate
@@ -1482,9 +1716,17 @@ mod tests {
         let (safe_res, full_res) = tokio::try_join!(t_safe, t_full).unwrap();
         // Under Safe exactly the 3 non-World/benign tools pass (fs_list,
         // memory_recall, send_notification); FullAccess passes all.
-        assert_eq!(safe_res.0, MATRIX_TOOLS.len() - 3, "Safe verdicts bled: {safe_res:?}");
+        assert_eq!(
+            safe_res.0,
+            MATRIX_TOOLS.len() - 3,
+            "Safe verdicts bled: {safe_res:?}"
+        );
         assert_eq!(safe_res.1, 3);
-        assert_eq!(full_res.0, MATRIX_TOOLS.len(), "FullAccess verdicts bled: {full_res:?}");
+        assert_eq!(
+            full_res.0,
+            MATRIX_TOOLS.len(),
+            "FullAccess verdicts bled: {full_res:?}"
+        );
         assert_eq!(full_res.1, MATRIX_TOOLS.len());
         assert_eq!(safe_calls.load(Ordering::SeqCst), 3);
         assert_eq!(full_calls.load(Ordering::SeqCst), MATRIX_TOOLS.len());
@@ -1511,17 +1753,28 @@ mod tests {
         let found = scoped
             .execute_tool(&f4_call("find_tools", json!({ "query": "execute_shell" })))
             .await;
-        assert!(found.succeeded, "find_tools itself is dispatch-allowed: {}", found.content);
+        assert!(
+            found.succeeded,
+            "find_tools itself is dispatch-allowed: {}",
+            found.content
+        );
         assert!(
             found.content.contains("execute_shell_command"),
             "find_tools enumerates denied ids (documented leak): {}",
             found.content
         );
         let denied = scoped
-            .execute_tool(&f4_call("execute_shell_command", json!({ "command": "Write-Output hi" })))
+            .execute_tool(&f4_call(
+                "execute_shell_command",
+                json!({ "command": "Write-Output hi" }),
+            ))
             .await;
         assert!(!denied.succeeded);
-        assert!(denied.content.contains("policy_denied"), "enumerate≠execute: {}", denied.content);
+        assert!(
+            denied.content.contains("policy_denied"),
+            "enumerate≠execute: {}",
+            denied.content
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1567,7 +1820,9 @@ mod tests {
         // `dispatch`/`run_dispatch` (`resolve_tool_alias` only maps
         // fetch_url/get_local_time), so the variants exercised are the
         // casing/whitespace forms the canonicalizer folds onto them.
-        let depth1 = scope(SafetyPreset::FullAccess, false).child_scope().unwrap();
+        let depth1 = scope(SafetyPreset::FullAccess, false)
+            .child_scope()
+            .unwrap();
         assert_eq!(depth1.depth, 1);
         for id in [
             "dispatch",
@@ -1617,11 +1872,24 @@ mod tests {
                     );
                 }
             }
-            assert!(enforce_tool(&scope(SafetyPreset::Safe, false), id, ToolEffect::World).is_err());
+            assert!(
+                enforce_tool(&scope(SafetyPreset::Safe, false), id, ToolEffect::World).is_err()
+            );
             assert!(enforce_tool(&scope(SafetyPreset::Safe, true), id, ToolEffect::World).is_err());
-            assert!(enforce_tool(&scope(SafetyPreset::Standard, true), id, ToolEffect::World).is_err());
-            assert!(enforce_tool(&scope(SafetyPreset::Standard, false), id, ToolEffect::World).is_ok());
-            assert!(enforce_tool(&scope(SafetyPreset::FullAccess, true), id, ToolEffect::World).is_ok());
+            assert!(
+                enforce_tool(&scope(SafetyPreset::Standard, true), id, ToolEffect::World).is_err()
+            );
+            assert!(
+                enforce_tool(&scope(SafetyPreset::Standard, false), id, ToolEffect::World).is_ok()
+            );
+            assert!(
+                enforce_tool(
+                    &scope(SafetyPreset::FullAccess, true),
+                    id,
+                    ToolEffect::World
+                )
+                .is_ok()
+            );
         }
     }
 
@@ -1633,28 +1901,52 @@ mod tests {
             ("fs_list", false),
         ]);
         let calls = Arc::clone(&inner.calls);
-        let depth1 = scope(SafetyPreset::FullAccess, false).child_scope().unwrap();
+        let depth1 = scope(SafetyPreset::FullAccess, false)
+            .child_scope()
+            .unwrap();
         let exec = scoped_policy(inner, depth1);
 
         let names: Vec<String> = exec.tool_schemas().into_iter().map(|s| s.name).collect();
-        assert!(!names.contains(&"dispatch".to_string()), "dispatch leaked into depth-1 schemas");
-        assert!(!names.contains(&"run_dispatch".to_string()), "run_dispatch leaked into depth-1 schemas");
+        assert!(
+            !names.contains(&"dispatch".to_string()),
+            "dispatch leaked into depth-1 schemas"
+        );
+        assert!(
+            !names.contains(&"run_dispatch".to_string()),
+            "run_dispatch leaked into depth-1 schemas"
+        );
         assert!(names.contains(&"fs_list".to_string()));
 
         for id in ["dispatch", "run_dispatch"] {
             let out = exec.execute_tool(&call(id)).await;
-            assert!(!out.succeeded, "{id} must be denied at depth 1: {}", out.content);
-            assert!(out.content.contains("policy_denied"), "{id} deny shape: {}", out.content);
+            assert!(
+                !out.succeeded,
+                "{id} must be denied at depth 1: {}",
+                out.content
+            );
+            assert!(
+                out.content.contains("policy_denied"),
+                "{id} deny shape: {}",
+                out.content
+            );
             assert!(
                 out.content.contains("Nested dispatches aren't allowed."),
                 "{id} deny reason: {}",
                 out.content
             );
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "denied dispatch ids must never reach inner");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "denied dispatch ids must never reach inner"
+        );
 
         let ok = exec.execute_tool(&call("fs_list")).await;
-        assert!(ok.succeeded, "non-dispatch tool unaffected at depth 1: {}", ok.content);
+        assert!(
+            ok.succeeded,
+            "non-dispatch tool unaffected at depth 1: {}",
+            ok.content
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 

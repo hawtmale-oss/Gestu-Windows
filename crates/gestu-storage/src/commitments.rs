@@ -87,7 +87,10 @@ impl CommitmentStore {
         let _g = lock_recover(&self.lock);
         let now = chrono::Utc::now().timestamp_millis();
         let mut all = self.read();
-        if let Some(c) = all.iter_mut().find(|c| c.id == id && c.status == CommitmentStatus::Open) {
+        if let Some(c) = all
+            .iter_mut()
+            .find(|c| c.id == id && c.status == CommitmentStatus::Open)
+        {
             c.status = status;
             c.resolved_at_epoch_ms = Some(now);
             c.updated_at_epoch_ms = now;

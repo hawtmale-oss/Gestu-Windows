@@ -103,11 +103,18 @@ where
             ThinkingDepth::High => scale.high(),
             ThinkingDepth::Max => scale.max().unwrap_or_else(|| scale.high()),
         };
-        if s.is_empty() { None } else { Some(s.to_string()) }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        }
     };
 
     let chained = previous_response_id.is_some() && req.service.previous_response_id;
-    let prepped = with_current_time(&cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS), None);
+    let prepped = with_current_time(
+        &cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS),
+        None,
+    );
 
     let input_items = if chained {
         let tail = tail_after_last_response(&prepped);
@@ -194,7 +201,6 @@ where
     if !key.is_empty() {
         http_req = http_req.bearer_auth(key);
     }
-
 
     let first_byte_timeout = crate::adapters::effective_first_byte_timeout(
         req.service.is_on_device,
@@ -590,7 +596,14 @@ fn replayable_item_from_output(item: &Value) -> Option<Map<String, Value>> {
     }
     let obj = item.as_object()?;
     let mut kept = Map::new();
-    for k in ["type", "id", "summary", "encrypted_content", "content", "status"] {
+    for k in [
+        "type",
+        "id",
+        "summary",
+        "encrypted_content",
+        "content",
+        "status",
+    ] {
         if let Some(v) = obj.get(k) {
             kept.insert(k.to_string(), v.clone());
         }
@@ -644,8 +657,12 @@ fn build_replay_input(
             "assistant" => {
                 let calls = msg.tool_calls.as_deref().unwrap_or(&[]);
                 if calls.is_empty() {
-                    if reasoning_replay_required && !encrypted_replay
-                        && let Some(rc) = msg.reasoning_content.as_deref().filter(|s| !s.trim().is_empty())
+                    if reasoning_replay_required
+                        && !encrypted_replay
+                        && let Some(rc) = msg
+                            .reasoning_content
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
                     {
                         items.push(json!({
                             "type": "reasoning",
@@ -654,7 +671,12 @@ fn build_replay_input(
                     }
                     let txt = assistant_text(msg);
                     if !txt.is_empty() {
-                        items.push(assistant_message_item(&txt, false, message_phase, typed_assistant_replay));
+                        items.push(assistant_message_item(
+                            &txt,
+                            false,
+                            message_phase,
+                            typed_assistant_replay,
+                        ));
                     }
                     idx += 1;
                     continue;
@@ -670,8 +692,12 @@ fn build_replay_input(
                         }
                     }
                 }
-                if replay_items.is_empty() && !encrypted_replay
-                    && let Some(rc) = msg.reasoning_content.as_deref().filter(|s| !s.trim().is_empty())
+                if replay_items.is_empty()
+                    && !encrypted_replay
+                    && let Some(rc) = msg
+                        .reasoning_content
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
                 {
                     replay_items.push(json!({
                         "type": "reasoning",
@@ -682,9 +708,11 @@ fn build_replay_input(
                     .reasoning_content
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty())
-                    || calls
-                        .iter()
-                        .any(|c| c.responses_reasoning_items.as_ref().is_some_and(|v| !v.is_empty()));
+                    || calls.iter().any(|c| {
+                        c.responses_reasoning_items
+                            .as_ref()
+                            .is_some_and(|v| !v.is_empty())
+                    });
 
                 if replay_items.is_empty() && reasoning_replay_required && has_unreplayable_state {
                     let call_ids: HashSet<&str> = calls.iter().map(|c| c.id.as_str()).collect();
@@ -707,7 +735,12 @@ fn build_replay_input(
                     }
                     let txt = assistant_text(msg);
                     if !txt.is_empty() {
-                        items.push(assistant_message_item(&txt, false, message_phase, typed_assistant_replay));
+                        items.push(assistant_message_item(
+                            &txt,
+                            false,
+                            message_phase,
+                            typed_assistant_replay,
+                        ));
                     }
                     if !folded_lines.is_empty() {
                         items.push(json!({
@@ -720,7 +753,12 @@ fn build_replay_input(
                     items.extend(replay_items);
                     let txt = assistant_text(msg);
                     if !txt.is_empty() {
-                        items.push(assistant_message_item(&txt, true, message_phase, typed_assistant_replay));
+                        items.push(assistant_message_item(
+                            &txt,
+                            true,
+                            message_phase,
+                            typed_assistant_replay,
+                        ));
                     }
                     for c in calls {
                         items.push(function_call_input_item(c));
@@ -768,7 +806,10 @@ fn normalize_replay_item(
                 .filter(|v| v.is_array())
                 .unwrap_or_else(|| Value::Array(Vec::new())),
         );
-        out.insert("encrypted_content".to_string(), Value::String(enc.to_string()));
+        out.insert(
+            "encrypted_content".to_string(),
+            Value::String(enc.to_string()),
+        );
         Some(out)
     } else {
         let content = raw
@@ -939,7 +980,9 @@ mod tests {
             "expected preserved function_call_output item, got: {items:?}"
         );
         assert!(
-            !items.iter().any(|it| it.to_string().contains("reasoning trace for the calls below")),
+            !items.iter().any(|it| it
+                .to_string()
+                .contains("reasoning trace for the calls below")),
             "must not fold zero-reasoning Responses API tool call into synthetic user message"
         );
     }
@@ -958,7 +1001,10 @@ mod tests {
         );
 
         let history = vec![
-            make_msg(ChatRole::User, vec![MessagePart::Text("Inspect repo".into())]),
+            make_msg(
+                ChatRole::User,
+                vec![MessagePart::Text("Inspect repo".into())],
+            ),
             make_msg(
                 ChatRole::Assistant,
                 vec![

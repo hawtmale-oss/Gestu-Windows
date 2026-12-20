@@ -130,7 +130,9 @@ fn is_sharing_violation(err: &std::io::Error) -> bool {
 /// (`share_mode(0)`) + `instance.port`. If an existing primary instance is already running, sends
 /// `<token> ACTIVATE\n` to wake it and returns `ActivatedExisting`. Never panics if lock files
 /// cannot be created.
-pub fn acquire_or_activate(data_dir: &Path) -> (SingleInstanceOutcome, mpsc::UnboundedReceiver<()>) {
+pub fn acquire_or_activate(
+    data_dir: &Path,
+) -> (SingleInstanceOutcome, mpsc::UnboundedReceiver<()>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let _ = fs::create_dir_all(data_dir);
     let lock_path = data_dir.join("instance.lock");
@@ -217,11 +219,7 @@ pub fn acquire_or_activate(data_dir: &Path) -> (SingleInstanceOutcome, mpsc::Unb
     )
 }
 
-fn try_activate_existing_with_retry(
-    port_path: &Path,
-    attempts: usize,
-    delay: Duration,
-) -> bool {
+fn try_activate_existing_with_retry(port_path: &Path, attempts: usize, delay: Duration) -> bool {
     for attempt in 0..attempts {
         if try_activate_existing(port_path) {
             return true;

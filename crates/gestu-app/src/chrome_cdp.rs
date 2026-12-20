@@ -27,8 +27,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::browser_pane::{
-    CdpKeySpec, click_script, eval_user_script, normalize_address,
-    parse_cdp_key_spec, scroll_script, snapshot_script, type_script,
+    CdpKeySpec, click_script, eval_user_script, normalize_address, parse_cdp_key_spec,
+    scroll_script, snapshot_script, type_script,
 };
 
 const CHROME_PROFILE_DIR_NAME: &str = "chrome-debug-profile";
@@ -39,7 +39,6 @@ static NEXT_CDP_ID: AtomicU64 = AtomicU64::new(1);
 fn active_target_slot() -> &'static Mutex<Option<String>> {
     ACTIVE_TARGET_ID.get_or_init(|| Mutex::new(None))
 }
-
 
 fn cdp_http_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -297,7 +296,10 @@ async fn resolve_active_tab(port: u16) -> Result<ChromeTabInfo, String> {
     let client = cdp_http_client();
     let tabs = list_page_tabs(&client, port).await?;
     if let Some(id) = gestu_tools::control::tab() {
-        return tabs.into_iter().find(|t|t.id==id).ok_or_else(||"The requested browser tab is no longer open.".into());
+        return tabs
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| "The requested browser tab is no longer open.".into());
     }
     let wanted = active_target_slot().lock().ok().and_then(|g| g.clone());
     if let Some(id) = wanted
@@ -326,7 +328,10 @@ struct CdpWsClient {
 fn validate_loopback_ws_url(ws_url: &str) -> Result<(String, u16, String), String> {
     let parsed = url::Url::parse(ws_url).map_err(|e| format!("Invalid CDP WebSocket URL: {e}"))?;
     if parsed.scheme() != "ws" {
-        return Err(format!("Unsupported CDP WebSocket scheme '{}'", parsed.scheme()));
+        return Err(format!(
+            "Unsupported CDP WebSocket scheme '{}'",
+            parsed.scheme()
+        ));
     }
     let host = parsed
         .host_str()
@@ -528,7 +533,7 @@ impl CdpWsClient {
         params: Value,
         timeout_secs: u64,
     ) -> Result<Value, String> {
-        if !matches!(params["type"].as_str(),Some("mouseReleased"|"keyUp")){
+        if !matches!(params["type"].as_str(), Some("mouseReleased" | "keyUp")) {
             gestu_tools::control::check()?;
         }
         let id = NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed);
@@ -548,7 +553,9 @@ impl CdpWsClient {
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                return Err(format!("Chrome CDP {method} timed out after {timeout_secs}s."));
+                return Err(format!(
+                    "Chrome CDP {method} timed out after {timeout_secs}s."
+                ));
             }
             let text = tokio::time::timeout(rem, self.read_text_message())
                 .await
@@ -593,10 +600,7 @@ impl CdpWsClient {
                 .unwrap_or("JavaScript exception");
             return Err(format!("Chrome page script error: {msg}"));
         }
-        Ok(res
-            .pointer("/result/value")
-            .cloned()
-            .unwrap_or(Value::Null))
+        Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
     }
 
     async fn dispatch_key_spec(&mut self, spec: &CdpKeySpec) -> Result<(), String> {
@@ -643,9 +647,7 @@ impl CdpWsClient {
     async fn wait_for_ready_state(&mut self, max_wait_ms: u64) {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(max_wait_ms);
         while tokio::time::Instant::now() < deadline {
-            if let Ok(v) = self
-                .eval_body("return document.readyState || '';", 3)
-                .await
+            if let Ok(v) = self.eval_body("return document.readyState || '';", 3).await
                 && matches!(v.as_str(), Some("complete" | "interactive"))
             {
                 self.settle().await;
@@ -688,7 +690,10 @@ impl CdpWsClient {
     }
 }
 
-async fn connect_active_tab(settings: &AppSettings, data_dir: &Path) -> Result<(u16, ChromeTabInfo, CdpWsClient), String> {
+async fn connect_active_tab(
+    settings: &AppSettings,
+    data_dir: &Path,
+) -> Result<(u16, ChromeTabInfo, CdpWsClient), String> {
     let port = ensure_chrome_ready(settings, data_dir).await?;
     let tab = resolve_active_tab(port).await?;
     let ws = CdpWsClient::connect(&tab.ws_url).await?;
@@ -775,7 +780,7 @@ pub async fn click(
     text: Option<String>,
 ) -> Result<Value, String> {
     let (_port, _tab, mut ws) = connect_active_tab(settings, data_dir).await?;
-    claim_action(&mut ws,_port,&_tab,"click").await?;
+    claim_action(&mut ws, _port, &_tab, "click").await?;
     let script = click_script(index, selector.as_deref(), text.as_deref());
     match ws.eval_body(&script, 10).await {
         Ok(click_res) => {
@@ -819,17 +824,20 @@ pub async fn click(
         Err(_) => {
             // Lost acknowledgment. Observe the same target without resending input.
             ws.wait_for_ready_state(1_200).await;
-            let mut result=ws.snapshot_with_retry(2_200,35,None,false).await.unwrap_or_else(|_|json!({}));
-            result["success"]=json!(false);
-            result["error"]=json!("Click outcome unknown. Inspect before repeating.");
+            let mut result = ws
+                .snapshot_with_retry(2_200, 35, None, false)
+                .await
+                .unwrap_or_else(|_| json!({}));
+            result["success"] = json!(false);
+            result["error"] = json!("Click outcome unknown. Inspect before repeating.");
             Ok(result)
         }
     }
 }
 
-pub async fn hover(settings: &AppSettings, data_dir: &Path, script: &str) -> Result<Value,String> {
+pub async fn hover(settings: &AppSettings, data_dir: &Path, script: &str) -> Result<Value, String> {
     let (port, tab, mut ws) = connect_active_tab(settings, data_dir).await?;
-    claim_action(&mut ws,port,&tab,"hover").await?;
+    claim_action(&mut ws, port, &tab, "hover").await?;
     let point = ws.eval_body(script, 10).await?;
     let params = crate::browser_pane::hover_params(&point)?;
     gestu_tools::control::check()?;
@@ -843,12 +851,15 @@ pub async fn click_at(
     action: BrowserPointerAction,
 ) -> Result<Value, String> {
     let (_port, _tab, mut ws) = connect_active_tab(settings, data_dir).await?;
-    let view = crate::vision::View::new(format!("cdp:{_port}:{}",_tab.id),ws.eval_body(crate::vision::VIEW, 3).await?)?;
-    let (mut css_x,mut css_y,drag_end) = view.coords(&action)?;
-    if let Some((lock,params))=view.motion(&action,css_x,css_y)?{
-        let image=ws.call("Page.captureScreenshot",params,3).await?;
-        let state=ws.eval_body(crate::vision::VIEW,2).await?;
-        (css_x,css_y)=view.locate(&lock,&image,&state)?;
+    let view = crate::vision::View::new(
+        format!("cdp:{_port}:{}", _tab.id),
+        ws.eval_body(crate::vision::VIEW, 3).await?,
+    )?;
+    let (mut css_x, mut css_y, drag_end) = view.coords(&action)?;
+    if let Some((lock, params)) = view.motion(&action, css_x, css_y)? {
+        let image = ws.call("Page.captureScreenshot", params, 3).await?;
+        let state = ws.eval_body(crate::vision::VIEW, 2).await?;
+        (css_x, css_y) = view.locate(&lock, &image, &state)?;
     }
 
     let button = match action.button.as_str() {
@@ -892,9 +903,9 @@ pub async fn click_at(
         .await?;
         const DRAG_STEPS: usize = 10;
         for step in 1..=DRAG_STEPS {
-            if let Err(e)=gestu_tools::control::check(){
+            if let Err(e) = gestu_tools::control::check() {
                 let _=ws.call("Input.dispatchMouseEvent",json!({"type":"mouseReleased","x":css_x,"y":css_y,"button":button,"buttons":0,"clickCount":1}),2).await;
-                return Err(e)
+                return Err(e);
             }
             let t = (step as f64) / (DRAG_STEPS as f64);
             let mx = css_x + (end_css_x - css_x) * t;
@@ -1025,14 +1036,26 @@ pub async fn click_at(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn prepare_input(settings:&AppSettings,data_dir:&Path)->Result<Value,String>{
-    let (port,tab,mut ws)=connect_active_tab(settings,data_dir).await?;
-    crate::vision::View::new(format!("cdp:{port}:{}",tab.id),ws.eval_body(crate::vision::VIEW,3).await?)?.bind()?;
+pub async fn prepare_input(settings: &AppSettings, data_dir: &Path) -> Result<Value, String> {
+    let (port, tab, mut ws) = connect_active_tab(settings, data_dir).await?;
+    crate::vision::View::new(
+        format!("cdp:{port}:{}", tab.id),
+        ws.eval_body(crate::vision::VIEW, 3).await?,
+    )?
+    .bind()?;
     Ok(json!({}))
 }
 
-async fn claim_action(ws:&mut CdpWsClient,port:u16,tab:&ChromeTabInfo,action:&str)->Result<(),String>{
-    let view=crate::vision::View::new(format!("cdp:{port}:{}",tab.id),ws.eval_body(crate::vision::VIEW,3).await?)?;
+async fn claim_action(
+    ws: &mut CdpWsClient,
+    port: u16,
+    tab: &ChromeTabInfo,
+    action: &str,
+) -> Result<(), String> {
+    let view = crate::vision::View::new(
+        format!("cdp:{port}:{}", tab.id),
+        ws.eval_body(crate::vision::VIEW, 3).await?,
+    )?;
     view.claim_action(action)
 }
 
@@ -1048,8 +1071,11 @@ pub async fn type_text(
     press_key: Option<String>,
 ) -> Result<Value, String> {
     let (_port, _tab, mut ws) = connect_active_tab(settings, data_dir).await?;
-    claim_action(&mut ws,_port,&_tab,"type_text").await?;
-    if press_key.as_deref().is_some_and(|s|parse_cdp_key_spec(s).is_none()){
+    claim_action(&mut ws, _port, &_tab, "type_text").await?;
+    if press_key
+        .as_deref()
+        .is_some_and(|s| parse_cdp_key_spec(s).is_none())
+    {
         return Err("Unsupported shortcut".into());
     }
     let has_target = index.is_some() || selector.is_some() || label.is_some();
@@ -1081,9 +1107,11 @@ pub async fn type_text(
             .await?;
     }
 
-    let key_to_send = press_key
-        .as_deref()
-        .or(if submit && !has_target { Some("Enter") } else { None });
+    let key_to_send = press_key.as_deref().or(if submit && !has_target {
+        Some("Enter")
+    } else {
+        None
+    });
     if let Some(key_name) = key_to_send
         && let Some(spec) = parse_cdp_key_spec(key_name)
     {
@@ -1110,9 +1138,12 @@ pub async fn scroll(
     selector: Option<String>,
 ) -> Result<Value, String> {
     let (_port, _tab, mut ws) = connect_active_tab(settings, data_dir).await?;
-    claim_action(&mut ws,_port,&_tab,"scroll").await?;
+    claim_action(&mut ws, _port, &_tab, "scroll").await?;
     let _ = ws
-        .eval_body(&scroll_script(&direction, amount, index, selector.as_deref()), 10)
+        .eval_body(
+            &scroll_script(&direction, amount, index, selector.as_deref()),
+            10,
+        )
         .await?;
     ws.settle().await;
     let mut snap = ws.snapshot_with_retry(2_000, 35, None, false).await?;
@@ -1143,31 +1174,41 @@ pub async fn screenshot_with_options(
     grid_overlay: bool,
 ) -> Result<Value, String> {
     let (port, tab, mut ws) = connect_active_tab(settings, data_dir).await?;
-    let view = crate::vision::View::new(format!("cdp:{port}:{}",tab.id),ws.eval_body(crate::vision::VIEW, 3).await?)?;
-    let plan = view.plan(region.as_ref(),settings.vision_overview_spec())?;
-    if let Some(mut out)=view.crop(&plan,grid_overlay,&out_dir,"chrome_cdp")?{
-        out["tab_id"]=json!(tab.id);
-        return Ok(out)
+    let view = crate::vision::View::new(
+        format!("cdp:{port}:{}", tab.id),
+        ws.eval_body(crate::vision::VIEW, 3).await?,
+    )?;
+    let plan = view.plan(region.as_ref(), settings.vision_overview_spec())?;
+    if let Some(mut out) = view.crop(&plan, grid_overlay, &out_dir, "chrome_cdp")? {
+        out["tab_id"] = json!(tab.id);
+        return Ok(out);
     }
     let url = tab.ws_url.clone();
     let params = plan.params.clone();
     let hot = view.watch(&plan.params, move || {
-        let (url,params)=(url.clone(),params.clone());
+        let (url, params) = (url.clone(), params.clone());
         async move {
-            let mut ws=CdpWsClient::connect(&url).await?;
-            let state=ws.eval_body(crate::vision::VIEW,2).await?;
-            if state["private"]==true || state["visible"]!=true {return Err("Tab paused".into())}
-            let shot=ws.call("Page.captureScreenshot",params,2).await?;
-            Ok((state,shot))
+            let mut ws = CdpWsClient::connect(&url).await?;
+            let state = ws.eval_body(crate::vision::VIEW, 2).await?;
+            if state["private"] == true || state["visible"] != true {
+                return Err("Tab paused".into());
+            }
+            let shot = ws.call("Page.captureScreenshot", params, 2).await?;
+            Ok((state, shot))
         }
     });
     let data = match hot {
-        Some(data)=>data,
-        None=>ws.call("Page.captureScreenshot",plan.params.clone(),8).await?,
+        Some(data) => data,
+        None => {
+            ws.call("Page.captureScreenshot", plan.params.clone(), 8)
+                .await?
+        }
     };
-    if !view.same(&ws.eval_body(crate::vision::VIEW,3).await?) {return Err("Document changed during capture".into())}
-    let mut out=view.finish(plan,grid_overlay,&out_dir,"chrome_cdp",data)?;
-    out["tab_id"]=json!(tab.id);
+    if !view.same(&ws.eval_body(crate::vision::VIEW, 3).await?) {
+        return Err("Document changed during capture".into());
+    }
+    let mut out = view.finish(plan, grid_overlay, &out_dir, "chrome_cdp", data)?;
+    out["tab_id"] = json!(tab.id);
     Ok(out)
 }
 
@@ -1204,7 +1245,10 @@ pub async fn manage_tabs(
             };
             let created = open_new_tab(&client, port, &target_url).await?;
             let _ = client
-                .get(format!("http://127.0.0.1:{port}/json/activate/{}", created.id))
+                .get(format!(
+                    "http://127.0.0.1:{port}/json/activate/{}",
+                    created.id
+                ))
                 .send()
                 .await;
             let refreshed = list_page_tabs(&client, port).await.unwrap_or_default();
@@ -1222,7 +1266,10 @@ pub async fn manage_tabs(
             let target = resolve_target(&tabs)
                 .ok_or_else(|| "No matching Chrome tab found to switch to.".to_string())?;
             let _ = client
-                .get(format!("http://127.0.0.1:{port}/json/activate/{}", target.id))
+                .get(format!(
+                    "http://127.0.0.1:{port}/json/activate/{}",
+                    target.id
+                ))
                 .send()
                 .await;
             if let Ok(mut g) = active_target_slot().lock() {
@@ -1307,7 +1354,8 @@ mod tests {
 
     #[test]
     fn validates_loopback_only_ws_urls() {
-        let (h, p, path) = validate_loopback_ws_url("ws://127.0.0.1:9222/devtools/page/ABC123").unwrap();
+        let (h, p, path) =
+            validate_loopback_ws_url("ws://127.0.0.1:9222/devtools/page/ABC123").unwrap();
         assert_eq!(h, "127.0.0.1");
         assert_eq!(p, 9222);
         assert_eq!(path, "/devtools/page/ABC123");
@@ -1372,19 +1420,29 @@ mod tests {
             assert_eq!(rpc["method"], "Runtime.evaluate");
 
             // 1. Send an unsolicited CDP event (must be skipped cleanly)
-            let ev = json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1.0 } }).to_string();
-            sock.write_all(&make_server_frame(true, 0x1, ev.as_bytes())).await.unwrap();
+            let ev = json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1.0 } })
+                .to_string();
+            sock.write_all(&make_server_frame(true, 0x1, ev.as_bytes()))
+                .await
+                .unwrap();
 
             // 2. Send our RPC reply split across TWO fragmented WebSocket frames!
             let reply = json!({ "id": id, "result": { "result": { "value": { "ok": true, "answer": 42 } } } }).to_string();
             let mid = reply.len() / 2;
-            sock.write_all(&make_server_frame(false, 0x1, &reply.as_bytes()[..mid])).await.unwrap();
-            sock.write_all(&make_server_frame(true, 0x0, &reply.as_bytes()[mid..])).await.unwrap();
+            sock.write_all(&make_server_frame(false, 0x1, &reply.as_bytes()[..mid]))
+                .await
+                .unwrap();
+            sock.write_all(&make_server_frame(true, 0x0, &reply.as_bytes()[mid..]))
+                .await
+                .unwrap();
         });
 
         let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/TEST");
         let mut client = CdpWsClient::connect(&ws_url).await.unwrap();
-        let val = client.eval_body("return { ok: true, answer: 42 };", 5).await.unwrap();
+        let val = client
+            .eval_body("return { ok: true, answer: 42 };", 5)
+            .await
+            .unwrap();
         assert_eq!(val["ok"], true);
         assert_eq!(val["answer"], 42);
         server.await.unwrap();

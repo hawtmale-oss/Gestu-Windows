@@ -1,30 +1,34 @@
-#![cfg_attr(any(not(debug_assertions), feature = "portable-preview"), windows_subsystem = "windows")]
+#![cfg_attr(
+    any(not(debug_assertions), feature = "portable-preview"),
+    windows_subsystem = "windows"
+)]
 
 mod browser_pane;
-mod vision;
-#[cfg(test)] mod control_bench;
 mod chrome_cdp;
-mod mobile_server;
-mod relay_client;
-mod personal_sync;
+#[cfg(test)]
+mod control_bench;
 mod dialogs;
+mod hugging_face;
 mod icons;
 mod inline_widget;
 mod live_widget;
+mod mobile_server;
 mod model_picker;
-mod hugging_face;
+mod personal_sync;
 mod pro_checkout;
-mod provider;
 #[cfg(test)]
 mod project_memory;
+mod provider;
+mod relay_client;
+mod state;
 mod subscription_auth_flow;
 mod svg_art;
-mod voice;
-mod widget_spec;
-mod state;
 mod theme;
 mod turn_runtime;
 mod ui;
+mod vision;
+mod voice;
+mod widget_spec;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -211,10 +215,9 @@ fn main() {
                     .unwrap_or_else(|| {
                         gestu_win::speech::catalog::default_voice().selection_key(0)
                     });
-                let default_tuning =
-                    gestu_win::speech::catalog::resolve_selection(&selection_key)
-                        .voice
-                        .default_tuning;
+                let default_tuning = gestu_win::speech::catalog::resolve_selection(&selection_key)
+                    .voice
+                    .default_tuning;
                 let noise_scale = args
                     .next()
                     .and_then(|s| s.to_string_lossy().parse::<f32>().ok())
@@ -250,8 +253,7 @@ fn main() {
         return;
     }
     let diagnostics = Arc::new(DiagnosticsLogBuffer::with_capacity(500));
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     // The stdout fmt layer is dead text in release (`windows_subsystem`),
     // so also write to a persistent daily file under the data dir. The
     // in-memory diagnostics ring remains the live in-app view.
@@ -320,52 +322,58 @@ fn main() {
     gpui_kit::application()
         .with_assets(crate::icons::GestuAssets)
         .run(move |cx| {
-        gpui_kit::init(cx);
-        register_bundled_fonts(cx);
-        let sys_dark = matches!(
-            cx.window_appearance(),
-            gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
-        );
-        let init_pal = ctrl_run.current_palette(sys_dark);
-        crate::theme::sync_gpui_theme(&init_pal, cx);
+            gpui_kit::init(cx);
+            register_bundled_fonts(cx);
+            let sys_dark = matches!(
+                cx.window_appearance(),
+                gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+            );
+            let init_pal = ctrl_run.current_palette(sys_dark);
+            crate::theme::sync_gpui_theme(&init_pal, cx);
 
-        let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(geom.x), px(geom.y)),
-                size(px(geom.width), px(geom.height)),
-            ))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(if cfg!(feature = "project-lab") {
-                    "Gestu Desktop Lab"
-                } else {
-                    "Gestu"
-                }.into()),
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(geom.x), px(geom.y)),
+                    size(px(geom.width), px(geom.height)),
+                ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(
+                        if cfg!(feature = "project-lab") {
+                            "Gestu Desktop Lab"
+                        } else {
+                            "Gestu"
+                        }
+                        .into(),
+                    ),
+                    ..Default::default()
+                }),
+                focus: !ctrl_run.start_minimized,
+                show: !ctrl_run.start_minimized,
+                app_id: Some("ca.gestu.app".into()),
+                window_min_size: Some(size(
+                    px(WindowGeometry::MIN_WIDTH),
+                    px(WindowGeometry::MIN_HEIGHT),
+                )),
                 ..Default::default()
-            }),
-            focus: !ctrl_run.start_minimized,
-            show: !ctrl_run.start_minimized,
-            app_id: Some("ca.gestu.app".into()),
-            window_min_size: Some(size(px(WindowGeometry::MIN_WIDTH), px(WindowGeometry::MIN_HEIGHT))),
-            ..Default::default()
-        };
+            };
 
-        let c_win = Arc::clone(&ctrl_run);
-        if let Err(e) = gpui_kit::open_window(opts, cx, |window, cx| {
-            if !c_win.start_minimized {
-                window.activate_window();
+            let c_win = Arc::clone(&ctrl_run);
+            if let Err(e) = gpui_kit::open_window(opts, cx, |window, cx| {
+                if !c_win.start_minimized {
+                    window.activate_window();
+                }
+                cx.new(|cx| GestuShell::new(c_win, window, cx))
+            }) {
+                let msg = format!("Failed to open GPUI window: {e}");
+                eprintln!("{msg}");
+                log_startup_error(&msg);
+                if !enable_debug {
+                    gestu_win::show_error_dialog("Gestu Startup Error", &msg);
+                }
+                ctrl_run.shutdown();
+                cx.quit();
             }
-            cx.new(|cx| GestuShell::new(c_win, window, cx))
-        }) {
-            let msg = format!("Failed to open GPUI window: {e}");
-            eprintln!("{msg}");
-            log_startup_error(&msg);
-            if !enable_debug {
-                gestu_win::show_error_dialog("Gestu Startup Error", &msg);
-            }
-            ctrl_run.shutdown();
-            cx.quit();
-        }
-    });
+        });
 
     ctrl.shutdown();
 }

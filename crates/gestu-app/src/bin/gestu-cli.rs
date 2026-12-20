@@ -56,9 +56,13 @@ fn port_file_in(
     if let Some(local) = local_appdata.filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(local).join("Gestu Data").join("debug.port"));
     }
-    user_profile
-        .filter(|s| !s.is_empty())
-        .map(|p| PathBuf::from(p).join("AppData").join("Local").join("Gestu Data").join("debug.port"))
+    user_profile.filter(|s| !s.is_empty()).map(|p| {
+        PathBuf::from(p)
+            .join("AppData")
+            .join("Local")
+            .join("Gestu Data")
+            .join("debug.port")
+    })
 }
 
 fn debug_port_file() -> Option<PathBuf> {
@@ -70,9 +74,8 @@ fn debug_port_file() -> Option<PathBuf> {
 }
 
 fn read_port_file(path: &std::path::Path) -> Result<(u16, String), String> {
-    let text = std::fs::read_to_string(path).map_err(|_| {
-        "Gestu isn't running. Start Gestu Desktop first.".to_string()
-    })?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|_| "Gestu isn't running. Start Gestu Desktop first.".to_string())?;
     let mut port = None;
     let mut token = None;
     for line in text.lines() {
@@ -93,7 +96,13 @@ struct Response {
     body: String,
 }
 
-fn http_request(port: u16, token: &str, method: &str, path: &str, body: Option<&str>) -> Result<Response, String> {
+fn http_request(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Response, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|_| "Gestu isn't running. Start Gestu Desktop first.".to_string())?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -140,7 +149,9 @@ fn http_request(port: u16, token: &str, method: &str, path: &str, body: Option<&
 
 fn server_error(body: &str) -> Option<String> {
     let v: Value = serde_json::from_str(body).ok()?;
-    v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string())
+    v.get("error")
+        .and_then(|e| e.as_str())
+        .map(|s| s.to_string())
 }
 
 #[derive(Debug, PartialEq)]
@@ -164,8 +175,17 @@ enum Command {
     Projects,
     Tasks(String),
     NeedsYou,
-    Dispatch { project_id: String, title: Option<String>, prompt: String, preset: Option<String> },
-    Approve { gate: String, id: u64, approved: bool },
+    Dispatch {
+        project_id: String,
+        title: Option<String>,
+        prompt: String,
+        preset: Option<String>,
+    },
+    Approve {
+        gate: String,
+        id: u64,
+        approved: bool,
+    },
     Goto(String),
     BrowserNavigate(String),
     BotHookUrl,
@@ -256,10 +276,7 @@ fn parse_args(args: &[String]) -> Result<(bool, Command), String> {
                     }
                 }
             }
-            if !matches!(
-                output_format.as_str(),
-                "text" | "json" | "stream-json"
-            ) {
+            if !matches!(output_format.as_str(), "text" | "json" | "stream-json") {
                 return Err(usage_line(
                     "--output-format must be text, json, or stream-json",
                 ));
@@ -284,26 +301,27 @@ fn parse_args(args: &[String]) -> Result<(bool, Command), String> {
         "projects" => Command::Projects,
         "needs-you" => Command::NeedsYou,
         "tasks" => {
-            let id = rest.get(1).ok_or_else(|| usage_line("tasks needs a project_id"))?;
+            let id = rest
+                .get(1)
+                .ok_or_else(|| usage_line("tasks needs a project_id"))?;
             Command::Tasks(id.to_string())
         }
         "goto" => {
-            let route = rest.get(1).ok_or_else(|| usage_line("goto needs a route name"))?;
+            let route = rest
+                .get(1)
+                .ok_or_else(|| usage_line("goto needs a route name"))?;
             Command::Goto(route.to_string())
         }
-        "browser" => {
-            match rest.get(1).map(|s| s.as_str()) {
-                Some("navigate") => {
-                    let url_parts: Vec<String> =
-                        rest.iter().skip(2).map(|s| s.to_string()).collect();
-                    if url_parts.is_empty() {
-                        return Err(usage_line("browser navigate needs a URL"));
-                    }
-                    Command::BrowserNavigate(url_parts.join(" "))
+        "browser" => match rest.get(1).map(|s| s.as_str()) {
+            Some("navigate") => {
+                let url_parts: Vec<String> = rest.iter().skip(2).map(|s| s.to_string()).collect();
+                if url_parts.is_empty() {
+                    return Err(usage_line("browser navigate needs a URL"));
                 }
-                _ => return Err(usage_line("browser needs a subcommand: navigate")),
+                Command::BrowserNavigate(url_parts.join(" "))
             }
-        }
+            _ => return Err(usage_line("browser needs a subcommand: navigate")),
+        },
         "bot" => match rest.get(1).map(|s| s.as_str()) {
             Some("hook-url") => Command::BotHookUrl,
             _ => return Err(usage_line("bot needs a subcommand: hook-url")),
@@ -344,7 +362,10 @@ fn parse_args(args: &[String]) -> Result<(bool, Command), String> {
             }
         }
         "approve" => {
-            let gate = rest.get(1).ok_or_else(|| usage_line("approve needs a gate"))?.to_string();
+            let gate = rest
+                .get(1)
+                .ok_or_else(|| usage_line("approve needs a gate"))?
+                .to_string();
             let id: u64 = rest
                 .get(2)
                 .and_then(|s| s.parse().ok())
@@ -365,7 +386,12 @@ fn usage_line(msg: &str) -> String {
     format!("{msg}.\n\n{USAGE}")
 }
 
-fn dispatch_body(project_id: &str, title: &Option<String>, prompt: &str, preset: &Option<String>) -> String {
+fn dispatch_body(
+    project_id: &str,
+    title: &Option<String>,
+    prompt: &str,
+    preset: &Option<String>,
+) -> String {
     let mut v = json!({ "project_id": project_id, "prompt": prompt });
     if let Some(t) = title {
         v["title"] = json!(t);
@@ -429,7 +455,10 @@ fn fmt_tasks(body: &str) -> String {
 fn fmt_needs_you(body: &str) -> String {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let approvals = v.get("approvals").and_then(|x| x.as_u64()).unwrap_or(0);
-    let reviews = v.get("awaiting_review").and_then(|x| x.as_u64()).unwrap_or(0);
+    let reviews = v
+        .get("awaiting_review")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
     if approvals == 0 && reviews == 0 {
         return "Nothing needs you. All clear.".into();
     }
@@ -523,9 +552,20 @@ fn main() {
     let result: Result<Response, String> = match &cmd {
         Command::Status => http_request(port, &token, "GET", "/health", None),
         Command::Projects => http_request(port, &token, "GET", "/projects", None),
-        Command::Tasks(pid) => http_request(port, &token, "GET", &format!("/tasks?project_id={pid}"), None),
+        Command::Tasks(pid) => http_request(
+            port,
+            &token,
+            "GET",
+            &format!("/tasks?project_id={pid}"),
+            None,
+        ),
         Command::NeedsYou => http_request(port, &token, "GET", "/needs-you", None),
-        Command::Dispatch { project_id, title, prompt, preset } => http_request(
+        Command::Dispatch {
+            project_id,
+            title,
+            prompt,
+            preset,
+        } => http_request(
             port,
             &token,
             "POST",
@@ -564,7 +604,11 @@ fn main() {
         }
     };
     if resp.status >= 400 {
-        eprintln!("{}", server_error(&resp.body).unwrap_or_else(|| format!("Gestu returned HTTP {}", resp.status)));
+        eprintln!(
+            "{}",
+            server_error(&resp.body)
+                .unwrap_or_else(|| format!("Gestu returned HTTP {}", resp.status))
+        );
         std::process::exit(1);
     }
     if json_flag {
@@ -775,7 +819,10 @@ fn list_cli_sessions(data_dir: &std::path::Path) -> Vec<PersistedCliSession> {
     out
 }
 
-fn load_cli_session(data_dir: &std::path::Path, selector: &str) -> Result<PersistedCliSession, String> {
+fn load_cli_session(
+    data_dir: &std::path::Path,
+    selector: &str,
+) -> Result<PersistedCliSession, String> {
     let trimmed = selector.trim();
     if trimmed.eq_ignore_ascii_case("last") || trimmed.eq_ignore_ascii_case("latest") {
         return list_cli_sessions(data_dir)
@@ -788,8 +835,9 @@ fn load_cli_session(data_dir: &std::path::Path, selector: &str) -> Result<Persis
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
     let path = cli_sessions_dir(data_dir).join(format!("{clean}.json"));
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|_| format!("Session '{trimmed}' not found. Run `gestu-cli sessions` to list saved sessions."))?;
+    let raw = std::fs::read_to_string(&path).map_err(|_| {
+        format!("Session '{trimmed}' not found. Run `gestu-cli sessions` to list saved sessions.")
+    })?;
     serde_json::from_str(&raw).map_err(|e| format!("Corrupt session '{trimmed}': {e}"))
 }
 
@@ -811,7 +859,11 @@ fn run_list_cli_sessions(json_flag: bool) -> i32 {
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "sessions": arr })).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "ok": true, "sessions": arr }))
+                .unwrap_or_default()
+        );
         return 0;
     }
     if sessions.is_empty() {
@@ -1119,8 +1171,8 @@ fn run_standalone_exec(
         return 2;
     }
 
-    let workspace = cwd
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let workspace =
+        cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let workspace = strip_verbatim_prefix(std::fs::canonicalize(&workspace).unwrap_or(workspace));
     let preset = parse_safety_preset(&preset_str);
 
@@ -1483,7 +1535,10 @@ mod tests {
 
     #[test]
     fn parse_status_and_flags() {
-        assert_eq!(parse_args(&["status".into()]).unwrap(), (false, Command::Status));
+        assert_eq!(
+            parse_args(&["status".into()]).unwrap(),
+            (false, Command::Status)
+        );
         assert_eq!(
             parse_args(&["--json".into(), "projects".into()]).unwrap(),
             (true, Command::Projects)
@@ -1496,7 +1551,14 @@ mod tests {
 
     #[test]
     fn parse_dispatch_variants() {
-        let (_, c) = parse_args(&["dispatch".into(), "p1".into(), "fix".into(), "the".into(), "bug".into()]).unwrap();
+        let (_, c) = parse_args(&[
+            "dispatch".into(),
+            "p1".into(),
+            "fix".into(),
+            "the".into(),
+            "bug".into(),
+        ])
+        .unwrap();
         assert_eq!(
             c,
             Command::Dispatch {
@@ -1507,9 +1569,16 @@ mod tests {
             }
         );
         let (_, c) = parse_args(&[
-            "dispatch".into(), "p1".into(), "--preset".into(), "safe".into(),
-            "--title".into(), "T".into(), "do".into(), "it".into(),
-        ]).unwrap();
+            "dispatch".into(),
+            "p1".into(),
+            "--preset".into(),
+            "safe".into(),
+            "--title".into(),
+            "T".into(),
+            "do".into(),
+            "it".into(),
+        ])
+        .unwrap();
         assert_eq!(
             c,
             Command::Dispatch {
@@ -1525,12 +1594,38 @@ mod tests {
 
     #[test]
     fn parse_approve_variants() {
-        let (_, c) = parse_args(&["approve".into(), "action".into(), "7".into(), "yes".into()]).unwrap();
-        assert_eq!(c, Command::Approve { gate: "action".into(), id: 7, approved: true });
-        let (_, c) = parse_args(&["approve".into(), "memory".into(), "3".into(), "no".into()]).unwrap();
-        assert_eq!(c, Command::Approve { gate: "memory".into(), id: 3, approved: false });
-        assert!(parse_args(&["approve".into(), "action".into(), "x".into(), "yes".into()]).is_err());
-        assert!(parse_args(&["approve".into(), "action".into(), "1".into(), "maybe".into()]).is_err());
+        let (_, c) =
+            parse_args(&["approve".into(), "action".into(), "7".into(), "yes".into()]).unwrap();
+        assert_eq!(
+            c,
+            Command::Approve {
+                gate: "action".into(),
+                id: 7,
+                approved: true
+            }
+        );
+        let (_, c) =
+            parse_args(&["approve".into(), "memory".into(), "3".into(), "no".into()]).unwrap();
+        assert_eq!(
+            c,
+            Command::Approve {
+                gate: "memory".into(),
+                id: 3,
+                approved: false
+            }
+        );
+        assert!(
+            parse_args(&["approve".into(), "action".into(), "x".into(), "yes".into()]).is_err()
+        );
+        assert!(
+            parse_args(&[
+                "approve".into(),
+                "action".into(),
+                "1".into(),
+                "maybe".into()
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -1558,10 +1653,15 @@ mod tests {
         assert_eq!(c, Command::BotHookUrl);
         assert!(parse_args(&["bot".into()]).is_err());
         assert!(parse_args(&["bot".into(), "status".into()]).is_err());
-        let out = fmt_bot_hook_url(r#"{"ok":true,"hook_url":"https://api.gestu.ca/relay/bot/hook/abc/<BOT_SHARED_SECRET>"}"#);
+        let out = fmt_bot_hook_url(
+            r#"{"ok":true,"hook_url":"https://api.gestu.ca/relay/bot/hook/abc/<BOT_SHARED_SECRET>"}"#,
+        );
         assert!(out.starts_with("https://api.gestu.ca/relay/bot/hook/abc/"));
         assert!(out.contains("BOT_SHARED_SECRET"));
-        assert_eq!(fmt_bot_hook_url(r#"{"ok":true}"#), "No bot hook URL available.");
+        assert_eq!(
+            fmt_bot_hook_url(r#"{"ok":true}"#),
+            "No bot hook URL available."
+        );
     }
 
     #[test]
@@ -1587,18 +1687,35 @@ mod tests {
         assert!(rows.contains("p1") && rows.contains("Alpha"), "{rows}");
         assert!(fmt_tasks(r#"{"tasks":[]}"#).contains("No jobs"));
         let t = fmt_tasks(r#"{"tasks":[{"id":"t1","title":"Fix bug","status":"queued"}]}"#);
-        assert!(t.contains("queued") && t.contains("Fix bug") && t.contains("t1"), "{t}");
-        assert!(fmt_needs_you(r#"{"approvals":0,"awaiting_review":0,"pending":[]}"#).contains("All clear"));
-        let n = fmt_needs_you(r#"{"approvals":1,"awaiting_review":2,"pending":[{"gate":"action","id":5,"summary":"Run command"}]}"#);
-        assert!(n.contains("1 waiting") && n.contains("2 ready") && n.contains("[action #5]"), "{n}");
+        assert!(
+            t.contains("queued") && t.contains("Fix bug") && t.contains("t1"),
+            "{t}"
+        );
+        assert!(
+            fmt_needs_you(r#"{"approvals":0,"awaiting_review":0,"pending":[]}"#)
+                .contains("All clear")
+        );
+        let n = fmt_needs_you(
+            r#"{"approvals":1,"awaiting_review":2,"pending":[{"gate":"action","id":5,"summary":"Run command"}]}"#,
+        );
+        assert!(
+            n.contains("1 waiting") && n.contains("2 ready") && n.contains("[action #5]"),
+            "{n}"
+        );
     }
 
     #[test]
     fn approve_outcome_text_matches_intent() {
         assert_eq!(approve_outcome_text(true, true), "Request approved.");
         assert_eq!(approve_outcome_text(false, true), "Request denied.");
-        assert_eq!(approve_outcome_text(true, false), "That request is no longer waiting.");
-        assert_eq!(approve_outcome_text(false, false), "That request is no longer waiting.");
+        assert_eq!(
+            approve_outcome_text(true, false),
+            "That request is no longer waiting."
+        );
+        assert_eq!(
+            approve_outcome_text(false, false),
+            "That request is no longer waiting."
+        );
     }
 
     #[test]
@@ -1612,8 +1729,16 @@ mod tests {
             let pretty = json_pretty(body);
             let v: Value = serde_json::from_str(&pretty).unwrap();
             assert_eq!(v, serde_json::from_str::<Value>(body).unwrap(), "{pretty}");
-            assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true), "{pretty}");
-            assert_eq!(v.get("resolved").and_then(|x| x.as_bool()), Some(resolved), "{pretty}");
+            assert_eq!(
+                v.get("ok").and_then(|x| x.as_bool()),
+                Some(true),
+                "{pretty}"
+            );
+            assert_eq!(
+                v.get("resolved").and_then(|x| x.as_bool()),
+                Some(resolved),
+                "{pretty}"
+            );
         }
         // Request body shape is also unchanged.
         assert_eq!(
@@ -1624,7 +1749,10 @@ mod tests {
 
     #[test]
     fn server_error_extraction() {
-        assert_eq!(server_error(r#"{"ok":false,"error":"nope"}"#).as_deref(), Some("nope"));
+        assert_eq!(
+            server_error(r#"{"ok":false,"error":"nope"}"#).as_deref(),
+            Some("nope")
+        );
         assert_eq!(server_error(r#"{"ok":true}"#), None);
         assert_eq!(server_error("not json"), None);
     }
@@ -1642,7 +1770,13 @@ mod tests {
         );
         assert_eq!(
             port_file_in(None, None, Some("C:\\users\\u")),
-            Some(joined(&["C:\\users\\u", "AppData", "Local", "Gestu Data", "debug.port"]))
+            Some(joined(&[
+                "C:\\users\\u",
+                "AppData",
+                "Local",
+                "Gestu Data",
+                "debug.port"
+            ]))
         );
         assert_eq!(port_file_in(Some(""), None, None), None);
         assert_eq!(port_file_in(None, None, None), None);
@@ -1701,13 +1835,25 @@ mod tests {
                 timeout_secs: 300,
             }
         );
-        assert_eq!(parse_args(&["sessions".into()]).unwrap(), (false, Command::Sessions));
-        assert!(parse_args(&["exec".into(), "--output-format".into(), "xml".into(), "hi".into()]).is_err());
+        assert_eq!(
+            parse_args(&["sessions".into()]).unwrap(),
+            (false, Command::Sessions)
+        );
+        assert!(
+            parse_args(&[
+                "exec".into(),
+                "--output-format".into(),
+                "xml".into(),
+                "hi".into()
+            ])
+            .is_err()
+        );
     }
 
     #[test]
     fn cli_sessions_persist_and_resume_latest() {
-        let dir = std::env::temp_dir().join(format!("gestu-cli-sess-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("gestu-cli-sess-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         save_cli_session(
             &dir,
@@ -1731,8 +1877,14 @@ mod tests {
                 history: Vec::new(),
             },
         );
-        assert_eq!(load_cli_session(&dir, "last").unwrap().session_id, "cli-newer");
-        assert_eq!(load_cli_session(&dir, "cli-older").unwrap().workspace, "C:\\a");
+        assert_eq!(
+            load_cli_session(&dir, "last").unwrap().session_id,
+            "cli-newer"
+        );
+        assert_eq!(
+            load_cli_session(&dir, "cli-older").unwrap().workspace,
+            "C:\\a"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -223,18 +223,26 @@ struct WindowsManifest {
 
 /// Pin the installer to the checked version, even when the stable alias rolls
 /// forward between checking for an update and clicking Download.
-pub fn parse_windows_manifest(body: &str, current: &str) -> Result<UpdateCheckResult, UpdateCheckError> {
-    let m: WindowsManifest = serde_json::from_str(body)
-        .map_err(|e| UpdateCheckError::InvalidMetadata(e.to_string()))?;
+pub fn parse_windows_manifest(
+    body: &str,
+    current: &str,
+) -> Result<UpdateCheckResult, UpdateCheckError> {
+    let m: WindowsManifest =
+        serde_json::from_str(body).map_err(|e| UpdateCheckError::InvalidMetadata(e.to_string()))?;
     let v = &m.version_name;
-    if v.split('.').count() != 3 || !v.split('.').all(|part| part.parse::<u32>()
-        .is_ok_and(|n| n.to_string() == part))
+    if v.split('.').count() != 3
+        || !v
+            .split('.')
+            .all(|part| part.parse::<u32>().is_ok_and(|n| n.to_string() == part))
         || m.versioned_msi_url != format!("https://dl.gestu.ca/Gestu-{v}.msi")
         || m.notes_url != format!("https://gestu.ca/changelog/#v{v}-win")
-        || m.size_bytes == 0 || m.sha256.len() != 64
+        || m.size_bytes == 0
+        || m.sha256.len() != 64
         || !m.sha256.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return Err(UpdateCheckError::InvalidMetadata("Invalid Windows release or installer metadata".into()));
+        return Err(UpdateCheckError::InvalidMetadata(
+            "Invalid Windows release or installer metadata".into(),
+        ));
     }
     let update_available = is_newer_version(current, v);
     Ok(UpdateCheckResult {
@@ -249,19 +257,14 @@ pub fn parse_windows_manifest(body: &str, current: &str) -> Result<UpdateCheckRe
 }
 
 /// Both startup and user-initiated checks use the Windows website channel.
-pub async fn check_for_update(current_version: &str) -> Result<UpdateCheckResult, UpdateCheckError> {
+pub async fn check_for_update(
+    current_version: &str,
+) -> Result<UpdateCheckResult, UpdateCheckError> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| UpdateCheckError::Network(e.to_string()))?;
-    check_for_update_with_options(
-        &client,
-        WINDOWS_MANIFEST,
-        current_version,
-        false,
-        true,
-    )
-    .await
+    check_for_update_with_options(&client, WINDOWS_MANIFEST, current_version, false, true).await
 }
 
 /// Checks for updates respecting Total Privacy Mode:
@@ -320,21 +323,27 @@ mod manifest_tests {
             "notesUrl":"https://gestu.ca/changelog/#v3.2.1-win"
         });
         let check = |j: &serde_json::Value, v| parse_windows_manifest(&j.to_string(), v);
-        let result = check(&json,"3.2.0").unwrap();
+        let result = check(&json, "3.2.0").unwrap();
         assert!(result.update_available);
         assert_eq!(result.msi_sha256, Some("ab".repeat(32)));
         assert!(result.msi_asset_url.unwrap().ends_with("Gestu-3.2.1.msi"));
-        assert!(!check(&json,"3.2.1").unwrap().update_available);
-        assert!(!check(&json,"3.3.0").unwrap().update_available);
+        assert!(!check(&json, "3.2.1").unwrap().update_available);
+        assert!(!check(&json, "3.3.0").unwrap().update_available);
         assert!(check(&json, "3.2.1").unwrap().msi_asset_url.is_none());
         assert!(check(&json, "3.2.2").unwrap().msi_asset_url.is_none());
-        for key in ["versionName","versionedMsiUrl","notesUrl","sha256","sizeBytes"] {
-            let mut bad=json.clone();
-            bad[key]=serde_json::json!("https://example.invalid/file.msi");
-            assert!(check(&bad,"3.2.0").is_err());
+        for key in [
+            "versionName",
+            "versionedMsiUrl",
+            "notesUrl",
+            "sha256",
+            "sizeBytes",
+        ] {
+            let mut bad = json.clone();
+            bad[key] = serde_json::json!("https://example.invalid/file.msi");
+            assert!(check(&bad, "3.2.0").is_err());
         }
-        json["versionName"]=serde_json::json!("3.2.2");
-        assert!(check(&json,"3.2.0").is_err());
+        json["versionName"] = serde_json::json!("3.2.2");
+        assert!(check(&json, "3.2.0").is_err());
     }
 
     #[tokio::test]
@@ -345,7 +354,14 @@ mod manifest_tests {
         let update = check_for_update("3.1.1").await.unwrap();
         assert!(update.update_available);
         let dest = out.join(format!("Gestu-{}.msi", update.latest));
-        download_msi(&update.msi_asset_url.unwrap(), &dest, update.msi_sha256.as_deref(), &|_, _| {}).await.unwrap();
+        download_msi(
+            &update.msi_asset_url.unwrap(),
+            &dest,
+            update.msi_sha256.as_deref(),
+            &|_, _| {},
+        )
+        .await
+        .unwrap();
         assert!(dest.metadata().unwrap().len() > 0);
     }
 }
@@ -531,7 +547,10 @@ mod tests {
     fn asset_digest_parsing_is_strict() {
         let good = format!("sha256:{}", "ab".repeat(32));
         assert_eq!(parse_asset_digest(&Some(good)), Some("ab".repeat(32)));
-        assert_eq!(parse_asset_digest(&Some("AB".repeat(32))), Some("ab".repeat(32)));
+        assert_eq!(
+            parse_asset_digest(&Some("AB".repeat(32))),
+            Some("ab".repeat(32))
+        );
         assert_eq!(parse_asset_digest(&Some("sha256:zz".into())), None);
         assert_eq!(parse_asset_digest(&Some("short".into())), None);
         assert_eq!(parse_asset_digest(&None), None);
@@ -562,11 +581,8 @@ mod tests {
             "//example.com/Gestu.msi",
             "",
         ] {
-            let out = parse_github_release_json(
-                &release_json_with_asset_url(rejected),
-                "0.1.0",
-            )
-            .expect("release parses");
+            let out = parse_github_release_json(&release_json_with_asset_url(rejected), "0.1.0")
+                .expect("release parses");
             assert_eq!(
                 out.msi_asset_url, None,
                 "non-https asset URL must be dropped: {rejected:?}"
@@ -602,7 +618,9 @@ mod tests {
 
     async fn serve_once<F>(make_response: F) -> u16
     where
-        F: Fn(tokio::net::TcpStream) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        F: Fn(
+                tokio::net::TcpStream,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
             + Clone
             + Send
             + 'static,
@@ -735,7 +753,10 @@ mod tests {
         let err = download_msi(&url, &dest2, Some(&"00".repeat(32)), &|_, _| {})
             .await
             .expect_err("mismatch must fail");
-        assert!(matches!(err, UpdateDownloadError::ChecksumMismatch { .. }), "{err:?}");
+        assert!(
+            matches!(err, UpdateDownloadError::ChecksumMismatch { .. }),
+            "{err:?}"
+        );
         assert!(!dest2.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

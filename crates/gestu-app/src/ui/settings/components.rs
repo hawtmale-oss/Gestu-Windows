@@ -11,8 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::{
     App, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::icons::{IconName, icon};
@@ -727,8 +726,7 @@ pub fn settings_slider(
                 return;
             }
             drop(state);
-            if let Some(q) =
-                slider_value_at_x(&drag_move, f32::from(ev.position.x), min, max, step)
+            if let Some(q) = slider_value_at_x(&drag_move, f32::from(ev.position.x), min, max, step)
                 && slider_emit(&drag_move, q, &change_move)
             {
                 cx.refresh_windows();
@@ -1003,9 +1001,7 @@ pub fn format_bytes(bytes: u64) -> String {
 
 pub fn open_external_url(url: &str) {
     let trimmed = url.trim();
-    if trimmed.is_empty()
-        || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
-    {
+    if trimmed.is_empty() || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://")) {
         return;
     }
     #[cfg(windows)]
@@ -1049,7 +1045,10 @@ mod tests {
         assert_eq!(quantize_slider_value(1.234, 0.0, 2.0, -1.0), 1.234);
         // Non-finite raw falls back to min; inverted range still clamps sanely.
         assert_eq!(quantize_slider_value(f32::NAN, 15.0, 720.0, 15.0), 15.0);
-        assert_eq!(quantize_slider_value(f32::INFINITY, 15.0, 720.0, 15.0), 15.0);
+        assert_eq!(
+            quantize_slider_value(f32::INFINITY, 15.0, 720.0, 15.0),
+            15.0
+        );
         assert_eq!(quantize_slider_value(5.0, 10.0, 0.0, 1.0), 5.0);
     }
 

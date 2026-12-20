@@ -183,7 +183,11 @@ fn handle_connection(
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        write_http(stream, 400, &json!({ "ok": false, "error": "Bad request line" }).to_string());
+        write_http(
+            stream,
+            400,
+            &json!({ "ok": false, "error": "Bad request line" }).to_string(),
+        );
         return;
     }
     let method = parts[0];
@@ -289,10 +293,7 @@ fn handle_connection(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             match bridge.set_theme(theme) {
-                Ok(()) => (
-                    200,
-                    json!({ "ok": true, "theme": theme }).to_string(),
-                ),
+                Ok(()) => (200, json!({ "ok": true, "theme": theme }).to_string()),
                 Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
             }
         }
@@ -306,12 +307,12 @@ fn handle_connection(
                 .or_else(|| body_json.get("tool"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let args = body_json
-                .get("args")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = body_json.get("args").cloned().unwrap_or_else(|| json!({}));
             if name.is_empty() {
-                (400, json!({ "ok": false, "error": "Missing tool name" }).to_string())
+                (
+                    400,
+                    json!({ "ok": false, "error": "Missing tool name" }).to_string(),
+                )
             } else {
                 let res = bridge.invoke_tool(name, args);
                 (200, res.to_string())
@@ -338,9 +339,18 @@ fn handle_connection(
         }
         ("GET", "/needs-you") => (200, bridge.needs_you().to_string()),
         ("POST", "/dispatch") => {
-            let project_id_str = body_json.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
-            let prompt = body_json.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-            let title = body_json.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let project_id_str = body_json
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let prompt = body_json
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let title = body_json
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let preset = body_json
                 .get("preset")
                 .and_then(|v| v.as_str())
@@ -358,10 +368,7 @@ fn handle_connection(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             match bridge.approve(gate, id, approved) {
-                Ok(resolved) => (
-                    200,
-                    json!({ "ok": true, "resolved": resolved }).to_string(),
-                ),
+                Ok(resolved) => (200, json!({ "ok": true, "resolved": resolved }).to_string()),
                 Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
             }
         }
@@ -414,11 +421,7 @@ fn is_authorized(header: Option<&str>, expected_token: &str) -> bool {
 fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
-        if k == key {
-            Some(v.to_string())
-        } else {
-            None
-        }
+        if k == key { Some(v.to_string()) } else { None }
     })
 }
 
@@ -550,7 +553,10 @@ mod tests {
             if gate == "bogus" {
                 return Err("Unknown gate 'bogus'. Use action, root, memory, plan or soul.".into());
             }
-            self.approved.lock().unwrap().push((gate.to_string(), id, approved));
+            self.approved
+                .lock()
+                .unwrap()
+                .push((gate.to_string(), id, approved));
             Ok(id == 7)
         }
     }
@@ -560,10 +566,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "gestu-dbg-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("gestu-dbg-{tag}-{}-{nanos}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         dir
     }
@@ -618,8 +622,16 @@ mod tests {
             ("GET", "/projects", None),
             ("GET", "/tasks?project_id=p1", None),
             ("GET", "/needs-you", None),
-            ("POST", "/dispatch", Some(r#"{"project_id":"p1","prompt":"hi"}"#)),
-            ("POST", "/approve", Some(r#"{"gate":"action","id":7,"approve":true}"#)),
+            (
+                "POST",
+                "/dispatch",
+                Some(r#"{"project_id":"p1","prompt":"hi"}"#),
+            ),
+            (
+                "POST",
+                "/approve",
+                Some(r#"{"gate":"action","id":7,"approve":true}"#),
+            ),
         ] {
             let (status, _) = raw(srv.port, None, method, path, body);
             assert_eq!(status, 401, "{method} {path} without token");
@@ -709,7 +721,10 @@ mod tests {
         );
         assert_eq!(status, 400);
         assert!(
-            v["error"].as_str().unwrap_or("").contains("not implemented"),
+            v["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not implemented"),
             "{v}"
         );
 
@@ -722,7 +737,10 @@ mod tests {
         );
         assert_eq!(status, 400);
         assert!(
-            v["error"].as_str().unwrap_or("").contains("not implemented"),
+            v["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not implemented"),
             "{v}"
         );
 
@@ -739,7 +757,10 @@ mod tests {
         let (status, v) = raw(srv.port, Some(&tok), "GET", "/needs-you", None);
         assert_eq!(status, 200);
         assert!(
-            v["error"].as_str().unwrap_or("").contains("not implemented"),
+            v["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not implemented"),
             "{v}"
         );
 

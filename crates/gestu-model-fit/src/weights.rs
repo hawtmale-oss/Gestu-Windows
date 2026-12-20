@@ -212,7 +212,8 @@ impl Attention {
         // account for ~20% of an MoE GGUF; keep those on GPU and spill routed experts as needed.
         let dense_share_mib = (weights_mib / 5).max(512).min(weights_mib);
         let expert_pool_mib = weights_mib.saturating_sub(dense_share_mib).max(1);
-        let avail_for_experts = gpu_budget_mib.saturating_sub(fixed_gpu_mib.saturating_add(dense_share_mib));
+        let avail_for_experts =
+            gpu_budget_mib.saturating_sub(fixed_gpu_mib.saturating_add(dense_share_mib));
         let per_layer_expert_mib = expert_pool_mib.div_ceil(self.layers);
         if avail_for_experts < per_layer_expert_mib {
             return -1;
@@ -393,7 +394,10 @@ mod tests {
         assert_eq!(m.recommended_moe_cpu_layers(20_000, 512, 0, 22_000), 0);
         // On 12 GB GPU (~9.5 GiB budget) with 20 GiB MoE -> partial -ncmoe spill.
         let spill = m.recommended_moe_cpu_layers(20_000, 512, 0, 9_500);
-        assert!((20..=36).contains(&spill), "unexpected partial spill: {spill}");
+        assert!(
+            (20..=36).contains(&spill),
+            "unexpected partial spill: {spill}"
+        );
         // On 4 GB GPU (~2.5 GiB budget) -> full -cmoe (-1).
         assert_eq!(m.recommended_moe_cpu_layers(20_000, 512, 0, 2_500), -1);
     }

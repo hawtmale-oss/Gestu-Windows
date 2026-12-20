@@ -20,8 +20,7 @@ const NET_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_EMAIL_BODY_CHARS: usize = 16_000;
 const MAX_LIST_EMAILS: usize = 50;
 
-const TOTAL_PRIVACY_EMAIL_ERR: &str =
-    "Blocked by Total Privacy Mode: email tools are disabled.";
+const TOTAL_PRIVACY_EMAIL_ERR: &str = "Blocked by Total Privacy Mode: email tools are disabled.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,7 +46,9 @@ pub struct EmailMessageDetail {
 
 pub fn validate_no_crlf(label: &str, value: &str) -> Result<String, String> {
     if value.contains('\r') || value.contains('\n') || value.contains('\0') {
-        return Err(format!("{label} must not contain CR, LF, or NUL characters"));
+        return Err(format!(
+            "{label} must not contain CR, LF, or NUL characters"
+        ));
     }
     Ok(value.trim().to_string())
 }
@@ -177,8 +178,8 @@ impl MailStream {
             .await
             .map_err(|_| format!("Timed out connecting to {host}:{port}"))?
             .map_err(|e| format!("Failed connecting to {host}:{port}: {e}"))?;
-        let connector = native_tls::TlsConnector::new()
-            .map_err(|e| format!("TLS init error: {e}"))?;
+        let connector =
+            native_tls::TlsConnector::new().map_err(|e| format!("TLS init error: {e}"))?;
         let tls = tokio::time::timeout(
             NET_TIMEOUT,
             tokio_native_tls::TlsConnector::from(connector).connect(host, tcp),
@@ -194,8 +195,8 @@ impl MailStream {
             return Ok(self);
         };
         let tcp = reader.into_inner();
-        let connector = native_tls::TlsConnector::new()
-            .map_err(|e| format!("TLS init error: {e}"))?;
+        let connector =
+            native_tls::TlsConnector::new().map_err(|e| format!("TLS init error: {e}"))?;
         let tls = tokio::time::timeout(
             NET_TIMEOUT,
             tokio_native_tls::TlsConnector::from(connector).connect(host, tcp),
@@ -241,12 +242,8 @@ impl MailStream {
     async fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
         tokio::time::timeout(NET_TIMEOUT, async {
             match self {
-                Self::Plain(r) => {
-                    write_flush_generic(r.get_mut(), data).await
-                }
-                Self::Tls(r) => {
-                    write_flush_generic(r.get_mut(), data).await
-                }
+                Self::Plain(r) => write_flush_generic(r.get_mut(), data).await,
+                Self::Tls(r) => write_flush_generic(r.get_mut(), data).await,
             }
         })
         .await
@@ -255,7 +252,10 @@ impl MailStream {
     }
 }
 
-async fn read_exact_generic<R: AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> std::io::Result<()> {
+async fn read_exact_generic<R: AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
     r.read_exact(buf).await.map(|_| ())
 }
 
@@ -550,8 +550,12 @@ fn resolve_account(ctx: &ToolContext, args: &Value) -> Result<EmailAccountConfig
 
 pub struct SetupEmailTool;
 impl Tool for SetupEmailTool {
-    fn id(&self) -> &'static str { "setup_email" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "setup_email"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -698,8 +702,12 @@ impl Tool for SetupEmailTool {
 
 pub struct ListEmailAccountsTool;
 impl Tool for ListEmailAccountsTool {
-    fn id(&self) -> &'static str { "list_email_accounts" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "list_email_accounts"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -729,8 +737,12 @@ impl Tool for ListEmailAccountsTool {
 
 pub struct ListEmailsTool;
 impl Tool for ListEmailsTool {
-    fn id(&self) -> &'static str { "list_emails" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "list_emails"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -797,8 +809,12 @@ impl Tool for ListEmailsTool {
 
 pub struct ReadEmailTool;
 impl Tool for ReadEmailTool {
-    fn id(&self) -> &'static str { "read_email" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "read_email"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -853,8 +869,12 @@ impl Tool for ReadEmailTool {
 
 pub struct SearchEmailsTool;
 impl Tool for SearchEmailsTool {
-    fn id(&self) -> &'static str { "search_emails" }
-    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn id(&self) -> &'static str {
+        "search_emails"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -924,8 +944,12 @@ impl Tool for SearchEmailsTool {
 
 pub struct SendEmailTool;
 impl Tool for SendEmailTool {
-    fn id(&self) -> &'static str { "send_email" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "send_email"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
@@ -1006,8 +1030,12 @@ impl Tool for SendEmailTool {
 
 pub struct DeleteEmailTool;
 impl Tool for DeleteEmailTool {
-    fn id(&self) -> &'static str { "delete_email" }
-    fn effect(&self) -> ToolEffect { ToolEffect::World }
+    fn id(&self) -> &'static str {
+        "delete_email"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::World
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),

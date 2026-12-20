@@ -74,9 +74,17 @@ impl OpenAiSiwcSession {
     }
 
     pub fn display_identity(&self) -> String {
-        if let Some(email) = self.account_email.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(email) = self
+            .account_email
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             email.trim().to_string()
-        } else if let Some(label) = self.account_label.as_deref().filter(|s| !s.trim().is_empty()) {
+        } else if let Some(label) = self
+            .account_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             label.trim().to_string()
         } else {
             "ChatGPT account".to_string()
@@ -229,8 +237,14 @@ pub async fn exchange_openai_siwc_code(
         .await
         .map_err(|e| format!("Failed reading OpenAI OAuth token response: {e}"))?;
     if !(200..300).contains(&status) {
-        return Err(friendly_openai_siwc_error(status, &body)
-            .unwrap_or_else(|| format!("OpenAI sign-in failed (HTTP {status}): {}", truncate_err(&body))));
+        return Err(
+            friendly_openai_siwc_error(status, &body).unwrap_or_else(|| {
+                format!(
+                    "OpenAI sign-in failed (HTTP {status}): {}",
+                    truncate_err(&body)
+                )
+            }),
+        );
     }
 
     parse_openai_token_response(&body, callback_client_id, host_id, None)
@@ -269,8 +283,14 @@ pub async fn refresh_openai_siwc_token(
         .await
         .map_err(|e| format!("Failed reading OpenAI refresh response: {e}"))?;
     if !(200..300).contains(&status) {
-        return Err(friendly_openai_siwc_error(status, &body)
-            .unwrap_or_else(|| format!("OpenAI token refresh failed (HTTP {status}): {}", truncate_err(&body))));
+        return Err(
+            friendly_openai_siwc_error(status, &body).unwrap_or_else(|| {
+                format!(
+                    "OpenAI token refresh failed (HTTP {status}): {}",
+                    truncate_err(&body)
+                )
+            }),
+        );
     }
 
     parse_openai_token_response(
@@ -742,7 +762,8 @@ mod tests {
                     )
                 } else {
                     assert!(req_str.contains("grant_type=refresh_token"));
-                    r#"{"access_token":"at_2","refresh_token":"rt_2","expires_in":3600}"#.to_string()
+                    r#"{"access_token":"at_2","refresh_token":"rt_2","expires_in":3600}"#
+                        .to_string()
                 };
                 let http = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -776,32 +797,54 @@ mod tests {
             .expect("refresh");
         assert_eq!(refreshed.access_token, "at_2");
         assert_eq!(refreshed.refresh_token, "rt_2");
-        assert_eq!(refreshed.account_email.as_deref(), Some("alice@example.com"));
+        assert_eq!(
+            refreshed.account_email.as_deref(),
+            Some("alice@example.com")
+        );
 
         // Privacy mode & master toggle gate token injection
         let settings = make_settings();
         save_openai_siwc_session(&settings, &refreshed);
-        assert_eq!(ensure_fresh_openai_siwc_token(&client, &settings).await.unwrap(), None);
+        assert_eq!(
+            ensure_fresh_openai_siwc_token(&client, &settings)
+                .await
+                .unwrap(),
+            None
+        );
         set_experimental_subscription_auth_enabled(&settings, true);
         assert_eq!(
-            ensure_fresh_openai_siwc_token(&client, &settings).await.unwrap().as_deref(),
+            ensure_fresh_openai_siwc_token(&client, &settings)
+                .await
+                .unwrap()
+                .as_deref(),
             Some("at_2")
         );
         settings.set_total_privacy_mode(true);
-        assert_eq!(ensure_fresh_openai_siwc_token(&client, &settings).await.unwrap(), None);
+        assert_eq!(
+            ensure_fresh_openai_siwc_token(&client, &settings)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
     fn friendly_siwc_errors_and_cli_presets_work() {
         assert!(
-            friendly_openai_siwc_error(403, r#"{"error":"subscription_sharing_user_not_eligible"}"#)
-                .unwrap()
-                .contains("eligible")
+            friendly_openai_siwc_error(
+                403,
+                r#"{"error":"subscription_sharing_user_not_eligible"}"#
+            )
+            .unwrap()
+            .contains("eligible")
         );
         assert!(
-            friendly_openai_siwc_error(429, r#"{"error":"subscription_sharing_usage_limit_exceeded"}"#)
-                .unwrap()
-                .contains("usage cap")
+            friendly_openai_siwc_error(
+                429,
+                r#"{"error":"subscription_sharing_usage_limit_exceeded"}"#
+            )
+            .unwrap()
+            .contains("usage cap")
         );
         assert_eq!(SUBSCRIPTION_CLI_PRESETS.len(), 3);
         let settings = make_settings();
@@ -820,9 +863,11 @@ mod tests {
             "claude -p --output-format text"
         );
         remove_subscription_instance(&settings, CLAUDE_CODE_INSTANCE_ID);
-        assert!(!settings
-            .configured_service_instances()
-            .iter()
-            .any(|i| i.instance_id == CLAUDE_CODE_INSTANCE_ID));
+        assert!(
+            !settings
+                .configured_service_instances()
+                .iter()
+                .any(|i| i.instance_id == CLAUDE_CODE_INSTANCE_ID)
+        );
     }
 }

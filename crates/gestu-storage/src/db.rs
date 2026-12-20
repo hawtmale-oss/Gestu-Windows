@@ -222,13 +222,15 @@ impl ConversationStore {
                     serde_json::to_string(&chat.shell_transcript)?,chat.pinned,chat.folder_id,
                     chat.archived,chat.pinned_notes,chat.project_id,chat.worktree_id,chat.work_task_id],
             )?;
-            if inserted == 0 { continue; }
+            if inserted == 0 {
+                continue;
+            }
             added += 1;
             let mut stmt = tx.prepare(
                 "INSERT INTO messageEntity (conversationId,orderIndex,messageJson) VALUES (?1,?2,?3)",
             )?;
             for (i, message) in chat.messages.iter().enumerate() {
-                stmt.execute(params![chat.id,i as i64,serde_json::to_string(message)?])?;
+                stmt.execute(params![chat.id, i as i64, serde_json::to_string(message)?])?;
             }
         }
         tx.commit()?;
@@ -280,7 +282,10 @@ impl ConversationStore {
                 work_task_id,
             ],
         )?;
-        tx.execute("DELETE FROM messageEntity WHERE conversationId = ?1", params![conv.id])?;
+        tx.execute(
+            "DELETE FROM messageEntity WHERE conversationId = ?1",
+            params![conv.id],
+        )?;
         {
             let mut insert_stmt = tx.prepare(
                 "INSERT INTO messageEntity (conversationId, orderIndex, messageJson)
@@ -309,8 +314,12 @@ impl ConversationStore {
         let eligible: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM conversationEntity
              WHERE id=?1 AND title=?2 AND type='chat' AND archived=0 AND createdAt=?3)",
-            params![chat,expected.title,expected.created_at],|row| row.get(0))?;
-        if !eligible { return Ok(false); }
+            params![chat, expected.title, expected.created_at],
+            |row| row.get(0),
+        )?;
+        if !eligible {
+            return Ok(false);
+        }
         let mut target = None;
         {
             // The normal history reader skips malformed rows. Reject those and
@@ -319,30 +328,45 @@ impl ConversationStore {
                 "SELECT orderIndex,messageJson FROM messageEntity WHERE conversationId=?1 ORDER BY orderIndex")?;
             let mut rows = q.query([chat])?;
             for (i, previous) in expected.messages.iter().enumerate() {
-                let Some(row) = rows.next()? else {return Ok(false)};
+                let Some(row) = rows.next()? else {
+                    return Ok(false);
+                };
                 let raw: String = row.get(1)?;
-                if row.get::<_,i64>(0)? != i as i64 ||
-                    serde_json::from_str::<PersistedMessage>(&raw)? != *previous {
+                if row.get::<_, i64>(0)? != i as i64
+                    || serde_json::from_str::<PersistedMessage>(&raw)? != *previous
+                {
                     return Ok(false);
                 }
                 if matches!(edit, PairedChatEdit::Message(idx, _) if idx == i) {
                     target = Some(raw);
                 }
             }
-            if rows.next()?.is_some(){ return Ok(false); }
+            if rows.next()?.is_some() {
+                return Ok(false);
+            }
         }
         match edit {
             PairedChatEdit::Title(title) => {
-                tx.execute("UPDATE conversationEntity SET title=?1 WHERE id=?2",params![title,chat])?;
+                tx.execute(
+                    "UPDATE conversationEntity SET title=?1 WHERE id=?2",
+                    params![title, chat],
+                )?;
             }
             PairedChatEdit::Append(id, text) => {
-                if expected.messages.iter().any(|m|m.id==id){return Ok(false);}
+                if expected.messages.iter().any(|m| m.id == id) {
+                    return Ok(false);
+                }
                 let raw = serde_json::json!({"id":id,"role":"user","content":text,"timestampEpochMs":now});
-                tx.execute("INSERT INTO messageEntity (conversationId, orderIndex, messageJson)
-                    VALUES (?1, ?2, ?3)", params![chat,expected.messages.len() as i64,raw.to_string()])?;
+                tx.execute(
+                    "INSERT INTO messageEntity (conversationId, orderIndex, messageJson)
+                    VALUES (?1, ?2, ?3)",
+                    params![chat, expected.messages.len() as i64, raw.to_string()],
+                )?;
             }
             PairedChatEdit::Message(idx, text) => {
-                let Some(raw) = target else { return Ok(false); };
+                let Some(raw) = target else {
+                    return Ok(false);
+                };
                 let i = idx as i64;
                 if let Some(text) = text {
                     let mut value: serde_json::Value = serde_json::from_str(&raw)?;
@@ -350,7 +374,10 @@ impl ConversationStore {
                     tx.execute("UPDATE messageEntity SET messageJson=?1 WHERE conversationId=?2 AND orderIndex=?3",
                         params![value.to_string(),chat,i])?;
                 } else {
-                    tx.execute("DELETE FROM messageEntity WHERE conversationId=?1 AND orderIndex=?2",params![chat,i])?;
+                    tx.execute(
+                        "DELETE FROM messageEntity WHERE conversationId=?1 AND orderIndex=?2",
+                        params![chat, i],
+                    )?;
                     // Move the tail through negative indices to avoid a
                     // transient collision on the composite primary key.
                     tx.execute("UPDATE messageEntity SET orderIndex=-orderIndex WHERE conversationId=?1 AND orderIndex>?2",params![chat,i])?;
@@ -358,7 +385,10 @@ impl ConversationStore {
                 }
             }
         }
-        tx.execute("UPDATE conversationEntity SET updatedAt=?1 WHERE id=?2",params![now,chat])?;
+        tx.execute(
+            "UPDATE conversationEntity SET updatedAt=?1 WHERE id=?2",
+            params![now, chat],
+        )?;
         tx.commit()?;
         Ok(true)
     }
@@ -395,7 +425,10 @@ impl ConversationStore {
     pub fn delete_conversation(&self, id: &str) -> Result<(), DbError> {
         let mut conn = lock_recover(&self.conn);
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM messageEntity WHERE conversationId = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM messageEntity WHERE conversationId = ?1",
+            params![id],
+        )?;
         tx.execute("DELETE FROM conversationEntity WHERE id = ?1", params![id])?;
         tx.commit()?;
         Ok(())
@@ -446,8 +479,7 @@ impl ConversationStore {
 
     pub fn get_pinned_notes(&self, id: &str) -> Result<String, DbError> {
         let conn = lock_recover(&self.conn);
-        let mut stmt =
-            conn.prepare("SELECT pinnedNotes FROM conversationEntity WHERE id = ?1")?;
+        let mut stmt = conn.prepare("SELECT pinnedNotes FROM conversationEntity WHERE id = ?1")?;
         let mut rows = stmt.query([id])?;
         if let Some(row) = rows.next()? {
             Ok(row.get::<_, String>(0)?)
@@ -658,7 +690,10 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
         let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    if !existing_cols.iter().any(|c| c.eq_ignore_ascii_case("pinned")) {
+    if !existing_cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("pinned"))
+    {
         conn.execute(
             "ALTER TABLE conversationEntity ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
             [],
@@ -668,7 +703,10 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
         .iter()
         .any(|c| c.eq_ignore_ascii_case("folderId"))
     {
-        conn.execute("ALTER TABLE conversationEntity ADD COLUMN folderId TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE conversationEntity ADD COLUMN folderId TEXT",
+            [],
+        )?;
     }
     if !existing_cols
         .iter()
@@ -692,19 +730,28 @@ fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
         .iter()
         .any(|c| c.eq_ignore_ascii_case("projectId"))
     {
-        conn.execute("ALTER TABLE conversationEntity ADD COLUMN projectId TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE conversationEntity ADD COLUMN projectId TEXT",
+            [],
+        )?;
     }
     if !existing_cols
         .iter()
         .any(|c| c.eq_ignore_ascii_case("worktreeId"))
     {
-        conn.execute("ALTER TABLE conversationEntity ADD COLUMN worktreeId TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE conversationEntity ADD COLUMN worktreeId TEXT",
+            [],
+        )?;
     }
     if !existing_cols
         .iter()
         .any(|c| c.eq_ignore_ascii_case("workTaskId"))
     {
-        conn.execute("ALTER TABLE conversationEntity ADD COLUMN workTaskId TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE conversationEntity ADD COLUMN workTaskId TEXT",
+            [],
+        )?;
     }
 
     // S13 (v6): pushedAt on workTaskEntity (fresh DBs already have it

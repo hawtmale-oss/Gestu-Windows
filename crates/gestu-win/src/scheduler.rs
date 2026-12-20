@@ -49,7 +49,12 @@ pub type CommitmentNotifyFn = Arc<dyn Fn(&Commitment) + Send + Sync>;
 /// `title`. Wired in gestu-app `AppController::initialize` to
 /// `run_scheduled_dispatch`; gestu-win stays UI/controller-agnostic.
 pub type ScheduledDispatchFn = Arc<
-    dyn Fn(String, String, Option<String>, String) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+    dyn Fn(
+            String,
+            String,
+            Option<String>,
+            String,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -123,7 +128,11 @@ pub struct UnattendedToolPolicy<E: ToolExecutor + ?Sized> {
 
 impl<E: ToolExecutor + ?Sized> UnattendedToolPolicy<E> {
     pub fn new(inner: Arc<E>, settings: AppSettings) -> Self {
-        Self { inner, settings, calls: Default::default() }
+        Self {
+            inner,
+            settings,
+            calls: Default::default(),
+        }
     }
 
     pub fn is_tool_allowed(&self, tool_name: &str) -> bool {
@@ -214,7 +223,8 @@ impl<E: ToolExecutor + ?Sized> ToolExecutor for UnattendedToolPolicy<E> {
                     duration_ms: 0,
                 };
             }
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner.execute_tool(call).await
         })
     }
@@ -282,17 +292,28 @@ pub fn spawn_scheduler_with_callbacks(
             // Leave local jobs pending while their model is paused. Never send
             // them to a cloud provider just because voice owns the local slot.
             let paused = build_unattended_candidates(&deps).first().is_some_and(|c| {
-                c.service.is_on_device && deps.engine.local_llama()
-                    .is_some_and(|engine| !engine.permits(&c.credentials.model_id))
+                c.service.is_on_device
+                    && deps
+                        .engine
+                        .local_llama()
+                        .is_some_and(|engine| !engine.permits(&c.credentials.model_id))
             });
-            let reason = "Interrupted before completion. Prior actions are unknown. Review before retrying.";
+            let reason =
+                "Interrupted before completion. Prior actions are unknown. Review before retrying.";
             for task in deps.task_store.recover_interrupted(now_ms, reason) {
                 deps.run_ledger.append(RunRecord {
-                    id: Uuid::new_v4().to_string(), task_id: Some(task.id),
-                    task_description: task.description, kind: RunKind::Scheduled,
-                    started_at_epoch_ms: task.running_since_epoch_ms, ended_at_epoch_ms: now_ms,
-                    status: RunStatus::Failed, summary: reason.into(), tool_call_count: 0,
-                    input_tokens: None, output_tokens: None, error_kind: Some("interrupted".into()),
+                    id: Uuid::new_v4().to_string(),
+                    task_id: Some(task.id),
+                    task_description: task.description,
+                    kind: RunKind::Scheduled,
+                    started_at_epoch_ms: task.running_since_epoch_ms,
+                    ended_at_epoch_ms: now_ms,
+                    status: RunStatus::Failed,
+                    summary: reason.into(),
+                    tool_call_count: 0,
+                    input_tokens: None,
+                    output_tokens: None,
+                    error_kind: Some("interrupted".into()),
                     notification_delivered: false,
                 });
             }
@@ -312,13 +333,13 @@ pub fn spawn_scheduler_with_callbacks(
                     local_hour >= hb_cfg.active_hours_start || local_hour < hb_cfg.active_hours_end
                 };
                 // Clamp before multiplying: a corrupt/huge interval_minutes must
-        // not overflow i64 (wrap → negative → heartbeat fires every loop).
-        let effective_interval_min = gestu_llm::pro::effective_heartbeat_interval_minutes(
-            hb_cfg.interval_minutes.min(100_000).max(15) as i64,
-            &deps.settings,
-            now_ms,
-        );
-        let interval_ms = effective_interval_min * 60_000;
+                // not overflow i64 (wrap → negative → heartbeat fires every loop).
+                let effective_interval_min = gestu_llm::pro::effective_heartbeat_interval_minutes(
+                    hb_cfg.interval_minutes.min(100_000).max(15) as i64,
+                    &deps.settings,
+                    now_ms,
+                );
+                let interval_ms = effective_interval_min * 60_000;
                 if in_active_hours && now_ms - hb_cfg.last_heartbeat_attempt_epoch_ms >= interval_ms
                 {
                     execute_heartbeat(&deps, conversations_db.as_deref()).await;
@@ -326,7 +347,11 @@ pub fn spawn_scheduler_with_callbacks(
             }
 
             // Sleep until earliest task or commitment wake deadline, or task-revision change
-            let task_wake = if paused { Some(now_ms + 15_000) } else { deps.task_store.next_wake_epoch_ms() };
+            let task_wake = if paused {
+                Some(now_ms + 15_000)
+            } else {
+                deps.task_store.next_wake_epoch_ms()
+            };
             let commitment_wake = if deps.settings.is_commitments_enabled() {
                 next_commitment_wake_epoch_ms(&deps.commitment_store)
             } else {
@@ -511,19 +536,24 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
         deps.task_store
             .complete_task_run(&task.id, start_ms, false, reason);
         deps.run_ledger.append(RunRecord {
-            id: Uuid::new_v4().to_string(), task_id: Some(task.id.clone()),
-            task_description: task.description.clone(), kind: RunKind::Scheduled,
-            started_at_epoch_ms: start_ms, ended_at_epoch_ms: start_ms, status: RunStatus::Failed,
-            summary: reason.into(), tool_call_count: 0, input_tokens: None, output_tokens: None,
-            error_kind: Some("no_service".into()), notification_delivered: false,
+            id: Uuid::new_v4().to_string(),
+            task_id: Some(task.id.clone()),
+            task_description: task.description.clone(),
+            kind: RunKind::Scheduled,
+            started_at_epoch_ms: start_ms,
+            ended_at_epoch_ms: start_ms,
+            status: RunStatus::Failed,
+            summary: reason.into(),
+            tool_call_count: 0,
+            input_tokens: None,
+            output_tokens: None,
+            error_kind: Some("no_service".into()),
+            notification_delivered: false,
         });
         return;
     }
 
-    let prompt_text = format!(
-        "[Scheduled Task: {}]\n{}",
-        task.description, task.prompt
-    );
+    let prompt_text = format!("[Scheduled Task: {}]\n{}", task.description, task.prompt);
     let user_msg = ChatMessage {
         id: Uuid::new_v4().to_string(),
         role: ChatRole::User,
@@ -593,8 +623,14 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
             let calls = policy.calls.load(std::sync::atomic::Ordering::Relaxed);
             // Only transient failures before any tool invocation can be replayed safely.
             use gestu_llm::stream::LlmError;
-            let transient = matches!(err, LlmError::Connection(_) | LlmError::TransientServer { .. } | LlmError::RateLimited(_));
-            deps.task_store.finish_attempt(&task.id, end_ms, false, &msg, calls == 0 && transient);
+            let transient = matches!(
+                err,
+                LlmError::Connection(_)
+                    | LlmError::TransientServer { .. }
+                    | LlmError::RateLimited(_)
+            );
+            deps.task_store
+                .finish_attempt(&task.id, end_ms, false, &msg, calls == 0 && transient);
             deps.run_ledger.append(RunRecord {
                 id: Uuid::new_v4().to_string(),
                 task_id: Some(task.id.clone()),
@@ -622,7 +658,12 @@ async fn execute_heartbeat(deps: &SchedulerDeps, conversations_db: Option<&Conve
 
     let candidates = build_unattended_candidates(deps);
     if candidates.is_empty() {
-        heartbeat_failure(deps, start_ms, "No service available for heartbeat".into(), 0);
+        heartbeat_failure(
+            deps,
+            start_ms,
+            "No service available for heartbeat".into(),
+            0,
+        );
         return;
     }
 
@@ -709,7 +750,12 @@ async fn execute_heartbeat(deps: &SchedulerDeps, conversations_db: Option<&Conve
             });
         }
         Err(err) => {
-            heartbeat_failure(deps, start_ms, err.to_string(), policy.calls.load(std::sync::atomic::Ordering::Relaxed));
+            heartbeat_failure(
+                deps,
+                start_ms,
+                err.to_string(),
+                policy.calls.load(std::sync::atomic::Ordering::Relaxed),
+            );
         }
     }
 }
@@ -720,13 +766,24 @@ fn heartbeat_failure(deps: &SchedulerDeps, start: i64, reason: String, calls: i3
     cfg.consecutive_failures = cfg.consecutive_failures.saturating_add(1);
     deps.heartbeat_store.set_config(&cfg);
     deps.heartbeat_store.append_log(HeartbeatLogEntry {
-        timestamp_epoch_ms: end, success: false, error: Some(reason.clone()),
+        timestamp_epoch_ms: end,
+        success: false,
+        error: Some(reason.clone()),
     });
     deps.run_ledger.append(RunRecord {
-        id: Uuid::new_v4().to_string(), task_id: None, task_description: "Heartbeat check".into(),
-        kind: RunKind::Heartbeat, started_at_epoch_ms: start, ended_at_epoch_ms: end,
-        status: RunStatus::Failed, summary: reason, tool_call_count: calls, input_tokens: None,
-        output_tokens: None, error_kind: Some("heartbeat_error".into()), notification_delivered: false,
+        id: Uuid::new_v4().to_string(),
+        task_id: None,
+        task_description: "Heartbeat check".into(),
+        kind: RunKind::Heartbeat,
+        started_at_epoch_ms: start,
+        ended_at_epoch_ms: end,
+        status: RunStatus::Failed,
+        summary: reason,
+        tool_call_count: calls,
+        input_tokens: None,
+        output_tokens: None,
+        error_kind: Some("heartbeat_error".into()),
+        notification_delivered: false,
     });
 }
 
@@ -830,11 +887,19 @@ pub async fn spawn_webhook_listener(
         }
     });
 
-    Some(WebhookHandle { port, token: handle_token, join })
+    Some(WebhookHandle {
+        port,
+        token: handle_token,
+        join,
+    })
 }
 
 enum WebhookRead {
-    Request { method: String, path: String, body: Vec<u8> },
+    Request {
+        method: String,
+        path: String,
+        body: Vec<u8>,
+    },
     TooLarge,
     Closed,
 }
@@ -905,20 +970,22 @@ async fn handle_webhook_connection(
     callback: Option<ScheduledDispatchFn>,
     run_ledger: Option<Arc<RunLedgerStore>>,
 ) {
-    let read = tokio::time::timeout(
-        Duration::from_secs(5),
-        read_webhook_request(&mut stream),
-    )
-    .await;
+    let read =
+        tokio::time::timeout(Duration::from_secs(5), read_webhook_request(&mut stream)).await;
     let (status, body) = match read {
         Err(_) => return, // 5s read timeout: drop the connection silently
         Ok(WebhookRead::Closed) => return,
-        Ok(WebhookRead::TooLarge) => (
-            400,
-            json!({ "error": "request too large" }).to_string(),
-        ),
+        Ok(WebhookRead::TooLarge) => (400, json!({ "error": "request too large" }).to_string()),
         Ok(WebhookRead::Request { method, path, body }) => {
-            route_webhook_trigger(&method, &path, &body, &token, callback, run_ledger.as_deref()).await
+            route_webhook_trigger(
+                &method,
+                &path,
+                &body,
+                &token,
+                callback,
+                run_ledger.as_deref(),
+            )
+            .await
         }
     };
     write_webhook_response(&mut stream, status, &body).await;
@@ -1000,9 +1067,8 @@ async fn route_webhook_trigger(
     // token, other path, other method) is a flat 404 so the listener
     // does not leak which part was wrong.
     let presented = path.strip_prefix("/trigger/");
-    let token_ok = presented.is_some_and(|p| {
-        crate::single_instance::constant_time_eq(p.as_bytes(), token.as_bytes())
-    });
+    let token_ok = presented
+        .is_some_and(|p| crate::single_instance::constant_time_eq(p.as_bytes(), token.as_bytes()));
     if method != "POST" || !token_ok {
         return (404, json!({ "error": "not found" }).to_string());
     }
@@ -1047,8 +1113,7 @@ async fn route_webhook_trigger(
                 started_ms,
                 Utc::now().timestamp_millis(),
                 RunStatus::Failed,
-                "Webhook dispatch has no dispatch callback configured; failing closed."
-                    .to_string(),
+                "Webhook dispatch has no dispatch callback configured; failing closed.".to_string(),
                 Some("dispatch_unavailable".to_string()),
             ),
         );
@@ -1141,8 +1206,10 @@ pub fn build_unattended_candidates_from_settings(
             continue;
         }
         if inst.instance_id == gestu_llm::pro::FREE_MANAGED_INSTANCE_ID
-            || settings.get_string(gestu_storage::settings::KEY_FREE_MANAGED_INSTANCE_ID)
-                .as_deref() == Some(inst.instance_id.as_str())
+            || settings
+                .get_string(gestu_storage::settings::KEY_FREE_MANAGED_INSTANCE_ID)
+                .as_deref()
+                == Some(inst.instance_id.as_str())
         {
             // A live user must opt in. Never spend trial replies on background work.
             continue;
@@ -1350,8 +1417,10 @@ mod tests {
     #[tokio::test]
     async fn bound_task_dispatches_via_callback_and_ledgers_success() {
         let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
-        let (deps, task_store, ledger) =
-            test_deps(Some(recording_callback(calls.clone(), Ok("dispatch-42".into()))));
+        let (deps, task_store, ledger) = test_deps(Some(recording_callback(
+            calls.clone(),
+            Ok("dispatch-42".into()),
+        )));
         let task = sample_task(&task_store, Some("proj-1"), Some("safe"));
 
         execute_scheduled_task(&deps, &task).await;
@@ -1395,16 +1464,22 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].status, Status::Failed);
         assert_eq!(records[0].error_kind.as_deref(), Some("dispatch_error"));
-        assert!(records[0]
-            .summary
-            .contains("That project is no longer available."));
+        assert!(
+            records[0]
+                .summary
+                .contains("That project is no longer available.")
+        );
         // Legacy executor never ran: with no configured service it would
         // have failed the task with "No configured service" and written
         // NO ledger record at all.
         assert!(!records[0].summary.contains("No configured service"));
         let stored = &task_store.list_tasks()[0];
         assert!(!stored.recent_executions[0].success);
-        assert_eq!(stored.status, TaskStatus::Completed, "failed dispatch needs review before repeating");
+        assert_eq!(
+            stored.status,
+            TaskStatus::Completed,
+            "failed dispatch needs review before repeating"
+        );
     }
 
     #[tokio::test]
@@ -1433,7 +1508,10 @@ mod tests {
 
         execute_scheduled_task(&deps, &task).await;
 
-        assert!(calls.lock().unwrap().is_empty(), "legacy path must not dispatch");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "legacy path must not dispatch"
+        );
         let rows = ledger.records();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].error_kind.as_deref(), Some("no_service"));
@@ -1444,7 +1522,9 @@ mod tests {
 
     async fn raw_http_request(port: u16, request: &[u8]) -> (u16, String) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
         let _ = stream.write_all(request).await;
         let mut resp = Vec::new();
         let _ = stream.read_to_end(&mut resp).await;
@@ -1499,8 +1579,11 @@ mod tests {
         assert_eq!(handle.token.len(), 64, "32 random bytes hex-encoded");
 
         let ok_body = r#"{"project_id":"p1","prompt":"hi there","title":"T","preset":"safe"}"#;
-        let (status, body) =
-            raw_http_request(handle.port, &trigger_request(&format!("/trigger/{}", handle.token), ok_body)).await;
+        let (status, body) = raw_http_request(
+            handle.port,
+            &trigger_request(&format!("/trigger/{}", handle.token), ok_body),
+        )
+        .await;
         assert_eq!(status, 202);
         assert_eq!(body, r#"{"task_id":"dispatch-99"}"#);
         assert_eq!(
@@ -1530,14 +1613,16 @@ mod tests {
         assert!(records[0].ended_at_epoch_ms >= records[0].started_at_epoch_ms);
 
         // Wrong token -> 404, callback untouched.
-        let (status, _) =
-            raw_http_request(handle.port, &trigger_request("/trigger/wrong-token", ok_body)).await;
+        let (status, _) = raw_http_request(
+            handle.port,
+            &trigger_request("/trigger/wrong-token", ok_body),
+        )
+        .await;
         assert_eq!(status, 404);
         assert_eq!(calls.lock().unwrap().len(), 1);
 
         // Other path -> 404.
-        let (status, _) =
-            raw_http_request(handle.port, &trigger_request("/nope", ok_body)).await;
+        let (status, _) = raw_http_request(handle.port, &trigger_request("/nope", ok_body)).await;
         assert_eq!(status, 404);
 
         // Bad JSON -> 400.
@@ -1552,7 +1637,10 @@ mod tests {
         // Missing required fields -> 400.
         let (status, _) = raw_http_request(
             handle.port,
-            &trigger_request(&format!("/trigger/{}", handle.token), r#"{"project_id":"p1"}"#),
+            &trigger_request(
+                &format!("/trigger/{}", handle.token),
+                r#"{"project_id":"p1"}"#,
+            ),
         )
         .await;
         assert_eq!(status, 400);
@@ -1597,7 +1685,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, 400);
-        assert!(resp.contains("That project is no longer available."), "got {resp}");
+        assert!(
+            resp.contains("That project is no longer available."),
+            "got {resp}"
+        );
         let records = ledger.records();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].kind, RunKind::Manual);
@@ -1605,8 +1696,10 @@ mod tests {
         assert_eq!(records[0].error_kind.as_deref(), Some("dispatch_error"));
         assert_eq!(records[0].task_id, None);
         assert_eq!(records[0].task_description, "T");
-        assert!(records[0]
-            .summary
-            .contains("That project is no longer available."));
+        assert!(
+            records[0]
+                .summary
+                .contains("That project is no longer available.")
+        );
     }
 }

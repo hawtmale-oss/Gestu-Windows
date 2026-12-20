@@ -54,8 +54,8 @@ pub fn client_area_animations_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use serde_json::{Value, json};
 
@@ -120,7 +120,14 @@ mod tests {
         assert_eq!(loaded, geom);
 
         for (width, height) in [(356., 341.), (100., 200.)] {
-            WindowsHost::save_window_geometry(&dir, WindowGeometry { width, height, ..geom });
+            WindowsHost::save_window_geometry(
+                &dir,
+                WindowGeometry {
+                    width,
+                    height,
+                    ..geom
+                },
+            );
             let restored = WindowsHost::load_window_geometry(&dir);
             assert_eq!(restored.width, width.max(WindowGeometry::MIN_WIDTH));
             assert_eq!(restored.height, height.max(WindowGeometry::MIN_HEIGHT));
@@ -164,10 +171,16 @@ mod tests {
             .write(true)
             .share_mode(0)
             .open(&lock_path);
-        assert!(dup.is_err(), "exclusive share_mode(0) must reject duplicate open");
+        assert!(
+            dup.is_err(),
+            "exclusive share_mode(0) must reject duplicate open"
+        );
 
         drop(guard);
-        assert!(!lock_path.exists(), "instance.lock must be cleaned up on drop");
+        assert!(
+            !lock_path.exists(),
+            "instance.lock must be cleaned up on drop"
+        );
         assert!(
             !dir.join("instance.port").exists(),
             "instance.port must be cleaned up on drop"
@@ -224,20 +237,28 @@ mod tests {
             .map(|h| h.join().unwrap())
             .filter(|&is_primary| is_primary)
             .count();
-        assert_eq!(primaries, 1, "exactly one concurrent launch must become primary");
+        assert_eq!(
+            primaries, 1,
+            "exactly one concurrent launch must become primary"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn toast_xml_escaping_neutralizes_xml_and_powershell_injection() {
         let escaped = crate::tray::escape_xml("A & B <tag> \"q\" 's'\x00\x07\n\t");
-        assert_eq!(escaped, "A &amp; B &lt;tag&gt; &quot;q&quot; &apos;s&apos;\n\t");
+        assert_eq!(
+            escaped,
+            "A &amp; B &lt;tag&gt; &quot;q&quot; &apos;s&apos;\n\t"
+        );
 
         let script = crate::tray::build_toast_script(
             "Title</text><text>Injected' ; Start-Process calc #",
             "Body & <script> \"x\" 'y'",
         );
-        assert!(script.contains("Title&lt;/text&gt;&lt;text&gt;Injected&apos; ; Start-Process calc #"));
+        assert!(
+            script.contains("Title&lt;/text&gt;&lt;text&gt;Injected&apos; ; Start-Process calc #")
+        );
         assert!(script.contains("Body &amp; &lt;script&gt; &quot;x&quot; &apos;y&apos;"));
         assert!(!script.contains("</text><text>Injected"));
     }
@@ -262,7 +283,9 @@ mod tests {
         });
 
         let start = std::time::Instant::now();
-        while ticks.load(Ordering::SeqCst) == 0 && start.elapsed() < std::time::Duration::from_secs(1) {
+        while ticks.load(Ordering::SeqCst) == 0
+            && start.elapsed() < std::time::Duration::from_secs(1)
+        {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(ticks.load(Ordering::SeqCst) >= 1);
@@ -275,10 +298,15 @@ mod tests {
             done_bg.store(true, Ordering::SeqCst);
         });
         let wait_start = std::time::Instant::now();
-        while !done.load(Ordering::SeqCst) && wait_start.elapsed() < std::time::Duration::from_secs(1) {
+        while !done.load(Ordering::SeqCst)
+            && wait_start.elapsed() < std::time::Duration::from_secs(1)
+        {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(done.load(Ordering::SeqCst), "tray poll loop must exit promptly on shutdown");
+        assert!(
+            done.load(Ordering::SeqCst),
+            "tray poll loop must exit promptly on shutdown"
+        );
         let _ = joiner.join();
     }
 
@@ -349,7 +377,9 @@ fn main() { println!(\"no code\"); }
 ";
         let spoken = sanitize_for_speech(rich_reply);
         assert!(spoken.contains("Morning Briefing"));
-        assert!(spoken.contains("Here is your summary with emphasis and inline_code plus a documentation link."));
+        assert!(spoken.contains(
+            "Here is your summary with emphasis and inline_code plus a documentation link."
+        ));
         assert!(spoken.contains("Check snake_case_name and old items"));
         assert!(spoken.contains("Final note chart alt"));
         assert!(!spoken.contains("JSON SHOULD NOT BE READ"));
@@ -378,16 +408,28 @@ fn main() { println!(\"no code\"); }
 See https://example.com/raw-url for details.";
         let smooth = crate::tts::prepare_conversational_speech(choppy_report);
         assert!(smooth.contains("Benchmark Results."), "got: {smooth}");
-        assert!(smooth.contains("about 55 tokens per second"), "got: {smooth}");
+        assert!(
+            smooth.contains("about 55 tokens per second"),
+            "got: {smooth}"
+        );
         assert!(smooth.contains("about $0.027"), "got: {smooth}");
         assert!(smooth.contains("29 milliseconds"), "got: {smooth}");
         assert!(smooth.contains("8 to 12"), "got: {smooth}");
         assert!(smooth.contains("browser pane"), "got: {smooth}");
-        assert!(smooth.contains("Input dispatch Mouse Event"), "got: {smooth}");
+        assert!(
+            smooth.contains("Input dispatch Mouse Event"),
+            "got: {smooth}"
+        );
         assert!(!smooth.contains('~'), "no raw tildes: {smooth}");
         assert!(!smooth.contains('—'), "no raw em dashes: {smooth}");
-        assert!(!smooth.contains("| :---"), "no markdown table rules: {smooth}");
-        assert!(!smooth.contains("https://example.com"), "no raw URLs: {smooth}");
+        assert!(
+            !smooth.contains("| :---"),
+            "no markdown table rules: {smooth}"
+        );
+        assert!(
+            !smooth.contains("https://example.com"),
+            "no raw URLs: {smooth}"
+        );
 
         let tts = WindowsTts::new();
         assert!(!tts.is_speaking());
@@ -578,7 +620,9 @@ See https://example.com/raw-url for details.";
         // Elevation via full_access_mode
         settings.set_full_access_mode(true);
         assert!(!policy.is_tool_allowed("send_email"));
-        settings.raw().put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
+        settings
+            .raw()
+            .put_bool(gestu_storage::settings::KEY_PRO_LIFETIME_UNLOCKED, true);
         for tool in ["execute_shell_command", "bg_start", "bg_stop"] {
             assert!(!policy.is_tool_allowed(tool));
         }
@@ -597,16 +641,17 @@ See https://example.com/raw-url for details.";
 
     #[test]
     fn unattended_free_never_spends_trial_even_with_cached_credential() {
+        use crate::scheduler::build_unattended_candidates_from_settings;
         use gestu_crypto::InMemorySettings;
         use gestu_llm::pro::{FREE_MANAGED_INSTANCE_ID, ProKeyProvisioner, ProManager};
         use gestu_storage::settings::{AppSettings, KEY_FREE_MANAGED_VIRTUAL_KEY};
-        use crate::scheduler::build_unattended_candidates_from_settings;
 
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
         let prov = ProKeyProvisioner::new(reqwest::Client::new());
         let pro = ProManager::new(settings.clone(), prov.clone());
         settings.set_configured_service_instances(&[gestu_storage::models::ServiceInstance {
-            instance_id: FREE_MANAGED_INSTANCE_ID.into(), service_id: "openai-compatible".into(),
+            instance_id: FREE_MANAGED_INSTANCE_ID.into(),
+            service_id: "openai-compatible".into(),
         }]);
         settings.set_current_service_id(FREE_MANAGED_INSTANCE_ID);
         let candidates = || build_unattended_candidates_from_settings(&settings, &pro);
@@ -658,7 +703,11 @@ See https://example.com/raw-url for details.";
 
         settings.set_total_privacy_mode(true);
         let private = build_unattended_candidates_from_settings(&settings, &pro);
-        assert_eq!(private.len(), 1, "Total Privacy Mode must strip remote cloud candidates");
+        assert_eq!(
+            private.len(),
+            1,
+            "Total Privacy Mode must strip remote cloud candidates"
+        );
         assert_eq!(private[0].instance_id, "local-ollama");
 
         // Dedicated Heartbeat conversation persistence

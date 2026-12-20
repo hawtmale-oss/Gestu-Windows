@@ -7,7 +7,9 @@ use tracing::warn;
 
 use crate::adapters::{StreamRequest, extract_quota_from_response, parse_retry_after_secs};
 use crate::catalog::{ReasoningEffortScale, accepts_thinking_disable_toggle, resolve_url};
-use crate::messages::{MAX_REQUEST_MESSAGE_CHARS, build_openai_messages, cap_for_request, with_current_time};
+use crate::messages::{
+    MAX_REQUEST_MESSAGE_CHARS, build_openai_messages, cap_for_request, with_current_time,
+};
 use crate::sse::{SseOrBody, read_response_sse_cancellable};
 use crate::stream::{
     LlmError, StreamAccumulator, StreamEvent, StreamingChatResponse, ThinkTagExtractor,
@@ -170,7 +172,10 @@ where
         || req.credentials.is_managed_route
         || req.credentials.is_free_managed_route;
 
-    let prepped = with_current_time(&cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS), None);
+    let prepped = with_current_time(
+        &cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS),
+        None,
+    );
     let wire_messages = build_openai_messages(
         req.service,
         &prepped,
@@ -223,7 +228,10 @@ where
             ThinkingDepth::Off => {
                 body["reasoning"] = json!({ "enabled": false });
             }
-            ThinkingDepth::Low | ThinkingDepth::Medium | ThinkingDepth::High | ThinkingDepth::Max => {
+            ThinkingDepth::Low
+            | ThinkingDepth::Medium
+            | ThinkingDepth::High
+            | ThinkingDepth::Max => {
                 if !effort.is_empty() {
                     body["reasoning"] = json!({ "effort": effort });
                 }
@@ -280,7 +288,8 @@ where
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
                     if is_free_tier {
-                        "The trial service is at its limit. Use a local model or your API key.".to_string()
+                        "The trial service is at its limit. Use a local model or your API key."
+                            .to_string()
                     } else {
                         "Your monthly Gestu Pro cloud allowance has been reached.".to_string()
                     }
@@ -292,7 +301,11 @@ where
                 quota: quota.map(Box::new),
             });
         }
-        return Err(LlmError::from_status_with_retry_after(code, err_body, retry_after));
+        return Err(LlmError::from_status_with_retry_after(
+            code,
+            err_body,
+            retry_after,
+        ));
     }
 
     let mut accumulator = StreamAccumulator::new();
@@ -341,7 +354,8 @@ where
                 return Err(parse_inline_error_value(&err_val));
             }
             let msg = whole.choices.into_iter().next().and_then(|c| c.message);
-            let raw_text = flexible_content_to_string(msg.as_ref().and_then(|m| m.content.as_ref()));
+            let raw_text =
+                flexible_content_to_string(msg.as_ref().and_then(|m| m.content.as_ref()));
             let mut reasoning_buf = msg
                 .as_ref()
                 .and_then(|m| {
@@ -379,9 +393,9 @@ where
                     let hit = u
                         .prompt_cache_hit_tokens
                         .or_else(|| u.prompt_tokens_details.and_then(|d| d.cached_tokens));
-                    let miss = u.prompt_cache_miss_tokens.or_else(|| {
-                        hit.and_then(|h| u.prompt_tokens.map(|tot| (tot - h).max(0)))
-                    });
+                    let miss = u
+                        .prompt_cache_miss_tokens
+                        .or_else(|| hit.and_then(|h| u.prompt_tokens.map(|tot| (tot - h).max(0))));
                     TokenUsage {
                         input_tokens: u.prompt_tokens,
                         output_tokens: u.completion_tokens,
@@ -407,7 +421,10 @@ where
 fn parse_inline_error_value(err_val: &Value) -> LlmError {
     let code = err_val
         .get("code")
-        .and_then(|c| c.as_u64().or_else(|| c.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|c| {
+            c.as_u64()
+                .or_else(|| c.as_str().and_then(|s| s.parse().ok()))
+        })
         .and_then(|c| u16::try_from(c).ok());
     let msg = err_val
         .get("message")

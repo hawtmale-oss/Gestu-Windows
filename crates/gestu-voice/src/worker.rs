@@ -182,7 +182,10 @@ fn generate(tts: &OfflineTts, text: &str, speed: f32) -> Result<Vec<f32>, String
 fn smooth_phrase_samples(samples: &[f32], rate: i32, silence_scale: f32) -> Vec<f32> {
     const THRESHOLD: f32 = 0.004;
     let sr = rate.max(8_000) as usize;
-    let first = samples.iter().position(|&s| s.abs() > THRESHOLD).unwrap_or(0);
+    let first = samples
+        .iter()
+        .position(|&s| s.abs() > THRESHOLD)
+        .unwrap_or(0);
     let last = samples
         .iter()
         .rposition(|&s| s.abs() > THRESHOLD)
@@ -221,8 +224,20 @@ fn is_sentence_terminator(word: &str) -> bool {
     let low = trimmed.to_ascii_lowercase();
     !matches!(
         low.as_str(),
-        "dr." | "mr." | "ms." | "mrs." | "prof." | "st." | "vs." | "etc." | "e.g." | "i.e."
-            | "no." | "fig." | "inc." | "ltd."
+        "dr."
+            | "mr."
+            | "ms."
+            | "mrs."
+            | "prof."
+            | "st."
+            | "vs."
+            | "etc."
+            | "e.g."
+            | "i.e."
+            | "no."
+            | "fig."
+            | "inc."
+            | "ltd."
     )
 }
 
@@ -355,8 +370,7 @@ impl FinalRecognizer {
             SherpaAsrKind::NemoTransducer => {
                 c.model_config.transducer.encoder = path(&dir, spec.encoder_path);
                 c.model_config.transducer.decoder = path(&dir, spec.decoder_path);
-                c.model_config.transducer.joiner =
-                    spec.joiner_path.and_then(|j| path(&dir, j));
+                c.model_config.transducer.joiner = spec.joiner_path.and_then(|j| path(&dir, j));
                 c.model_config.model_type = Some("nemo_transducer".into());
             }
         }
@@ -477,7 +491,10 @@ pub fn run_with_options(mode: &str, root: &Path, opts: &SpeakOptions) -> Result<
                 }
             }
             if !endpoint {
-                return Err(format!("No endpoint detected (partial: {:?}).", listener.partial));
+                return Err(format!(
+                    "No endpoint detected (partial: {:?}).",
+                    listener.partial
+                ));
             }
             let text = finish(root, listener.partial, rate, &speech)?;
             println!("FINAL:{text}");
@@ -487,12 +504,16 @@ pub fn run_with_options(mode: &str, root: &Path, opts: &SpeakOptions) -> Result<
             Ok(())
         }
         "listen" => session::listen(root, session::SessionStart::Once, &ListenOptions::default()),
-        "voice-chat" => {
-            session::listen(root, session::SessionStart::VoiceChat, &ListenOptions::default())
-        }
-        "hands-free" => {
-            session::listen(root, session::SessionStart::HandsFree, &ListenOptions::default())
-        }
+        "voice-chat" => session::listen(
+            root,
+            session::SessionStart::VoiceChat,
+            &ListenOptions::default(),
+        ),
+        "hands-free" => session::listen(
+            root,
+            session::SessionStart::HandsFree,
+            &ListenOptions::default(),
+        ),
         "speak" => {
             // Initialize synthesis while the parent is waiting for the model response.
             let (tts, sid) = build_tts(root, opts)?;
@@ -501,7 +522,9 @@ pub fn run_with_options(mode: &str, root: &Path, opts: &SpeakOptions) -> Result<
                 .take(128 * 1024)
                 .read_to_string(&mut text)
                 .map_err(|e| e.to_string())?;
-            if text.trim().is_empty() { return Ok(()); }
+            if text.trim().is_empty() {
+                return Ok(());
+            }
             let chunks = phrases(&text);
             let silence = opts.tuning.clamped().silence_scale;
             audio::play(
@@ -533,7 +556,8 @@ mod tests {
         let root = std::path::PathBuf::from(std::env::var_os("GESTU_TEST_PACK").unwrap());
         let voice = jenny(&root).unwrap();
         let rate = voice.sample_rate();
-        let mut listener = Listener::new(&root, ListenOptions::default().pause_timeout_secs).unwrap();
+        let mut listener =
+            Listener::new(&root, ListenOptions::default().pause_timeout_secs).unwrap();
         for (text, event) in [
             ("Hey Gestu", "CONTROL:AWAKE"),
             ("Stop talking", "CONTROL:INTERRUPT"),
@@ -597,7 +621,8 @@ mod tests {
         }
         wav.finalize().unwrap();
         drop(tts);
-        let mut listener = Listener::new(&root, ListenOptions::default().pause_timeout_secs).unwrap();
+        let mut listener =
+            Listener::new(&root, ListenOptions::default().pause_timeout_secs).unwrap();
         let mut speech = vec![0.; rate as usize / 3];
         speech.extend(audio);
         speech.extend(vec![0.; rate as usize * 3]);

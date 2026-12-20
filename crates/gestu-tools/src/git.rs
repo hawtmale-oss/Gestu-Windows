@@ -790,7 +790,9 @@ mod tests {
         assert!(is_gestu_worktree_status_line("?? .gestu-worktrees/"));
         // Real user changes still count as dirty.
         assert!(!is_gestu_worktree_status_line("?? phone-pm-test.txt"));
-        assert!(!is_gestu_worktree_status_line(" M crates/gestu-app/src/state.rs"));
+        assert!(!is_gestu_worktree_status_line(
+            " M crates/gestu-app/src/state.rs"
+        ));
         assert!(!is_gestu_worktree_status_line(
             "?? .gestu-worktrees-backup/file.txt"
         ));
@@ -933,9 +935,7 @@ mod tests {
         );
         // Diff against the pre-change commit still shows the kept work.
         let parent = run_git_ok(&repo, &["rev-parse", "HEAD~1"]);
-        assert!(diff_text(&repo, Some(&parent))
-            .unwrap()
-            .contains("+KEPT"));
+        assert!(diff_text(&repo, Some(&parent)).unwrap().contains("+KEPT"));
 
         cleanup(&base);
     }
@@ -956,7 +956,10 @@ mod tests {
         run_git_ok(&repo, &["add", "hello.txt"]);
         run_git_ok(&repo, &["commit", "-m", "more"]);
         push(&repo, Some("origin"), Some("main")).expect("push update");
-        assert_eq!(run_git_ok(&bare, &["rev-parse", "main"]), head_sha(&repo).unwrap());
+        assert_eq!(
+            run_git_ok(&bare, &["rev-parse", "main"]),
+            head_sha(&repo).unwrap()
+        );
         // Invalid branch names are rejected before spawning git.
         assert!(push(&repo, None, Some("-bad")).is_err());
         cleanup(&base);
@@ -1034,7 +1037,10 @@ mod tests {
         std::fs::write(wt_path.join("hello.txt"), "line1\nJOB_EDIT\n").unwrap();
         add_all(&wt_path).expect("stage job change");
         commit(&wt_path, "Gestu: job edit").expect("commit job change");
-        assert!(!is_dirty(&wt_path).unwrap(), "job worktree clean after commit");
+        assert!(
+            !is_dirty(&wt_path).unwrap(),
+            "job worktree clean after commit"
+        );
         let branch_head = head_sha(&wt_path).unwrap();
         assert_ne!(head_sha(&repo).unwrap(), branch_head, "main not yet moved");
         assert!(!is_dirty(&repo).unwrap(), "original clean before merge");
@@ -1043,7 +1049,11 @@ mod tests {
         std::fs::remove_file(repo.join("scratch.txt")).unwrap();
 
         merge_ff_only(&repo, "gestu/job").expect("ff-only merge into original");
-        assert_eq!(head_sha(&repo).unwrap(), branch_head, "original HEAD fast-forwarded");
+        assert_eq!(
+            head_sha(&repo).unwrap(),
+            branch_head,
+            "original HEAD fast-forwarded"
+        );
         assert_eq!(
             std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
             "line1\nJOB_EDIT\n",
@@ -1075,7 +1085,11 @@ mod tests {
         let err = merge_ff_only(&repo, "gestu/diverged")
             .expect_err("diverged branch must not fast-forward");
         assert!(!err.is_empty(), "merge failure carries git stderr");
-        assert_eq!(head_sha(&repo).unwrap(), head_before, "HEAD unchanged on failure");
+        assert_eq!(
+            head_sha(&repo).unwrap(),
+            head_before,
+            "HEAD unchanged on failure"
+        );
         assert_eq!(
             std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
             "line1\nMAIN_EDIT\n",

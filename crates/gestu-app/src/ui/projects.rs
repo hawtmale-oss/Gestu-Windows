@@ -8,8 +8,8 @@
 //! error lines are the backend's layman errors verbatim.
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Local};
 use gestu_storage::models::{
@@ -18,10 +18,9 @@ use gestu_storage::models::{
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    AnyElement, App, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _,
-    px,
+    AnyElement, App, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::icons::{IconName, icon};
@@ -224,10 +223,7 @@ fn parse_range(token: &str) -> (u32, u32) {
     // `-a[,b]` / `+c[,d]`; b/d default to 1 when omitted.
     let body = token.strip_prefix(['-', '+']).unwrap_or(token);
     match body.split_once(',') {
-        Some((start, count)) => (
-            start.parse().unwrap_or(0),
-            count.parse().unwrap_or(1),
-        ),
+        Some((start, count)) => (start.parse().unwrap_or(0), count.parse().unwrap_or(1)),
         None => (body.parse().unwrap_or(0), 1),
     }
 }
@@ -490,12 +486,21 @@ mod browser_pane_width_tests {
     fn browser_pane_width_clamps_and_drags() {
         assert_eq!(clamp_browser_pane_width(100.0), BROWSER_PANE_MIN_WIDTH);
         assert_eq!(clamp_browser_pane_width(9000.0), BROWSER_PANE_MAX_WIDTH);
-        assert_eq!(clamp_browser_pane_width(f32::NAN), BROWSER_PANE_DEFAULT_WIDTH);
-        assert_eq!(clamp_browser_pane_width(f32::INFINITY), BROWSER_PANE_DEFAULT_WIDTH);
+        assert_eq!(
+            clamp_browser_pane_width(f32::NAN),
+            BROWSER_PANE_DEFAULT_WIDTH
+        );
+        assert_eq!(
+            clamp_browser_pane_width(f32::INFINITY),
+            BROWSER_PANE_DEFAULT_WIDTH
+        );
         // Drag right shrinks the right pane; drag left grows it.
         assert_eq!(browser_width_for_drag(460.0, 500.0, 560.0), 400.0);
         assert_eq!(browser_width_for_drag(460.0, 500.0, 440.0), 520.0);
-        assert_eq!(browser_width_for_drag(460.0, 500.0, 900.0), BROWSER_PANE_MIN_WIDTH);
+        assert_eq!(
+            browser_width_for_drag(460.0, 500.0, 900.0),
+            BROWSER_PANE_MIN_WIDTH
+        );
     }
 }
 
@@ -724,8 +729,7 @@ pub enum ScheduleKind {
 }
 
 impl ScheduleKind {
-    pub const ALL: &'static [ScheduleKind] =
-        &[Self::EveryDay, Self::Weekdays, Self::Weekly];
+    pub const ALL: &'static [ScheduleKind] = &[Self::EveryDay, Self::Weekdays, Self::Weekly];
 }
 
 /// S7b: chip label for a schedule kind.
@@ -760,8 +764,12 @@ fn parse_schedule_time(time: &str) -> Result<(u32, u32), String> {
     if !well_formed {
         return Err(SCHEDULE_TIME_ERROR.to_string());
     }
-    let hour: u32 = time[..2].parse().map_err(|_| SCHEDULE_TIME_ERROR.to_string())?;
-    let minute: u32 = time[3..].parse().map_err(|_| SCHEDULE_TIME_ERROR.to_string())?;
+    let hour: u32 = time[..2]
+        .parse()
+        .map_err(|_| SCHEDULE_TIME_ERROR.to_string())?;
+    let minute: u32 = time[3..]
+        .parse()
+        .map_err(|_| SCHEDULE_TIME_ERROR.to_string())?;
     if hour > 23 || minute > 59 {
         return Err(SCHEDULE_TIME_ERROR.to_string());
     }
@@ -801,7 +809,9 @@ pub fn schedule_chip_to_cron(
             "1-5".to_string()
         }
         ScheduleKind::Weekly => {
-            let dow = weekday.filter(|d| *d <= 6).ok_or_else(|| SCHEDULE_TIME_ERROR.to_string())?;
+            let dow = weekday
+                .filter(|d| *d <= 6)
+                .ok_or_else(|| SCHEDULE_TIME_ERROR.to_string())?;
             dow.to_string()
         }
     };
@@ -902,8 +912,11 @@ pub fn scheduled_edit_prefill(task: &ScheduledTask) -> ScheduledEditPrefill {
     } else {
         SCHEDULE_TIME_PLACEHOLDER.to_string()
     };
-    let (kind, weekday, time) = scheduled_prefill_schedule(task.cron.as_deref())
-        .unwrap_or((ScheduleKind::EveryDay, 1, fallback_time));
+    let (kind, weekday, time) = scheduled_prefill_schedule(task.cron.as_deref()).unwrap_or((
+        ScheduleKind::EveryDay,
+        1,
+        fallback_time,
+    ));
     ScheduledEditPrefill {
         prompt: task.prompt.clone(),
         kind,
@@ -925,7 +938,8 @@ fn scheduled_prefill_schedule(cron: Option<&str>) -> Option<(ScheduleKind, u8, S
     }
     let minute: u32 = fields[0].parse().ok()?;
     let hour: u32 = fields[1].parse().ok()?;
-    if minute > 59 || hour > 23
+    if minute > 59
+        || hour > 23
         || !fields[0].bytes().all(|b| b.is_ascii_digit())
         || !fields[1].bytes().all(|b| b.is_ascii_digit())
     {
@@ -1069,9 +1083,7 @@ pub fn task_visible(status: WorkTaskStatus, filter: ProjectsFilter) -> bool {
 /// Partitions visible tasks into display groups (Needs review → Working →
 /// Failed → Finished), preserving the incoming sorted order within each
 /// group; empty groups are omitted.
-pub fn project_task_groups<'a>(
-    tasks: &[&'a WorkTask],
-) -> Vec<(&'static str, Vec<&'a WorkTask>)> {
+pub fn project_task_groups<'a>(tasks: &[&'a WorkTask]) -> Vec<(&'static str, Vec<&'a WorkTask>)> {
     [
         ("Needs review", ProjectsFilter::NeedsReview),
         ("Working", ProjectsFilter::Working),
@@ -1080,8 +1092,11 @@ pub fn project_task_groups<'a>(
     ]
     .into_iter()
     .filter_map(|(label, f)| {
-        let items: Vec<&WorkTask> =
-            tasks.iter().filter(|t| f.includes(t.status)).copied().collect();
+        let items: Vec<&WorkTask> = tasks
+            .iter()
+            .filter(|t| f.includes(t.status))
+            .copied()
+            .collect();
         (!items.is_empty()).then_some((label, items))
     })
     .collect()
@@ -1159,7 +1174,11 @@ pub fn render_projects(
                     .flex_col()
                     .items_center()
                     .gap(px(12.0))
-                    .child(icon(IconName::Lock, px(28.0), argb_to_hsla(palette.primary)))
+                    .child(icon(
+                        IconName::Lock,
+                        px(28.0),
+                        argb_to_hsla(palette.primary),
+                    ))
                     .child(
                         div()
                             .text_size(px(18.0))
@@ -1187,8 +1206,9 @@ pub fn render_projects(
                             .font_weight(FontWeight::SEMIBOLD)
                             .hover(|s| s.opacity(0.90))
                             .on_click(move |_, _, cx| {
-                                *crate::turn_runtime::write_recover(&c_up.active_settings_section) =
-                                    crate::state::SettingsSection::Services;
+                                *crate::turn_runtime::write_recover(
+                                    &c_up.active_settings_section,
+                                ) = crate::state::SettingsSection::Services;
                                 *crate::turn_runtime::write_recover(&c_up.active_route) =
                                     crate::state::AppRoute::Settings;
                                 cx.refresh_windows();
@@ -1254,7 +1274,9 @@ pub fn render_projects(
     }
 
     if projects.is_empty() {
-        return root.child(empty_projects(palette, state, callbacks)).into_any_element();
+        return root
+            .child(empty_projects(palette, state, callbacks))
+            .into_any_element();
     }
 
     // Per-project task counts for the left-rail badges (snapshots are
@@ -1262,10 +1284,7 @@ pub fn render_projects(
     let selected_id = effective_selected_id(&projects, state.selected_project_id.as_deref());
     let mut tasks_by_project: Vec<(String, Vec<WorkTask>)> = Vec::new();
     for project in &projects {
-        tasks_by_project.push((
-            project.id.clone(),
-            ctrl.project_tasks_snapshot(&project.id),
-        ));
+        tasks_by_project.push((project.id.clone(), ctrl.project_tasks_snapshot(&project.id)));
     }
     let task_count = |pid: &str| -> usize {
         tasks_by_project
@@ -1506,17 +1525,15 @@ pub fn render_projects(
                         .font_weight(FontWeight::SEMIBOLD)
                         .hover(|s| s.opacity(0.90))
                         .on_click(move |_, _, app| on_new_job_btn(app))
-                        .child(
-                            icon(
-                                IconName::Plus,
-                                px(13.0),
-                                argb_to_hsla(if form_open {
-                                    palette.on_primary
-                                } else {
-                                    palette.on_secondary_container
-                                }),
-                            ),
-                        )
+                        .child(icon(
+                            IconName::Plus,
+                            px(13.0),
+                            argb_to_hsla(if form_open {
+                                palette.on_primary
+                            } else {
+                                palette.on_secondary_container
+                            }),
+                        ))
                         .child("New job")
                         .bg(argb_to_hsla(if form_open {
                             palette.primary
@@ -1610,32 +1627,30 @@ pub fn render_projects(
                 let on_clear = callbacks.on_clear_finished.clone();
                 let pid_clear = project.id.clone();
                 let clear_pending = state.clear_finished_pending;
-                header_row = header_row
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("project-clear-finished")
-                            .when(!clear_pending, |el| el.cursor_pointer())
-                            .flex_shrink_0()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(GestuRadius::PILL))
-                            .bg(argb_to_hsla(palette.primary_container))
-                            .text_size(px(GestuTypeScale::SMALL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(argb_to_hsla(palette.on_primary_container))
-                            .hover(|s| s.opacity(0.90))
-                            .on_click(move |_, _, app| {
-                                if !clear_pending {
-                                    on_clear(pid_clear.clone(), app)
-                                }
-                            })
-                            .child(if clear_pending {
-                                CLEARING_FINISHED_LABEL
-                            } else {
-                                CLEAR_FINISHED_LABEL
-                            }),
-                    );
+                header_row = header_row.child(div().flex_1()).child(
+                    div()
+                        .id("project-clear-finished")
+                        .when(!clear_pending, |el| el.cursor_pointer())
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(GestuRadius::PILL))
+                        .bg(argb_to_hsla(palette.primary_container))
+                        .text_size(px(GestuTypeScale::SMALL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb_to_hsla(palette.on_primary_container))
+                        .hover(|s| s.opacity(0.90))
+                        .on_click(move |_, _, app| {
+                            if !clear_pending {
+                                on_clear(pid_clear.clone(), app)
+                            }
+                        })
+                        .child(if clear_pending {
+                            CLEARING_FINISHED_LABEL
+                        } else {
+                            CLEAR_FINISHED_LABEL
+                        }),
+                );
             }
             task_list = task_list.child(header_row);
         }
@@ -1682,7 +1697,13 @@ pub fn render_projects(
         }
         // S7b: Scheduled section below the task list (same scroll
         // column; hidden with the list in Browser/Review views).
-        task_list = task_list.child(scheduled_section(ctrl, palette, state, callbacks, &project.id));
+        task_list = task_list.child(scheduled_section(
+            ctrl,
+            palette,
+            state,
+            callbacks,
+            &project.id,
+        ));
         let review_task = state
             .review_task_id
             .as_deref()
@@ -1783,9 +1804,17 @@ pub fn render_projects(
     }
 
     // The Chat project picker carries the same selection and creation actions in narrow panels.
-    root.child(div().flex_1().min_h_0().w_full().flex().flex_row()
-        .when(win_width_px >= 740., |row| row.child(left)).child(right))
-        .into_any_element()
+    root.child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .when(win_width_px >= 740., |row| row.child(left))
+            .child(right),
+    )
+    .into_any_element()
 }
 
 /// S4: is the one-time browser hint still un-dismissed for this profile?
@@ -1926,7 +1955,11 @@ fn browser_icon_btn(
         .text_color(argb_to_hsla(palette.on_surface_variant))
         .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
         .on_click(move |_, window, app| on_click(window, app))
-        .child(icon(icon_name, px(15.0), argb_to_hsla(palette.on_surface_variant)))
+        .child(icon(
+            icon_name,
+            px(15.0),
+            argb_to_hsla(palette.on_surface_variant),
+        ))
         .into_any_element()
 }
 
@@ -2142,13 +2175,18 @@ fn browser_view(
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
                 .on_click(move |_, _, app| {
-                    let mut ui = crate::turn_runtime::lock_recover(&ctrl_new_prof.browser_profile_ui);
+                    let mut ui =
+                        crate::turn_runtime::lock_recover(&ctrl_new_prof.browser_profile_ui);
                     ui.show_new_profile = !ui.show_new_profile;
                     ui.pending_purge = None;
                     ui.error = None;
                     app.refresh_windows();
                 })
-                .child(icon(IconName::Plus, px(12.0), argb_to_hsla(palette.on_surface_variant)))
+                .child(icon(
+                    IconName::Plus,
+                    px(12.0),
+                    argb_to_hsla(palette.on_surface_variant),
+                ))
                 .child("Profile"),
         )
         .when(prof_ui.show_new_profile, |el| {
@@ -2197,8 +2235,9 @@ fn browser_view(
                                         );
                                         ui.show_new_profile = false;
                                         ui.error = None;
-                                        prof_input_create
-                                            .update(app, |st, c| st.set_value(String::new(), window, c));
+                                        prof_input_create.update(app, |st, c| {
+                                            st.set_value(String::new(), window, c)
+                                        });
                                     }
                                     Err(err) => {
                                         let mut ui = crate::turn_runtime::lock_recover(
@@ -2258,11 +2297,9 @@ fn browser_view(
                             crate::turn_runtime::lock_recover(&ctrl_purge_req.browser_profile_ui);
                         ui.show_new_profile = false;
                         ui.error = None;
-                        ui.pending_purge = Some(
-                            crate::state::BrowserPurgeConfirmTarget::Profile(
-                                active_prof_for_purge.clone(),
-                            ),
-                        );
+                        ui.pending_purge = Some(crate::state::BrowserPurgeConfirmTarget::Profile(
+                            active_prof_for_purge.clone(),
+                        ));
                         app.refresh_windows();
                     })
                     .child(icon(
@@ -2478,12 +2515,7 @@ fn browser_view(
                         palette.on_surface_variant
                     }),
                 ))
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(short_title),
-                )
+                .child(div().min_w_0().overflow_hidden().child(short_title))
                 .child(
                     div()
                         .id(SharedString::from(format!("browser-tab-close-{}", tab.id)))
@@ -2674,7 +2706,10 @@ fn annotation_card(
     callbacks: &ProjectsCallbacks,
 ) -> AnyElement {
     let mut card = div()
-        .id(SharedString::from(format!("project-review-note-{}", ann.id)))
+        .id(SharedString::from(format!(
+            "project-review-note-{}",
+            ann.id
+        )))
         .w_full()
         .mx(px(GestuSpacing::XL))
         .my(px(2.0))
@@ -2773,97 +2808,89 @@ fn review_view(
     let harness_cid = task.conversation_id.clone();
     let (chip_bg, chip_fg) = status_chip_colors(palette, task.status);
 
-    let mut root = div()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .flex()
-        .flex_col();
+    let mut root = div().flex_1().min_h_0().w_full().flex().flex_col();
     // Tracked focus so the shell's capture_key_down (Esc → back to jobs)
     // receives keys while the review is open with no input focused.
     if let Some(handle) = &state.review_focus {
         root = root.track_focus(handle);
     }
-    root = root
-        .child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(GestuSpacing::XL))
-                .py(px(GestuSpacing::SM))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(GestuSpacing::MD))
-                .child(
+    root = root.child(
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(GestuSpacing::XL))
+            .py(px(GestuSpacing::SM))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(GestuSpacing::MD))
+            .child(
+                div()
+                    .id("project-review-back")
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .bg(argb_to_hsla(palette.secondary_container))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb_to_hsla(palette.on_secondary_container))
+                    .hover(|s| s.opacity(0.90))
+                    .on_click(move |_, window, app| on_close(ReviewUiAction::Close, window, app))
+                    .child(REVIEW_BACK_LABEL),
+            )
+            .when(harness_cid.is_some(), move |el| {
+                let cid = harness_cid.clone().unwrap_or_default();
+                el.child(
                     div()
-                        .id("project-review-back")
+                        .id("project-review-harness")
                         .cursor_pointer()
                         .flex_shrink_0()
                         .px(px(10.0))
                         .py(px(5.0))
                         .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(palette.secondary_container))
+                        .border_1()
+                        .border_color(line)
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_secondary_container))
-                        .hover(|s| s.opacity(0.90))
+                        .text_color(argb_to_hsla(palette.on_surface_variant))
+                        .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
                         .on_click(move |_, window, app| {
-                            on_close(ReviewUiAction::Close, window, app)
+                            on_harness(
+                                ReviewUiAction::OpenInHarness {
+                                    conversation_id: cid.clone(),
+                                },
+                                window,
+                                app,
+                            )
                         })
-                        .child(REVIEW_BACK_LABEL),
+                        .child(OPEN_IN_HARNESS_LABEL),
                 )
-                .when(harness_cid.is_some(), move |el| {
-                    let cid = harness_cid.clone().unwrap_or_default();
-                    el.child(
-                        div()
-                            .id("project-review-harness")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(GestuRadius::PILL))
-                            .border_1()
-                            .border_color(line)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(argb_to_hsla(palette.on_surface_variant))
-                            .hover(|s| s.bg(argb_alpha(palette.on_background, 0.06)))
-                            .on_click(move |_, window, app| {
-                                on_harness(
-                                    ReviewUiAction::OpenInHarness {
-                                        conversation_id: cid.clone(),
-                                    },
-                                    window,
-                                    app,
-                                )
-                            })
-                            .child(OPEN_IN_HARNESS_LABEL),
-                    )
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .child(task.title.clone()),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(chip_bg))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(chip_fg))
-                        .child(AppController::dispatch_status_label(&task.status)),
-                ),
-        );
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb_to_hsla(palette.on_background))
+                    .child(task.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .bg(argb_to_hsla(chip_bg))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb_to_hsla(chip_fg))
+                    .child(AppController::dispatch_status_label(&task.status)),
+            ),
+    );
 
     if let Some(err) = &state.review_error {
         root = root.child(
@@ -2879,8 +2906,7 @@ fn review_view(
     }
 
     let annotations = ctrl.list_review_annotations(&task.id);
-    let unresolved: Vec<&ReviewAnnotation> =
-        annotations.iter().filter(|a| !a.resolved).collect();
+    let unresolved: Vec<&ReviewAnnotation> = annotations.iter().filter(|a| !a.resolved).collect();
 
     let mut body = div()
         .flex_1()
@@ -3038,9 +3064,10 @@ fn review_view(
                                 argb_alpha(palette.error_container, 0.55),
                                 argb_to_hsla(palette.on_background),
                             ),
-                            ReviewLineKind::Context => {
-                                (argb_to_hsla(palette.background), argb_to_hsla(palette.on_background))
-                            }
+                            ReviewLineKind::Context => (
+                                argb_to_hsla(palette.background),
+                                argb_to_hsla(palette.on_background),
+                            ),
                         };
                         let sign = match l.kind {
                             ReviewLineKind::Added => "+",
@@ -3087,17 +3114,13 @@ fn review_view(
                                     .child(gutter(l.new_lineno)),
                             )
                             .child(div().flex_shrink_0().child(sign))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child(if l.content.is_empty() {
-                                        " ".to_string()
-                                    } else {
-                                        l.content.clone()
-                                    }),
-                            );
+                            .child(div().flex_1().min_w_0().whitespace_normal().child(
+                                if l.content.is_empty() {
+                                    " ".to_string()
+                                } else {
+                                    l.content.clone()
+                                },
+                            ));
                         let target_here = match (side, lineno) {
                             (Some(s), Some(n)) => Some(AnnotationTarget {
                                 path: file.path.clone(),
@@ -3149,12 +3172,9 @@ fn review_view(
                                         .flex_row()
                                         .items_center()
                                         .gap(px(GestuSpacing::SM))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(Input::new(input_ent).appearance(false).bordered(false)),
-                                        )
+                                        .child(div().flex_1().min_w_0().child(
+                                            Input::new(input_ent).appearance(false).bordered(false),
+                                        ))
                                         .child(
                                             div()
                                                 .id("project-review-add-note")
@@ -3190,8 +3210,8 @@ fn review_view(
                                     && ann.line == Some(t.line)
                                     && ann.side.as_deref() == Some(t.side.as_str())
                                 {
-                                    file_body =
-                                        file_body.child(annotation_card(palette, ann, editable, callbacks));
+                                    file_body = file_body
+                                        .child(annotation_card(palette, ann, editable, callbacks));
                                 }
                             }
                         }
@@ -3202,8 +3222,7 @@ fn review_view(
                 for ann in &unresolved {
                     let orphan = match (&ann.path, ann.line, &ann.side) {
                         (Some(p), Some(ln), Some(s)) => {
-                            p == &file.path
-                                && !anchors.contains(&annotation_anchor_key(p, ln, s))
+                            p == &file.path && !anchors.contains(&annotation_anchor_key(p, ln, s))
                         }
                         _ => false,
                     };
@@ -3522,9 +3541,7 @@ fn empty_projects(
 pub fn opens_review(status: WorkTaskStatus) -> bool {
     matches!(
         status,
-        WorkTaskStatus::AwaitingReview
-            | WorkTaskStatus::ChangesRequested
-            | WorkTaskStatus::Done
+        WorkTaskStatus::AwaitingReview | WorkTaskStatus::ChangesRequested | WorkTaskStatus::Done
     )
 }
 
@@ -3605,9 +3622,7 @@ fn task_card(
     // indistinguishable), with date/status/actions subordinated to a meta row.
     let show_discard = matches!(
         task.status,
-        WorkTaskStatus::AwaitingReview
-            | WorkTaskStatus::Failed
-            | WorkTaskStatus::ChangesRequested
+        WorkTaskStatus::AwaitingReview | WorkTaskStatus::Failed | WorkTaskStatus::ChangesRequested
     );
     let mut meta = div()
         .w_full()
@@ -3627,7 +3642,10 @@ fn task_card(
         })
         .child(
             div()
-                .id(SharedString::from(format!("project-task-status-{}", task.id)))
+                .id(SharedString::from(format!(
+                    "project-task-status-{}",
+                    task.id
+                )))
                 .flex_shrink_0()
                 .px(px(8.0))
                 .py(px(3.0))
@@ -3817,7 +3835,10 @@ fn scheduled_section(
         let tid = task.id.clone();
         let tid_edit = task.id.clone();
         let mut row = div()
-            .id(SharedString::from(format!("project-scheduled-row-{}", task.id)))
+            .id(SharedString::from(format!(
+                "project-scheduled-row-{}",
+                task.id
+            )))
             .w_full()
             .min_w_0()
             .px(px(GestuSpacing::MD))
@@ -3847,11 +3868,7 @@ fn scheduled_section(
                     .text_color(argb_to_hsla(palette.on_surface_variant))
                     .child(task.prompt.clone()),
             );
-        if let Some(preset) = task
-            .safety_preset
-            .as_deref()
-            .and_then(preset_label_for_id)
-        {
+        if let Some(preset) = task.safety_preset.as_deref().and_then(preset_label_for_id) {
             row = row.child(
                 div()
                     .flex_shrink_0()
@@ -4272,7 +4289,10 @@ mod tests {
             EMPTY_PROJECTS_TEXT,
             "Projects are folders Gestu works in. Pick a folder to start \u{2014} Gestu makes a safe copy for each job, so your original only changes when you choose Keep."
         );
-        assert_eq!(EMPTY_TASKS_TEXT, "No jobs yet \u{2014} use New job to describe one.");
+        assert_eq!(
+            EMPTY_TASKS_TEXT,
+            "No jobs yet \u{2014} use New job to describe one."
+        );
         assert_eq!(CLEAR_FINISHED_LABEL, "Clear finished");
         assert_eq!(NO_CURRENT_JOBS_TEXT, "No current jobs.");
         assert_eq!(PROMPT_PLACEHOLDER, "What would you like done?");
@@ -4328,8 +4348,14 @@ mod tests {
     #[test]
     fn effective_selection_falls_back_to_first_project() {
         let projects = vec![project("a"), project("b")];
-        assert_eq!(effective_selected_id(&projects, Some("b")).as_deref(), Some("b"));
-        assert_eq!(effective_selected_id(&projects, Some("gone")).as_deref(), Some("a"));
+        assert_eq!(
+            effective_selected_id(&projects, Some("b")).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            effective_selected_id(&projects, Some("gone")).as_deref(),
+            Some("a")
+        );
         assert_eq!(effective_selected_id(&projects, None).as_deref(), Some("a"));
         assert_eq!(effective_selected_id(&[], Some("a")), None);
         assert_eq!(effective_selected_id(&[], None), None);
@@ -4339,8 +4365,14 @@ mod tests {
     fn status_tones_cover_every_status() {
         assert_eq!(status_tone(WorkTaskStatus::Queued), StatusTone::Muted);
         assert_eq!(status_tone(WorkTaskStatus::Running), StatusTone::Info);
-        assert_eq!(status_tone(WorkTaskStatus::AwaitingReview), StatusTone::Warn);
-        assert_eq!(status_tone(WorkTaskStatus::ChangesRequested), StatusTone::Warn);
+        assert_eq!(
+            status_tone(WorkTaskStatus::AwaitingReview),
+            StatusTone::Warn
+        );
+        assert_eq!(
+            status_tone(WorkTaskStatus::ChangesRequested),
+            StatusTone::Warn
+        );
         assert_eq!(status_tone(WorkTaskStatus::Done), StatusTone::Ok);
         assert_eq!(status_tone(WorkTaskStatus::Failed), StatusTone::Error);
         assert_eq!(status_tone(WorkTaskStatus::Cancelled), StatusTone::Muted);
@@ -4364,7 +4396,10 @@ mod tests {
             status_glyph(WorkTaskStatus::ChangesRequested),
             ("?", StatusTone::Warn)
         );
-        assert_eq!(status_glyph(WorkTaskStatus::Done), ("\u{2713}", StatusTone::Ok));
+        assert_eq!(
+            status_glyph(WorkTaskStatus::Done),
+            ("\u{2713}", StatusTone::Ok)
+        );
         assert_eq!(
             status_glyph(WorkTaskStatus::Failed),
             ("!", StatusTone::Error)
@@ -4466,7 +4501,10 @@ mod tests {
     #[test]
     fn title_from_prompt_uses_first_line_capped() {
         assert_eq!(title_from_prompt("Fix the bug\nmore detail"), "Fix the bug");
-        assert_eq!(title_from_prompt("\n  tidy   the  readme \n"), "tidy the readme");
+        assert_eq!(
+            title_from_prompt("\n  tidy   the  readme \n"),
+            "tidy the readme"
+        );
         assert_eq!(title_from_prompt(""), "");
         let long = title_from_prompt(&"x".repeat(200));
         assert_eq!(long.chars().count(), 81);
@@ -4513,7 +4551,10 @@ mod tests {
         );
         task.safety_preset = None;
         task.updated_at = 0;
-        assert_eq!(review_summary_line(&diff.files, &task), "1 file changed · +1 -1");
+        assert_eq!(
+            review_summary_line(&diff.files, &task),
+            "1 file changed · +1 -1"
+        );
         assert_eq!(review_summary_line(&[], &task), "0 files changed");
     }
 
@@ -4558,7 +4599,15 @@ index 666..000
         assert_eq!((main.additions, main.deletions), (1, 1));
         assert_eq!(main.hunks.len(), 1);
         let hunk = &main.hunks[0];
-        assert_eq!((hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines), (1, 3, 1, 3));
+        assert_eq!(
+            (
+                hunk.old_start,
+                hunk.old_lines,
+                hunk.new_start,
+                hunk.new_lines
+            ),
+            (1, 3, 1, 3)
+        );
         assert!(hunk.header.starts_with("@@ -1,3 +1,3 @@"));
         let kinds: Vec<(ReviewLineKind, Option<u32>, Option<u32>)> = hunk
             .lines
@@ -4594,9 +4643,11 @@ index 666..000
 
         // Empty diff and truncation-only input parse to no files.
         assert!(parse_unified_diff("").files.is_empty());
-        assert!(parse_unified_diff("[... truncated: diff exceeded 512 KiB ...]\n")
-            .files
-            .is_empty());
+        assert!(
+            parse_unified_diff("[... truncated: diff exceeded 512 KiB ...]\n")
+                .files
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4607,7 +4658,12 @@ index 666..000
         assert_eq!(f.hunks.len(), 1);
         assert_eq!(f.hunks[0].lines[2].content, "three");
         assert_eq!(f.hunks[0].lines[2].new_lineno, Some(3));
-        assert!(f.hunks[0].lines.iter().all(|l| l.kind == ReviewLineKind::Added));
+        assert!(
+            f.hunks[0]
+                .lines
+                .iter()
+                .all(|l| l.kind == ReviewLineKind::Added)
+        );
 
         // Bounded: a >512 KiB single line is capped at the byte limit.
         let big = vec![b'x'; MAX_UNTRACKED_BYTES + 4096];
@@ -4651,7 +4707,10 @@ index 666..000
         assert_eq!(schedule_kind_label(ScheduleKind::Weekdays), "Weekdays");
         assert_eq!(schedule_kind_label(ScheduleKind::Weekly), "Weekly");
         let weekdays: Vec<&str> = SCHEDULE_WEEKDAYS.iter().map(|(_, l)| *l).collect();
-        assert_eq!(weekdays, vec!["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
+        assert_eq!(
+            weekdays,
+            vec!["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        );
         assert_eq!(SCHEDULE_TIME_PLACEHOLDER, "09:00");
         assert_eq!(SCHEDULED_PROMPT_PLACEHOLDER, "What should happen?");
         assert_eq!(SCHEDULE_SUBMIT_LABEL, "Schedule");
@@ -4686,11 +4745,41 @@ index 666..000
     #[test]
     fn schedule_builder_round_trips_through_label() {
         let cases = [
-            (ScheduleKind::EveryDay, None, "09:00", "0 9 * * *", "Every day 09:00"),
-            (ScheduleKind::Weekdays, None, "09:30", "30 9 * * 1-5", "Weekdays 09:30"),
-            (ScheduleKind::Weekly, Some(1), "09:05", "5 9 * * 1", "Weekly Mon 09:05"),
-            (ScheduleKind::Weekly, Some(0), "00:00", "0 0 * * 0", "Weekly Sun 00:00"),
-            (ScheduleKind::Weekly, Some(6), "23:15", "15 23 * * 6", "Weekly Sat 23:15"),
+            (
+                ScheduleKind::EveryDay,
+                None,
+                "09:00",
+                "0 9 * * *",
+                "Every day 09:00",
+            ),
+            (
+                ScheduleKind::Weekdays,
+                None,
+                "09:30",
+                "30 9 * * 1-5",
+                "Weekdays 09:30",
+            ),
+            (
+                ScheduleKind::Weekly,
+                Some(1),
+                "09:05",
+                "5 9 * * 1",
+                "Weekly Mon 09:05",
+            ),
+            (
+                ScheduleKind::Weekly,
+                Some(0),
+                "00:00",
+                "0 0 * * 0",
+                "Weekly Sun 00:00",
+            ),
+            (
+                ScheduleKind::Weekly,
+                Some(6),
+                "23:15",
+                "15 23 * * 6",
+                "Weekly Sat 23:15",
+            ),
         ];
         for (kind, weekday, time, cron, label) in cases {
             let built = schedule_chip_to_cron(kind, weekday, time).expect("valid form");
@@ -4701,7 +4790,9 @@ index 666..000
 
     #[test]
     fn schedule_builder_validation_errors_are_exact() {
-        for bad in ["9:00", "24:00", "09:60", "09:0", "0900", "ab:cd", "09:30:00", "", "  "] {
+        for bad in [
+            "9:00", "24:00", "09:60", "09:0", "0900", "ab:cd", "09:30:00", "", "  ",
+        ] {
             assert_eq!(
                 schedule_chip_to_cron(ScheduleKind::EveryDay, None, bad),
                 Err(SCHEDULE_TIME_ERROR.to_string()),
@@ -4762,8 +4853,7 @@ index 666..000
             assert_eq!(prefill.weekday, weekday.unwrap_or(1), "{cron}");
             assert_eq!(prefill.time, time, "{cron}");
             assert_eq!(prefill.preset, SafetyPreset::Safe);
-            let weekday_opt = (prefill.kind == ScheduleKind::Weekly)
-                .then_some(prefill.weekday);
+            let weekday_opt = (prefill.kind == ScheduleKind::Weekly).then_some(prefill.weekday);
             assert_eq!(
                 schedule_chip_to_cron(prefill.kind, weekday_opt, &prefill.time),
                 Ok(cron.clone()),
@@ -4798,7 +4888,10 @@ index 666..000
     #[test]
     fn is_scheduled_for_project_matches_binding_only() {
         assert!(is_scheduled_for_project(&scheduled(None, Some("p1")), "p1"));
-        assert!(!is_scheduled_for_project(&scheduled(None, Some("p2")), "p1"));
+        assert!(!is_scheduled_for_project(
+            &scheduled(None, Some("p2")),
+            "p1"
+        ));
         assert!(!is_scheduled_for_project(&scheduled(None, None), "p1"));
         assert!(!is_scheduled_for_project(&scheduled(None, Some("p1")), ""));
     }

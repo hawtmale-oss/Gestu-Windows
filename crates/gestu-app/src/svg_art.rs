@@ -9,8 +9,8 @@
 //! any `url(…)` or `@import` pointing outside the document. The result is always well-formed XML,
 //! because the SVG parser is strict and a stray `&` would otherwise blank the picture.
 
+use crate::turn_runtime::lock_recover;
 use std::collections::HashSet;
-use crate::turn_runtime::{lock_recover};
 
 /// A sanitised drawing.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,25 +35,85 @@ const MAX_RATIO: f32 = 3.2;
 const MAX_TITLE_CHARS: usize = 80;
 
 const ELEMENTS: &[&str] = &[
-    "svg", "g", "defs", "title", "desc", "symbol", "use", "marker", "style", "path", "rect",
-    "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan", "textPath",
-    "linearGradient", "radialGradient", "stop", "pattern", "clipPath", "mask", "filter",
-    "feGaussianBlur", "feOffset", "feBlend", "feColorMatrix", "feComponentTransfer", "feFuncR",
-    "feFuncG", "feFuncB", "feFuncA", "feComposite", "feFlood", "feMerge", "feMergeNode",
-    "feDropShadow", "feTurbulence", "feDisplacementMap", "feMorphology", "feSpecularLighting",
-    "feDiffuseLighting", "fePointLight", "feDistantLight", "feSpotLight", "feTile",
+    "svg",
+    "g",
+    "defs",
+    "title",
+    "desc",
+    "symbol",
+    "use",
+    "marker",
+    "style",
+    "path",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "text",
+    "tspan",
+    "textPath",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "pattern",
+    "clipPath",
+    "mask",
+    "filter",
+    "feGaussianBlur",
+    "feOffset",
+    "feBlend",
+    "feColorMatrix",
+    "feComponentTransfer",
+    "feFuncR",
+    "feFuncG",
+    "feFuncB",
+    "feFuncA",
+    "feComposite",
+    "feFlood",
+    "feMerge",
+    "feMergeNode",
+    "feDropShadow",
+    "feTurbulence",
+    "feDisplacementMap",
+    "feMorphology",
+    "feSpecularLighting",
+    "feDiffuseLighting",
+    "fePointLight",
+    "feDistantLight",
+    "feSpotLight",
+    "feTile",
 ];
 
 const DROPPED_WITH_CONTENT: &[&str] = &[
-    "script", "foreignobject", "image", "iframe", "object", "embed", "audio", "video", "animate",
-    "animatemotion", "animatetransform", "animatecolor", "set", "mpath", "feimage", "handler",
-    "listener", "metadata",
+    "script",
+    "foreignobject",
+    "image",
+    "iframe",
+    "object",
+    "embed",
+    "audio",
+    "video",
+    "animate",
+    "animatemotion",
+    "animatetransform",
+    "animatecolor",
+    "set",
+    "mpath",
+    "feimage",
+    "handler",
+    "listener",
+    "metadata",
 ];
 
 const UNWRAPPED: &[&str] = &["a", "switch"];
 
 fn canonical_element(lower: &str) -> Option<&'static str> {
-    ELEMENTS.iter().copied().find(|e| e.eq_ignore_ascii_case(lower))
+    ELEMENTS
+        .iter()
+        .copied()
+        .find(|e| e.eq_ignore_ascii_case(lower))
 }
 
 fn is_name_start(c: char) -> bool {
@@ -146,7 +206,9 @@ fn escape_ampersands(v: &str) -> String {
 }
 
 fn escape_text(v: &str) -> String {
-    escape_ampersands(v).replace('<', "&lt;").replace('>', "&gt;")
+    escape_ampersands(v)
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn escape_attribute(v: &str) -> String {
@@ -161,7 +223,10 @@ fn has_external_url(v: &str) -> bool {
     let lower = v.to_ascii_lowercase();
     let mut from = 0;
     while let Some(pos) = lower[from..].find("url(") {
-        let rest = lower[from + pos + 4..].trim_start().trim_start_matches(['\'', '"']).trim_start();
+        let rest = lower[from + pos + 4..]
+            .trim_start()
+            .trim_start_matches(['\'', '"'])
+            .trim_start();
         if !rest.starts_with('#') {
             return true;
         }
@@ -206,11 +271,15 @@ fn clean_attributes(text: &str, removed: &mut bool) -> Vec<(String, String)> {
     let mut seen = HashSet::new();
     let mut i = 0;
     while i < chars.len() {
-        while i < chars.len() && !(chars[i].is_ascii_alphabetic() || chars[i] == '_' || chars[i] == ':') {
+        while i < chars.len()
+            && !(chars[i].is_ascii_alphabetic() || chars[i] == '_' || chars[i] == ':')
+        {
             i += 1;
         }
         let start = i;
-        while i < chars.len() && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '-' | '_' | ':' | '.')) {
+        while i < chars.len()
+            && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '-' | '_' | ':' | '.'))
+        {
             i += 1;
         }
         if i == start {
@@ -237,7 +306,10 @@ fn clean_attributes(text: &str, removed: &mut bool) -> Vec<(String, String)> {
                 i += 1;
             } else {
                 let vs = i;
-                while i < chars.len() && !chars[i].is_whitespace() && !matches!(chars[i], '"' | '\'' | '=' | '<' | '>' | '`') {
+                while i < chars.len()
+                    && !chars[i].is_whitespace()
+                    && !matches!(chars[i], '"' | '\'' | '=' | '<' | '>' | '`')
+                {
                     i += 1;
                 }
                 value = chars[vs..i].iter().collect();
@@ -256,7 +328,11 @@ fn clean_attributes(text: &str, removed: &mut bool) -> Vec<(String, String)> {
                 *removed = true;
                 continue;
             }
-            let key = if lower == "href" { "href" } else { "xlink:href" };
+            let key = if lower == "href" {
+                "href"
+            } else {
+                "xlink:href"
+            };
             result.push((key.to_string(), value.trim().to_string()));
             continue;
         }
@@ -304,7 +380,10 @@ fn ratio_of(view_box: Option<&str>, width: Option<&str>, height: Option<&str>) -
         (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
         _ => None,
     };
-    from_vb.or(from_size).unwrap_or(DEFAULT_RATIO).clamp(MIN_RATIO, MAX_RATIO)
+    from_vb
+        .or(from_size)
+        .unwrap_or(DEFAULT_RATIO)
+        .clamp(MIN_RATIO, MAX_RATIO)
 }
 
 fn fmt_num(v: f32) -> String {
@@ -320,7 +399,10 @@ fn fmt_num(v: f32) -> String {
 pub fn sanitize(source: &str) -> Option<SvgArt> {
     let mut text = source.replace("\r\n", "\n").trim().to_string();
     if text.starts_with("```") {
-        text = text.split_once('\n').map(|(_, r)| r.to_string()).unwrap_or_default();
+        text = text
+            .split_once('\n')
+            .map(|(_, r)| r.to_string())
+            .unwrap_or_default();
         let t = text.trim_end();
         if let Some(stripped) = t.strip_suffix("```") {
             text = stripped.to_string();
@@ -397,7 +479,10 @@ pub fn sanitize(source: &str) -> Option<SvgArt> {
         }
         let raw_name: String = s[name_start..name_end].iter().collect();
         let lower_full = raw_name.to_ascii_lowercase();
-        let lower = lower_full.strip_prefix("svg:").unwrap_or(&lower_full).to_string();
+        let lower = lower_full
+            .strip_prefix("svg:")
+            .unwrap_or(&lower_full)
+            .to_string();
         let tag_end = find_tag_end(&s, name_end);
         if tag_end.is_none() {
             removed = true;
@@ -422,7 +507,9 @@ pub fn sanitize(source: &str) -> Option<SvgArt> {
                 }
                 continue;
             }
-            let Some(canonical) = canonical_element(&lower) else { continue };
+            let Some(canonical) = canonical_element(&lower) else {
+                continue;
+            };
             if !open.contains(&canonical) {
                 removed = true;
                 continue;
@@ -486,9 +573,18 @@ pub fn sanitize(source: &str) -> Option<SvgArt> {
         }
         if !root_seen {
             root_seen = true;
-            view_box = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("viewBox")).map(|(_, v)| v.clone());
-            width = attrs.iter().find(|(k, _)| k == "width").map(|(_, v)| v.clone());
-            height = attrs.iter().find(|(k, _)| k == "height").map(|(_, v)| v.clone());
+            view_box = attrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("viewBox"))
+                .map(|(_, v)| v.clone());
+            width = attrs
+                .iter()
+                .find(|(k, _)| k == "width")
+                .map(|(_, v)| v.clone());
+            height = attrs
+                .iter()
+                .find(|(k, _)| k == "height")
+                .map(|(_, v)| v.clone());
             root_index = out.len();
         }
         if canonical == "title" && !self_closing && title.is_none() {
@@ -504,7 +600,11 @@ pub fn sanitize(source: &str) -> Option<SvgArt> {
                     _ => {}
                 }
             }
-            let t: String = decode_entities(&plain).trim().chars().take(MAX_TITLE_CHARS).collect();
+            let t: String = decode_entities(&plain)
+                .trim()
+                .chars()
+                .take(MAX_TITLE_CHARS)
+                .collect();
             if !t.is_empty() {
                 title = Some(t);
             }
@@ -550,7 +650,10 @@ pub fn sanitize(source: &str) -> Option<SvgArt> {
         ns.push_str(&format!(" xmlns:xlink=\"{XLINK_NS}\""));
     }
     if view_box.is_none()
-        && let (Some(w), Some(h)) = (width.as_deref().and_then(first_number), height.as_deref().and_then(first_number))
+        && let (Some(w), Some(h)) = (
+            width.as_deref().and_then(first_number),
+            height.as_deref().and_then(first_number),
+        )
         && w > 0.0
         && h > 0.0
     {
@@ -584,7 +687,10 @@ pub fn art_image(art: &SvgArt) -> std::sync::Arc<gpui_kit::Image> {
         .or_insert_with(|| {
             // Rasterise at a generous size: the renderer scales the viewBox to these pixels.
             let svg = with_raster_size(&art.svg, art.aspect_ratio);
-            Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, svg.into_bytes()))
+            Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Svg,
+                svg.into_bytes(),
+            ))
         })
         .clone()
 }
@@ -660,7 +766,13 @@ mod tests {
 
     #[test]
     fn raster_size_replaces_root_dimensions() {
-        let out = with_raster_size(r#"<svg xmlns="x" width="10" height="5" viewBox="0 0 10 5"><g/></svg>"#, 2.0);
-        assert!(out.starts_with(r#"<svg xmlns="x" viewBox="0 0 10 5" width="1200" height="600">"#), "{out}");
+        let out = with_raster_size(
+            r#"<svg xmlns="x" width="10" height="5" viewBox="0 0 10 5"><g/></svg>"#,
+            2.0,
+        );
+        assert!(
+            out.starts_with(r#"<svg xmlns="x" viewBox="0 0 10 5" width="1200" height="600">"#),
+            "{out}"
+        );
     }
 }

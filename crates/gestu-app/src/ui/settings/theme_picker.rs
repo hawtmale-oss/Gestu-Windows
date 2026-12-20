@@ -20,7 +20,9 @@ use gpui_kit::{
 
 use crate::icons::{IconName, icon};
 use crate::state::{AppController, UiNotification};
-use crate::theme::{DARK_PALETTE, GestuPalette, LIGHT_PALETTE, argb_alpha, argb_to_hsla, palette_for};
+use crate::theme::{
+    DARK_PALETTE, GestuPalette, LIGHT_PALETTE, argb_alpha, argb_to_hsla, palette_for,
+};
 use crate::ui::tokens::{GestuRadius, GestuSpacing};
 
 use super::components::{card_header, settings_card_with};
@@ -337,12 +339,7 @@ fn render_theme_miniature(
             .flex()
             .flex_row()
             .child(mini_half(&LIGHT_PALETTE))
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h_full()
-                    .bg(frame_border),
-            )
+            .child(div().w(px(1.0)).h_full().bg(frame_border))
             .child(mini_half(&DARK_PALETTE));
     }
 
@@ -397,20 +394,15 @@ fn render_theme_miniature(
         )
         // Bottom row: seeker bubble right (secondary_container + secondary border)
         .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .child(
-                    div()
-                        .w(px(64.0))
-                        .h(px(10.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(sample.secondary_container))
-                        .border_1()
-                        .border_color(argb_to_hsla(sample.secondary)),
-                ),
+            div().w_full().flex().flex_row().justify_end().child(
+                div()
+                    .w(px(64.0))
+                    .h(px(10.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .bg(argb_to_hsla(sample.secondary_container))
+                    .border_1()
+                    .border_color(argb_to_hsla(sample.secondary)),
+            ),
         )
 }
 
@@ -459,19 +451,14 @@ fn mini_half(p: &GestuPalette) -> Div {
                 ),
         )
         .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .child(
-                    div()
-                        .w(px(30.0))
-                        .h(px(9.0))
-                        .rounded(px(GestuRadius::PILL))
-                        .bg(argb_to_hsla(p.secondary_container))
-                        .border_1()
-                        .border_color(argb_to_hsla(p.secondary)),
-                ),
+            div().w_full().flex().flex_row().justify_end().child(
+                div()
+                    .w(px(30.0))
+                    .h(px(9.0))
+                    .rounded(px(GestuRadius::PILL))
+                    .bg(argb_to_hsla(p.secondary_container))
+                    .border_1()
+                    .border_color(argb_to_hsla(p.secondary)),
+            ),
         )
 }

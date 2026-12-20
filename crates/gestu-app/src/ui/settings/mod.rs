@@ -7,32 +7,31 @@ pub mod backup_crypto;
 mod components;
 pub(crate) use components::themed_textarea_box;
 mod experimental_auth_panel;
+mod hub;
 mod memory_panel;
 mod project_card;
 mod rail;
 pub mod search;
 mod sections_core;
 mod sections_local_ai;
-mod hub;
 mod sections_platform;
-mod sync_panel;
 mod sections_services;
+mod sync_panel;
 mod theme_picker;
 
-use std::collections::{BTreeMap, BTreeSet};
 use crate::turn_runtime::{read_recover, write_recover};
-use std::{cell::RefCell, rc::Rc};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+use std::{cell::RefCell, rc::Rc};
 
 use gestu_storage::import_export::ImportSection;
 use gpui_kit::Focusable;
 use gpui_kit::component::input::{Input, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    App, AppContext as _, Entity, IntoElement, InteractiveElement as _, ParentElement, Styled, Window, div,
-    StatefulInteractiveElement as _,
-    prelude::FluentBuilder as _, px,
+    App, AppContext as _, Entity, InteractiveElement as _, IntoElement, ParentElement,
+    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::state::{AppController, SettingsSection};
@@ -43,7 +42,9 @@ use rail::render_category_rail;
 use search::render_search_results;
 use sections_core::{render_agent, render_general, render_theme, render_voice};
 use sections_local_ai::{LocalEngineProbeSnapshot, render_local_ai};
-use sections_platform::{UpdateUiState, render_developer, render_integrations, render_skills, render_tools};
+use sections_platform::{
+    UpdateUiState, render_developer, render_integrations, render_skills, render_tools,
+};
 use sections_services::render_services;
 
 #[cfg(test)]
@@ -112,8 +113,7 @@ pub struct SettingsInputs {
     /// Per-slider drag state (`components::settings_slider`), keyed by slider id.
     /// Must live here (not in a render-local Arc) so a drag survives the
     /// re-render that every quantized step triggers.
-    pub slider_drags:
-        Arc<RwLock<BTreeMap<String, components::SharedSliderDragState>>>,
+    pub slider_drags: Arc<RwLock<BTreeMap<String, components::SharedSliderDragState>>>,
     /// Which settings dropdown panel is open (`Some("voice")` / `Some("ui-scale")`),
     /// or `None`. Single slot: at most one dropdown panel open at a time.
     pub open_dropdown: Arc<RwLock<Option<&'static str>>>,
@@ -278,21 +278,35 @@ impl SettingsInputs {
         }
     }
 
-    pub fn edit_api_provider(&self, ctrl: &AppController, service: &str, window: &mut Window, cx: &mut App) {
+    pub fn edit_api_provider(
+        &self,
+        ctrl: &AppController,
+        service: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         self.provider.start(ctrl, service, window, cx);
     }
 
     pub fn open_card(&self, id: &str) {
         *write_recover(&self.search_session) = search::SearchSession {
-            pending: search::static_search_entries().into_iter().find(|hit| hit.card_id == id),
+            pending: search::static_search_entries()
+                .into_iter()
+                .find(|hit| hit.card_id == id),
             previous: None,
         };
     }
 
     fn prepare_destination(
-        &self, ctrl: &AppController, scroll: &gpui_kit::ScrollHandle, window: &mut Window, cx: &mut App,
+        &self,
+        ctrl: &AppController,
+        scroll: &gpui_kit::ScrollHandle,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        let Some(hit) = write_recover(&self.search_session).pending.take() else { return };
+        let Some(hit) = write_recover(&self.search_session).pending.take() else {
+            return;
+        };
         use search::card_ids::*;
         match search::expansion(&hit.card_id) {
             Some(LOCAL_VOICE) => *write_recover(&self.voice_models_open) = true,
@@ -313,7 +327,11 @@ impl SettingsInputs {
         }
         let destination = search::destination_id(&hit);
         let target = components::CardTarget::jump(
-            scroll.clone(), search::focus_control(&hit.card_id), hit.title, window, cx,
+            scroll.clone(),
+            search::focus_control(&hit.card_id),
+            hit.title,
+            window,
+            cx,
         );
         *self.highlighted_card.borrow_mut() = Some((destination, Instant::now(), target));
     }
@@ -376,7 +394,10 @@ pub(crate) fn categorize_tool(tool_id: &str) -> &'static str {
         "Files & Workspace"
     } else if tool_id.starts_with("browser_") {
         "Browser Control"
-    } else if tool_id.starts_with("bg_") || tool_id.contains("shell") || tool_id.contains("powershell") {
+    } else if tool_id.starts_with("bg_")
+        || tool_id.contains("shell")
+        || tool_id.contains("powershell")
+    {
         "Shell & Terminal"
     } else if tool_id.starts_with("desktop_") {
         "Desktop Control"
@@ -415,9 +436,19 @@ pub fn render_settings(
     }
     let query = inputs.search.read(cx_app).value().trim().to_string();
     let is_searching = !query.is_empty();
-    let (in_rail, in_content) = search::search_fields(win_width_px, *read_recover(&inputs.rail_collapsed));
-    let scroll_id = if is_searching { "settings-search-results".into() } else { format!("settings-{active_section:?}") };
-    let scroll = inputs.scrolls.borrow_mut().entry(scroll_id.clone()).or_default().clone();
+    let (in_rail, in_content) =
+        search::search_fields(win_width_px, *read_recover(&inputs.rail_collapsed));
+    let scroll_id = if is_searching {
+        "settings-search-results".into()
+    } else {
+        format!("settings-{active_section:?}")
+    };
+    let scroll = inputs
+        .scrolls
+        .borrow_mut()
+        .entry(scroll_id.clone())
+        .or_default()
+        .clone();
     if !is_searching {
         inputs.prepare_destination(ctrl, &scroll, window, cx_app);
     }
@@ -441,17 +472,31 @@ pub fn render_settings(
         ))
         // Give every category and search results their own scroll state.
         .child(
-            div().flex_1().min_w_0().h_full().flex().flex_col()
-                .when(in_content, |el| el.child(
-                    div().w_full().px(px(12.)).py(px(8.)).flex_shrink_0()
-                        .child(components::themed_input_box(palette, Input::new(&inputs.search).cleanable(true)))
-                ))
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .when(in_content, |el| {
+                    el.child(div().w_full().px(px(12.)).py(px(8.)).flex_shrink_0().child(
+                        components::themed_input_box(
+                            palette,
+                            Input::new(&inputs.search).cleanable(true),
+                        ),
+                    ))
+                })
                 .when(!is_searching && has_previous, |el| {
                     let search = inputs.search.clone();
                     let session = inputs.search_session.clone();
                     let highlight = inputs.highlighted_card.clone();
                     el.child(div().flex().px(px(12.)).py(px(4.)).flex_shrink_0().child(
-                        components::action_pill("settings-back-results", "Back to results", false, false, palette,
+                        components::action_pill(
+                            "settings-back-results",
+                            "Back to results",
+                            false,
+                            false,
+                            palette,
                             move |window, cx| {
                                 let query = write_recover(&session).resume();
                                 if let Some(query) = query {
@@ -460,87 +505,111 @@ pub fn render_settings(
                                     search.read(cx).focus_handle(cx).focus(window, cx);
                                     cx.refresh_windows();
                                 }
-                            })
+                            },
+                        ),
                     ))
                 })
-                .child(div().relative().flex_1().min_h_0().w_full()
-                    .child(div().id(gpui_kit::SharedString::from(scroll_id))
-                        .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
                 .child(
                     div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
                         .w_full()
-                        .flex()
-                        .flex_col()
-                        .items_center()
                         .child(
                             div()
-                                .w_full()
-                                .max_w(px(940.0))
-                                .p(px(if in_content { 12.0 } else { 24.0 }))
-                                .flex()
-                                .flex_col()
-                                .gap(px(16.0))
-                                .when_some(status_banner.map(str::to_string), |el, msg| {
-                                    el.child(
+                                .id(gpui_kit::SharedString::from(scroll_id))
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .child(
+                                    div().w_full().flex().flex_col().items_center().child(
                                         div()
                                             .w_full()
-                                            .min_w_0()
-                                            .px(px(14.0))
-                                            .py(px(10.0))
-                                            .rounded(px(GestuRadius::CHIP))
-                                            .border_1()
-                                            .border_color(argb_alpha(palette.primary, 0.38))
-                                            .bg(argb_to_hsla(palette.primary_container))
-                                            .text_size(px(13.0))
-                                            .text_color(argb_to_hsla(palette.on_primary_container))
-                                            .child(msg),
-                                    )
-                                })
-                                .child(if is_searching {
-                                    render_search_results(ctrl, palette, inputs, &query)
-                                        .into_any_element()
-                                } else {
-                                    match active_section {
-                                        SettingsSection::General => {
-                                            render_general(ctrl, palette, inputs).into_any_element()
-                                        }
-                                        SettingsSection::Theme => {
-                                            render_theme(ctrl, palette, inputs).into_any_element()
-                                        }
-                                        SettingsSection::Services => {
-                                            render_services(ctrl, palette, inputs)
-                                                .into_any_element()
-                                        }
-                                        SettingsSection::LocalAi => {
-                                            render_local_ai(ctrl, palette, inputs)
-                                                .into_any_element()
-                                        }
-                                        SettingsSection::Agent => {
-                                            render_agent(ctrl, palette, inputs).into_any_element()
-                                        }
-                                        SettingsSection::Voice => {
-                                            render_voice(ctrl, palette, inputs).into_any_element()
-                                        }
-                                        SettingsSection::Tools => {
-                                            render_tools(ctrl, palette, inputs).into_any_element()
-                                        }
-                                        SettingsSection::Integrations => {
-                                            render_integrations(ctrl, palette, inputs, cx_app)
-                                                .into_any_element()
-                                        }
-                                        SettingsSection::Skills => {
-                                            render_skills(ctrl, palette, inputs).into_any_element()
-                                        }
-                                        SettingsSection::Developer => {
-                                            render_developer(ctrl, palette, inputs)
-                                                .into_any_element()
-                                        }
-                                    }
-                                }),
-                        ),
-                )).vertical_scrollbar(&scroll)),
+                                            .max_w(px(940.0))
+                                            .p(px(if in_content { 12.0 } else { 24.0 }))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(16.0))
+                                            .when_some(
+                                                status_banner.map(str::to_string),
+                                                |el, msg| {
+                                                    el.child(
+                                                        div()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .px(px(14.0))
+                                                            .py(px(10.0))
+                                                            .rounded(px(GestuRadius::CHIP))
+                                                            .border_1()
+                                                            .border_color(argb_alpha(
+                                                                palette.primary,
+                                                                0.38,
+                                                            ))
+                                                            .bg(argb_to_hsla(
+                                                                palette.primary_container,
+                                                            ))
+                                                            .text_size(px(13.0))
+                                                            .text_color(argb_to_hsla(
+                                                                palette.on_primary_container,
+                                                            ))
+                                                            .child(msg),
+                                                    )
+                                                },
+                                            )
+                                            .child(if is_searching {
+                                                render_search_results(ctrl, palette, inputs, &query)
+                                                    .into_any_element()
+                                            } else {
+                                                match active_section {
+                                                    SettingsSection::General => {
+                                                        render_general(ctrl, palette, inputs)
+                                                            .into_any_element()
+                                                    }
+                                                    SettingsSection::Theme => {
+                                                        render_theme(ctrl, palette, inputs)
+                                                            .into_any_element()
+                                                    }
+                                                    SettingsSection::Services => {
+                                                        render_services(ctrl, palette, inputs)
+                                                            .into_any_element()
+                                                    }
+                                                    SettingsSection::LocalAi => {
+                                                        render_local_ai(ctrl, palette, inputs)
+                                                            .into_any_element()
+                                                    }
+                                                    SettingsSection::Agent => {
+                                                        render_agent(ctrl, palette, inputs)
+                                                            .into_any_element()
+                                                    }
+                                                    SettingsSection::Voice => {
+                                                        render_voice(ctrl, palette, inputs)
+                                                            .into_any_element()
+                                                    }
+                                                    SettingsSection::Tools => {
+                                                        render_tools(ctrl, palette, inputs)
+                                                            .into_any_element()
+                                                    }
+                                                    SettingsSection::Integrations => {
+                                                        render_integrations(
+                                                            ctrl, palette, inputs, cx_app,
+                                                        )
+                                                        .into_any_element()
+                                                    }
+                                                    SettingsSection::Skills => {
+                                                        render_skills(ctrl, palette, inputs)
+                                                            .into_any_element()
+                                                    }
+                                                    SettingsSection::Developer => {
+                                                        render_developer(ctrl, palette, inputs)
+                                                            .into_any_element()
+                                                    }
+                                                }
+                                            }),
+                                    ),
+                                ),
+                        )
+                        .vertical_scrollbar(&scroll),
+                ),
         )
 }
 
@@ -647,10 +716,12 @@ mod tests {
         let basalt_groups = search_settings(&entries, "basalt");
         assert_eq!(basalt_groups.len(), 1);
         assert_eq!(basalt_groups[0].section, SettingsSection::LocalAi);
-        assert!(basalt_groups[0]
-            .hits
-            .iter()
-            .any(|h| h.title.contains("Inkling-2-Mini")));
+        assert!(
+            basalt_groups[0]
+                .hits
+                .iter()
+                .any(|h| h.title.contains("Inkling-2-Mini"))
+        );
 
         // Multi-category query preserves SettingsSection::ALL rail order
         let multi = search_settings(&entries, "local");
