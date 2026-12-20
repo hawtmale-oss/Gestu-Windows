@@ -423,6 +423,7 @@ pub fn render_tools(
                                     let c_t = ctrl.clone();
                                     toggle_row_compact(
                                         format!("tool-sw-{tool_id}"),
+                                        inputs.is_highlighted(&format!("tool-sw-{tool_id}")),
                                         tool_title(tool_id),
                                         Some(&format!("{} · {tool_id}", tool_scope(ctrl.registry.builtin_effect(tool_id), tool_id))),
                                         enabled,
@@ -1451,7 +1452,7 @@ fn render_mcp_card(
                             .items_center()
                             .gap(px(8.0))
                             .flex_shrink_0()
-                            .child(pill_switch(
+                            .child(inputs.is_highlighted(&format!("mcp-en-{}", s.id)).control(pill_switch(
                                 format!("mcp-en-{}", s.id),
                                 enabled,
                                 palette,
@@ -1464,7 +1465,7 @@ fn render_mcp_card(
                                     }
                                     cx.refresh_windows();
                                 },
-                            ))
+                            ), Some(enabled)))
                             .child(action_pill_icon(
                                 format!("rem-mcp-{}", s.id),
                                 Some(IconName::Trash),
@@ -1789,7 +1790,7 @@ pub fn render_skills(
                                 .items_center()
                                 .gap(px(8.0))
                                 .flex_shrink_0()
-                                .child(pill_switch(
+                                .child(inputs.is_highlighted(&format!("sk-en-{}", sk.id)).control(pill_switch(
                                     format!("sk-en-{}", sk.id),
                                     enabled,
                                     palette,
@@ -1797,7 +1798,7 @@ pub fn render_skills(
                                         c_en.skills.set_enabled(&sid_en, !enabled);
                                         cx.refresh_windows();
                                     },
-                                ))
+                                ), Some(enabled)))
                                 .when(can_delete, |el| {
                                     el.child(action_pill_icon(
                                         format!("sk-del-{}", sk.id),

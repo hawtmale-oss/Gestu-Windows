@@ -32,13 +32,62 @@ use super::components::{
 use super::rail::section_meta;
 use super::search::card_ids;
 
+#[derive(Default)]
+struct ModelResults {
+    generation: u64,
+    models: Vec<RemoteModelInfo>,
+}
+
+impl ModelResults {
+    fn invalidate(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.models.clear();
+        self.generation
+    }
+
+    fn publish(&mut self, request: u64, models: Vec<RemoteModelInfo>) -> bool {
+        if request != self.generation { return false; }
+        self.models = models;
+        true
+    }
+}
+
+#[cfg(test)]
+mod model_result_tests {
+    use super::*;
+    fn list(id: &str) -> Vec<RemoteModelInfo> {
+        vec![RemoteModelInfo { id: id.into(), subtitle: String::new() }]
+    }
+
+    #[test]
+    fn edited_fields_discard_inflight_and_cached_model_lists() {
+        let mut state = ModelResults::default();
+        let first = state.invalidate();
+        assert!(state.publish(first, list("previous")));
+        state.invalidate();
+        assert!(state.models.is_empty());
+        assert!(!state.publish(first, list("stale")));
+    }
+
+    #[test]
+    fn earlier_model_request_cannot_replace_a_newer_response() {
+        let mut state = ModelResults::default();
+        let first = state.invalidate();
+        let second = state.invalidate();
+        assert!(state.publish(second, list("new")));
+        assert!(!state.publish(first, list("old")));
+        assert_eq!(state.models[0].id, "new");
+    }
+}
+
 /// A fresh set of input entities isolates undo history, mask state and in-flight results.
 struct Editor {
     draft: ProviderDraft,
     key: Entity<InputState>,
     model: Entity<InputState>,
     base: Entity<InputState>,
-    models: Arc<RwLock<Vec<RemoteModelInfo>>>,
+    models: Arc<RwLock<ModelResults>>,
+    _changes: Vec<gpui_kit::Subscription>,
 }
 
 impl Editor {
@@ -96,17 +145,27 @@ impl ProviderSlot {
         let editor = draft.map(|draft| {
             let svc = service_by_id(&draft.instance.service_id);
             let cli = svc.protocol == ApiProtocol::CliAgent;
+            let key = cx.new(|cx| InputState::new(window, cx)
+                .default_value(draft.fields.api_key.clone()).masked(true)
+                .placeholder(if svc.requires_api_key { "API key" } else { "API key (optional)" }));
+            let model = cx.new(|cx| InputState::new(window, cx)
+                .default_value(draft.fields.model_id.clone()).placeholder("Model ID"));
+            let base = cx.new(|cx| InputState::new(window, cx)
+                .default_value(draft.fields.base_url.clone())
+                .placeholder(if cli { "CLI command" } else { "Custom base URL (optional)" }));
+            let models = Arc::new(RwLock::new(ModelResults::default()));
+            let changes = [&key, &model, &base].into_iter().map(|input| {
+                use gpui_kit::component::input::InputEvent;
+                let results = models.clone();
+                cx.subscribe(input, move |_, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        write_recover(&results).invalidate();
+                        cx.refresh_windows();
+                    }
+                })
+            }).collect();
             Rc::new(Editor {
-                key: cx.new(|cx| InputState::new(window, cx)
-                    .default_value(draft.fields.api_key.clone()).masked(true)
-                    .placeholder(if svc.requires_api_key { "API key" } else { "API key (optional)" })),
-                model: cx.new(|cx| InputState::new(window, cx)
-                    .default_value(draft.fields.model_id.clone()).placeholder("Model ID")),
-                base: cx.new(|cx| InputState::new(window, cx)
-                    .default_value(draft.fields.base_url.clone())
-                    .placeholder(if cli { "CLI command" } else { "Custom base URL (optional)" })),
-                models: Default::default(),
-                draft,
+                key, model, base, draft, models, _changes: changes,
             })
         });
         *self.0.borrow_mut() = Selection { selected: Some(ctrl.settings.current_service_id()), editor };
@@ -135,7 +194,7 @@ fn render_editor(
     let (save, fetch, cancel, delete) = (ctrl.clone(), ctrl.clone(), ctrl.clone(), ctrl.clone());
     let (s, f, c, d) = (slot.clone(), slot.clone(), slot.clone(), slot.clone());
     let (saving, fetching, cancelling, deleting) = (editor.clone(), editor.clone(), editor.clone(), editor.clone());
-    let models = read_recover(&editor.models).clone();
+    let models = read_recover(&editor.models).models.clone();
     div().w_full().min_w_0().flex().flex_col().gap(px(10.0))
         .when(editor.draft.staged, |el| el.child(format!("Set up {}", svc.display_name)))
         .when(!cli, |el| el.child(themed_input_box(palette, Input::new(&editor.key).mask_toggle())))
@@ -164,20 +223,28 @@ fn render_editor(
                 "Fetch models", false, false, palette, move |_, cx| {
                     if !f.owns(&fetching) { return; }
                     let draft = fetching.snapshot(cx);
+                    let request = write_recover(&fetching.models).invalidate();
+                    cx.refresh_windows();
                     let models = Arc::downgrade(&fetching.models);
                     let tx = fetch.ui_tx.clone();
                     let settings = fetch.settings.clone();
                     fetch.runtime.spawn(async move {
+                        if !models.upgrade().is_some_and(|state| read_recover(&state).generation == request) {
+                            return;
+                        }
                         let result = draft.discover(&settings).await;
                         let Some(models) = models.upgrade() else { return; };
                         if !draft.current(&settings) { return; }
+                        let mut results = write_recover(&models);
                         let message = match result {
                             Ok(list) => {
-                                *write_recover(&models) = list;
+                                if !results.publish(request, list) { return; }
                                 "Choose a model, then save your changes."
                             }
-                            Err(reason) => reason,
+                            Err(reason) if results.generation == request => reason,
+                            Err(_) => return,
                         };
+                        drop(results);
                         let _ = tx.send(UiNotification::StatusMessage(message.into()));
                         let _ = tx.send(UiNotification::Refresh);
                     });
@@ -389,7 +456,7 @@ fn render_providers_card(
                                             },
                                         ))
                                     })
-                                    .child(action_pill_icon(
+                                    .child(inputs.is_highlighted(&format!("inst-exp-{iid}")).control(action_pill_icon(
                                         format!("inst-exp-{iid}"),
                                         Some(if expanded {
                                             IconName::ChevronUp
@@ -405,7 +472,7 @@ fn render_providers_card(
                                             exp_slot.open(&c_exp, draft, window, cx);
                                             cx.refresh_windows();
                                         },
-                                    )),
+                                    ).aria_expanded(expanded), None)),
                             ),
                     )
                     .when_some(open, |el, editor| el.child(render_editor(ctrl, palette, &inputs.provider, editor)))

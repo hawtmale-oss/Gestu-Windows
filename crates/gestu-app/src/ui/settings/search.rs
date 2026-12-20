@@ -563,6 +563,63 @@ pub(crate) fn choose(
     cx.refresh_windows();
 }
 
+pub(super) fn destination_id(hit: &SettingsSearchEntry) -> String {
+    let toggle = match hit.id.as_str() {
+        "gen-privacy" => Some("gen-total-privacy"),
+        "gen-thinking" => Some("gen-show-thinking"),
+        "gen-tools-display" => Some("gen-show-tools"),
+        "gen-dry-run" => Some("gen-dry-run"),
+        "gen-full-access" => Some("gen-full-access-toggle"),
+        "gen-startup" => Some("gen-autostart"),
+        "agent-memory" => Some("toggle-memory-enabled"),
+        "agent-heartbeat" => Some("toggle-hb-btn"),
+        "voice-tts" => Some("voice-read-aloud"),
+        _ => None,
+    };
+    if let Some(id) = toggle { return id.to_owned(); }
+    for (prefix, control) in [
+        ("dyn-tool-", "tool-sw-"),
+        ("dyn-mcp-", "mcp-en-"),
+        ("dyn-skill-", "sk-en-"),
+        ("dyn-local-", "local-sel-"),
+        ("dyn-svc-", "inst-exp-"),
+    ] {
+        if hit.card_id != card_ids::SERVICES_PRO && let Some(id) = hit.id.strip_prefix(prefix) {
+            return format!("{control}{id}");
+        }
+    }
+    hit.card_id.clone()
+}
+
+#[cfg(test)]
+mod destination_tests {
+    use super::*;
+    #[test]
+    fn shared_privacy_group_sends_each_hit_to_its_own_toggle() {
+        let entries = static_search_entries();
+        let destinations: Vec<_> = entries.iter().filter(|hit| hit.card_id == card_ids::GENERAL_PRIVACY)
+            .map(destination_id).collect();
+        assert_eq!(destinations, ["gen-total-privacy", "gen-show-thinking", "gen-show-tools", "gen-dry-run"]);
+    }
+
+    #[test]
+    fn tool_results_target_one_switch_even_when_titles_are_identical() {
+        let entries = ["list_files", "read_file"].map(|id| SettingsSearchEntry {
+            id: format!("dyn-tool-{id}"),
+            card_id: card_ids::TOOLS_SWITCHES.into(),
+            section: SettingsSection::Tools,
+            title: "File tool".into(),
+            subtitle: id.into(),
+            keywords: id.into(),
+            is_dynamic: true,
+        });
+        let groups = search_settings(&entries, "read_file");
+        let hit = &groups[0].hits[0];
+        assert_eq!(destination_id(hit), "tool-sw-read_file");
+        assert_ne!(destination_id(hit), destination_id(&entries[0]));
+    }
+}
+
 pub(super) fn focus_control(card: &str) -> bool {
     matches!(card, card_ids::LOCAL_VOICE | card_ids::SERVICES_LOCAL_MODELS)
 }

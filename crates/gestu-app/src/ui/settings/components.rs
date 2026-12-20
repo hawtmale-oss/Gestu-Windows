@@ -58,6 +58,21 @@ impl CardTarget {
         self.anchor.as_ref().filter(|_| self.focus_control).map(|(_, handle, _)| handle.clone())
     }
 
+    /// Dynamic hits attach directly to the named row control, never to the
+    /// enclosing group whose header may be several screens away.
+    pub fn control<E: StatefulInteractiveElement>(self, element: E, checked: Option<bool>) -> E {
+        let Some((anchor, focus, label)) = self.anchor else { return element };
+        let element = element.anchor_scroll(Some(anchor))
+            .track_focus(&focus)
+            .aria_label(label)
+            .accessibility_id("settings-result-destination");
+        if let Some(enabled) = checked {
+            element.role(gpui_kit::Role::Switch).aria_toggled(enabled.into())
+        } else {
+            element.role(gpui_kit::Role::Button)
+        }
+    }
+
     pub fn wrap(self, card: Div) -> Div {
         let Some((anchor, focus, label)) = self.anchor else { return card };
         div().w_full().min_w_0().child(
@@ -168,6 +183,19 @@ pub fn toggle_row(
     palette: &GestuPalette,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Div {
+    targeted_toggle_row(false.into(), id, icon_name, title, description, checked, palette, on_toggle)
+}
+
+pub fn targeted_toggle_row(
+    target: CardTarget,
+    id: impl Into<SharedString>,
+    icon_name: Option<IconName>,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    checked: bool,
+    palette: &GestuPalette,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+) -> Div {
     let desc: SharedString = description.into();
     div()
         .w_full()
@@ -176,7 +204,9 @@ pub fn toggle_row(
         .py(px(10.0))
         .rounded(px(GestuRadius::CHIP))
         .border_1()
-        .border_color(if checked {
+        .border_color(if target.highlighted {
+            argb_to_hsla(palette.primary)
+        } else if checked {
             argb_alpha(palette.primary, 0.24)
         } else {
             hairline(palette)
@@ -221,12 +251,13 @@ pub fn toggle_row(
                         }),
                 ),
         )
-        .child(pill_switch(id.into(), checked, palette, on_toggle))
+        .child(target.control(pill_switch(id.into(), checked, palette, on_toggle), Some(checked)))
 }
 
 /// Compact toggle row for dense lists (per-tool switches, etc.) using a real [`tokens::pill_switch`].
 pub fn toggle_row_compact(
     id: impl Into<SharedString>,
+    target: CardTarget,
     title: impl Into<SharedString>,
     subtitle: Option<&str>,
     checked: bool,
@@ -235,12 +266,15 @@ pub fn toggle_row_compact(
 ) -> Div {
     div()
         .flex_1()
-        .min_w(px(250.0))
+        .min_w_0()
+        .flex_basis(px(250.0))
         .px(px(12.0))
         .py(px(8.0))
         .rounded(px(GestuRadius::CONTROL))
         .border_1()
-        .border_color(if checked {
+        .border_color(if target.highlighted {
+            argb_to_hsla(palette.primary)
+        } else if checked {
             argb_alpha(palette.primary, 0.22)
         } else {
             hairline(palette)
@@ -274,7 +308,7 @@ pub fn toggle_row_compact(
                     )
                 }),
         )
-        .child(pill_switch(id.into(), checked, palette, on_toggle))
+        .child(target.control(pill_switch(id.into(), checked, palette, on_toggle), Some(checked)))
 }
 
 /// Selection chip (for multi-choice options like UI scale, context window, KV quant, voice presets).
@@ -285,7 +319,7 @@ pub fn chip_pill(
     active: bool,
     palette: &GestuPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> impl IntoElement + StatefulInteractiveElement {
     let mut chip = div()
         .id(id.into())
         .cursor_pointer()

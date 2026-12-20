@@ -1062,7 +1062,7 @@ fn render_local_models_card(
                                         },
                                     ))
                                 })
-                                .child(chip_pill(
+                                .child(inputs.is_highlighted(&format!("local-sel-{}", m.id)).control(chip_pill(
                                     format!("local-sel-{}", m.id),
                                     if is_sel { "Chat" } else { "Use for chat" },
                                     is_sel,
@@ -1076,7 +1076,7 @@ fn render_local_models_card(
                                         }
                                         cx.refresh_windows();
                                     },
-                                ))
+                                ), None))
                                 .when(is_imported, |row| {
                                     row.child(action_pill_icon(
                                         format!("local-del-{}", m.id),

@@ -308,7 +308,8 @@ pub fn render_general(
                     Some("Privacy, thinking, tool ribbons & dry-run"),
                     palette,
                 ))
-                .child(toggle_row(
+                .child(super::components::targeted_toggle_row(
+                    inputs.is_highlighted("gen-total-privacy"),
                     "gen-total-privacy",
                     Some(IconName::Lock),
                     "Total Privacy Mode",
@@ -320,7 +321,8 @@ pub fn render_general(
                         cx.refresh_windows();
                     },
                 ))
-                .child(toggle_row(
+                .child(super::components::targeted_toggle_row(
+                    inputs.is_highlighted("gen-show-thinking"),
                     "gen-show-thinking",
                     Some(IconName::Brain),
                     "Show Thinking in Chat",
@@ -332,7 +334,8 @@ pub fn render_general(
                         cx.refresh_windows();
                     },
                 ))
-                .child(toggle_row(
+                .child(super::components::targeted_toggle_row(
+                    inputs.is_highlighted("gen-show-tools"),
                     "gen-show-tools",
                     Some(IconName::Wrench),
                     "Show Tool Runs in Chat",
@@ -356,7 +359,8 @@ pub fn render_general(
                         cx.refresh_windows();
                     },
                 ))
-                .child(toggle_row(
+                .child(super::components::targeted_toggle_row(
+                    inputs.is_highlighted("gen-dry-run"),
                     "gen-dry-run",
                     Some(IconName::Eye),
                     "Dry-Run Mode",
@@ -381,7 +385,8 @@ pub fn render_general(
                     Some("Skips permission prompts. Use with care."),
                     palette,
                 ))
-                .child(toggle_row(
+                .child(super::components::targeted_toggle_row(
+                    inputs.is_highlighted("gen-full-access-toggle"),
                     "gen-full-access-toggle",
                     None,
                     if ctrl.is_feature_locked(gestu_llm::pro::ProFeature::FullAccessMode) {
@@ -515,7 +520,8 @@ pub fn render_general(
                     Some("Startup & encrypted backup export/import"),
                     palette,
                 ))
-                .child(toggle_row(
+                .child(super::components::targeted_toggle_row(
+                    inputs.is_highlighted("gen-autostart"),
                     "gen-autostart",
                     Some(IconName::Play),
                     "Start with Windows",
@@ -1349,7 +1355,8 @@ pub fn render_agent(
                     Some("Long-term facts & daily logs"),
                     palette,
                 ))
-                .child(toggle_row(
+                .child(super::components::targeted_toggle_row(
+                    inputs.is_highlighted("toggle-memory-enabled"),
                     "toggle-memory-enabled",
                     None,
                     "Memory & Consent Gate",
@@ -1437,7 +1444,8 @@ pub fn render_agent(
                     Some("Background check-ins & scheduled tasks"),
                     palette,
                 ))
-                .child(toggle_row(
+                .child(super::components::targeted_toggle_row(
+                    inputs.is_highlighted("toggle-hb-btn"),
                     "toggle-hb-btn",
                     Some(IconName::Activity),
                     "Proactive Heartbeat",
@@ -1934,7 +1942,8 @@ pub fn render_voice(
                         Some("Choose any installed neural or Windows voice and fine-tune speed, expressiveness, rhythm, and pauses."),
                         palette,
                     ))
-                    .child(toggle_row(
+                    .child(super::components::targeted_toggle_row(
+                        inputs.is_highlighted("voice-read-aloud"),
                         "voice-read-aloud",
                         None,
                         "Read Replies Aloud",

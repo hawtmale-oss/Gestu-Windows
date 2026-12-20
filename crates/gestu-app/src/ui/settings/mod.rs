@@ -311,10 +311,11 @@ impl SettingsInputs {
             }
             _ => {}
         }
+        let destination = search::destination_id(&hit);
         let target = components::CardTarget::jump(
             scroll.clone(), search::focus_control(&hit.card_id), hit.title, window, cx,
         );
-        *self.highlighted_card.borrow_mut() = Some((hit.card_id, Instant::now(), target));
+        *self.highlighted_card.borrow_mut() = Some((destination, Instant::now(), target));
     }
 
     pub fn is_highlighted(&self, card_id: &str) -> components::CardTarget {
