@@ -412,44 +412,18 @@ impl AppController {
         let active_id = active.as_ref().map(|i| i.instance_id.clone()).unwrap_or_default();
         let local_active = self.active_is_local();
 
-        let exp_sub_enabled =
-            gestu_llm::subscription_auth::experimental_subscription_auth_enabled(&self.settings);
-
         let cloud = self
             .settings
             .configured_service_instances()
             .into_iter()
-            .filter(|i| !service_by_id(&i.service_id).is_on_device)
-            .filter(|i| {
-                exp_sub_enabled
-                    || gestu_llm::subscription_auth::subscription_instance_display_name(
-                        &i.instance_id,
-                    )
-                    .is_none()
-            })
-            .filter(|i| !self.free_cloud.is_managed_instance(&i.instance_id)
-                || self.free_cloud.trial_remaining().is_ok_and(|n| n > 0))
-            .filter(|i| {
-                if !self.settings.total_privacy_mode() { return true; }
-                let url = self.settings.instance_base_url(&i.instance_id);
-                let base = if url.trim().is_empty() && i.service_id == "openai-compatible" {
-                    gestu_llm::catalog::DEFAULT_OPENAI_COMPATIBLE_BASE_URL
-                } else { url.as_str() };
-                !self.free_cloud.is_managed_instance(&i.instance_id)
-                    && i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
-                    && gestu_llm::engine::is_loopback_url(base)
-            })
-            .filter(|i| i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
-                || self.pro_manager.managed_base_url_for_instance(i).is_some())
+            .filter(|i| !service_by_id(&i.service_id).is_on_device && self.can_select_provider(i))
             .map(|inst| {
                 let (title, provider) = self.instance_titles(&inst);
                 let service = service_by_id(&inst.service_id);
                 let iid = &inst.instance_id;
                 let managed = self.free_cloud.is_managed_instance(iid) || iid == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID;
                 let subscription = gestu_llm::subscription_auth::subscription_instance_display_name(iid).is_some();
-                let readiness = if service.requires_api_key && !managed && !subscription
-                    && self.settings.instance_api_key(iid).trim().is_empty() { "Needs key" }
-                    else { "Configured" };
+                let readiness = "Configured";
                 let model = self.settings.instance_effective_model_id(iid);
                 let rate = if managed || subscription { "Plan limits apply".into() }
                     else if let Some(p) = gestu_llm::pricing::price_for(&inst.service_id, &model) {
@@ -529,6 +503,14 @@ impl AppController {
 
     /// Makes a cloud instance current.
     pub fn select_service_instance(&self, instance_id: &str) {
+        if !self.settings.configured_service_instances().iter()
+            .any(|i| i.instance_id == instance_id && self.can_select_provider(i))
+        {
+            let _ = self.ui_tx.send(UiNotification::StatusMessage(
+                "Enable this provider and complete its setup in Services first.".into(),
+            ));
+            return;
+        }
         if self.free_cloud.is_managed_instance(instance_id) {
             self.select_trial();
             return;

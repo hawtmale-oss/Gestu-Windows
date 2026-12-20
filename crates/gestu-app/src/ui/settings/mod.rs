@@ -55,9 +55,7 @@ pub struct SettingsInputs {
     project_panel: Arc<RwLock<project_card::Panel>>,
     pub search: Entity<InputState>,
     pub shared_folder_path: Entity<InputState>,
-    pub provider_api_key: Entity<InputState>,
-    pub provider_model: Entity<InputState>,
-    pub provider_base_url: Entity<InputState>,
+    provider: sections_services::ProviderSlot,
     pub local_server_exe: Entity<InputState>,
     pub local_external_url: Entity<InputState>,
     pub local_external_api_key: Entity<InputState>,
@@ -85,9 +83,6 @@ pub struct SettingsInputs {
     pub provider_add_open: Arc<RwLock<bool>>,
     /// Integrations/MCP: open state of the "Add popular server" dropdown panel.
     pub mcp_preset_open: Arc<RwLock<bool>>,
-    /// Services: explicitly expanded provider instance ids.
-    /// `None` = default (only the active instance expanded).
-    pub provider_expanded: Arc<RwLock<Option<std::collections::HashSet<String>>>>,
     /// Local AI: Local Models / Engine cards start expanded; advanced flags start collapsed.
     pub local_models_open: Arc<RwLock<bool>>,
     hub_query: Entity<InputState>,
@@ -123,19 +118,6 @@ pub struct SettingsInputs {
 
 impl SettingsInputs {
     pub fn new(ctrl: &AppController, window: &mut Window, cx: &mut App) -> Self {
-        let active_inst = ctrl.active_service_instance().filter(|inst| {
-            !gestu_llm::catalog::service_by_id(&inst.service_id).is_on_device
-        });
-        let (init_key, init_model, init_base) = if let Some(inst) = active_inst {
-            (
-                ctrl.settings.instance_api_key(&inst.instance_id),
-                ctrl.settings.instance_model_id(&inst.instance_id),
-                ctrl.settings.instance_base_url(&inst.instance_id),
-            )
-        } else {
-            (String::new(), String::new(), String::new())
-        };
-
         let local_cfg = ctrl.settings.local_engine_launch_config();
         let basalt_initial = ctrl.settings.basalt_exe_path();
         let safetensors_initial = ctrl.settings.safetensors_runtime_cmd();
@@ -180,22 +162,7 @@ impl SettingsInputs {
                 InputState::new(window, cx)
                     .placeholder(r#"Paste folder path (e.g. "C:\Users\you\Projects")..."#)
             }),
-            provider_api_key: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(init_key)
-                    .masked(true)
-                    .placeholder("API Key")
-            }),
-            provider_model: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(init_model)
-                    .placeholder("Model ID")
-            }),
-            provider_base_url: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(init_base)
-                    .placeholder("Custom Base URL (optional)")
-            }),
+            provider: Default::default(),
             local_server_exe: cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(local_cfg.server_exe_path)
@@ -261,7 +228,6 @@ impl SettingsInputs {
             mcp_transport_stdio: Arc::new(RwLock::new(false)),
             provider_add_open: Arc::new(RwLock::new(false)),
             mcp_preset_open: Arc::new(RwLock::new(false)),
-            provider_expanded: Arc::new(RwLock::new(None)),
             local_models_open: Arc::new(RwLock::new(true)),
             hub_query: cx.new(|cx| InputState::new(window, cx).placeholder("owner/model or a Hugging Face GGUF link")),
             hub: Arc::default(),
@@ -307,6 +273,10 @@ impl SettingsInputs {
             slider_drags: Arc::new(RwLock::new(BTreeMap::new())),
             open_dropdown: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn edit_api_provider(&self, ctrl: &AppController, service: &str, window: &mut Window, cx: &mut App) {
+        self.provider.start(ctrl, service, window, cx);
     }
 
     pub fn is_highlighted(&self, card_id: &str) -> bool {
@@ -393,9 +363,13 @@ pub fn render_settings(
     inputs: &SettingsInputs,
     status_banner: Option<&str>,
     win_width_px: f32,
-    cx_app: &App,
+    window: &mut Window,
+    cx_app: &mut App,
 ) -> impl IntoElement {
     let active_section = *read_recover(&ctrl.active_settings_section);
+    if active_section == SettingsSection::Services {
+        inputs.provider.sync(ctrl, window, cx_app);
+    }
     let query = inputs.search.read(cx_app).value().trim().to_string();
     let is_searching = !query.is_empty();
     let force_compact_rail = win_width_px < 720.0;

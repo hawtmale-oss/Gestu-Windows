@@ -1,6 +1,11 @@
 //! Settings Section 3: Services (Cloud Providers, API Keys, Free Managed Cloud & Pro Licence).
 
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::{Arc, RwLock}};
+
+use crate::provider::ProviderDraft;
+use gestu_storage::models::ServiceInstance;
+use gestu_llm::catalog::{ApiProtocol, RemoteModelInfo};
+use gpui_kit::{App, AppContext as _, Entity, Window, component::input::InputState};
 
 use chrono::Utc;
 use gestu_llm::catalog::service_by_id;
@@ -27,23 +32,187 @@ use super::components::{
 use super::rail::section_meta;
 use super::search::card_ids;
 
+/// A fresh set of input entities isolates undo history, mask state and in-flight results.
+struct Editor {
+    draft: ProviderDraft,
+    key: Entity<InputState>,
+    model: Entity<InputState>,
+    base: Entity<InputState>,
+    models: Arc<RwLock<Vec<RemoteModelInfo>>>,
+}
+
+impl Editor {
+    fn snapshot(&self, cx: &App) -> ProviderDraft {
+        let mut draft = self.draft.clone();
+        draft.fields.api_key = self.key.read(cx).value().trim().to_string();
+        draft.fields.model_id = self.model.read(cx).value().trim().to_string();
+        draft.fields.base_url = self.base.read(cx).value().trim().to_string();
+        draft
+    }
+}
+
+#[derive(Default)]
+struct Selection {
+    selected: Option<String>,
+    editor: Option<Rc<Editor>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ProviderSlot(Rc<RefCell<Selection>>);
+
+impl ProviderSlot {
+    pub(super) fn sync(&self, ctrl: &AppController, window: &mut Window, cx: &mut App) {
+        let selected = ctrl.settings.current_service_id();
+        let state = self.0.borrow();
+        if state.selected.as_ref() == Some(&selected)
+            && state.editor.as_ref().is_none_or(|e| e.draft.current(&ctrl.settings))
+        {
+            return;
+        }
+        drop(state);
+        let draft = ctrl.settings.configured_service_instances().iter()
+            .find(|i| i.instance_id == selected && editable(ctrl, i))
+            .map(|i| ProviderDraft::saved(&ctrl.settings, i));
+        self.open(ctrl, draft, window, cx);
+    }
+
+    pub(super) fn start(&self, ctrl: &AppController, service: &str, window: &mut Window, cx: &mut App) {
+        let draft = ctrl.settings.configured_service_instances().iter()
+            .find(|i| i.service_id == service && editable(ctrl, i))
+            .map(|i| ProviderDraft::saved(&ctrl.settings, i))
+            .unwrap_or_else(|| ProviderDraft::stage(&ctrl.settings, service));
+        self.open(ctrl, Some(draft), window, cx);
+    }
+
+    fn open(&self, ctrl: &AppController, draft: Option<ProviderDraft>, window: &mut Window, cx: &mut App) {
+        let editor = draft.map(|draft| {
+            let svc = service_by_id(&draft.instance.service_id);
+            let cli = svc.protocol == ApiProtocol::CliAgent;
+            Rc::new(Editor {
+                key: cx.new(|cx| InputState::new(window, cx)
+                    .default_value(draft.fields.api_key.clone()).masked(true)
+                    .placeholder(if svc.requires_api_key { "API key" } else { "API key (optional)" })),
+                model: cx.new(|cx| InputState::new(window, cx)
+                    .default_value(draft.fields.model_id.clone()).placeholder("Model ID")),
+                base: cx.new(|cx| InputState::new(window, cx)
+                    .default_value(draft.fields.base_url.clone())
+                    .placeholder(if cli { "CLI command" } else { "Custom base URL (optional)" })),
+                models: Default::default(),
+                draft,
+            })
+        });
+        *self.0.borrow_mut() = Selection { selected: Some(ctrl.settings.current_service_id()), editor };
+    }
+
+    fn owns(&self, editor: &Rc<Editor>) -> bool {
+        self.0.borrow().editor.as_ref().is_some_and(|open| Rc::ptr_eq(open, editor))
+    }
+}
+
+fn editable(ctrl: &AppController, i: &ServiceInstance) -> bool {
+    !ctrl.free_cloud.is_managed_instance(&i.instance_id)
+        && i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
+        && !service_by_id(&i.service_id).is_on_device
+        && gestu_llm::subscription_auth::subscription_instance_display_name(&i.instance_id).is_none()
+}
+
+fn render_editor(
+    ctrl: &Arc<AppController>,
+    palette: &GestuPalette,
+    slot: &ProviderSlot,
+    editor: &Rc<Editor>,
+) -> Div {
+    let svc = service_by_id(&editor.draft.instance.service_id);
+    let cli = svc.protocol == ApiProtocol::CliAgent;
+    let (save, fetch, cancel, delete) = (ctrl.clone(), ctrl.clone(), ctrl.clone(), ctrl.clone());
+    let (s, f, c, d) = (slot.clone(), slot.clone(), slot.clone(), slot.clone());
+    let (saving, fetching, cancelling, deleting) = (editor.clone(), editor.clone(), editor.clone(), editor.clone());
+    let models = read_recover(&editor.models).clone();
+    div().w_full().min_w_0().flex().flex_col().gap(px(10.0))
+        .when(editor.draft.staged, |el| el.child(format!("Set up {}", svc.display_name)))
+        .when(!cli, |el| el.child(themed_input_box(palette, Input::new(&editor.key).mask_toggle())))
+        .child(themed_input_box(palette, Input::new(&editor.model)))
+        .child(themed_input_box(palette, Input::new(&editor.base)))
+        .child(div().flex().flex_wrap().gap(px(8.0))
+            .child(action_pill_icon("save-provider-btn", Some(IconName::Save),
+                if editor.draft.staged { "Save and use" } else { "Save changes" },
+                true, false, palette, move |window, cx| {
+                    if !s.owns(&saving) { return; }
+                    let draft = saving.snapshot(cx);
+                    let message = match draft.save(&save.settings) {
+                        Ok(()) => {
+                            s.open(&save, None, window, cx);
+                            if draft.instance.instance_id == save.settings.current_service_id() {
+                                save.chat_model_changed();
+                            }
+                            "Provider saved."
+                        }
+                        Err(reason) => reason,
+                    };
+                    let _ = save.ui_tx.send(UiNotification::StatusMessage(message.into()));
+                    cx.refresh_windows();
+                }))
+            .when(!cli, |el| el.child(action_pill_icon("fetch-models-btn", Some(IconName::RefreshCw),
+                "Fetch models", false, false, palette, move |_, cx| {
+                    if !f.owns(&fetching) { return; }
+                    let draft = fetching.snapshot(cx);
+                    let models = Arc::downgrade(&fetching.models);
+                    let tx = fetch.ui_tx.clone();
+                    let settings = fetch.settings.clone();
+                    fetch.runtime.spawn(async move {
+                        let result = draft.discover(&settings).await;
+                        let Some(models) = models.upgrade() else { return; };
+                        if !draft.current(&settings) { return; }
+                        let message = match result {
+                            Ok(list) => {
+                                *write_recover(&models) = list;
+                                "Choose a model, then save your changes."
+                            }
+                            Err(reason) => reason,
+                        };
+                        let _ = tx.send(UiNotification::StatusMessage(message.into()));
+                        let _ = tx.send(UiNotification::Refresh);
+                    });
+                })))
+            .child(action_pill("cancel-provider-btn", "Cancel", false, false, palette, move |window, cx| {
+                if c.owns(&cancelling) {
+                    c.open(&cancel, None, window, cx);
+                    cx.refresh_windows();
+                }
+            }))
+            .when(!editor.draft.staged, |el| el.child(action_pill_icon("remove-provider-btn",
+                Some(IconName::Trash), "Remove", false, true, palette, move |window, cx| {
+                    if d.owns(&deleting) && deleting.draft.current(&delete.settings) {
+                        delete.remove_service_instance(&deleting.draft.instance.instance_id);
+                        d.open(&delete, None, window, cx);
+                        cx.refresh_windows();
+                    }
+                }))))
+        .when(!models.is_empty(), |el| el.child(div().flex().flex_wrap().gap(px(5.0))
+            .children(models.into_iter().take(18).map(|model| {
+                let input = editor.model.clone();
+                let id = model.id;
+                chip_pill(format!("mdl-{id}"), id.clone(), false, palette, move |window, cx| {
+                    input.update(cx, |s, c| s.set_value(id.clone(), window, c));
+                    cx.refresh_windows();
+                })
+            }))))
+}
+
 pub fn render_services(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
     inputs: &SettingsInputs,
 ) -> Div {
     let meta = section_meta(SettingsSection::Services);
-    let first_card = read_recover(&inputs.highlighted_card).clone().map(|(id, _)| id);
-    let api_first = first_card.as_deref() == Some(card_ids::SERVICES_PROVIDERS);
     div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(16.0))
         .child(page_header(meta.label, meta.page_subtitle, palette))
-        .when(api_first, |el| el.child(render_providers_card(ctrl, palette, inputs)))
+        .child(render_providers_card(ctrl, palette, inputs))
         .child(render_free_and_pro_card(ctrl, palette, inputs))
-        .when(!api_first, |el| el.child(render_providers_card(ctrl, palette, inputs)))
 }
 
 fn render_providers_card(
@@ -52,28 +221,16 @@ fn render_providers_card(
     inputs: &SettingsInputs,
 ) -> Div {
     let instances: Vec<_> = ctrl.settings.configured_service_instances().into_iter()
-        .filter(|i| !ctrl.free_cloud.is_managed_instance(&i.instance_id)
-            && i.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
-            && !service_by_id(&i.service_id).is_on_device
-            && gestu_llm::subscription_auth::subscription_instance_display_name(&i.instance_id)
-                .is_none())
+        .filter(|i| editable(ctrl, i))
         .collect();
-    let cur_id = ctrl.settings.current_service_id();
+    let cur_id = ctrl.active_service_instance().map(|i| i.instance_id).unwrap_or_default();
     let all_defs: Vec<_> = ctrl.all_provider_defs().into_iter()
         .filter(|d| !d.is_on_device)
         .collect();
     let total_instances = instances.len();
     let line = hairline(palette);
-    // Expand state follows the existing selected-instance state: the current
-    // instance's card is expanded (its option fields live inside its card),
-    // every other card is collapsed to its header row.
-    // Expand state: explicit per-instance set once the user toggles a
-    // chevron; before that the active instance is expanded (its fields
-    // live in the shared editor entities, so at most one card shows
-    // fields — expanding another selects + loads it, collapsing the
-    // active card is allowed and keeps unsaved edits in the entities).
     let add_open = *read_recover(&inputs.provider_add_open);
-    let expanded_opt = read_recover(&inputs.provider_expanded).clone();
+    let editor = inputs.provider.0.borrow().editor.clone();
 
     settings_card_with(
         palette,
@@ -97,59 +254,32 @@ fn render_providers_card(
                 let iid = inst.instance_id.clone();
                 let sid = inst.service_id.clone();
                 let is_active = iid == cur_id;
-                let expanded = match &expanded_opt {
-                    Some(set) => set.contains(&iid),
-                    None => is_active,
-                };
+                let open = editor.as_ref().filter(|e| !e.draft.staged && e.draft.instance == inst);
+                let expanded = open.is_some();
                 let enabled = ctrl.settings.service_instance_enabled(&iid);
                 let model_eff = ctrl.settings.instance_effective_model_id(&iid);
                 let label = format!(
-                    "{}. {} ({})",
+                    "{}. {} ({}){}",
                     idx + 1,
                     service_by_id(&sid).display_name,
                     if model_eff.is_empty() {
                         iid.as_str()
                     } else {
                         model_eff.as_str()
-                    }
+                    },
+                    if !enabled { " · Disabled" } else if !ctrl.can_select_provider(&inst) { " · Setup needed" } else { "" }
                 );
-                let cached_models = read_recover(&ctrl.fetched_models_cache)
-                    .get(&iid)
-                    .cloned()
-                    .unwrap_or_default();
-
                 let c_sel = ctrl.clone();
-                let iid_sel = iid.clone();
-                let exp_slot_sel = inputs.provider_expanded.clone();
-                let k_load = inputs.provider_api_key.clone();
-                let m_load = inputs.provider_model.clone();
-                let b_load = inputs.provider_base_url.clone();
-
+                let sel = inst.clone();
+                let exp_slot_sel = inputs.provider.clone();
                 let c_exp = ctrl.clone();
-                let iid_exp = iid.clone();
-                let cur_exp = cur_id.clone();
-                let exp_slot = inputs.provider_expanded.clone();
-                let k_exp = inputs.provider_api_key.clone();
-                let m_exp = inputs.provider_model.clone();
-                let b_exp = inputs.provider_base_url.clone();
-
+                let exp_slot = inputs.provider.clone();
                 let c_en = ctrl.clone();
                 let iid_en = iid.clone();
                 let c_up = ctrl.clone();
                 let iid_up = iid.clone();
                 let c_dn = ctrl.clone();
                 let iid_dn = iid.clone();
-
-                let c_save = ctrl.clone();
-                let iid_save = iid.clone();
-                let k_ent = inputs.provider_api_key.clone();
-                let m_ent = inputs.provider_model.clone();
-                let b_ent = inputs.provider_base_url.clone();
-                let c_fetch = ctrl.clone();
-                let iid_fetch = iid.clone();
-                let sid_fetch = sid.clone();
-                let c_del = ctrl.clone();
-                let iid_del = iid.clone();
 
                 div()
                     .w_full()
@@ -198,15 +328,8 @@ fn render_providers_card(
                                         argb_to_hsla(palette.on_background)
                                     })
                                     .on_click(move |_, window, cx| {
-                                        c_sel.select_service_instance(&iid_sel);
-                                        let key = c_sel.settings.instance_api_key(&iid_sel);
-                                        let model = c_sel.settings.instance_model_id(&iid_sel);
-                                        let base = c_sel.settings.instance_base_url(&iid_sel);
-                                        k_load.update(cx, |s, c| s.set_value(key, window, c));
-                                        m_load.update(cx, |s, c| s.set_value(model, window, c));
-                                        b_load.update(cx, |s, c| s.set_value(base, window, c));
-                                        *write_recover(&exp_slot_sel) =
-                                            Some(std::collections::HashSet::from([iid_sel.clone()]));
+                                        c_sel.select_service_instance(&sel.instance_id);
+                                        exp_slot_sel.open(&c_sel, Some(ProviderDraft::saved(&c_sel.settings, &sel)), window, cx);
                                         cx.refresh_windows();
                                     })
                                     .child(label),
@@ -224,6 +347,9 @@ fn render_providers_card(
                                         palette,
                                         move |_, cx| {
                                             c_en.settings.set_service_instance_enabled(&iid_en, !enabled);
+                                            if enabled && c_en.settings.current_service_id() == iid_en {
+                                                c_en.repair_provider_selection();
+                                            }
                                             cx.refresh_windows();
                                         },
                                     ))
@@ -267,141 +393,18 @@ fn render_providers_card(
                                         false,
                                         palette,
                                         move |window, cx| {
-                                            let mut set = {
-                                                let slot = read_recover(&exp_slot);
-                                                slot.clone().unwrap_or_else(|| {
-                                                    let mut s = std::collections::HashSet::new();
-                                                    if !cur_exp.is_empty() {
-                                                        s.insert(cur_exp.clone());
-                                                    }
-                                                    s
-                                                })
-                                            };
-                                            if expanded {
-                                                set.remove(&iid_exp);
-                                            } else {
-                                                set.clear();
-                                                set.insert(iid_exp.clone());
-                                                let key = c_exp.settings.instance_api_key(&iid_exp);
-                                                let model = c_exp.settings.instance_model_id(&iid_exp);
-                                                let base = c_exp.settings.instance_base_url(&iid_exp);
-                                                k_exp.update(cx, |s, c| s.set_value(key, window, c));
-                                                m_exp.update(cx, |s, c| s.set_value(model, window, c));
-                                                b_exp.update(cx, |s, c| s.set_value(base, window, c));
-                                            }
-                                            *write_recover(&exp_slot) = Some(set);
+                                            let draft = (!expanded).then(|| ProviderDraft::saved(&c_exp.settings, &inst));
+                                            exp_slot.open(&c_exp, draft, window, cx);
                                             cx.refresh_windows();
                                         },
                                     )),
                             ),
                     )
-                    .when(expanded, |el| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.0))
-                                .child(themed_input_box(
-                                    palette,
-                                    Input::new(&inputs.provider_api_key).mask_toggle(),
-                                ))
-                                .child(themed_input_box(
-                                    palette,
-                                    Input::new(&inputs.provider_model),
-                                ))
-                                .child(themed_input_box(
-                                    palette,
-                                    Input::new(&inputs.provider_base_url),
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(8.0))
-                                        .child(action_pill_icon(
-                                            "save-provider-btn",
-                                            Some(IconName::Save),
-                                            "Save Credentials",
-                                            true,
-                                            false,
-                                            palette,
-                                            move |_, cx| {
-                                                let key = k_ent.read(cx).value().to_string();
-                                                let model = m_ent.read(cx).value().to_string();
-                                                let base = b_ent.read(cx).value().to_string();
-                                                c_save.settings.set_instance_api_key(&iid_save, key.trim());
-                                                c_save.settings.set_instance_model_id(&iid_save, model.trim());
-                                                c_save.settings.set_instance_base_url(&iid_save, base.trim());
-                                                let _ = c_save.ui_tx.send(UiNotification::StatusMessage(
-                                                    "Saved provider configuration".into(),
-                                                ));
-                                                cx.refresh_windows();
-                                            },
-                                        ))
-                                        .child(action_pill_icon(
-                                            "fetch-models-btn",
-                                            Some(IconName::RefreshCw),
-                                            "Fetch Models",
-                                            false,
-                                            false,
-                                            palette,
-                                            move |_, _| {
-                                                c_fetch.fetch_models_for_instance(
-                                                    iid_fetch.clone(),
-                                                    sid_fetch.clone(),
-                                                );
-                                            },
-                                        ))
-                                        .child(action_pill_icon(
-                                            "remove-provider-btn",
-                                            Some(IconName::Trash),
-                                            "Remove",
-                                            false,
-                                            true,
-                                            palette,
-                                            move |_, cx| {
-                                                c_del.remove_service_instance(&iid_del);
-                                                cx.refresh_windows();
-                                            },
-                                        )),
-                                )
-                                .when(!cached_models.is_empty(), |inner| {
-                                    let m_pick = inputs.provider_model.clone();
-                                    let iid_pick = iid.clone();
-                                    let c_pick = ctrl.clone();
-                                    inner.child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .gap(px(5.0))
-                                            .children(cached_models.into_iter().take(18).map(|m| {
-                                                let mid = m.id.clone();
-                                                let mp = m_pick.clone();
-                                                let cp = c_pick.clone();
-                                                let ip = iid_pick.clone();
-                                                chip_pill(
-                                                    format!("mdl-{}", m.id),
-                                                    m.id,
-                                                    false,
-                                                    palette,
-                                                    move |window, cx| {
-                                                        cp.settings.set_instance_model_id(&ip, &mid);
-                                                        mp.update(cx, |s, c| {
-                                                            s.set_value(mid.clone(), window, c)
-                                                        });
-                                                        cx.refresh_windows();
-                                                    },
-                                                )
-                                            })),
-                                    )
-                                }),
-                        )
-                    })
+                    .when_some(open, |el, editor| el.child(render_editor(ctrl, palette, &inputs.provider, editor)))
             }))
+            .when_some(editor.as_ref().filter(|e| e.draft.staged), |el, editor| {
+                el.child(render_editor(ctrl, palette, &inputs.provider, editor))
+            })
             .child({
                 let add_slot_toggle = inputs.provider_add_open.clone();
                 div()
@@ -445,11 +448,8 @@ fn render_providers_card(
                                 .children(all_defs.into_iter().map(|def| {
                                     let c_add = ctrl.clone();
                                     let sid = def.id;
-                                    let k_add = inputs.provider_api_key.clone();
-                                    let m_add = inputs.provider_model.clone();
-                                    let b_add = inputs.provider_base_url.clone();
                                     let add_slot = inputs.provider_add_open.clone();
-                                    let expanded = inputs.provider_expanded.clone();
+                                    let provider = inputs.provider.clone();
                                     let entry_label = format!("+ {}", def.display_name);
                                     div()
                                         .id(SharedString::from(format!("add-svc-{sid}")))
@@ -462,13 +462,9 @@ fn render_providers_card(
                                         .text_size(px(12.5))
                                         .text_color(argb_to_hsla(palette.on_background))
                                         .on_click(move |_, window, cx| {
-                                            let new_inst = c_add.add_service_instance(sid);
-                                            let mid = c_add.settings.instance_model_id(&new_inst.instance_id);
-                                            k_add.update(cx, |s, c| s.set_value("", window, c));
-                                            m_add.update(cx, |s, c| s.set_value(mid, window, c));
-                                            b_add.update(cx, |s, c| s.set_value("", window, c));
+                                            let draft = ProviderDraft::stage(&c_add.settings, sid);
+                                            provider.open(&c_add, Some(draft), window, cx);
                                             *write_recover(&add_slot) = false;
-                                            *write_recover(&expanded) = None;
                                             cx.refresh_windows();
                                         })
                                         .child(entry_label)

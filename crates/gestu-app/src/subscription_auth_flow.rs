@@ -34,19 +34,7 @@ impl AppController {
             self.exp_auth.cancel_siwc();
             let cur = self.settings.current_service_id();
             if gestu_llm::subscription_auth::subscription_instance_display_name(&cur).is_some() {
-                if let Some(fallback) = self
-                    .settings
-                    .configured_service_instances()
-                    .into_iter()
-                    .find(|i| {
-                        gestu_llm::subscription_auth::subscription_instance_display_name(
-                            &i.instance_id,
-                        )
-                        .is_none()
-                    })
-                {
-                    self.settings.set_current_service_id(&fallback.instance_id);
-                }
+                self.repair_provider_selection();
             }
         }
         let _ = self.ui_tx.send(UiNotification::Refresh);

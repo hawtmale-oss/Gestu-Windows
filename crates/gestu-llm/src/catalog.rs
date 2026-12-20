@@ -1147,11 +1147,17 @@ pub async fn fetch_models(
             if credentials.api_key.trim().is_empty() {
                 return Ok(pinned());
             }
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models?key={}",
-                credentials.api_key.trim()
-            );
-            let resp = client.get(&url).send().await?;
+            let base = credentials.base_url.trim().trim_end_matches('/');
+            let url = if base.is_empty() {
+                service.chat_url.trim_end_matches('/').to_owned()
+            } else if base.ends_with("/models") {
+                base.to_owned()
+            } else {
+                format!("{base}/models")
+            };
+            let resp = client.get(url)
+                .header("x-goog-api-key", credentials.api_key.trim())
+                .send().await?;
             if !resp.status().is_success() {
                 return Err(LlmError::from_status(
                     resp.status().as_u16(),

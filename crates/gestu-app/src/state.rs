@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use gestu_crypto::{DpapiSettings, SettingsStore, get_or_create_db_key};
-use gestu_llm::catalog::{RemoteModelInfo, ServiceDef, all_services, fetch_models, service_by_id};
+use gestu_llm::catalog::{ServiceDef, all_services, service_by_id};
 use gestu_llm::engine::{
     ChatTurnEngine, ProviderCandidate, TurnEvent, TurnOptions, TurnParams, TurnStats,
 };
@@ -151,6 +151,7 @@ pub enum UiNotification {
     StatusMessage(String),
     OpenLocalModels,
     AddApiProvider,
+    EditApiProvider(String),
     FreeSetupFinished(Result<(), String>),
     DictationText(String),
     #[allow(dead_code)]
@@ -834,7 +835,6 @@ pub struct AppController {
     /// Sanitizer findings or runtime script errors from the previous live widget (consumed next turn).
     pub last_widget_report: RwLock<Option<String>>,
     tts_voices_cache: Arc<RwLock<Vec<String>>>,
-    pub fetched_models_cache: RwLock<HashMap<String, Vec<RemoteModelInfo>>>,
     pub mcp_statuses: Arc<RwLock<HashMap<String, McpServerStatus>>>,
     geometry_debouncer: Mutex<GeometryDebouncer>,
     geometry_timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1736,7 +1736,6 @@ impl AppController {
         last_db_issue: RwLock::new(None),
             last_widget_report: RwLock::new(None),
             tts_voices_cache: Arc::new(RwLock::new(Vec::new())),
-            fetched_models_cache: RwLock::new(HashMap::new()),
             mcp_statuses: Arc::new(RwLock::new(HashMap::new())),
             geometry_debouncer: Mutex::new(GeometryDebouncer::default()),
             geometry_timer: Mutex::new(None),
@@ -2056,14 +2055,61 @@ impl AppController {
         }
     }
 
+    pub(crate) fn can_select_provider(&self, i: &ServiceInstance) -> bool {
+        let id = &i.instance_id;
+        if !self.settings.service_instance_enabled(id) {
+            return false;
+        }
+        if self.free_cloud.is_managed_instance(id) {
+            return !self.settings.total_privacy_mode()
+                && self.free_cloud.trial_remaining().is_ok_and(|n| n > 0);
+        }
+        if id == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID {
+            return !self.settings.total_privacy_mode()
+                && self.pro_manager.managed_base_url_for_instance(i).is_some();
+        }
+        if gestu_llm::subscription_auth::subscription_instance_display_name(id).is_some() {
+            return !self.settings.total_privacy_mode()
+                && gestu_llm::subscription_auth::experimental_subscription_auth_enabled(&self.settings)
+                && (id != gestu_llm::subscription_auth::OPENAI_SIWC_INSTANCE_ID
+                    || gestu_llm::subscription_auth::load_openai_siwc_session(&self.settings)
+                        .is_some_and(|s| !s.access_token.is_empty()));
+        }
+        if service_by_id(&i.service_id).is_on_device {
+            // Preserve a paused local selection instead of silently routing it to the cloud.
+            return id == &self.settings.current_service_id()
+                || !self.settings.local_engine_launch_config().selected_local_model_id.is_empty()
+                || !self.settings.instance_effective_model_id(id).is_empty();
+        }
+        crate::provider::personal_ready(&self.settings, i)
+    }
+
+    fn ready_instances(&self) -> Vec<ServiceInstance> {
+        let current = self.settings.current_service_id();
+        crate::provider::ordered_instances(&self.settings, |i| {
+            let id = &i.instance_id;
+            // Managed and subscription routes always require explicit selection.
+            let explicit = self.free_cloud.is_managed_instance(id)
+                || id == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
+                || gestu_llm::subscription_auth::subscription_instance_display_name(id).is_some();
+            if explicit {
+                return *id == current && (!self.settings.total_privacy_mode())
+                    && (self.free_cloud.is_managed_instance(id) || self.can_select_provider(i));
+            }
+            self.can_select_provider(i)
+        })
+    }
+
     pub fn active_service_instance(&self) -> Option<ServiceInstance> {
-        let instances = self.settings.configured_service_instances();
-        let cur_id = self.settings.current_service_id();
-        instances
-            .iter()
-            .find(|i| i.instance_id == cur_id)
-            .or_else(|| instances.first())
-            .cloned()
+        self.ready_instances().into_iter().next()
+    }
+
+    pub fn repair_provider_selection(&self) {
+        let next = self.active_service_instance();
+        if let Some(next) = next {
+            self.settings.set_current_service_id(&next.instance_id);
+        }
+        self.chat_model_changed();
     }
 
     /// The first run has no provider until a user chooses one. An old
@@ -4506,39 +4552,17 @@ impl AppController {
     }
 
     pub(crate) fn build_candidates(&self) -> Vec<ProviderCandidate> {
-        let instances = self.settings.configured_service_instances();
-        let cur_id = self.settings.current_service_id();
         let total_privacy = self.settings.total_privacy_mode();
         let exp_sub_enabled =
             gestu_llm::subscription_auth::experimental_subscription_auth_enabled(&self.settings);
-        let mut ordered = Vec::new();
-        if let Some(primary) = instances.iter().find(|i| i.instance_id == cur_id) {
-            if exp_sub_enabled
-                || gestu_llm::subscription_auth::subscription_instance_display_name(
-                    &primary.instance_id,
-                )
-                .is_none()
-            {
-                ordered.push(primary.clone());
-            }
-        }
-        for inst in instances {
-            if inst.instance_id != cur_id && self.settings.service_instance_enabled(&inst.instance_id)
-                && !self.free_cloud.is_managed_instance(&inst.instance_id)
-                && inst.instance_id != gestu_llm::pro::PAID_MANAGED_INSTANCE_ID
-                && gestu_llm::subscription_auth::subscription_instance_display_name(
-                    &inst.instance_id,
-                )
-                .is_none()
-            {
-                ordered.push(inst);
-            }
-        }
-
-        let has_local = ordered.iter().any(|i| service_by_id(&i.service_id).is_on_device);
+        let mut ordered = self.ready_instances();
+        let has_local = self.settings.configured_service_instances().iter()
+            .any(|i| service_by_id(&i.service_id).is_on_device);
         let local_selected = self.selected_local_model();
 
-        if total_privacy && !has_local && !local_selected.is_empty() {
+        if total_privacy && !has_local && !local_selected.is_empty()
+            && self.settings.service_instance_enabled("litert")
+        {
             ordered.insert(
                 0,
                 ServiceInstance {
@@ -5006,43 +5030,10 @@ Fix these in your next widget, and do not repeat them.",
         list.retain(|i| i.instance_id != instance_id);
         self.settings.set_configured_service_instances(&list);
         self.settings.remove_instance_settings(instance_id);
-        if self.settings.current_service_id() == instance_id
-            && let Some(first) = list.first()
-        {
-            self.settings.set_current_service_id(&first.instance_id);
-            self.chat_model_changed();
+        if self.settings.current_service_id() == instance_id {
+            self.repair_provider_selection();
         }
         let _ = self.ui_tx.send(UiNotification::Refresh);
-    }
-
-    pub fn fetch_models_for_instance(self: &Arc<Self>, instance_id: String, service_id: String) {
-        let this = self.clone();
-        self.runtime.spawn(async move {
-            let svc = service_by_id(&service_id);
-            let creds = ServiceCredentials {
-                api_key: this.settings.instance_api_key(&instance_id),
-                base_url: this.settings.instance_base_url(&instance_id),
-                model_id: this.settings.instance_effective_model_id(&instance_id),
-                ..Default::default()
-            };
-            let client = reqwest::Client::new();
-            match fetch_models(&client, &svc, &creds).await {
-                Ok(models) => {
-                    write_recover(&this.fetched_models_cache
-                        )
-                        .insert(instance_id, models);
-                    let _ = this.ui_tx.send(UiNotification::StatusMessage(
-                        "Fetched models successfully".into(),
-                    ));
-                }
-                Err(e) => {
-                    let _ = this
-                        .ui_tx
-                        .send(UiNotification::StatusMessage(format!("Model fetch failed: {e}")));
-                }
-            }
-            let _ = this.ui_tx.send(UiNotification::Refresh);
-        });
     }
 
     /// Local `.gguf` models across all model folders, from a short-lived cache: the UI asks every
@@ -5227,14 +5218,7 @@ Fix these in your next widget, and do not repeat them.",
             && let Some(provider_id) = draft.api_key_provider.as_deref()
             && provider_id != "gestu-pro"
         {
-            let has_existing = self
-                .settings
-                .configured_service_instances()
-                .iter()
-                .any(|i| i.service_id == provider_id);
-            if !has_existing {
-                self.add_service_instance(provider_id);
-            }
+            let _ = self.ui_tx.send(UiNotification::EditApiProvider(provider_id.into()));
             *write_recover(&self.active_settings_section) = SettingsSection::Services;
             *write_recover(&self.active_route) = AppRoute::Settings;
         } else if !draft.total_privacy

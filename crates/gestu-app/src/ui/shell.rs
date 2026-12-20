@@ -582,7 +582,7 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                 UiNotification::StatusMessage(msg) => {
                                     this.status_banner = Some(msg.clone());
                                 }
-                                UiNotification::OpenLocalModels | UiNotification::AddApiProvider => {
+                                UiNotification::OpenLocalModels | UiNotification::AddApiProvider | UiNotification::EditApiProvider(_) => {
                                     use crate::ui::settings::search::card_ids;
                                     let local = matches!(notif, UiNotification::OpenLocalModels);
                                     let inputs = &this.settings_inputs;
@@ -598,6 +598,10 @@ let plan_editor = crate::ui::approvals::PlanEditorInputs::new(window, cx);
                                     };
                                     *write_recover(&this.ctrl.active_route) = AppRoute::Settings;
                                     let _ = cx_view.update_window(win_handle, |_, win, app| {
+                                        if let UiNotification::EditApiProvider(service) = notif {
+                                            inputs.edit_api_provider(&this.ctrl, service, win, app);
+                                            *write_recover(&inputs.provider_add_open) = false;
+                                        }
                                         inputs.search.update(app, |s, c| s.set_value("", win, c));
                                     });
                                 }
@@ -2188,6 +2192,7 @@ impl Render for GestuShell {
                             &self.settings_inputs,
                             status_banner.as_deref(),
                             win_width_px,
+                            window,
                             cx,
                         )),
                     )
