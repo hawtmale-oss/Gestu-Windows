@@ -236,14 +236,15 @@ pub fn parse_windows_manifest(body: &str, current: &str) -> Result<UpdateCheckRe
     {
         return Err(UpdateCheckError::InvalidMetadata("Invalid Windows release or installer metadata".into()));
     }
+    let update_available = is_newer_version(current, v);
     Ok(UpdateCheckResult {
         current: current.to_owned(),
         latest: v.clone(),
         release_url: m.notes_url,
-        msi_asset_url: Some(m.versioned_msi_url),
+        msi_asset_url: update_available.then_some(m.versioned_msi_url),
         msi_sha256: Some(m.sha256.to_ascii_lowercase()),
         release_notes: m.release_notes,
-        update_available: is_newer_version(current, v),
+        update_available,
     })
 }
 
@@ -325,6 +326,8 @@ mod manifest_tests {
         assert!(result.msi_asset_url.unwrap().ends_with("Gestu-3.2.1.msi"));
         assert!(!check(&json,"3.2.1").unwrap().update_available);
         assert!(!check(&json,"3.3.0").unwrap().update_available);
+        assert!(check(&json, "3.2.1").unwrap().msi_asset_url.is_none());
+        assert!(check(&json, "3.2.2").unwrap().msi_asset_url.is_none());
         for key in ["versionName","versionedMsiUrl","notesUrl","sha256","sizeBytes"] {
             let mut bad=json.clone();
             bad[key]=serde_json::json!("https://example.invalid/file.msi");
@@ -360,6 +363,65 @@ pub enum UpdateDownloadError {
     UnverifiedDownload,
     #[error("Couldn't save the downloaded file: {0}")]
     Io(String),
+}
+
+// Keep the verified file open with read sharing only until Windows Installer exits.
+// Never dispatch a downloaded path through the general URL opener.
+fn verify_installer(
+    info: &UpdateCheckResult,
+    path: &std::path::Path,
+) -> Result<std::fs::File, UpdateDownloadError> {
+    use sha2::{Digest, Sha256};
+    let expected = info.msi_sha256.as_deref().ok_or(UpdateDownloadError::UnverifiedDownload)?;
+    let name = format!("Gestu-{}.msi", info.latest);
+    if !info.update_available
+        || !is_newer_version(&info.current, &info.latest)
+        || info.msi_asset_url.as_deref() != Some(format!("https://dl.gestu.ca/{name}").as_str())
+        || path.file_name() != Some(std::ffi::OsStr::new(&name))
+        || !path.is_absolute()
+    {
+        return Err(UpdateDownloadError::UnverifiedDownload);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ
+    }
+    let mut file = options.open(path).map_err(|e| UpdateDownloadError::Io(e.to_string()))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(|e| UpdateDownloadError::Io(e.to_string()))?;
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(UpdateDownloadError::ChecksumMismatch { expected: expected.into(), actual });
+    }
+    Ok(file)
+}
+
+/// Call from a blocking worker only after the user clicks Install.
+pub fn install_verified_msi(info: &UpdateCheckResult, path: &std::path::Path) -> Result<(), String> {
+    let _lock = verify_installer(info, path).map_err(|e| e.to_string())?;
+    let root = std::env::var_os("SystemRoot").ok_or("Windows system directory unavailable")?;
+    let status = std::process::Command::new(std::path::Path::new(&root).join("System32/msiexec.exe"))
+        .arg("/i")
+        .arg(path)
+        .status()
+        .map_err(|e| format!("Could not start Windows Installer: {e}"))?;
+    match status.code() {
+        Some(0 | 1641 | 3010) => Ok(()),
+        Some(1602) => Err("Installation cancelled.".into()),
+        _ => Err(format!("Windows Installer returned {status}")),
+    }
+}
+
+struct PartialInstaller(std::path::PathBuf);
+
+impl Drop for PartialInstaller {
+    fn drop(&mut self) {
+        // Also covers a cancelled transfer or a network error mid-stream.
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Download `url` to `dest` (S15), streaming with SHA-256 verification
@@ -406,8 +468,9 @@ pub async fn download_msi(
             .await
             .map_err(|e| UpdateDownloadError::Io(e.to_string()))?;
     }
-    let tmp = dest.with_extension("msi.part");
-    let mut file = tokio::fs::File::create(&tmp)
+    let tmp = dest.with_extension(format!("{}.msi.part", uuid::Uuid::new_v4()));
+    let _cleanup = PartialInstaller(tmp.clone());
+    let mut file = tokio::fs::File::create_new(&tmp)
         .await
         .map_err(|e| UpdateDownloadError::Io(e.to_string()))?;
     let mut hasher = Sha256::new();
@@ -430,14 +493,12 @@ pub async fn download_msi(
     drop(file);
     if let Some(expected) = total {
         if downloaded != expected {
-            let _ = tokio::fs::remove_file(&tmp).await;
             return Err(UpdateDownloadError::Incomplete);
         }
     }
     if let Some(expected_hex) = expected_sha256.filter(|s| !s.trim().is_empty()) {
         let actual = hex::encode(hasher.finalize());
         if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
-            let _ = tokio::fs::remove_file(&tmp).await;
             return Err(UpdateDownloadError::ChecksumMismatch {
                 expected: expected_hex.trim().to_ascii_lowercase(),
                 actual,
@@ -552,6 +613,64 @@ mod tests {
         port
     }
 
+    #[test]
+    fn install_rechecks_the_download_before_invoking_installer() {
+        let dir = std::env::temp_dir().join(format!("gestu-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("Gestu-3.2.3.msi");
+        let source = serde_json::json!({
+            "versionName":"3.2.3", "sizeBytes":3,
+            "sha256":hex::encode(sha2::Sha256::digest(b"abc")),
+            "versionedMsiUrl":"https://dl.gestu.ca/Gestu-3.2.3.msi",
+            "notesUrl":"https://gestu.ca/changelog/#v3.2.3-win"
+        });
+        let check = |v| parse_windows_manifest(&source.to_string(), v).unwrap();
+        std::fs::write(&file, b"abc").unwrap();
+        let update = check("3.2.2");
+        let verified = verify_installer(&update, &file).unwrap();
+        #[cfg(windows)]
+        assert!(std::fs::write(&file, b"bad").is_err());
+        drop(verified);
+        assert!(verify_installer(&check("3.2.3"), &file).is_err());
+        std::fs::write(&file, b"bad").unwrap();
+        assert!(matches!(verify_installer(&update, &file), Err(UpdateDownloadError::ChecksumMismatch { .. })));
+        std::fs::remove_file(&file).unwrap();
+        assert!(verify_installer(&update, &file).is_err());
+        std::fs::remove_dir(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn cancelled_download_leaves_no_partial_installer_and_retry_works() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let port = serve_once(|mut stream| Box::pin(async move {
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc").await.unwrap();
+            std::future::pending::<()>().await;
+        })).await;
+        let dir = std::env::temp_dir().join(format!("gestu-cancel-{}", uuid::Uuid::new_v4()));
+        let dest = dir.join("Gestu-test.msi");
+        let received = tokio::sync::Notify::new();
+        let progress = |_, _| received.notify_one();
+        let url = format!("http://127.0.0.1:{port}/test.msi");
+        let digest = "00".repeat(32);
+        tokio::select! {
+            result = download_msi(&url, &dest, Some(&digest), &progress) => panic!("{result:?}"),
+            _ = received.notified() => {},
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no data"),
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let retry_port = serve_once(|mut stream| Box::pin(async move {
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc").await.unwrap();
+        })).await;
+        let url = format!("http://127.0.0.1:{retry_port}/test.msi");
+        let expected = hex::encode(sha2::Sha256::digest(b"abc"));
+        download_msi(&url, &dest, Some(&expected), &|_, _| {}).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        std::fs::remove_file(dest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
     #[tokio::test]
     async fn download_msi_verifies_and_rejects_mismatch() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

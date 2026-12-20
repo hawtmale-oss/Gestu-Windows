@@ -9,7 +9,7 @@
     into dist\Gestu-<version>.msi.
 
 .PARAMETER Version
-    Override the MSI version (MAJOR.MINOR.PATCH). Defaults to workspace.package.version in Cargo.toml.
+    Assert the MSI version (MAJOR.MINOR.PATCH). Defaults to workspace.package.version in Cargo.toml.
 
 .PARAMETER BinaryPath
     Path to the compiled Gestu.exe binary. Defaults to dist\Gestu.exe.
@@ -64,21 +64,22 @@ if (-not $OutputDir) {
     $OutputDir = Join-Path $RepoRoot "dist"
 }
 
-# Resolve workspace version from Cargo.toml if not explicitly overridden
-if (-not $Version) {
-    if (-not (Test-Path $CargoTomlPath)) {
-        throw "Cargo.toml not found at $CargoTomlPath"
-    }
-    $cargoContent = Get-Content $CargoTomlPath -Raw
-    if ($cargoContent -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
-        $Version = $Matches[1]
-    } else {
-        throw "Could not parse [workspace.package] version from $CargoTomlPath"
-    }
+# A version override is an assertion about this checkout, never a relabel.
+$cargoContent = Get-Content -LiteralPath $CargoTomlPath -Raw
+if ($cargoContent -notmatch '(?ms)^\[workspace\.package\]\s*(?:(?!^\[).)*?^\s*version\s*=\s*"(\d+\.\d+\.\d+)"') {
+    throw "Could not parse [workspace.package] version from $CargoTomlPath"
 }
-
-if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
-    throw "MSI version must be numeric MAJOR.MINOR.PATCH[.BUILD], got '$Version'"
+$cargoVersion = $Matches[1]
+if ($Version -and $Version -ne $cargoVersion) {
+    throw "Requested version $Version does not match Cargo $cargoVersion"
+}
+$Version = $cargoVersion
+[xml]$wix = Get-Content -LiteralPath $ProductWxsPath -Raw
+if ($wix.Wix.Product.Name -ne "Gestu" -or
+    $wix.Wix.Product.UpgradeCode -ne "A9E3C6B4-52F1-4D87-9C3E-71B8A2D4F605" -or
+    $wix.Wix.Product.Version -ne '$(var.ProductVersion)' -or
+    !(Test-Path -LiteralPath (Join-Path $RepoRoot "crates/gestu-app/Cargo.toml"))) {
+    throw "Expected the Gestu Rust workspace and Windows installer identity"
 }
 
 if (-not (Test-Path $BinaryPath)) {
@@ -90,6 +91,17 @@ if (-not (Test-Path $CliPath)) {
 if (-not (Test-Path $IconPath)) {
     throw "Icon file not found at '$IconPath'."
 }
+
+function Assert-GestuBinary([string]$ImagePath, [string]$ExpectedName) {
+    $imageFile = Get-Item -LiteralPath $ImagePath
+    if ($imageFile.Name -ne $ExpectedName -or
+        $imageFile.VersionInfo.ProductName -ne "gestu-app" -or
+        $imageFile.VersionInfo.ProductVersion -ne $Version) {
+        throw "Expected $ExpectedName from gestu-app $Version. Rebuild and stage both release binaries."
+    }
+}
+Assert-GestuBinary $BinaryPath "Gestu.exe"
+Assert-GestuBinary $CliPath "gestu-cli.exe"
 
 # Fail before packaging if source locations expose the Windows build account.
 # Check both native Rust strings and UTF-16 Windows resources.
