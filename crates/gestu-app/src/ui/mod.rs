@@ -23,6 +23,7 @@ pub mod side_chat;
 pub mod sidebar;
 pub mod stats;
 pub mod studio;
+pub mod survey;
 pub mod tips;
 pub mod today;
 pub mod tokens;

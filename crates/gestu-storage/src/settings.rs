@@ -45,6 +45,37 @@ pub const KEY_UPDATE_CHECK_ENABLED: &str = "update_check_enabled";
 pub const KEY_LAST_UPDATE_CHECK_EPOCH_MS: &str = "last_update_check_epoch_ms";
 pub const KEY_DRY_RUN_MODE: &str = "dry_run_mode";
 pub const KEY_FIRST_NIGHT_COMPLETED: &str = "first_night_completed";
+pub const KEY_FIRST_INSTALL_AT_MS: &str = "first_install_at_ms";
+pub const KEY_APP_OPENS: &str = "app_opens";
+pub const KEY_SURVEY_PROMPT_STATE: &str = "survey_prompt_state";
+pub const KEY_SURVEY_PROMO_CODE: &str = "survey_promo_code";
+
+/// Lifecycle state for the one-time 7-day Free-tier feedback survey prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurveyPromptState {
+    #[default]
+    Pending,
+    Dismissed,
+    Completed,
+}
+
+impl SurveyPromptState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Dismissed => "dismissed",
+            Self::Completed => "completed",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dismissed" => Self::Dismissed,
+            "completed" => Self::Completed,
+            _ => Self::Pending,
+        }
+    }
+}
 pub const KEY_READ_REPLIES_ALOUD: &str = "read_replies_aloud";
 pub const KEY_VOICE_CONVERSATIONAL_AGENT: &str = "voice_conversational_agent";
 const KEY_LOCAL_VOICE_MODEL: &str = "windows_local_voice_gguf";
@@ -1162,6 +1193,62 @@ impl AppSettings {
         self.store.put_bool(KEY_FIRST_NIGHT_COMPLETED, completed);
     }
 
+    /// Epoch milliseconds when this installation was first opened (or `None` before recorded).
+    pub fn first_install_at_ms(&self) -> Option<i64> {
+        self.store
+            .get_long(KEY_FIRST_INSTALL_AT_MS)
+            .filter(|&v| v > 0)
+    }
+    pub fn set_first_install_at_ms(&self, epoch_ms: i64) {
+        self.store
+            .put_long(KEY_FIRST_INSTALL_AT_MS, epoch_ms.max(0));
+    }
+
+    /// Number of desktop UI launches recorded for this installation.
+    pub fn app_opens(&self) -> i64 {
+        self.store.get_long(KEY_APP_OPENS).unwrap_or(0).max(0)
+    }
+    pub fn set_app_opens(&self, count: i64) {
+        self.store.put_long(KEY_APP_OPENS, count.max(0));
+    }
+
+    /// Initializes `first_install_at_ms` on first open and increments `app_opens`.
+    pub fn record_app_open(&self, now_ms: i64) -> i64 {
+        if self.first_install_at_ms().is_none() && now_ms > 0 {
+            self.set_first_install_at_ms(now_ms);
+        }
+        let next = self.app_opens().saturating_add(1);
+        self.set_app_opens(next);
+        next
+    }
+
+    /// Persisted prompt lifecycle (`pending | dismissed | completed`).
+    pub fn survey_prompt_state(&self) -> SurveyPromptState {
+        self.store
+            .get_string(KEY_SURVEY_PROMPT_STATE)
+            .as_deref()
+            .map(SurveyPromptState::from_str_lossy)
+            .unwrap_or(SurveyPromptState::Pending)
+    }
+    pub fn set_survey_prompt_state(&self, state: SurveyPromptState) {
+        self.store
+            .put_string(KEY_SURVEY_PROMPT_STATE, state.as_str());
+    }
+
+    /// Single-use coupon code issued after completing the feedback survey.
+    pub fn survey_promo_code(&self) -> Option<String> {
+        self.store
+            .get_string(KEY_SURVEY_PROMO_CODE)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    pub fn set_survey_promo_code(&self, code: Option<&str>) {
+        match code.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(trimmed) => self.store.put_string(KEY_SURVEY_PROMO_CODE, trimmed),
+            None => self.store.remove(KEY_SURVEY_PROMO_CODE),
+        }
+    }
+
     pub fn read_replies_aloud(&self) -> bool {
         self.store.get_bool(KEY_READ_REPLIES_ALOUD).unwrap_or(false)
     }
@@ -1897,5 +1984,51 @@ mod tests {
         assert!((settings.stt_pause_timeout() - 3.5).abs() < 1e-4);
         settings.set_stt_pause_timeout(2.2);
         assert!((settings.stt_pause_timeout() - 2.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn survey_tracking_and_state_persist_cleanly() {
+        let store = Arc::new(gestu_crypto::InMemorySettings::new());
+        let settings = AppSettings::new(store);
+
+        assert_eq!(settings.first_install_at_ms(), None);
+        assert_eq!(settings.app_opens(), 0);
+        assert_eq!(settings.survey_prompt_state(), SurveyPromptState::Pending);
+        assert_eq!(settings.survey_promo_code(), None);
+
+        assert_eq!(settings.record_app_open(1_700_000_000_000), 1);
+        assert_eq!(settings.first_install_at_ms(), Some(1_700_000_000_000));
+        assert_eq!(settings.app_opens(), 1);
+
+        // Second open preserves original first_install_at_ms and increments count.
+        assert_eq!(settings.record_app_open(1_700_700_000_000), 2);
+        assert_eq!(settings.first_install_at_ms(), Some(1_700_000_000_000));
+        assert_eq!(settings.app_opens(), 2);
+
+        settings.set_survey_prompt_state(SurveyPromptState::Dismissed);
+        assert_eq!(settings.survey_prompt_state(), SurveyPromptState::Dismissed);
+        assert_eq!(
+            settings.get_string(KEY_SURVEY_PROMPT_STATE).as_deref(),
+            Some("dismissed")
+        );
+
+        settings.set_survey_prompt_state(SurveyPromptState::Completed);
+        assert_eq!(settings.survey_prompt_state(), SurveyPromptState::Completed);
+        assert_eq!(
+            settings.get_string(KEY_SURVEY_PROMPT_STATE).as_deref(),
+            Some("completed")
+        );
+
+        settings.set_survey_promo_code(Some("  GESTU10-AB12CD  "));
+        assert_eq!(
+            settings.survey_promo_code().as_deref(),
+            Some("GESTU10-AB12CD")
+        );
+        settings.set_survey_promo_code(Some("   "));
+        assert_eq!(settings.survey_promo_code(), None);
+
+        // Unknown raw strings fall back to Pending.
+        settings.put_string(KEY_SURVEY_PROMPT_STATE, "unexpected");
+        assert_eq!(settings.survey_prompt_state(), SurveyPromptState::Pending);
     }
 }

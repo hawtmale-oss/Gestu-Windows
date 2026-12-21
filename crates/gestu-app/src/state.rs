@@ -154,6 +154,7 @@ pub enum UiNotification {
     AddApiProvider,
     EditApiProvider(String),
     FreeSetupFinished(Result<(), String>),
+    SurveyFinished(Result<Option<String>, String>),
     DictationText(String),
     #[allow(dead_code)]
     PrefillDraft(String),

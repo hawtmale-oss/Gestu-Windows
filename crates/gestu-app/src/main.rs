@@ -12,6 +12,7 @@ mod hugging_face;
 mod icons;
 mod inline_widget;
 mod live_widget;
+mod market_survey;
 mod mobile_server;
 mod model_picker;
 mod personal_sync;

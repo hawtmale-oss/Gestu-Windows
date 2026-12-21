@@ -5,7 +5,7 @@
 
 pub mod backup_crypto;
 mod components;
-pub(crate) use components::themed_textarea_box;
+pub(crate) use components::{action_pill, action_pill_icon, chip_pill, themed_textarea_box};
 mod experimental_auth_panel;
 mod hub;
 mod memory_panel;

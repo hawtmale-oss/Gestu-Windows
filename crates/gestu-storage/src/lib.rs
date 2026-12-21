@@ -33,7 +33,7 @@ pub use memory::{
 };
 pub use models::*;
 pub use saved_apps::{MAX_SAVED_INTERACTIVE_APPS, SavedAppsStore, SavedInteractiveApp};
-pub use settings::AppSettings;
+pub use settings::{AppSettings, SurveyPromptState};
 pub use tasks::{AddTaskResult, STALE_RUN_CLAIM_MS, TaskStore};
 
 pub fn sqlcipher_smoke() -> rusqlite::Result<String> {

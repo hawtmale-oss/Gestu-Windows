@@ -45,6 +45,10 @@ use crate::ui::sidebar::{
     render_sidebar,
 };
 use crate::ui::studio::render_studio;
+use crate::ui::survey::{
+    SURVEY_EMAIL_PLACEHOLDER, SURVEY_REWARD_STEP, SURVEY_STEP_COUNT, SurveyCallbacks, SurveyInputs,
+    SurveyUiState, render_survey_overlay, survey_note_placeholder,
+};
 use crate::ui::today::{render_today, render_today_drawer};
 use crate::ui::tokens::{GestuRadius, GestuSpacing, bar_hairline};
 
@@ -202,6 +206,8 @@ pub struct GestuShell {
     sidebar_search: Entity<InputState>,
     help_search: Entity<InputState>,
     help_state: Arc<Mutex<HelpState>>,
+    survey_inputs: SurveyInputs,
+    survey_state: Arc<Mutex<SurveyUiState>>,
     palette_search: Entity<InputState>,
     palette_state: Arc<Mutex<PaletteState>>,
     new_folder_input: Entity<InputState>,
@@ -243,6 +249,12 @@ impl GestuShell {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search chats..."));
         let help_search =
             cx.new(|cx| InputState::new(window, cx).placeholder(HELP_SEARCH_PLACEHOLDER));
+        let survey_inputs = SurveyInputs {
+            notes: std::array::from_fn(|step| {
+                cx.new(|cx| InputState::new(window, cx).placeholder(survey_note_placeholder(step)))
+            }),
+            email: cx.new(|cx| InputState::new(window, cx).placeholder(SURVEY_EMAIL_PLACEHOLDER)),
+        };
         let palette_search =
             cx.new(|cx| InputState::new(window, cx).placeholder(PALETTE_PLACEHOLDER));
         let palette_state = Arc::new(Mutex::new(PaletteState::new()));
@@ -306,6 +318,15 @@ impl GestuShell {
             && !ctrl.settings.first_night_completed()
             && !ctrl.debug_server_enabled
             && ctrl.settings.configured_service_instances().is_empty();
+        let initial_show_survey = if ctrl.debug_server_enabled {
+            false
+        } else {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            ctrl.settings.record_app_open(now_ms);
+            !initial_show_onboarding
+                && crate::market_survey::is_survey_eligible(&ctrl.settings, now_ms)
+        };
+        let survey_state = Arc::new(Mutex::new(SurveyUiState::new(initial_show_survey)));
         let initial_onboarding_draft = OnboardingDraft {
             total_privacy: ctrl.settings.total_privacy_mode(),
             read_replies_aloud: ctrl.settings.read_replies_aloud(),
@@ -625,6 +646,21 @@ impl GestuShell {
                                         );
                                     });
                                 }
+                                UiNotification::SurveyFinished(result) => {
+                                    let mut st = lock_recover(&this.survey_state);
+                                    st.submitting = false;
+                                    match result {
+                                        Ok(promo) => {
+                                            st.error = None;
+                                            st.promo_code = promo.clone();
+                                            st.copied = false;
+                                            st.step = SURVEY_REWARD_STEP;
+                                        }
+                                        Err(err) => {
+                                            st.error = Some(err.clone());
+                                        }
+                                    }
+                                }
                                 UiNotification::DictationText(spoken) => {
                                     let comp = this.composer.clone();
                                     let spoken_owned = spoken.clone();
@@ -795,6 +831,8 @@ impl GestuShell {
             sidebar_search,
             help_search,
             help_state: Arc::new(Mutex::new(HelpState::new())),
+            survey_inputs,
+            survey_state,
             palette_search,
             palette_state,
             new_folder_input,
@@ -1924,6 +1962,8 @@ impl Render for GestuShell {
         let ren_kb = self.renaming_conversation.clone();
         let help_kb = self.help_state.clone();
         let help_search_kb = self.help_search.clone();
+        let survey_kb = self.survey_state.clone();
+        let survey_esc_ctrl = self.ctrl.clone();
         let palette_kb = self.palette_state.clone();
         let palette_search_kb = self.palette_search.clone();
         let side_input_kb = self.side_chat_input.clone();
@@ -2468,6 +2508,112 @@ impl Render for GestuShell {
             &help_callbacks,
         );
 
+        let survey_snapshot = lock_recover(&self.survey_state).clone();
+        let survey_el = if survey_snapshot.open {
+            let st_dismiss = self.survey_state.clone();
+            let ctrl_dismiss = self.ctrl.clone();
+            let st_dev = self.survey_state.clone();
+            let st_tool = self.survey_state.clone();
+            let st_job = self.survey_state.clone();
+            let st_hes = self.survey_state.clone();
+            let st_src = self.survey_state.clone();
+            let st_back = self.survey_state.clone();
+            let st_next = self.survey_state.clone();
+            let st_submit = self.survey_state.clone();
+            let inputs_submit = self.survey_inputs.clone();
+            let ctrl_submit = self.ctrl.clone();
+            let st_copy = self.survey_state.clone();
+            let st_sub = self.survey_state.clone();
+            let ctrl_sub = self.ctrl.clone();
+            let st_plans = self.survey_state.clone();
+            let ctrl_plans = self.ctrl.clone();
+
+            let survey_callbacks = SurveyCallbacks {
+                on_dismiss: Arc::new(move |app| {
+                    if ctrl_dismiss.settings.survey_prompt_state()
+                        != gestu_storage::SurveyPromptState::Completed
+                    {
+                        ctrl_dismiss
+                            .settings
+                            .set_survey_prompt_state(gestu_storage::SurveyPromptState::Dismissed);
+                    }
+                    lock_recover(&st_dismiss).open = false;
+                    app.refresh_windows();
+                }),
+                on_toggle_device: Arc::new(move |val, app| {
+                    lock_recover(&st_dev).toggle_device(&val);
+                    app.refresh_windows();
+                }),
+                on_toggle_ai_tool: Arc::new(move |val, app| {
+                    lock_recover(&st_tool).toggle_ai_tool(&val);
+                    app.refresh_windows();
+                }),
+                on_select_job: Arc::new(move |val, app| {
+                    lock_recover(&st_job).set_primary_job(&val);
+                    app.refresh_windows();
+                }),
+                on_select_hesitation: Arc::new(move |val, app| {
+                    lock_recover(&st_hes).set_hesitation(&val);
+                    app.refresh_windows();
+                }),
+                on_select_source: Arc::new(move |val, app| {
+                    lock_recover(&st_src).set_source(&val);
+                    app.refresh_windows();
+                }),
+                on_back: Arc::new(move |app| {
+                    let mut st = lock_recover(&st_back);
+                    st.step = st.step.saturating_sub(1);
+                    st.error = None;
+                    app.refresh_windows();
+                }),
+                on_next: Arc::new(move |app| {
+                    let mut st = lock_recover(&st_next);
+                    if st.step + 1 < SURVEY_STEP_COUNT {
+                        st.step += 1;
+                    }
+                    st.error = None;
+                    app.refresh_windows();
+                }),
+                on_submit: Arc::new(move |app| {
+                    let answers = {
+                        let mut st = lock_recover(&st_submit);
+                        if st.submitting {
+                            return;
+                        }
+                        inputs_submit.read_into(&mut st.answers, app);
+                        st.submitting = true;
+                        st.error = None;
+                        st.answers.clone()
+                    };
+                    ctrl_submit.submit_market_survey(answers);
+                    app.refresh_windows();
+                }),
+                on_copy_code: Arc::new(move |code, app| {
+                    app.write_to_clipboard(ClipboardItem::new_string(code));
+                    lock_recover(&st_copy).copied = true;
+                    app.refresh_windows();
+                }),
+                on_subscribe: Arc::new(move |billing, promo, app| {
+                    lock_recover(&st_sub).open = false;
+                    ctrl_sub.start_pro_checkout_with_promo(billing, promo);
+                    app.refresh_windows();
+                }),
+                on_open_plans: Arc::new(move |app| {
+                    lock_recover(&st_plans).open = false;
+                    let _ = ctrl_plans.ui_tx.send(UiNotification::OpenPlans);
+                    app.refresh_windows();
+                }),
+            };
+            render_survey_overlay(
+                &survey_snapshot,
+                &palette,
+                &self.survey_inputs,
+                &survey_callbacks,
+            )
+        } else {
+            None
+        };
+
         // Command palette (S6b): Ctrl+K toggles; shell-owned search input.
         let palette_slot_close = self.palette_state.clone();
         let palette_callbacks = PaletteCallbacks {
@@ -2493,6 +2639,7 @@ impl Render for GestuShell {
             || quota_modal_el.is_some()
             || lightbox_el.is_some()
             || help_el.is_some()
+            || survey_el.is_some()
             || palette_el.is_some()
             || side_chat_el.is_some()
             || onboarding_el.is_some()
@@ -2631,7 +2778,7 @@ impl Render for GestuShell {
                 // normally by falling through without stop_propagation.
                 // Same `is_focused` precedent as the Projects prompt guard
                 // on the Ctrl+digit chords below.
-                if key == "?" && !ctrl_mod && !alt_mod {
+                if key == "?" && !ctrl_mod && !alt_mod && !lock_recover(&survey_kb).open {
                     let any_input_focused =
                         composer_kb.read(app).focus_handle(app).is_focused(window)
                             || search_kb.read(app).focus_handle(app).is_focused(window)
@@ -3004,6 +3151,23 @@ impl Render for GestuShell {
                     } {
                         app.refresh_windows();
                         app.stop_propagation();
+                    } else if {
+                        let mut s = lock_recover(&survey_kb);
+                        let was_open = s.open;
+                        if was_open {
+                            if survey_esc_ctrl.settings.survey_prompt_state()
+                                != gestu_storage::SurveyPromptState::Completed
+                            {
+                                survey_esc_ctrl.settings.set_survey_prompt_state(
+                                    gestu_storage::SurveyPromptState::Dismissed,
+                                );
+                            }
+                            s.open = false;
+                        }
+                        was_open
+                    } {
+                        app.refresh_windows();
+                        app.stop_propagation();
                     } else if lock_recover(&ctx_kb).take().is_some()
                         || lock_recover(&edit_kb).take().is_some()
                         || lock_recover(&ren_kb).take().is_some()
@@ -3081,6 +3245,7 @@ impl Render for GestuShell {
             .when_some(quota_modal_el, |el, modal| el.child(modal))
             .when_some(lightbox_el, |el, modal| el.child(modal))
             .when_some(help_el, |el, modal| el.child(modal))
+            .when_some(survey_el, |el, modal| el.child(modal))
             .when_some(palette_el, |el, modal| el.child(modal))
             .when_some(onboarding_el, |el, modal| el.child(modal))
             .when_some(auto_scroll_snapshot.as_ref(), |el, st| {
