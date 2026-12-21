@@ -911,7 +911,7 @@ fn render_free_and_pro_card(
                     let usage_text = if quota.limit_tokens <= 0 {
                         if view.is_ultra {
                             format!(
-                                "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow · 2 devices ({} tokens used)",
+                                "Frontier models (ChatGPT 6.3 Astra & Gemini 4 Neon) with DeepSeek Max overflow, all Pro tools · 2 devices ({} tokens used)",
                                 quota.used_tokens
                             )
                         } else {
@@ -919,7 +919,7 @@ fn render_free_and_pro_card(
                         }
                     } else if view.is_ultra {
                         format!(
-                            "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow · 2 devices ({} of {} tokens)",
+                            "Frontier models (ChatGPT 6.3 Astra & Gemini 4 Neon) with DeepSeek Max overflow, all Pro tools · 2 devices ({} of {} tokens)",
                             quota.used_tokens, quota.limit_tokens
                         )
                     } else {
@@ -967,14 +967,14 @@ fn render_free_and_pro_card(
                     .child(plan_tile(
                         ProBilling::UltraMonthly,
                         "Gestu Ultra",
-                        "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow, 2 devices, all Pro features.",
+                        "Frontier models (ChatGPT 6.3 Astra & Gemini 4 Neon) with DeepSeek Max overflow, all Pro tools and 2 devices.",
                         "Subscribe monthly",
                         true,
                     ))
                     .child(plan_tile(
                         ProBilling::UltraYearly,
                         "Gestu Ultra (Yearly)",
-                        "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow, 2 devices, save 2 months.",
+                        "Frontier models (ChatGPT 6.3 Astra & Gemini 4 Neon) with DeepSeek Max overflow, all Pro tools and 2 devices. Billed yearly, save 2 months.",
                         "Subscribe yearly",
                         false,
                     ))
@@ -1005,14 +1005,14 @@ fn render_free_and_pro_card(
                     .child(plan_tile(
                         ProBilling::UltraMonthly,
                         "Upgrade to Gestu Ultra",
-                        "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow, 2 devices.",
+                        "Frontier models (ChatGPT 6.3 Astra & Gemini 4 Neon) with DeepSeek Max overflow, all Pro tools and 2 devices.",
                         "Subscribe monthly",
                         true,
                     ))
                     .child(plan_tile(
                         ProBilling::UltraYearly,
                         "Gestu Ultra (Yearly)",
-                        "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow, 2 devices, save 2 months.",
+                        "Frontier models (ChatGPT 6.3 Astra & Gemini 4 Neon) with DeepSeek Max overflow, all Pro tools and 2 devices. Billed yearly, save 2 months.",
                         "Subscribe yearly",
                         false,
                     )),
@@ -1244,5 +1244,15 @@ mod tests {
         assert!(expired.has_stored_licence);
         assert_eq!(expired.badge_label(), "Expired");
         assert!(matches!(expired.badge_tone(), BadgeTone::Warn));
+    }
+
+    #[test]
+    fn ultra_copy_references_frontier_models_and_omits_legacy_phrase() {
+        let src = include_str!("sections_services.rs");
+        assert!(src.contains(
+            "Frontier models (ChatGPT 6.3 Astra & Gemini 4 Neon) with DeepSeek Max overflow"
+        ));
+        let legacy = ["GPT-6.3 Astra ", "flagship cloud"].concat();
+        assert!(!src.contains(&legacy));
     }
 }
