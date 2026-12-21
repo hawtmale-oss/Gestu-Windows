@@ -200,8 +200,8 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             card_ids::SERVICES_PRO,
             SettingsSection::Services,
             "Gestu plans",
-            "Try 5 cloud replies once, choose monthly Pro or activate Pro Unlock",
-            "free cloud trial 5 replies pro unlock one time monthly subscription managed ai licence license activation code key quota seat upgrade buy",
+            "Use free Gestu Cloud, choose monthly Pro or activate Pro Unlock",
+            "free cloud always free pro unlock one time monthly subscription managed ai licence license activation code key quota seat upgrade buy",
         ),
         // 4. Local AI
         (

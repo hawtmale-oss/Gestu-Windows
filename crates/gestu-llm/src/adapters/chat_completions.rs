@@ -288,7 +288,7 @@ where
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
                     if is_free_tier {
-                        "The trial service is at its limit. Use a local model or your API key."
+                        "Gestu Cloud Free is temporarily at capacity. Try again shortly, or switch to a local model, your own API key, or Pro."
                             .to_string()
                     } else {
                         "Your monthly Gestu Pro cloud allowance has been reached.".to_string()

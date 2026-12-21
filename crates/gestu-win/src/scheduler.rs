@@ -1215,7 +1215,7 @@ pub fn build_unattended_candidates_from_settings(
                 .as_deref()
                 == Some(inst.instance_id.as_str())
         {
-            // A live user must opt in. Never spend trial replies on background work.
+            // A live user must opt in. Never route unattended background work to Free managed cloud.
             continue;
         }
         let api_key = if managed_url.is_some() {

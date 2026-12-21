@@ -468,7 +468,7 @@ fn model_menu_body(ctrl: &Arc<AppController>, palette: &GestuPalette) -> gpui_ki
         .child(menu_row(
             "model-manage".into(),
             IconName::Settings2,
-            "Services, cloud trial & plans…".into(),
+            "Services, Gestu Cloud & plans…".into(),
             None,
             false,
             false,

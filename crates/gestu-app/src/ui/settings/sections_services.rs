@@ -918,16 +918,18 @@ fn render_free_and_pro_card(
         .child({
             let c = ctrl.clone();
             let private = ctrl.settings.total_privacy_mode();
-            let available = !private && ctrl.free_cloud.trial_remaining().is_ok_and(|n| n > 0);
-            let selected = available && ctrl.free_cloud.check_trial().is_ok();
-            let label = if private { "Total Privacy keeps remote services off.".to_owned() }
-                else if !available { format!("{} · Choose local AI, your own key or monthly Pro.", ctrl.free_cloud.trial_label()) }
-                else { format!("{} · One time only. No monthly reset.", ctrl.free_cloud.trial_label()) };
+            let available = !private && ctrl.free_cloud.is_available();
+            let selected = available && ctrl.free_cloud.check_access().is_ok();
+            let label = if private {
+                "Total Privacy keeps remote services off.".to_owned()
+            } else {
+                "Always-free Gestu Cloud inference guided by the server. No in-app usage or time lock.".to_owned()
+            };
             div().flex().flex_row().flex_wrap().items_center().gap(px(10.0))
                 .when(available, |row| row.child(chip_pill("select-gestu-free",
-                    if selected { "Using cloud trial" } else { "Try Gestu Cloud" },
+                    if selected { "Using Gestu Cloud (Free)" } else { "Use Gestu Cloud (Free)" },
                     selected, palette, move |_, cx| {
-                        c.select_trial();
+                        c.select_free_cloud();
                         cx.refresh_windows();
                     })))
                 .child(div().flex_1().min_w(px(180.0)).text_size(px(12.0))
@@ -985,14 +987,16 @@ fn render_free_and_pro_card(
                         let code = k_input.read(cx).value().to_string();
                         let c2 = c_claim.clone();
                         c_claim.runtime.spawn(async move {
-                            let msg = match c2
-                                .pro_manager
-                                .redeem(&code, Utc::now().timestamp_millis())
-                                .await
-                            {
+                            let now = Utc::now().timestamp_millis();
+                            let msg = match c2.pro_manager.redeem(&code, now).await {
                                 Ok(ok) => ok,
                                 Err(e) => e,
                             };
+                            let after = Utc::now().timestamp_millis();
+                            c2.free_cloud.reconcile_route(
+                                c2.pro_manager.effective_plan(after).is_paid(),
+                                after,
+                            );
                             let _ = c2.ui_tx.send(UiNotification::StatusMessage(msg));
                             let _ = c2.ui_tx.send(UiNotification::Refresh);
                         });
@@ -1013,6 +1017,11 @@ fn render_free_and_pro_card(
                                     .pro_manager
                                     .refresh(true, Utc::now().timestamp_millis())
                                     .await;
+                                let after = Utc::now().timestamp_millis();
+                                c2.free_cloud.reconcile_route(
+                                    c2.pro_manager.effective_plan(after).is_paid(),
+                                    after,
+                                );
                                 let msg = match res {
                                     Ok(()) => "Pro status refreshed".into(),
                                     Err(e) => format!("Refresh failed: {e}"),
@@ -1032,6 +1041,11 @@ fn render_free_and_pro_card(
                             let c2 = c_release.clone();
                             c_release.runtime.spawn(async move {
                                 c2.pro_manager.release_seat().await;
+                                let after = Utc::now().timestamp_millis();
+                                c2.free_cloud.reconcile_route(
+                                    c2.pro_manager.effective_plan(after).is_paid(),
+                                    after,
+                                );
                                 let _ = c2.ui_tx.send(UiNotification::StatusMessage(
                                     "Released this PC's Pro seat".into(),
                                 ));

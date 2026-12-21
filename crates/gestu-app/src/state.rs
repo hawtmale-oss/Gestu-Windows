@@ -1855,6 +1855,13 @@ impl AppController {
             arc_ctrl.spawn_update_check();
         }
 
+        // Reconcile Free managed route against current paid entitlement & privacy state on startup.
+        let startup_now = Utc::now().timestamp_millis();
+        arc_ctrl.free_cloud.reconcile_route(
+            arc_ctrl.pro_manager.effective_plan(startup_now).is_paid(),
+            startup_now,
+        );
+
         // Background startup licence refresh (privacy-gated) so revocations, cancellations,
         // and auto-renewals reconcile without waiting for a manual click in Settings.
         if !arc_ctrl.settings.total_privacy_mode()
@@ -1868,6 +1875,10 @@ impl AppController {
                     || (ent.plan != gestu_llm::pro::ProPlan::Unlock
                         && pro_ctrl.pro_manager.virtual_key_at(now).is_empty());
                 let _ = pro_ctrl.pro_manager.refresh(need_key, now).await;
+                let after = Utc::now().timestamp_millis();
+                pro_ctrl
+                    .free_cloud
+                    .reconcile_route(pro_ctrl.pro_manager.effective_plan(after).is_paid(), after);
                 let _ = pro_ctrl.ui_tx.send(UiNotification::Refresh);
             });
         }
@@ -2088,8 +2099,7 @@ impl AppController {
             return false;
         }
         if self.free_cloud.is_managed_instance(id) {
-            return !self.settings.total_privacy_mode()
-                && self.free_cloud.trial_remaining().is_ok_and(|n| n > 0);
+            return self.free_cloud.is_available();
         }
         if id == gestu_llm::pro::PAID_MANAGED_INSTANCE_ID {
             return !self.settings.total_privacy_mode()
@@ -2147,15 +2157,13 @@ impl AppController {
     }
 
     /// The first run has no provider until a user chooses one. An old
-    /// auto-selected Free row is not consent to spend the new trial.
+    /// auto-selected Free row still requires explicit cloud opt-in.
     pub fn chat_setup_issue(&self) -> Option<String> {
         let Some(active) = self.active_service_instance() else {
-            return Some(
-                "Choose a local model, a provider or the cloud trial before chatting.".into(),
-            );
+            return Some("Choose a local model, a provider or Gestu Cloud before chatting.".into());
         };
         if self.free_cloud.is_managed_instance(&active.instance_id) {
-            return self.free_cloud.check_trial().err();
+            return self.free_cloud.check_access().err();
         }
         if service_by_id(&active.service_id).is_on_device && !self.local_chat_selected() {
             return Some(
@@ -2175,16 +2183,16 @@ impl AppController {
         None
     }
 
-    pub fn select_trial(&self) {
+    pub fn select_free_cloud(&self) {
         if self.free_cloud.select_for_chat() {
             self.chat_model_changed();
             let _ = self.ui_tx.send(UiNotification::Refresh);
         } else {
             let reason = self
                 .free_cloud
-                .check_trial()
+                .check_access()
                 .err()
-                .unwrap_or_else(|| "Cloud trial unavailable.".into());
+                .unwrap_or_else(|| "Gestu Cloud is unavailable.".into());
             let _ = self.ui_tx.send(UiNotification::StatusMessage(reason));
         }
     }
@@ -2192,7 +2200,7 @@ impl AppController {
     pub fn active_provider_label(&self) -> (String, String) {
         if let Some(inst) = self.active_service_instance() {
             if self.free_cloud.is_managed_instance(&inst.instance_id) {
-                return ("Gestu Cloud".into(), self.free_cloud.trial_label());
+                return ("Gestu Cloud".into(), self.free_cloud.status_label());
             }
             if service_by_id(&inst.service_id).is_on_device {
                 return (
@@ -4707,7 +4715,7 @@ impl AppController {
                             is_managed_route: false,
                             is_free_managed_route: true,
                         },
-                        fallback_display_name: Some("Gestu Cloud trial".into()),
+                        fallback_display_name: Some("Gestu Cloud (Free)".into()),
                     };
                 }
 

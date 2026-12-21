@@ -19,7 +19,6 @@ pub mod sse;
 pub mod stream;
 pub mod subscription_auth;
 pub mod trace_log;
-pub mod trial;
 pub mod wire_tap;
 
 pub use gestu_model_fit::{HardwareAdvisor, HardwareTier};
@@ -1059,31 +1058,31 @@ mod tests {
         let free = FreeManagedCloudManager::new(settings.clone(), prov);
         assert!(settings.configured_service_instances().is_empty());
         settings.set_current_service_id(FREE_MANAGED_INSTANCE_ID);
-        assert!(free.check_trial().is_err());
+        assert!(free.check_access().is_err());
         settings.set_total_privacy_mode(true);
         assert!(!free.select_for_chat());
         assert!(settings.configured_service_instances().is_empty());
         settings.set_total_privacy_mode(false);
         assert!(free.select_for_chat());
-        assert!(free.check_trial().is_ok());
+        assert!(free.check_access().is_ok());
         assert!(free.virtual_key(1000).is_empty());
         assert_eq!(settings.current_service_id(), FREE_MANAGED_INSTANCE_ID);
         settings.set_current_service_id("personal");
-        assert!(free.check_trial().is_err());
+        assert!(free.check_access().is_err());
         assert_eq!(settings.current_service_id(), "personal");
         assert!(free.select_for_chat());
         assert_eq!(settings.configured_service_instances().len(), 1);
     }
 
     #[tokio::test]
-    async fn desktop_trial_stops_after_five_replies_and_personal_keys_still_work() {
+    async fn free_managed_cloud_has_no_local_reply_cap_and_repairs_on_401() {
         use crate::pro::{FREE_MANAGED_INSTANCE_ID, FreeManagedCloudManager};
-        use crate::stream::LlmError;
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
-        let manager = Arc::new(FreeManagedCloudManager::new(
-            settings.clone(),
-            ProKeyProvisioner::new(reqwest::Client::new()),
-        ));
+        let repair_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"virtualKey\":\"free_vk_repaired\",\"proxyBaseUrl\":\"https://api.gestu.ca\"}";
+        let prov_base = spawn_http_sequence(vec![repair_resp.to_string()]).await;
+        let prov =
+            ProKeyProvisioner::with_endpoints(reqwest::Client::new(), &prov_base, &prov_base);
+        let manager = Arc::new(FreeManagedCloudManager::new(settings.clone(), prov));
         assert!(manager.select_for_chat());
         let engine =
             ChatTurnEngine::new(reqwest::Client::new(), None).with_free_cloud(manager.clone());
@@ -1092,13 +1091,16 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\r\n\r\n",
             "data: [DONE]\r\n\r\n"
         );
-        let mut responses =
-            vec!["HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_owned()];
-        responses.extend(vec![ok.to_owned(); 6]);
+        // 8 successful turns (> legacy 5-reply cap), then a 401 followed by a successful retry
+        // after automatic note_unauthorized() re-mint, plus 1 personal-key turn.
+        let mut responses = vec![ok.to_owned(); 8];
+        responses.push("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_owned());
+        responses.push(ok.to_owned());
+        responses.push(ok.to_owned());
         let url = spawn_http_sequence(responses).await;
-        let turn = |trial: bool| TurnParams {
+        let turn = |free_route: bool, api_key: &str| TurnParams {
             candidates: vec![ProviderCandidate {
-                instance_id: if trial {
+                instance_id: if free_route {
                     FREE_MANAGED_INSTANCE_ID
                 } else {
                     "personal"
@@ -1106,10 +1108,10 @@ mod tests {
                 .into(),
                 service: service_by_id("openai-compatible"),
                 credentials: ServiceCredentials {
-                    api_key: "fixture".into(),
+                    api_key: api_key.into(),
                     base_url: url.clone(),
                     model_id: "fixture".into(),
-                    is_free_managed_route: trial,
+                    is_free_managed_route: free_route,
                     ..Default::default()
                 },
                 fallback_display_name: None,
@@ -1119,41 +1121,35 @@ mod tests {
             request_timeout: None,
             allow_tools: false,
         };
-        assert!(engine.run_turn(turn(true), None, None, None).await.is_err());
-        assert_eq!(manager.trial_remaining().unwrap(), 5);
-        for n in (0..5).rev() {
-            engine.run_turn(turn(true), None, None, None).await.unwrap();
-            assert_eq!(manager.trial_remaining().unwrap(), n);
-        }
-        manager.reconcile_route(false, 2_000_000_000_000);
-        assert!(!manager.select_for_chat());
-        assert!(
-            manager
-                .ensure_free_token(true, 2_000_000_000_000)
+        for _ in 0..8 {
+            engine
+                .run_turn(turn(true, "free_vk_initial"), None, None, None)
                 .await
-                .is_err()
-        );
-        assert!(matches!(
-            engine.run_turn(turn(true), None, None, None).await,
-            Err(LlmError::QuotaExceeded {
-                is_free_tier: true,
-                resets_at: None,
-                ..
-            })
-        ));
-        engine
-            .run_turn(turn(false), None, None, None)
+                .unwrap();
+        }
+        // Gateway returns 401 -> automatically calls note_unauthorized(), re-mints free_vk_repaired,
+        // and retries the turn seamlessly.
+        let repaired = engine
+            .run_turn(turn(true, "free_vk_stale"), None, None, None)
             .await
             .unwrap();
-        assert_eq!(manager.trial_remaining().unwrap(), 0);
+        assert_eq!(repaired.last().unwrap().text(), "hello");
+        assert_eq!(manager.virtual_key(9_999_999_999_999), "free_vk_repaired");
+        assert!(manager.can_route(9_999_999_999_999));
+
+        // Personal API keys continue to work normally.
+        engine
+            .run_turn(turn(false, "sk-personal"), None, None, None)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn free_managed_cloud_provisions_tracks_quota_and_handles_402_lockout() {
+    async fn free_managed_cloud_is_server_guided_without_local_quota_or_timeframe_lockout() {
         use crate::pro::{
             FREE_MANAGED_INSTANCE_ID, FREE_MANAGED_MODEL_ALIAS, FreeManagedCloudManager,
-            FreeManagedCloudPhase, billing_period_id_for, normalize_free_managed_base_url,
-            roll_free_managed_quota_if_needed,
+            FreeManagedCloudPhase, MILLIS_PER_DAY, billing_period_id_for,
+            normalize_free_managed_base_url, roll_free_managed_quota_if_needed,
         };
         use crate::stream::LlmError;
 
@@ -1167,16 +1163,31 @@ mod tests {
         );
         // 2026-01-15 UTC -> "2026-01"
         let jan_ms = 1_768_435_200_000i64;
-        let feb_ms = jan_ms + 31 * 86_400_000i64;
+        let feb_ms = jan_ms + 31 * MILLIS_PER_DAY;
+        let far_future_ms = jan_ms + 120 * MILLIS_PER_DAY;
         assert_eq!(billing_period_id_for(jan_ms), "2026-01");
         assert_eq!(billing_period_id_for(feb_ms), "2026-02");
 
-        let prov_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"virtualKey\":\"free_vk_1\",\"proxyBaseUrl\":\"https://api.gestu.ca\",\"quotaPeriod\":\"2026-01\",\"quotaUsed\":100,\"quotaLimit\":200000,\"quotaRenewsAt\":1769904000000}";
-        let prov_base = spawn_http_sequence(vec![prov_resp.to_string()]).await;
+        // Server returns a short expiresAt — client MUST NOT locally expire or discard it.
+        let prov_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}",
+            serde_json::json!({
+                "ok": true,
+                "virtualKey": "free_vk_1",
+                "proxyBaseUrl": "https://api.gestu.ca",
+                "expiresAt": jan_ms + 1_000,
+                "quotaPeriod": "2026-01",
+                "quotaUsed": 100,
+                "quotaLimit": 200000,
+                "quotaRenewsAt": 1_769_904_000_000i64
+            })
+        );
+        let prov_base = spawn_http_sequence(vec![prov_resp]).await;
 
         let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
         let prov =
             ProKeyProvisioner::with_endpoints(reqwest::Client::new(), &prov_base, &prov_base);
+        let pro = ProManager::new(settings.clone(), prov.clone());
         let free = Arc::new(FreeManagedCloudManager::new(settings.clone(), prov));
 
         assert!(free.select_for_chat());
@@ -1188,20 +1199,31 @@ mod tests {
         assert!(free.is_free_managed_route(FREE_MANAGED_INSTANCE_ID, "openai-compatible", ""));
         assert!(settings.service_instance_enabled(FREE_MANAGED_INSTANCE_ID));
 
-        // Roll forward to next month zeros usage.
+        // Roll forward to next month zeros usage telemetry.
         let rolled = roll_free_managed_quota_if_needed(&free.state().quota, feb_ms);
         assert_eq!(rolled.period_id, "2026-02");
         assert_eq!(rolled.used_tokens, 0);
 
+        // 1. No in-app timeframe lockout: 120 days past expiresAt, credential stays usable and
+        //    neither ProManager::free_virtual_key nor FreeManagedCloudManager discards it.
+        assert_eq!(free.virtual_key(far_future_ms), "free_vk_1");
+        assert_eq!(pro.free_virtual_key(), "free_vk_1");
+        assert!(free.can_route(far_future_ms));
+        assert_eq!(
+            free.ensure_free_token(false, far_future_ms).await.unwrap(),
+            "free_vk_1"
+        );
+
+        // 2. No in-app usage/quota lockout: reaching local token limit keeps route enabled.
         let mut exhausted = free.state().quota;
         exhausted.used_tokens = exhausted.limit_tokens;
         free.adopt_quota(Some(&exhausted), 0, jan_ms);
         assert!(free.state().quota.is_exhausted());
-        assert!(free.can_route(jan_ms));
+        assert!(free.can_route(far_future_ms));
         assert!(settings.service_instance_enabled(FREE_MANAGED_INSTANCE_ID));
 
-        // Simulated 402 QuotaExceeded from managed gateway triggers structured LlmError::QuotaExceeded
-        // and updates FreeManagedCloudManager to QuotaExhausted (disabling the row).
+        // 3. Live 402/429 from Cloudflare surfaces structured QuotaExceeded for that turn and
+        //    records telemetry, WITHOUT disabling the Free row or blocking the next turn.
         let lockout_resp = concat!(
             "HTTP/1.1 402 Payment Required\r\n",
             "Content-Type: application/json\r\n",
@@ -1211,33 +1233,35 @@ mod tests {
             "X-Gestu-Quota-Renews-At: 1769904000000\r\n\r\n",
             "{\"error\":{\"message\":\"Monthly Free allowance spent\"}}"
         );
-        let chat_url = spawn_http_sequence(vec![lockout_resp.to_string()]).await;
+        let ok_next_turn = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"still routable\"}}]}\r\n\r\n",
+            "data: [DONE]\r\n\r\n"
+        );
+        let chat_url =
+            spawn_http_sequence(vec![lockout_resp.to_string(), ok_next_turn.to_string()]).await;
         let engine =
             ChatTurnEngine::new(reqwest::Client::new(), None).with_free_cloud(free.clone());
-        let err = engine
-            .run_turn(
-                TurnParams {
-                    candidates: vec![ProviderCandidate {
-                        instance_id: FREE_MANAGED_INSTANCE_ID.into(),
-                        service: service_by_id("openai-compatible"),
-                        credentials: ServiceCredentials {
-                            api_key: key,
-                            base_url: chat_url,
-                            model_id: FREE_MANAGED_MODEL_ALIAS.into(),
-                            is_free_managed_route: true,
-                            ..Default::default()
-                        },
-                        fallback_display_name: None,
-                    }],
-                    history: vec![],
-                    system_prompt: None,
-                    request_timeout: None,
-                    allow_tools: false,
+        let make_turn = || TurnParams {
+            candidates: vec![ProviderCandidate {
+                instance_id: FREE_MANAGED_INSTANCE_ID.into(),
+                service: service_by_id("openai-compatible"),
+                credentials: ServiceCredentials {
+                    api_key: key.clone(),
+                    base_url: chat_url.clone(),
+                    model_id: FREE_MANAGED_MODEL_ALIAS.into(),
+                    is_free_managed_route: true,
+                    ..Default::default()
                 },
-                None,
-                None,
-                None,
-            )
+                fallback_display_name: None,
+            }],
+            history: vec![],
+            system_prompt: None,
+            request_timeout: None,
+            allow_tools: false,
+        };
+        let err = engine
+            .run_turn(make_turn(), None, None, None)
             .await
             .unwrap_err();
 
@@ -1255,7 +1279,30 @@ mod tests {
             other => panic!("expected QuotaExceeded, got {other:?}"),
         }
         assert_eq!(free.state().phase, FreeManagedCloudPhase::QuotaExhausted);
+        assert!(free.can_route(far_future_ms));
+        assert!(settings.service_instance_enabled(FREE_MANAGED_INSTANCE_ID));
+
+        // Next turn still routes to Cloudflare and succeeds when server permits it.
+        let next_msgs = engine
+            .run_turn(make_turn(), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(next_msgs.last().unwrap().text(), "still routable");
+
+        // 4. Paid precedence & expiry reconciliation: active Pro disables Free row, and once Pro
+        //    expires (is_pro_active -> false), Free reconciles back to enabled & routable.
+        free.reconcile_route(true, far_future_ms);
         assert!(!settings.service_instance_enabled(FREE_MANAGED_INSTANCE_ID));
+        free.reconcile_route(false, far_future_ms);
+        assert!(settings.service_instance_enabled(FREE_MANAGED_INSTANCE_ID));
+        assert_eq!(free.state().phase, FreeManagedCloudPhase::Ready);
+        assert!(free.can_route(far_future_ms));
+
+        // 5. Total Privacy Mode still fails closed.
+        free.set_total_privacy(true);
+        assert!(!free.can_route(far_future_ms));
+        assert!(free.virtual_key(far_future_ms).is_empty());
+        assert!(pro.free_virtual_key().is_empty());
     }
 
     struct MixedReadWriteExecutor {

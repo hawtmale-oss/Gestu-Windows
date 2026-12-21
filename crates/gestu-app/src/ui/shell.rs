@@ -3121,19 +3121,16 @@ fn render_quota_lockout_modal(
 ) -> impl IntoElement {
     let line = hairline(palette);
     let title = if info.is_free_tier {
-        "Cloud trial limit reached"
+        "Gestu Cloud limit reached"
     } else {
         "Monthly Pro allowance reached"
     };
-    let reset_text = info
-        .resets_at
-        .filter(|_| !info.is_free_tier)
-        .and_then(|ms| {
-            DateTime::from_timestamp_millis(ms).map(|dt| {
-                let local: DateTime<Local> = dt.into();
-                format!("Resets around {}", local.format("%Y-%m-%d %H:%M"))
-            })
-        });
+    let reset_text = info.resets_at.and_then(|ms| {
+        DateTime::from_timestamp_millis(ms).map(|dt| {
+            let local: DateTime<Local> = dt.into();
+            format!("Resets around {}", local.format("%Y-%m-%d %H:%M"))
+        })
+    });
     let ctrl_dismiss_bg = ctrl.clone();
     let ctrl_dismiss_btn = ctrl.clone();
     let ctrl_settings = ctrl.clone();

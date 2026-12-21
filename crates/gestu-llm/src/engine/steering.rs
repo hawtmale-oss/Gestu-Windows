@@ -247,17 +247,15 @@ impl ChatTurnEngine {
             );
             let mut candidate = active.clone();
             candidate.credentials.thinking_effort = "off".into();
-            let trial = if active.credentials.is_free_managed_route {
-                self.free_cloud
+            let free_allowed = !active.credentials.is_free_managed_route
+                || self
+                    .free_cloud
                     .as_ref()
-                    .and_then(|f| f.reserve_reply().ok())
-            } else {
-                None
-            };
+                    .is_some_and(|f| f.check_access().is_ok());
             let mut answer = String::new();
             let limit = Duration::from_secs(12);
             let mut index = 0;
-            if (!active.credentials.is_free_managed_route || trial.is_some())
+            if free_allowed
                 && let Ok(Ok((resp, elapsed))) = tokio::time::timeout(
                     limit,
                     self.call_with_fallback(
@@ -294,10 +292,7 @@ impl ChatTurnEngine {
                         Utc::now().timestamp_millis(),
                     );
                 }
-                if resp.tool_calls.is_empty()
-                    && !resp.text.trim().is_empty()
-                    && trial.is_none_or(|r| r.complete().is_ok())
-                {
+                if resp.tool_calls.is_empty() && !resp.text.trim().is_empty() {
                     answer = resp.text;
                     turn.messages
                         .push(plain(ChatRole::Assistant, answer.clone()));

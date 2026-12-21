@@ -723,8 +723,8 @@ impl ChatTurnEngine {
             let primary = &params.candidates[0];
             let mut filtered = vec![primary.clone()];
             for c in params.candidates.iter().skip(1) {
-                // Local requests stay on the PC. A trial is never a fallback,
-                // and a failed trial request must not charge a personal key.
+                // Local requests stay on the PC. Free managed cloud is never an automatic
+                // fallback, and a failed Free cloud request must not charge a personal key.
                 if !primary.service.is_on_device
                     && !primary.credentials.is_free_managed_route
                     && !c.service.is_on_device
@@ -759,37 +759,17 @@ impl ChatTurnEngine {
             return Err(err);
         }
 
-        // All entry points (including voice and cached credentials) share this gate.
+        // All entry points (including voice and cached credentials) share this privacy/opt-in gate.
         let first = &mut remote_candidates[0];
-        let trial = if first.credentials.is_free_managed_route {
-            Some(
-                self.free_cloud
-                    .as_ref()
-                    .ok_or_else(|| LlmError::Generic("Cloud trial is unavailable.".into()))?,
-            )
-        } else {
-            None
-        };
-        let reserve = || -> Result<Option<crate::trial::Reply>, LlmError> {
-            trial
-                .map(|manager| manager.reserve_reply())
-                .transpose()
-                .map_err(|message| {
-                    emit(events_tx, TurnEvent::Failed(message.clone()));
-                    if message == crate::trial::ENDED {
-                        LlmError::QuotaExceeded {
-                            is_free_tier: true,
-                            resets_at: None,
-                            message,
-                            quota: None,
-                        }
-                    } else {
-                        LlmError::Generic(message)
-                    }
-                })
-        };
-        let mut reply = reserve()?;
-        if let Some(manager) = trial {
+        if first.credentials.is_free_managed_route {
+            let manager = self
+                .free_cloud
+                .as_ref()
+                .ok_or_else(|| LlmError::Generic("Gestu Cloud is unavailable.".into()))?;
+            if let Err(message) = manager.check_access() {
+                emit(events_tx, TurnEvent::Failed(message.clone()));
+                return Err(LlmError::Generic(message));
+            }
             if first.credentials.api_key.is_empty() {
                 let key = match manager
                     .ensure_free_token(false, Utc::now().timestamp_millis())
@@ -798,20 +778,27 @@ impl ChatTurnEngine {
                     Ok(key) => key,
                     Err(message) => {
                         let err =
-                            LlmError::Generic(format!("Cloud trial could not connect. {message}"));
+                            LlmError::Generic(format!("Gestu Cloud could not connect. {message}"));
                         emit(events_tx, TurnEvent::Failed(err.to_string()));
                         return Err(err);
                     }
                 };
-                first.credentials.base_url = manager.base_url();
+                if !is_loopback_url(&first.credentials.base_url) {
+                    first.credentials.base_url = manager.base_url();
+                }
                 first.credentials.api_key = key;
-            };
+            }
             if manager.is_total_privacy() {
                 let err = LlmError::TotalPrivacyBlocked("Choose a local model to continue.".into());
                 emit(events_tx, TurnEvent::Failed(err.to_string()));
                 return Err(err);
             }
-            if manager.state().quota.is_exhausted() {
+            if manager
+                .state()
+                .quota
+                .quota_mode
+                .eq_ignore_ascii_case("thinking_off")
+            {
                 first.credentials.thinking_effort = "off".into();
             }
         }
@@ -904,10 +891,6 @@ impl ChatTurnEngine {
                     );
                 }
                 return Err(LlmError::Cancelled);
-            }
-            if trial.is_some() && reply.is_none() {
-                // A queued follow-up after an answer needs a new reservation.
-                reply = reserve()?;
             }
 
             // Drain any queued steering notes at the top of each iteration.
@@ -1071,6 +1054,7 @@ impl ChatTurnEngine {
             }
 
             let iter_start = Instant::now();
+            let mut free_auth_repaired = false;
             let completed_stream = loop {
                 let prev_response_id = last_assistant_response_id(&request_history);
                 let allow_overflow_return =
@@ -1182,6 +1166,30 @@ impl ChatTurnEngine {
                         }
                         continue;
                     }
+                    Err((LlmError::InvalidApiKey(_), false))
+                        if !free_auth_repaired
+                            && remote_candidates[active_candidate_idx]
+                                .credentials
+                                .is_free_managed_route
+                            && let Some(free) = &self.free_cloud =>
+                    {
+                        free_auth_repaired = true;
+                        match free.note_unauthorized(Utc::now().timestamp_millis()).await {
+                            Ok(fresh_key) => {
+                                let cand = &mut remote_candidates[active_candidate_idx];
+                                cand.credentials.api_key = fresh_key;
+                                if !is_loopback_url(&cand.credentials.base_url) {
+                                    cand.credentials.base_url = free.base_url();
+                                }
+                                continue;
+                            }
+                            Err(repair_err) => {
+                                let err = LlmError::InvalidApiKey(repair_err);
+                                emit(events_tx, TurnEvent::Failed(err.to_string()));
+                                return Err(err);
+                            }
+                        }
+                    }
                     Err((e, _)) => {
                         if let Some(dir) = active_trace_dir {
                             crate::trace_log::append_trace_event(
@@ -1229,15 +1237,6 @@ impl ChatTurnEngine {
             // or tool delta until completion. Keep provider wait and generation separate.
             let response_elapsed = iter_start.elapsed();
             let active = &remote_candidates[active_candidate_idx];
-            if (resp.tool_calls.is_empty() || executor.is_none())
-                && !resp.text.trim().is_empty()
-                && let Some(receipt) = reply.take()
-            {
-                receipt.complete().map_err(|message| {
-                    emit(events_tx, TurnEvent::Failed(message.clone()));
-                    LlmError::Generic(message)
-                })?;
-            }
             let iter_in = resp.usage.input_tokens.unwrap_or(0).max(0);
             let iter_out = resp.usage.output_tokens.unwrap_or(0).max(0);
             let iter_cache_hit = resp.usage.cache_hit_tokens.unwrap_or(0).max(0);

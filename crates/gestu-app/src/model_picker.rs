@@ -526,7 +526,7 @@ impl AppController {
     /// caption; managed routes read as their tier.
     pub fn instance_titles(&self, inst: &ServiceInstance) -> (String, String) {
         if self.free_cloud.is_managed_instance(&inst.instance_id) {
-            return ("Gestu Cloud trial".into(), self.free_cloud.trial_label());
+            return ("Gestu Cloud (Free)".into(), self.free_cloud.status_label());
         }
         if inst.instance_id == gestu_llm::subscription_auth::OPENAI_SIWC_INSTANCE_ID {
             let model = self.settings.instance_effective_model_id(&inst.instance_id);
@@ -577,7 +577,7 @@ impl AppController {
             return;
         }
         if self.free_cloud.is_managed_instance(instance_id) {
-            self.select_trial();
+            self.select_free_cloud();
             return;
         }
         self.settings.set_current_service_id(instance_id);

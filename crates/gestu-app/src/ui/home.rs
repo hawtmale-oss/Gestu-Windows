@@ -94,7 +94,7 @@ pub fn submit(
             let free = ctrl.free_cloud.clone();
             let tx = ctrl.ui_tx.clone();
             let _ = tx.send(UiNotification::StatusMessage(
-                "Connecting to the Gestu Cloud trial…".into(),
+                "Connecting to Gestu Cloud…".into(),
             ));
             ctrl.runtime.spawn(async move {
                 let outcome = free.ensure_free_token(false, now).await.map(|_| ());
@@ -117,7 +117,7 @@ pub fn finish_setup(
     let draft = lock_recover(&ctrl.home.connecting).take()?;
     if let Err(message) = result {
         return Some(format!(
-            "Cloud trial couldn't connect. {message} Your draft is still here."
+            "Gestu Cloud couldn't connect. {message} Your draft is still here."
         ));
     }
     if ctrl.free_cloud.is_total_privacy()
@@ -585,7 +585,7 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
             div()
                 .text_size(px(13.))
                 .text_color(argb_to_hsla(p.on_surface_variant))
-                .child("Total Privacy is on. Remote providers and the cloud trial are off."),
+                .child("Total Privacy is on. Remote providers and Gestu Cloud are off."),
         );
     }
     let api = ctrl.clone();
@@ -593,15 +593,15 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
         "Add a key and choose a model. Your provider receives your messages and chat context and bills you directly.".into(), false,
         Box::new(move || { let _ = api.ui_tx.send(UiNotification::AddApiProvider); })));
     let cloud = ctrl.clone();
-    if let Ok(n @ 1..) = ctrl.free_cloud.trial_remaining() {
-        let detail = if n == 1 {
-            "1 reply left".into()
-        } else {
-            format!("{n} replies left")
-        };
-        panel = panel.child(choice("setup-cloud", IconName::Cloud, "Try Gestu Cloud",
-            format!("One-time trial · {detail} · No monthly reset. Gestu Cloud receives your messages, relevant chat history, attachments and tool results."), false,
-            Box::new(move || cloud.select_trial())));
+    if ctrl.free_cloud.is_available() {
+        panel = panel.child(choice(
+            "setup-cloud",
+            IconName::Cloud,
+            "Use Gestu Cloud (Free)",
+            "Always-free cloud inference guided by the server. Gestu Cloud receives your messages, relevant chat history, attachments and tool results.".into(),
+            false,
+            Box::new(move || cloud.select_free_cloud()),
+        ));
     } else {
         panel = panel.child(
             div()
@@ -609,7 +609,7 @@ pub fn setup_choices(ctrl: &Arc<AppController>, p: &GestuPalette) -> Div {
                 .text_color(argb_to_hsla(p.on_surface_variant))
                 .child(format!(
                     "{} · Continue with local AI, your API key or monthly Pro.",
-                    ctrl.free_cloud.trial_label()
+                    ctrl.free_cloud.status_label()
                 )),
         );
     }
@@ -645,9 +645,9 @@ pub fn content(
         .is_managed_instance(&ctrl.settings.current_service_id())
     {
         if ctrl.voice_mode() {
-            "Text sent to Gestu Cloud trial".into()
+            "Text sent to Gestu Cloud".into()
         } else {
-            "Gestu Cloud trial · No monthly reset".into()
+            "Gestu Cloud · Free".into()
         }
     } else if ctrl.active_is_local() {
         "On this PC".into()
