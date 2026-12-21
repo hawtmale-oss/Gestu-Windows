@@ -733,10 +733,12 @@ impl AppController {
         if accepts_thinking_disable_toggle(svc.id, &model_id) {
             options.push(ThinkingDepth::Off);
         }
-        if !is_pro && (scale.max().is_some() || stored == ThinkingDepth::Max) {
+        let is_ultra = is_pro && model_id == gestu_llm::pro::ULTRA_MANAGED_MODEL_ALIAS;
+        let clamp_max = is_pro && !is_ultra;
+        if !clamp_max && (scale.max().is_some() || stored == ThinkingDepth::Max) {
             options.push(ThinkingDepth::Max);
         }
-        let current = if is_pro && stored == ThinkingDepth::Max {
+        let current = if clamp_max && stored == ThinkingDepth::Max {
             ThinkingDepth::High
         } else if stored == ThinkingDepth::Medium && !scale.has_distinct_medium() {
             ThinkingDepth::High

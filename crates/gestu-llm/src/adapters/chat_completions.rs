@@ -290,6 +290,8 @@ where
                     if is_free_tier {
                         "Gestu Cloud Free is temporarily at capacity. Try again shortly, or switch to a local model, your own API key, or Pro."
                             .to_string()
+                    } else if req.credentials.model_id == crate::pro::ULTRA_MANAGED_MODEL_ALIAS {
+                        "Your monthly Gestu Ultra frontier allowance has been reached.".to_string()
                     } else {
                         "Your monthly Gestu Pro cloud allowance has been reached.".to_string()
                     }

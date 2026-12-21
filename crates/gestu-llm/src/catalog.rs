@@ -77,6 +77,7 @@ impl ReasoningEffortScale {
                 | "muse-ember-1.0"
                 | crate::pro::MANAGED_MODEL_ALIAS
                 | crate::pro::LITE_MANAGED_MODEL_ALIAS
+                | crate::pro::ULTRA_MANAGED_MODEL_ALIAS
         ) {
             return Self::MetaMuseSpark13;
         }

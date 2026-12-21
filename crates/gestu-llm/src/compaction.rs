@@ -524,7 +524,10 @@ impl PromptBudgetArbitrator {
         {
             return 596_000;
         }
-        if credentials.is_managed_route || base == "gestu-pro-flash" {
+        if credentials.is_managed_route
+            || base == "gestu-pro-flash"
+            || base == crate::pro::ULTRA_MANAGED_MODEL_ALIAS
+        {
             return 1_000_000;
         }
         if let Some(limit) = service.request_input_token_limit {
@@ -2057,6 +2060,11 @@ mod tests {
             is_managed_route: true,
             ..Default::default()
         };
+        let ultra_managed = ServiceCredentials {
+            model_id: crate::pro::ULTRA_MANAGED_MODEL_ALIAS.into(),
+            is_managed_route: true,
+            ..Default::default()
+        };
         let free_managed = ServiceCredentials {
             model_id: "gestu-free-flash".into(),
             is_managed_route: true,
@@ -2069,6 +2077,10 @@ mod tests {
         };
         assert_eq!(
             PromptBudgetArbitrator::resolve_context_window(&meta, &pro_managed, None),
+            1_000_000
+        );
+        assert_eq!(
+            PromptBudgetArbitrator::resolve_context_window(&meta, &ultra_managed, None),
             1_000_000
         );
         assert_eq!(

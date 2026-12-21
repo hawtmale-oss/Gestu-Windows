@@ -11,6 +11,7 @@ pub struct ModelPrice {
 
 pub const GESTU_FREE_LABEL: &str = "Gestu Free";
 pub const GESTU_PRO_LABEL: &str = "Gestu Pro";
+pub const GESTU_ULTRA_LABEL: &str = "Gestu Ultra";
 
 /// Looks up per-million-token pricing for `(service_id, model_id)`.
 pub fn price_for(service_id: &str, model_id: &str) -> Option<ModelPrice> {
@@ -117,6 +118,14 @@ pub fn price_for(service_id: &str, model_id: &str) -> Option<ModelPrice> {
         });
     }
 
+    if m.starts_with("gestu-ultra") {
+        return Some(ModelPrice {
+            input_per_million: 2.50,
+            cached_input_per_million: 1.25,
+            output_per_million: 10.0,
+        });
+    }
+
     // Z.ai / GLM / Gestu Managed aliases
     if m.contains("muse-ember")
         || m.contains("glm-")
@@ -193,6 +202,8 @@ pub fn display_model_name(service_id: &str, model_id: &str) -> String {
     let lower = stripped.to_ascii_lowercase();
     if lower == "gestu free" || lower.starts_with("gestu-free") {
         GESTU_FREE_LABEL.to_string()
+    } else if lower == "gestu ultra" || lower.starts_with("gestu-ultra") {
+        GESTU_ULTRA_LABEL.to_string()
     } else if lower == "gestu pro" || lower.starts_with("gestu-pro") {
         GESTU_PRO_LABEL.to_string()
     } else if !stripped.is_empty() {
@@ -262,6 +273,11 @@ mod tests {
         assert_eq!(format_cost_usd(1.25), "$1.25");
         assert_eq!(display_model_name("meta", "gestu-free-flash"), "Gestu Free");
         assert_eq!(display_model_name("meta", "gestu-pro-flash"), "Gestu Pro");
+        assert_eq!(display_model_name("meta", "gestu-ultra"), "Gestu Ultra");
+        assert_eq!(
+            price_for("meta", "gestu-ultra"),
+            price_for("openai", "gpt-6-astra")
+        );
         assert_eq!(
             short_model_label("openai", "very-long-model-name-that-exceeds-24-chars")
                 .chars()

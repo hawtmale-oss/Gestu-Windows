@@ -717,6 +717,7 @@ struct ProCardViewState {
     is_expired: bool,
     is_unlock: bool,
     is_lite: bool,
+    is_ultra: bool,
     paid_cloud: bool,
     has_stored_licence: bool,
 }
@@ -731,7 +732,8 @@ impl ProCardViewState {
         let effective_plan = pro_manager.effective_plan(now_epoch_ms);
         let is_paid_active = effective_plan.is_paid();
         let is_unlock = ent.allowed && ent.plan == gestu_llm::pro::ProPlan::Unlock;
-        let is_lite = !is_unlock && effective_plan == gestu_llm::pro::ProPlan::Lite;
+        let is_ultra = effective_plan == gestu_llm::pro::ProPlan::Ultra;
+        let is_lite = !is_unlock && !is_ultra && effective_plan == gestu_llm::pro::ProPlan::Lite;
         let is_expired = !is_paid_active
             && (ent.status.eq_ignore_ascii_case("expired")
                 || pro_manager.local_licence_state(now_epoch_ms).status
@@ -746,13 +748,16 @@ impl ProCardViewState {
             is_expired,
             is_unlock,
             is_lite,
+            is_ultra,
             paid_cloud,
             has_stored_licence,
         }
     }
 
     fn badge_label(self) -> &'static str {
-        if self.is_unlock {
+        if self.is_ultra {
+            "Gestu Ultra"
+        } else if self.is_unlock {
             "Pro Unlock"
         } else if self.is_lite {
             "Lite active"
@@ -797,65 +802,64 @@ fn render_free_and_pro_card(
     let c_release = ctrl.clone();
     let k_input = inputs.pro_key.clone();
 
-    let plan_tile =
-        |billing: ProBilling, title: &'static str, note: &'static str, primary: bool| {
-            let c_buy = ctrl.clone();
-            div()
-                .flex_1()
-                .min_w(px(200.0))
-                .p(px(14.0))
-                .rounded(px(GestuRadius::CONTROL))
-                .border_1()
-                .border_color(if primary {
-                    argb_alpha(palette.primary, 0.6)
-                } else {
-                    line
-                })
-                .bg(if primary {
-                    argb_alpha(palette.primary, 0.08)
-                } else {
-                    argb_to_hsla(palette.surface_container)
-                })
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb_to_hsla(palette.on_background))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(argb_to_hsla(palette.primary))
-                        .child(billing.price_label()),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child(note),
-                )
-                .child(div().pt(px(4.0)).child(action_pill_icon(
-                    SharedString::from(format!("pro-buy-{}", billing.plan_param())),
-                    Some(IconName::Sparkles),
-                    if primary {
-                        "Subscribe monthly"
-                    } else {
-                        "Get Pro Unlock"
-                    },
-                    primary,
-                    false,
-                    palette,
-                    move |_, cx| {
-                        c_buy.start_pro_checkout(billing);
-                        cx.refresh_windows();
-                    },
-                )))
-        };
+    let plan_tile = |billing: ProBilling,
+                     title: &'static str,
+                     note: &'static str,
+                     cta: &'static str,
+                     primary: bool| {
+        let c_buy = ctrl.clone();
+        div()
+            .flex_1()
+            .min_w(px(200.0))
+            .p(px(14.0))
+            .rounded(px(GestuRadius::CONTROL))
+            .border_1()
+            .border_color(if primary {
+                argb_alpha(palette.primary, 0.6)
+            } else {
+                line
+            })
+            .bg(if primary {
+                argb_alpha(palette.primary, 0.08)
+            } else {
+                argb_to_hsla(palette.surface_container)
+            })
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb_to_hsla(palette.on_background))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(argb_to_hsla(palette.primary))
+                    .child(billing.price_label()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(argb_to_hsla(palette.on_surface_variant))
+                    .child(note),
+            )
+            .child(div().pt(px(4.0)).child(action_pill_icon(
+                SharedString::from(format!("pro-buy-{}", billing.plan_param())),
+                Some(IconName::Sparkles),
+                cta,
+                primary,
+                false,
+                palette,
+                move |_, cx| {
+                    c_buy.start_pro_checkout(billing);
+                    cx.refresh_windows();
+                },
+            )))
+    };
 
     let hl = inputs.is_highlighted(card_ids::SERVICES_PRO);
     let container = if is_pro_active {
@@ -904,14 +908,31 @@ fn render_free_and_pro_card(
                         }))
                 })
                 .when(paid_cloud, |row| {
+                    let usage_text = if quota.limit_tokens <= 0 {
+                        if view.is_ultra {
+                            format!(
+                                "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow · 2 devices ({} tokens used)",
+                                quota.used_tokens
+                            )
+                        } else {
+                            format!("This month: {} tokens used", quota.used_tokens)
+                        }
+                    } else if view.is_ultra {
+                        format!(
+                            "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow · 2 devices ({} of {} tokens)",
+                            quota.used_tokens, quota.limit_tokens
+                        )
+                    } else {
+                        format!(
+                            "This month: {} of {} tokens used",
+                            quota.used_tokens, quota.limit_tokens
+                        )
+                    };
                     row.child(
                         div()
                             .text_size(px(12.5))
                             .text_color(argb_to_hsla(palette.on_surface_variant))
-                            .child(format!(
-                                "This month: {} of {} tokens used",
-                                quota.used_tokens, quota.limit_tokens
-                            )),
+                            .child(usage_text),
                     )
                 }),
         )
@@ -944,15 +965,55 @@ fn render_free_and_pro_card(
                     .flex_wrap()
                     .gap(px(10.0))
                     .child(plan_tile(
+                        ProBilling::UltraMonthly,
+                        "Gestu Ultra",
+                        "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow, 2 devices, all Pro features.",
+                        "Subscribe monthly",
+                        true,
+                    ))
+                    .child(plan_tile(
+                        ProBilling::UltraYearly,
+                        "Gestu Ultra (Yearly)",
+                        "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow, 2 devices, save 2 months.",
+                        "Subscribe yearly",
+                        false,
+                    ))
+                    .child(plan_tile(
                         ProBilling::Monthly,
                         "Pro",
                         "Advanced tools, unlimited schedules and a monthly cloud allowance.",
-                        true,
+                        "Subscribe monthly",
+                        false,
                     ))
                     .child(plan_tile(
                         ProBilling::Unlock,
                         "Pro Unlock",
                         "Advanced tools and unlimited schedules. No recurring cloud allowance.",
+                        "Get Pro Unlock",
+                        false,
+                    )),
+            )
+        })
+        .when(is_pro_active && !view.is_ultra, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(plan_tile(
+                        ProBilling::UltraMonthly,
+                        "Upgrade to Gestu Ultra",
+                        "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow, 2 devices.",
+                        "Subscribe monthly",
+                        true,
+                    ))
+                    .child(plan_tile(
+                        ProBilling::UltraYearly,
+                        "Gestu Ultra (Yearly)",
+                        "GPT-6.3 Astra flagship cloud + DeepSeek Max overflow, 2 devices, save 2 months.",
+                        "Subscribe yearly",
                         false,
                     )),
             )
@@ -1140,5 +1201,48 @@ mod tests {
         assert!(!local_expired.is_paid_active);
         assert!(local_expired.is_expired);
         assert_eq!(local_expired.badge_label(), "Expired");
+    }
+
+    #[test]
+    fn pro_card_view_state_shows_gestu_ultra_active_and_relocks_after_expiry() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let pro = ProManager::new(
+            settings.clone(),
+            ProKeyProvisioner::new(reqwest::Client::new()),
+        );
+        let now = 1_766_000_000_000i64;
+        let period_end = now + 30 * MILLIS_PER_DAY;
+        let ent = ProEntitlement {
+            allowed: true,
+            plan: ProPlan::Ultra,
+            product_id: "gestu_ultra_monthly".to_string(),
+            status: "canceled".to_string(),
+            expires_at_epoch_ms: Some(period_end),
+            grace_period_ends_at_epoch_ms: Some(period_end + 7 * MILLIS_PER_DAY),
+            device_limit: 2,
+            ..Default::default()
+        };
+        settings.put_string(KEY_PRO_ENTITLEMENT, &serde_json::to_string(&ent).unwrap());
+        settings.put_string(KEY_PRO_LICENCE_KEY, "GESTU2.ultra.sig");
+        settings.put_string(KEY_PRO_VIRTUAL_KEY, "msk_ultra_live");
+
+        let active = ProCardViewState::resolve(&pro, false, period_end - 1);
+        assert!(active.is_paid_active);
+        assert!(active.is_ultra);
+        assert!(!active.is_lite);
+        assert!(!active.is_unlock);
+        assert!(!active.is_expired);
+        assert!(active.paid_cloud);
+        assert_eq!(active.badge_label(), "Gestu Ultra");
+        assert!(matches!(active.badge_tone(), BadgeTone::Ok));
+
+        let expired = ProCardViewState::resolve(&pro, false, period_end);
+        assert!(!expired.is_paid_active);
+        assert!(!expired.is_ultra);
+        assert!(expired.is_expired);
+        assert!(!expired.paid_cloud);
+        assert!(expired.has_stored_licence);
+        assert_eq!(expired.badge_label(), "Expired");
+        assert!(matches!(expired.badge_tone(), BadgeTone::Warn));
     }
 }

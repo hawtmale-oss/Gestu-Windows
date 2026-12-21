@@ -4832,6 +4832,15 @@ impl AppController {
                         }
                     });
                 let base_url = managed_url.clone().unwrap_or(raw_base);
+                let raw_thinking = snapshot.thinking_mode().to_owned();
+                let thinking_effort = if managed_url.is_some()
+                    && model_id == gestu_llm::pro::ULTRA_MANAGED_MODEL_ALIAS
+                    && raw_thinking.trim().is_empty()
+                {
+                    "high".to_string()
+                } else {
+                    raw_thinking
+                };
                 let fallback_name = self.pro_manager.display_name_for_instance(&inst);
                 ProviderCandidate {
                     instance_id: inst.instance_id.clone(),
@@ -4840,7 +4849,7 @@ impl AppController {
                         api_key,
                         model_id,
                         base_url,
-                        thinking_effort: snapshot.thinking_mode().to_owned(),
+                        thinking_effort,
                         is_managed_route: managed_url.is_some(),
                         is_free_managed_route: false,
                     },

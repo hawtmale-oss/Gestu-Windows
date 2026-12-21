@@ -45,7 +45,9 @@ pub const RELEASE_LICENCE_PATH: &str = "/licences/release";
 pub const FREE_MANAGED_MODEL_ALIAS: &str = "gestu-free-flash";
 pub const LITE_MANAGED_MODEL_ALIAS: &str = "gestu-lite-flash";
 pub const MANAGED_MODEL_ALIAS: &str = "gestu-pro-flash";
+pub const ULTRA_MANAGED_MODEL_ALIAS: &str = "gestu-ultra";
 pub const MANAGED_DISPLAY_NAME: &str = "Gestu Managed AI";
+pub const ULTRA_DISPLAY_NAME: &str = "Gestu Ultra";
 pub const MANAGED_SERVICE_ID: &str = "meta";
 pub const PAID_MANAGED_INSTANCE_ID: &str = "gestu-paid-managed-cloud";
 
@@ -124,7 +126,7 @@ impl ProFeature {
     pub fn required_tier_label(self) -> &'static str {
         match self.minimum_plan() {
             ProPlan::Lite => "Gestu Lite or Pro",
-            ProPlan::Pro | ProPlan::Unlock => "Gestu Pro",
+            ProPlan::Pro | ProPlan::Ultra | ProPlan::Unlock => "Gestu Pro",
             ProPlan::Free => "Free",
         }
     }
@@ -146,17 +148,19 @@ pub enum ProPlan {
     Unlock,
     Lite,
     Pro,
+    Ultra,
 }
 
 impl ProPlan {
-    /// Feature-unlock tier rank (`Free = 0`, `Lite = 1`, `Unlock | Pro = 2`).
+    /// Feature-unlock tier rank (`Free = 0`, `Lite = 1`, `Unlock | Pro = 2`, `Ultra = 3`).
     /// Mirrors Kotlin's `FeatureEntitlement.effectivePlan` where one-time Lifetime Unlock
-    /// grants full Pro feature access.
+    /// grants full Pro feature access and Ultra unlocks everything on top.
     pub fn feature_rank(self) -> u8 {
         match self {
             Self::Free => 0,
             Self::Lite => 1,
             Self::Unlock | Self::Pro => 2,
+            Self::Ultra => 3,
         }
     }
 
@@ -169,6 +173,7 @@ impl ProPlan {
             Self::Free | Self::Unlock => FREE_MANAGED_MODEL_ALIAS,
             Self::Lite => LITE_MANAGED_MODEL_ALIAS,
             Self::Pro => MANAGED_MODEL_ALIAS,
+            Self::Ultra => ULTRA_MANAGED_MODEL_ALIAS,
         }
     }
 
@@ -181,6 +186,22 @@ impl ProPlan {
         ) || lprod == "gestu_pro_lifetime"
         {
             Self::Unlock
+        } else if matches!(
+            lp.as_str(),
+            "ultra"
+                | "gestu_ultra_monthly"
+                | "gestu_ultra_yearly"
+                | "gestu-ultra-monthly"
+                | "gestu-ultra-yearly"
+                | "ultra_monthly"
+                | "ultra_yearly"
+                | "ultra-monthly"
+                | "ultra-yearly"
+                | "ultra_annual"
+                | "gestu_ultra_licence"
+        ) || lprod.contains("ultra")
+        {
+            Self::Ultra
         } else if matches!(lp.as_str(), "lite" | "gestu_lite_monthly") || lprod.contains("lite") {
             Self::Lite
         } else if matches!(
@@ -815,10 +836,18 @@ pub fn local_licence_state_from_settings(
 /// Resolves the effective feature-gating tier from persisted [`AppSettings`].
 ///
 /// Mirrors `FeatureEntitlement.effectivePlan` in Android/KMP `ProFeature.kt`:
+/// - An active [`ProPlan::Ultra`] cloud entitlement grants [`ProPlan::Ultra`].
 /// - An active local licence or persisted Lifetime Unlock grants [`ProPlan::Pro`].
 /// - An active cloud entitlement (`allowed == true`) grants its plan (defaulting to `Pro` if `Free`).
 /// - Otherwise [`ProPlan::Free`].
 pub fn effective_feature_plan(settings: &AppSettings, now_epoch_ms: i64) -> ProPlan {
+    let ent: ProEntitlement = settings
+        .get_string(KEY_PRO_ENTITLEMENT)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if ent.is_allowed_at(now_epoch_ms) && ent.plan == ProPlan::Ultra {
+        return ProPlan::Ultra;
+    }
     let lifetime = settings
         .raw()
         .get_bool(KEY_PRO_LIFETIME_UNLOCKED)
@@ -826,13 +855,10 @@ pub fn effective_feature_plan(settings: &AppSettings, now_epoch_ms: i64) -> ProP
     if lifetime || local_licence_state_from_settings(settings, now_epoch_ms).is_active() {
         return ProPlan::Pro;
     }
-    let ent: ProEntitlement = settings
-        .get_string(KEY_PRO_ENTITLEMENT)
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
     if ent.is_allowed_at(now_epoch_ms) {
         match ent.plan {
             ProPlan::Lite => ProPlan::Lite,
+            ProPlan::Ultra => ProPlan::Ultra,
             ProPlan::Unlock | ProPlan::Pro | ProPlan::Free => ProPlan::Pro,
         }
     } else {
@@ -1206,7 +1232,7 @@ impl ProManager {
         if !ent.allowed || ent.plan == ProPlan::Unlock || vkey.trim().is_empty() {
             return None;
         }
-        if !quota.is_ppm() && quota.is_exhausted() {
+        if ent.plan != ProPlan::Ultra && !quota.is_ppm() && quota.is_exhausted() {
             return None;
         }
         let stored = self
@@ -1234,7 +1260,13 @@ impl ProManager {
             || is_managed_gateway_url(&base_url)
             || self.managed_base_url_for_instance(instance).is_some()
         {
-            MANAGED_DISPLAY_NAME.to_string()
+            let is_free_row = (!free_id.is_empty() && instance.instance_id == free_id)
+                || (svc.id == "openai-compatible" && is_managed_gateway_url(&base_url));
+            if !is_free_row && self.entitlement().plan == ProPlan::Ultra {
+                ULTRA_DISPLAY_NAME.to_string()
+            } else {
+                MANAGED_DISPLAY_NAME.to_string()
+            }
         } else {
             svc.display_name.to_string()
         }
@@ -1272,7 +1304,11 @@ impl ProManager {
             allowed: true,
             plan,
             product_id: if p.licence_id.is_empty() {
-                "gestu_pro_licence".to_string()
+                if plan == ProPlan::Ultra {
+                    "gestu_ultra_licence".to_string()
+                } else {
+                    "gestu_pro_licence".to_string()
+                }
             } else {
                 p.licence_id.clone()
             },
@@ -1317,9 +1353,11 @@ impl ProManager {
             let q = QuotaStatus {
                 period_id: p.quota_period.clone(),
                 used_tokens: p.quota_used.unwrap_or(0),
-                limit_tokens: p
-                    .quota_limit
-                    .unwrap_or(crate::stream::PRO_MONTHLY_INCLUDED_TOKENS),
+                limit_tokens: p.quota_limit.unwrap_or(if plan == ProPlan::Ultra {
+                    0
+                } else {
+                    crate::stream::PRO_MONTHLY_INCLUDED_TOKENS
+                }),
                 renews_at_epoch_ms: p.quota_renews_at_epoch_ms,
                 quota_mode: p.quota_mode.clone(),
                 ..Default::default()
@@ -2350,5 +2388,128 @@ mod pro_feature_tests {
             ..active_unlock
         };
         assert!(!revoked_unlock.is_allowed_at(now));
+    }
+
+    #[test]
+    fn ultra_plan_resolution_serde_and_feature_unlocks() {
+        for (plan, product) in [
+            ("gestu_ultra_monthly", ""),
+            ("gestu_ultra_yearly", ""),
+            ("gestu-ultra-monthly", ""),
+            ("gestu-ultra-yearly", ""),
+            ("ultra", ""),
+            ("", "gestu_ultra_monthly"),
+            ("", "gestu_ultra_yearly"),
+            ("", "gestu-ultra-monthly"),
+            ("", "gestu-ultra-yearly"),
+        ] {
+            let resolved = ProPlan::from_product_or_plan(plan, product);
+            assert_eq!(resolved, ProPlan::Ultra, "plan={plan} product={product}");
+            assert!(resolved.is_paid());
+            assert_eq!(resolved.model_alias(), ULTRA_MANAGED_MODEL_ALIAS);
+            assert_eq!(resolved.model_alias(), "gestu-ultra");
+            assert!(resolved.feature_rank() >= ProPlan::Pro.feature_rank());
+        }
+
+        // Serde roundtrip
+        let ent = ProEntitlement {
+            allowed: true,
+            plan: ProPlan::Ultra,
+            product_id: "gestu_ultra_monthly".to_string(),
+            status: "active".to_string(),
+            device_limit: 2,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&ent).unwrap();
+        let decoded: ProEntitlement = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.plan, ProPlan::Ultra);
+
+        // Unlocks all 10 ProFeature capabilities and takes precedence over lifetime flag
+        let now = 1_766_000_000_000i64;
+        let s = fresh_settings();
+        s.raw().put_bool(KEY_PRO_LIFETIME_UNLOCKED, true);
+        s.put_string(KEY_PRO_ENTITLEMENT, &json);
+        assert_eq!(effective_feature_plan(&s, now), ProPlan::Ultra);
+        for f in ALL_FEATURES {
+            assert!(!is_feature_locked(f, &s, now), "{f:?} must unlock on Ultra");
+        }
+        assert_eq!(effective_heartbeat_interval_minutes(30, &s, now), 30);
+        assert_eq!(custom_task_limit_for_settings(&s, now), usize::MAX);
+
+        // ReasoningEffortScale exposes full low/medium/high/max for gestu-ultra
+        let scale = crate::catalog::ReasoningEffortScale::for_service_and_model(
+            "meta",
+            ULTRA_MANAGED_MODEL_ALIAS,
+        );
+        assert_eq!(scale, crate::catalog::ReasoningEffortScale::MetaMuseSpark13);
+        assert_eq!(scale.max(), Some("max"));
+    }
+
+    #[test]
+    fn ultra_canceled_relocks_strictly_and_bypasses_stale_pro_quota() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let period_end = now + MILLIS_PER_DAY;
+        let s = fresh_settings();
+        let pro = ProManager::new(s.clone(), ProKeyProvisioner::new(Client::new()));
+        let meta = service_by_id("meta");
+
+        let ent = ProEntitlement {
+            allowed: true,
+            plan: ProPlan::Ultra,
+            product_id: "gestu_ultra_yearly".to_string(),
+            status: "canceled".to_string(),
+            expires_at_epoch_ms: Some(period_end),
+            grace_period_ends_at_epoch_ms: Some(period_end + 7 * MILLIS_PER_DAY),
+            device_limit: 2,
+            ..Default::default()
+        };
+        s.put_string(KEY_PRO_ENTITLEMENT, &serde_json::to_string(&ent).unwrap());
+        s.put_string(KEY_PRO_VIRTUAL_KEY, "msk_ultra_live");
+        // Simulate stale exhausted Pro quota left over from an upgrade
+        let stale_quota = QuotaStatus {
+            used_tokens: 15_000_000,
+            limit_tokens: 15_000_000,
+            ..Default::default()
+        };
+        s.put_string(KEY_PRO_QUOTA, &serde_json::to_string(&stale_quota).unwrap());
+
+        // Before period_end: Ultra routes even when stale Pro quota looks exhausted
+        assert_eq!(
+            pro.managed_base_url_for_service_at(&meta, period_end - 1)
+                .as_deref(),
+            Some(MANAGED_PROXY_BASE_URL)
+        );
+        let paid_inst = ServiceInstance {
+            instance_id: PAID_MANAGED_INSTANCE_ID.into(),
+            service_id: MANAGED_SERVICE_ID.into(),
+        };
+        assert_eq!(pro.display_name_for_instance(&paid_inst), "Gestu Ultra");
+
+        // At period_end: relocks strictly with 0 grace for canceled Ultra
+        assert_eq!(effective_feature_plan(&s, period_end), ProPlan::Free);
+        assert!(is_feature_locked(
+            ProFeature::MemoryManagement,
+            &s,
+            period_end
+        ));
+        assert!(
+            pro.managed_base_url_for_service_at(&meta, period_end)
+                .is_none()
+        );
+        assert!(pro.virtual_key_at(period_end).is_empty());
+
+        // past_due Ultra honors grace_period_ends_at_epoch_ms then relocks
+        let grace_end = period_end + 7 * MILLIS_PER_DAY;
+        let grace = ProEntitlement {
+            status: "past_due".to_string(),
+            grace_period_ends_at_epoch_ms: Some(grace_end),
+            ..ent
+        };
+        s.put_string(KEY_PRO_ENTITLEMENT, &serde_json::to_string(&grace).unwrap());
+        assert_eq!(
+            effective_feature_plan(&s, period_end + 3 * MILLIS_PER_DAY),
+            ProPlan::Ultra
+        );
+        assert_eq!(effective_feature_plan(&s, grace_end), ProPlan::Free);
     }
 }

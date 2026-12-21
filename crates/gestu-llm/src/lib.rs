@@ -1050,6 +1050,90 @@ mod tests {
         assert!(!pro.select_paid_cloud());
     }
 
+    #[tokio::test]
+    async fn ultra_redeem_routes_to_gestu_ultra_with_uncapped_quota_and_clock_relock() {
+        use crate::pro::{
+            MANAGED_PROXY_BASE_URL, MILLIS_PER_DAY, ProPlan, ULTRA_MANAGED_MODEL_ALIAS,
+        };
+        use gestu_storage::models::ServiceInstance;
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let period_end = now + 30 * MILLIS_PER_DAY;
+        let monthly_resp = serde_json::json!({
+            "ok": true,
+            "licenceToken": "seat-ultra-m",
+            "plan": "gestu_ultra_monthly",
+            "status": "active",
+            "virtualKey": "msk_ultra_m",
+            "proxyBaseUrl": MANAGED_PROXY_BASE_URL,
+            "periodEnd": period_end,
+            "quotaUsed": 1200,
+            "quotaLimit": 0,
+            "deviceLimit": 2,
+            "devicesUsed": 1
+        });
+        let yearly_canceled_resp = serde_json::json!({
+            "ok": true,
+            "licenceToken": "seat-ultra-y",
+            "plan": "gestu_ultra_yearly",
+            "status": "canceled",
+            "virtualKey": "msk_ultra_y",
+            "proxyBaseUrl": MANAGED_PROXY_BASE_URL,
+            "periodEnd": period_end,
+            "notAfter": period_end + 7 * MILLIS_PER_DAY,
+            "quotaUsed": 0,
+            "quotaLimit": 0,
+            "deviceLimit": 2,
+            "devicesUsed": 1
+        });
+        let base = spawn_http_sequence(vec![
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{monthly_resp}"),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{yearly_canceled_resp}"
+            ),
+        ])
+        .await;
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let prov = ProKeyProvisioner::with_endpoints(reqwest::Client::new(), &base, &base);
+        let pro = ProManager::new(settings.clone(), prov);
+        let code = "GESTU-ULTRA-11111-22222-33333";
+
+        // Monthly Ultra: active, gestu-ultra alias, limit_tokens stays 0 (not Pro 15M)
+        pro.redeem(code, now).await.unwrap();
+        assert_eq!(pro.entitlement_at(now).plan, ProPlan::Ultra);
+        assert_eq!(pro.effective_plan(now), ProPlan::Ultra);
+        assert_eq!(pro.quota().limit_tokens, 0);
+        assert!(pro.select_paid_cloud());
+        let paid_inst = ServiceInstance {
+            instance_id: crate::pro::PAID_MANAGED_INSTANCE_ID.into(),
+            service_id: crate::pro::MANAGED_SERVICE_ID.into(),
+        };
+        assert_eq!(
+            pro.managed_prompt_alias(&paid_inst).as_deref(),
+            Some(ULTRA_MANAGED_MODEL_ALIAS)
+        );
+        assert_eq!(pro.display_name_for_instance(&paid_inst), "Gestu Ultra");
+        assert!(pro.is_pro_features_unlocked(now));
+
+        // Yearly canceled Ultra: active before period_end, relocked strictly at period_end
+        pro.redeem(code, now).await.unwrap();
+        let meta = crate::catalog::service_by_id("meta");
+        assert_eq!(pro.entitlement_at(period_end - 1).plan, ProPlan::Ultra);
+        assert!(
+            pro.managed_base_url_for_service_at(&meta, period_end - 1)
+                .is_some()
+        );
+        assert_eq!(pro.effective_plan(period_end), ProPlan::Free);
+        assert!(!pro.is_pro_features_unlocked(period_end));
+        assert!(pro.virtual_key_at(period_end).is_empty());
+        assert!(
+            pro.managed_base_url_for_service_at(&meta, period_end)
+                .is_none()
+        );
+        assert_eq!(pro.entitlement_at(period_end).status, "expired");
+        assert_eq!(pro.effective_plan(now + 30 * MILLIS_PER_DAY), ProPlan::Free);
+    }
+
     #[test]
     fn free_managed_desktop_requires_explicit_selection_even_on_legacy_profiles() {
         use crate::pro::{FREE_MANAGED_INSTANCE_ID, FreeManagedCloudManager};
