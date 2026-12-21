@@ -329,6 +329,7 @@ impl HarnessWorkspaceState {
     }
 
     /// S15: set the split-preview width; clamping happens inside the setter.
+    #[cfg(test)]
     pub fn set_split_preview_width(&self, w: f32) {
         *write_recover(&self.split_preview_width) = clamp_split_width(w);
     }
@@ -361,6 +362,7 @@ impl HarnessWorkspaceState {
         write_recover(&self.split_drag_start).take().is_some()
     }
 
+    #[cfg(test)]
     pub fn split_drag_active(&self) -> bool {
         read_recover(&self.split_drag_start).is_some()
     }

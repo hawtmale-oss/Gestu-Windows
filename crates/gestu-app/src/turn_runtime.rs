@@ -13,14 +13,14 @@
 //!
 //! Compatibility shims: `ui/chat.rs`, `ui/shell.rs`, `voice.rs` and
 //! `model_picker.rs` read `AppController.is_streaming`,
-//! `.stream_text`, `.stream_reasoning`, `.stream_status` and
-//! `.pending_steering_count` as plain fields. Those fields are now the
-//! `Active*` proxy types below, which delegate to the *active*
-//! conversation's runtime, so those files compile and behave unchanged
-//! for the single-turn UI path. The proxies are read/load-oriented
-//! snapshots (see [`ActiveStringSlot::write`] for the write shim); new
-//! code should use [`TurnRuntime`] directly via
-//! `AppController::runtime_for` / `AppController::active_runtime`.
+//! `.stream_text`, `.stream_reasoning` and `.stream_status` as plain
+//! fields. Those fields are now the `Active*` proxy types below, which
+//! delegate to the *active* conversation's runtime, so those files
+//! compile and behave unchanged for the single-turn UI path. The
+//! proxies are read/load-oriented snapshots (see
+//! [`ActiveStringSlot::write`] for the write shim); new code should use
+//! [`TurnRuntime`] directly via `AppController::runtime_for` /
+//! `AppController::active_runtime`.
 //!
 //! Residual singleton coupling (documented, owned by S3 UI work):
 //! `chat_messages` is still the single visible conversation's message
@@ -371,23 +371,6 @@ impl TurnRuntime {
         self.is_streaming.load(Ordering::SeqCst)
     }
 
-    /// S9b: queued steering messages, oldest first (composer chips).
-    pub fn queued_steering(&self) -> Vec<String> {
-        self.steering_queue.snapshot()
-    }
-
-    /// S9b: remove one queued steering message; keeps the legacy
-    /// pending counter in step best-effort (engine drain is truth).
-    pub fn remove_queued_steering(&self, index: usize) -> Option<String> {
-        let removed = self.steering_queue.remove_at(index)?;
-        self.pending_steering_count
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_sub(1))
-            })
-            .ok();
-        Some(removed)
-    }
-
     /// Install this turn's cancel sender, replacing any stale one
     /// (mirrors `*turn_cancel_tx.lock() = Some(cancel_tx)`).
     pub fn set_cancel(&self, tx: watch::Sender<bool>) {
@@ -597,9 +580,8 @@ impl ActiveRuntimeRef {
     }
 }
 
-/// Shim for the former `pub is_streaming: AtomicBool` field. Supports
-/// the `load`/`store`/`swap` surface existing callers use, delegated
-/// to the active conversation's runtime.
+/// Read-only `load` shim for the former `pub is_streaming: AtomicBool`
+/// field, delegated to the active conversation's runtime.
 #[derive(Clone)]
 pub struct ActiveStreamingFlag {
     active: ActiveRuntimeRef,
@@ -612,52 +594,6 @@ impl ActiveStreamingFlag {
 
     pub fn load(&self, ordering: Ordering) -> bool {
         self.active.resolve().is_streaming.load(ordering)
-    }
-
-    pub fn store(&self, value: bool, ordering: Ordering) {
-        self.active.resolve().is_streaming.store(value, ordering);
-    }
-
-    pub fn swap(&self, value: bool, ordering: Ordering) -> bool {
-        self.active.resolve().is_streaming.swap(value, ordering)
-    }
-}
-
-/// Shim for the former `pub pending_steering_count: AtomicUsize` field
-/// (UI reads `load` only; full atomic surface provided anyway).
-#[derive(Clone)]
-pub struct ActiveAtomicUsize {
-    active: ActiveRuntimeRef,
-}
-
-impl ActiveAtomicUsize {
-    pub fn new(active: ActiveRuntimeRef) -> Self {
-        Self { active }
-    }
-
-    pub fn load(&self, ordering: Ordering) -> usize {
-        self.active.resolve().pending_steering_count.load(ordering)
-    }
-
-    pub fn store(&self, value: usize, ordering: Ordering) {
-        self.active
-            .resolve()
-            .pending_steering_count
-            .store(value, ordering);
-    }
-
-    pub fn fetch_add(&self, value: usize, ordering: Ordering) -> usize {
-        self.active
-            .resolve()
-            .pending_steering_count
-            .fetch_add(value, ordering)
-    }
-
-    pub fn fetch_sub(&self, value: usize, ordering: Ordering) -> usize {
-        self.active
-            .resolve()
-            .pending_steering_count
-            .fetch_sub(value, ordering)
     }
 }
 
@@ -957,8 +893,7 @@ mod tests {
 
         let streaming = ActiveStreamingFlag::new(active.clone());
         let text = ActiveStringSlot::text(active.clone());
-        let status = ActiveStringSlot::status(active.clone());
-        let pending = ActiveAtomicUsize::new(active);
+        let status = ActiveStringSlot::status(active);
 
         // Initially A: empty slots, not streaming.
         assert!(!streaming.load(Ordering::SeqCst));
@@ -971,9 +906,6 @@ mod tests {
         *status.write().expect("ss") = "Thinking...".into();
         let a = runtime_for(&registry, "conv-a");
         assert!(!a.begin());
-        let count = pending.fetch_add(1, Ordering::SeqCst) + 1;
-        assert_eq!(count, 1);
-        assert_eq!(a.pending_steering_count.load(Ordering::SeqCst), 1);
 
         assert!(streaming.load(Ordering::SeqCst));
         let snapshot_text: String = text.read().expect("st").clone();
@@ -985,7 +917,6 @@ mod tests {
         assert!(!streaming.load(Ordering::SeqCst), "B is not streaming");
         let b_text: String = text.read().expect("st").clone();
         assert_eq!(b_text, "", "B's text slot starts empty");
-        assert_eq!(pending.load(Ordering::SeqCst), 0);
 
         // Writes while B is active land in B only.
         text.write().expect("st").push_str("hello B");

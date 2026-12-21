@@ -21,6 +21,13 @@
       Comments="Gestu Native Windows Installer"
       Manufacturer="Gestu" />
 
+    <!--
+      AllowSameVersionUpgrades="yes" is intentional with Product Id="*": every
+      build gets a fresh ProductCode, so same-version replacement avoids
+      duplicate Add/Remove Programs entries sharing INSTALLFOLDER. WiX emits
+      the expected LGHT1076/ICE61 warning for VersionMax == ProductVersion;
+      ICE61 is left unsuppressed so ICE61 error checks stay active.
+    -->
     <MajorUpgrade
       AllowSameVersionUpgrades="yes"
       Schedule="afterInstallInitialize"
@@ -64,7 +71,7 @@
     <DirectoryRef Id="INSTALLFOLDER">
       <Component Id="MainExecutableComponent" Guid="D4E7B2C1-8A3F-4E96-B1C2-58F9A0E3D712">
         <File Id="GestuExe" Name="Gestu.exe" Source="$(var.GestuExePath)" />
-      <File Id="GestuCliExe" Name="gestu-cli.exe" Source="$(var.GestuCliPath)" />
+        <File Id="GestuCliExe" Name="gestu-cli.exe" Source="$(var.GestuCliPath)" />
         <File Id="GestuAppIcon" Name="gestu.ico" Source="$(var.IconPath)" />
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
         <RemoveFolder Id="RemoveUserProgramsFolder" Directory="UserProgramsFolder" On="uninstall" />

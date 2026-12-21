@@ -65,7 +65,6 @@ pub struct ChromeProbeStatus {
     pub port: u16,
     pub browser_version: String,
     pub tabs: Vec<ChromeTabInfo>,
-    pub detected_exe: Option<PathBuf>,
     pub error: Option<String>,
 }
 
@@ -117,8 +116,7 @@ pub fn chrome_profile_dir(data_dir: &Path) -> PathBuf {
 
 /// Probes `http://127.0.0.1:<port>/json/version` and `/json/list` to check if Chrome Debug Mode
 /// is reachable right now.
-pub async fn probe_chrome(port: u16, custom_exe: &str) -> ChromeProbeStatus {
-    let detected_exe = find_chrome_executable(custom_exe);
+pub async fn probe_chrome(port: u16) -> ChromeProbeStatus {
     let client = cdp_http_client();
     let ver_url = format!("http://127.0.0.1:{port}/json/version");
     let ver_resp = match client.get(&ver_url).send().await {
@@ -129,7 +127,6 @@ pub async fn probe_chrome(port: u16, custom_exe: &str) -> ChromeProbeStatus {
                 port,
                 browser_version: String::new(),
                 tabs: Vec::new(),
-                detected_exe,
                 error: Some(format!("HTTP {} from Chrome debug port {port}", r.status())),
             };
         }
@@ -139,7 +136,6 @@ pub async fn probe_chrome(port: u16, custom_exe: &str) -> ChromeProbeStatus {
                 port,
                 browser_version: String::new(),
                 tabs: Vec::new(),
-                detected_exe,
                 error: Some(format!("Chrome debug port {port} is not listening.")),
             };
         }
@@ -157,7 +153,6 @@ pub async fn probe_chrome(port: u16, custom_exe: &str) -> ChromeProbeStatus {
         port,
         browser_version,
         tabs,
-        detected_exe,
         error: None,
     }
 }
@@ -170,14 +165,14 @@ pub async fn launch_chrome_debug(
     custom_exe: &str,
     initial_url: Option<&str>,
 ) -> Result<ChromeProbeStatus, String> {
-    let existing = probe_chrome(port, custom_exe).await;
+    let existing = probe_chrome(port).await;
     if existing.connected {
         if let Some(url) = initial_url
             && let Some(norm) = normalize_address(url)
         {
             let _ = open_new_tab(&cdp_http_client(), port, &norm).await;
         }
-        return Ok(probe_chrome(port, custom_exe).await);
+        return Ok(probe_chrome(port).await);
     }
 
     let exe = find_chrome_executable(custom_exe).ok_or_else(|| {
@@ -207,7 +202,7 @@ pub async fn launch_chrome_debug(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let status = probe_chrome(port, custom_exe).await;
+        let status = probe_chrome(port).await;
         if status.connected {
             return Ok(status);
         }
@@ -223,7 +218,7 @@ pub async fn launch_chrome_debug(
 async fn ensure_chrome_ready(settings: &AppSettings, data_dir: &Path) -> Result<u16, String> {
     let port = settings.chrome_debug_port();
     let custom_exe = settings.chrome_exe_path();
-    let probe = probe_chrome(port, &custom_exe).await;
+    let probe = probe_chrome(port).await;
     if probe.connected {
         return Ok(port);
     }

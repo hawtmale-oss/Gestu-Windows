@@ -762,6 +762,7 @@ pub fn should_poll_owner(visible: bool, popped: bool) -> bool {
 /// — only right/bottom overflow clamps, so multi-monitor layouts
 /// never snap back to the primary screen. Pure; saturating adds keep
 /// absurd inputs from overflowing.
+#[cfg(test)]
 pub fn pop_geometry(screen_pane: (i32, i32), size: (i32, i32)) -> ((i32, i32), (u32, u32)) {
     pop_geometry_in_work_area(screen_pane, size, 1920, 1080)
 }

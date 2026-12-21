@@ -863,7 +863,7 @@ fn render_browser_automation_card(
                             let c_bg = c_probe.clone();
                             let slot = probe_slot_test.clone();
                             c_probe.runtime.spawn(async move {
-                                let st = crate::chrome_cdp::probe_chrome(port, &exe).await;
+                                let st = crate::chrome_cdp::probe_chrome(port).await;
                                 let msg = if st.connected {
                                     format!(
                                         "Chrome CDP connected: {} ({} tabs on port {}).",

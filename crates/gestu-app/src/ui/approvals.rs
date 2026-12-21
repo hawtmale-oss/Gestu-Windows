@@ -222,17 +222,6 @@ pub fn clean_edited_steps(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// S54: plan title inside a pending summary ("Title (N steps)").
-pub fn plan_title_from_summary(summary: &str) -> String {
-    let t = summary.trim();
-    if t.ends_with(" steps)") {
-        if let Some(idx) = t.rfind(" (") {
-            return t[..idx].trim().to_string();
-        }
-    }
-    t.to_string()
-}
-
 /// Render the plan editor fields (title + steps + Approve plan / Cancel)
 /// for one pending plan request. Shared by Approve Center and Chat banner.
 pub fn render_plan_edit_fields(
@@ -662,14 +651,6 @@ mod tests {
         );
         assert!(clean_edited_steps("").is_empty());
         assert!(clean_edited_steps(" \n\n ").is_empty());
-    }
-
-    #[test]
-    fn plan_title_from_summary_strips_step_count() {
-        assert_eq!(plan_title_from_summary("My plan (3 steps)"), "My plan");
-        assert_eq!(plan_title_from_summary("Solo"), "Solo");
-        assert_eq!(plan_title_from_summary("  Padded (12 steps)  "), "Padded");
-        assert_eq!(plan_title_from_summary("Weird (paren)"), "Weird (paren)");
     }
 
     #[test]

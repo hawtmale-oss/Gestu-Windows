@@ -852,8 +852,6 @@ pub fn start_relay_poller_if_paired(ctrl: &Arc<AppController>) {
 
 #[derive(Debug, Clone, serde::Deserialize)]
 struct BotMessage {
-    #[serde(default)]
-    id: String,
     #[serde(default = "default_bot_source")]
     source: String,
     #[serde(default)]
@@ -864,8 +862,6 @@ struct BotMessage {
     project_id: Option<String>,
     #[serde(default)]
     preset: Option<String>,
-    #[serde(default)]
-    ts: i64,
 }
 
 fn default_bot_source() -> String {

@@ -65,8 +65,8 @@ use uuid::Uuid;
 
 use crate::theme::{GestuPalette, palette_for};
 use crate::turn_runtime::{
-    ActiveAtomicUsize, ActiveRuntimeRef, ActiveStreamingFlag, ActiveStringSlot, TurnRuntime,
-    TurnRuntimeRegistry, lock_recover, read_recover, write_recover,
+    ActiveRuntimeRef, ActiveStreamingFlag, ActiveStringSlot, TurnRuntime, TurnRuntimeRegistry,
+    lock_recover, read_recover, write_recover,
 };
 use crate::ui::dynamic_ui::DynamicUiStore;
 use crate::ui::harness::{HarnessEntryRole, HarnessSandboxMode, HarnessWorkspaceState};
@@ -803,7 +803,6 @@ pub struct AppController {
     pub stream_reasoning: ActiveStringSlot,
     pub stream_status: ActiveStringSlot,
     pub last_telemetry: RwLock<Option<TelemetrySnapshot>>,
-    pub pending_steering_count: ActiveAtomicUsize,
     pub quota_lockout: RwLock<Option<QuotaLockoutInfo>>,
     pub is_dictating: AtomicBool,
     /// Hands-free voice conversation in progress (see `voice.rs`).
@@ -907,7 +906,6 @@ pub struct TurnFileCheckpoint {
     pub repo_root: PathBuf,
     pub dirty_files: HashMap<PathBuf, Option<Vec<u8>>>,
     pub untracked_before: std::collections::HashSet<PathBuf>,
-    pub created_at_ms: i64,
 }
 
 /// S9d: side-chat state. Borrows the active conversation as context
@@ -1708,9 +1706,8 @@ impl AppController {
             is_streaming: ActiveStreamingFlag::new(legacy_active.clone()),
             stream_text: ActiveStringSlot::text(legacy_active.clone()),
             stream_reasoning: ActiveStringSlot::reasoning(legacy_active.clone()),
-            stream_status: ActiveStringSlot::status(legacy_active.clone()),
+            stream_status: ActiveStringSlot::status(legacy_active),
             last_telemetry: RwLock::new(None),
-            pending_steering_count: ActiveAtomicUsize::new(legacy_active.clone()),
             quota_lockout: RwLock::new(None),
             is_dictating: AtomicBool::new(false),
             voice_mode: AtomicBool::new(false),
@@ -2780,11 +2777,6 @@ impl AppController {
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
-    /// Effective feature-unlock tier (`Free`, `Lite`, `Pro`/`Unlock`) for this install.
-    pub fn effective_feature_plan(&self) -> gestu_llm::pro::ProPlan {
-        gestu_llm::pro::effective_feature_plan(&self.settings, Utc::now().timestamp_millis())
-    }
-
     /// Whether a paid capability is currently locked on the user's plan.
     pub fn is_feature_locked(&self, feature: gestu_llm::pro::ProFeature) -> bool {
         gestu_llm::pro::is_feature_locked_now(feature, &self.settings)
@@ -3215,7 +3207,6 @@ impl AppController {
             repo_root: repo,
             dirty_files,
             untracked_before,
-            created_at_ms: Utc::now().timestamp_millis(),
         };
         let mut stack = lock_recover(&self.turn_checkpoints);
         stack.push(cp);
@@ -4832,10 +4823,6 @@ impl AppController {
                 }
             })
             .collect()
-    }
-
-    fn build_system_prompt_for(&self, active: &ProviderCandidate, chat_ui: bool) -> String {
-        self.build_system_prompt_with_context(active, chat_ui, None, None)
     }
 
     fn resolve_pinned_system_prompt(

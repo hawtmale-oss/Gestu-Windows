@@ -65,16 +65,16 @@ pub fn choose_tip(
     has_review: bool,
     has_any_task: bool,
 ) -> Option<&'static Tip> {
-    if has_review && !dismissed.contains(TIP_FIRST_REVIEW.id) {
-        return Some(&TIP_FIRST_REVIEW);
-    }
-    if has_any_task && !dismissed.contains(TIP_WORKTREE_COPY.id) {
-        return Some(&TIP_WORKTREE_COPY);
-    }
-    if !dismissed.contains(TIP_ACCESS_LEVELS.id) {
-        return Some(&TIP_ACCESS_LEVELS);
-    }
-    None
+    ALL_TIPS.iter().find(|tip| {
+        let triggered = if tip.id == TIP_FIRST_REVIEW.id {
+            has_review
+        } else if tip.id == TIP_WORKTREE_COPY.id {
+            has_any_task
+        } else {
+            true
+        };
+        triggered && !dismissed.contains(tip.id)
+    })
 }
 
 /// The currently active tip for `ctrl`, from live snapshots:
