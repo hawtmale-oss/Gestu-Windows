@@ -210,12 +210,110 @@ pub struct ProEntitlement {
     pub status: String,
     #[serde(default)]
     pub expires_at_epoch_ms: Option<i64>,
+    /// Payment-retry grace cutoff (epoch millis) for `past_due` / `grace` subscriptions.
+    /// Never applied to `canceled` subscriptions, which expire strictly at `expires_at_epoch_ms`.
+    #[serde(default)]
+    pub grace_period_ends_at_epoch_ms: Option<i64>,
     #[serde(default)]
     pub licence_id: String,
     #[serde(default)]
     pub devices_used: i32,
     #[serde(default)]
     pub device_limit: i32,
+}
+
+impl ProEntitlement {
+    fn normalized_status(&self) -> String {
+        self.status.trim().to_ascii_lowercase()
+    }
+
+    /// Whether this entitlement grants access at `now_epoch_ms`.
+    ///
+    /// - Hard non-granting statuses (`expired`, `revoked`, `suspended`, `on_hold`, `none`, etc.)
+    ///   always fail closed even if `allowed` was previously stored as `true`.
+    /// - `active` (or empty legacy status) and `canceled`/`cancelled` strictly expire when
+    ///   `now_epoch_ms >= expires_at_epoch_ms`; `canceled` never inherits a grace window.
+    /// - `past_due` / `grace` expire at `grace_period_ends_at_epoch_ms` (falling back to
+    ///   `expires_at_epoch_ms`).
+    /// - One-time Lifetime `ProPlan::Unlock` stays active unless revoked or expired by status.
+    pub fn is_allowed_at(&self, now_epoch_ms: i64) -> bool {
+        if !self.allowed {
+            return false;
+        }
+        let status = self.normalized_status();
+        match status.as_str() {
+            "" | "active" => {
+                if self.plan == ProPlan::Unlock {
+                    return true;
+                }
+                !self
+                    .expires_at_epoch_ms
+                    .filter(|&exp| exp > 0)
+                    .is_some_and(|exp| now_epoch_ms >= exp)
+            }
+            "canceled" | "cancelled" => !self
+                .expires_at_epoch_ms
+                .filter(|&exp| exp > 0)
+                .is_some_and(|exp| now_epoch_ms >= exp),
+            "past_due" | "grace" => {
+                let deadline = self
+                    .grace_period_ends_at_epoch_ms
+                    .filter(|&g| g > 0)
+                    .or_else(|| self.expires_at_epoch_ms.filter(|&exp| exp > 0));
+                !deadline.is_some_and(|d| now_epoch_ms >= d)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this entitlement is expired at `now_epoch_ms` (either explicitly marked
+    /// `"expired"` or past its local clock cutoff).
+    pub fn is_expired_at(&self, now_epoch_ms: i64) -> bool {
+        let status = self.normalized_status();
+        if status == "expired" {
+            return true;
+        }
+        if !self.allowed {
+            return false;
+        }
+        match status.as_str() {
+            "" | "active" => {
+                self.plan != ProPlan::Unlock
+                    && self
+                        .expires_at_epoch_ms
+                        .filter(|&exp| exp > 0)
+                        .is_some_and(|exp| now_epoch_ms >= exp)
+            }
+            "canceled" | "cancelled" => self
+                .expires_at_epoch_ms
+                .filter(|&exp| exp > 0)
+                .is_some_and(|exp| now_epoch_ms >= exp),
+            "past_due" | "grace" => {
+                let deadline = self
+                    .grace_period_ends_at_epoch_ms
+                    .filter(|&g| g > 0)
+                    .or_else(|| self.expires_at_epoch_ms.filter(|&exp| exp > 0));
+                deadline.is_some_and(|d| now_epoch_ms >= d)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns a clock-evaluated entitlement snapshot at `now_epoch_ms`.
+    /// Disallowed entitlements fall back to `allowed = false` and `plan = ProPlan::Free`,
+    /// transitioning `status` to `"expired"` when expired by the local clock.
+    pub fn effective_at(&self, now_epoch_ms: i64) -> Self {
+        if self.is_allowed_at(now_epoch_ms) {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.allowed = false;
+        out.plan = ProPlan::Free;
+        if self.is_expired_at(now_epoch_ms) {
+            out.status = "expired".to_string();
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +442,8 @@ pub struct ProvisionResponse {
     pub status: String,
     #[serde(default)]
     pub period_end: i64,
+    #[serde(default, alias = "not_after")]
+    pub not_after: i64,
     #[serde(default)]
     pub quota_period: String,
     #[serde(default)]
@@ -376,6 +476,7 @@ pub struct ProvisionedPayload {
     pub virtual_key: String,
     pub proxy_base_url: String,
     pub expires_at_epoch_ms: Option<i64>,
+    pub grace_period_ends_at_epoch_ms: Option<i64>,
     pub licence_token: String,
     pub licence_id: String,
     pub plan: String,
@@ -391,10 +492,21 @@ pub struct ProvisionedPayload {
 
 impl From<ProvisionResponse> for ProvisionedPayload {
     fn from(r: ProvisionResponse) -> Self {
+        let expires_at_epoch_ms = (r.period_end > 0)
+            .then_some(r.period_end)
+            .or_else(|| (r.expires_at > 0).then_some(r.expires_at));
+        let status_lower = r.status.trim().to_ascii_lowercase();
+        let grace_period_ends_at_epoch_ms = if matches!(status_lower.as_str(), "past_due" | "grace")
+        {
+            (r.not_after > 0).then_some(r.not_after)
+        } else {
+            None
+        };
         Self {
             virtual_key: r.virtual_key,
             proxy_base_url: sanitize_proxy_base_url(&r.proxy_base_url),
-            expires_at_epoch_ms: (r.expires_at > 0).then_some(r.expires_at),
+            expires_at_epoch_ms,
+            grace_period_ends_at_epoch_ms,
             licence_token: r.licence_token,
             licence_id: r.licence_id,
             plan: r.plan,
@@ -717,7 +829,7 @@ pub fn effective_feature_plan(settings: &AppSettings, now_epoch_ms: i64) -> ProP
         .get_string(KEY_PRO_ENTITLEMENT)
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
-    if ent.allowed {
+    if ent.is_allowed_at(now_epoch_ms) {
         match ent.plan {
             ProPlan::Lite => ProPlan::Lite,
             ProPlan::Unlock | ProPlan::Pro | ProPlan::Free => ProPlan::Pro,
@@ -791,11 +903,25 @@ impl ProManager {
                 .unwrap_or(false)
     }
 
-    pub fn entitlement(&self) -> ProEntitlement {
+    fn raw_entitlement(&self) -> ProEntitlement {
         self.settings
             .get_string(KEY_PRO_ENTITLEMENT)
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default()
+    }
+
+    pub fn entitlement_at(&self, now_epoch_ms: i64) -> ProEntitlement {
+        self.raw_entitlement().effective_at(now_epoch_ms)
+    }
+
+    pub fn entitlement(&self) -> ProEntitlement {
+        self.entitlement_at(chrono::Utc::now().timestamp_millis())
+    }
+
+    pub fn has_stored_licence_token(&self) -> bool {
+        self.settings
+            .get_string(KEY_PRO_LICENCE_KEY)
+            .is_some_and(|token| !token.trim().is_empty())
     }
 
     pub fn quota(&self) -> QuotaStatus {
@@ -815,11 +941,22 @@ impl ProManager {
             })
     }
 
-    pub fn virtual_key(&self) -> String {
+    fn stored_virtual_key(&self) -> String {
         self.settings
             .get_string(KEY_PRO_VIRTUAL_KEY)
             .filter(|key| key != "lifetime_no_cloud")
             .unwrap_or_default()
+    }
+
+    pub fn virtual_key_at(&self, now_epoch_ms: i64) -> String {
+        if !self.entitlement_at(now_epoch_ms).allowed {
+            return String::new();
+        }
+        self.stored_virtual_key()
+    }
+
+    pub fn virtual_key(&self) -> String {
+        self.virtual_key_at(chrono::Utc::now().timestamp_millis())
     }
 
     pub fn free_virtual_key(&self) -> String {
@@ -872,8 +1009,12 @@ impl ProManager {
             }
             match self.provisioner.claim_licence(trimmed, &device_id).await {
                 ProvisionOutcome::Provisioned(p) => {
-                    self.persist_provisioned(&p, now_epoch_ms);
-                    Ok(format!("Activated {} plan", p.plan.to_uppercase()))
+                    let ent = self.persist_provisioned(&p, now_epoch_ms);
+                    if ent.allowed {
+                        Ok(format!("Activated {} plan", p.plan.to_uppercase()))
+                    } else {
+                        Err("This subscription or licence has expired.".to_string())
+                    }
                 }
                 ProvisionOutcome::Denied { reason, message } => Err(if message.is_empty() {
                     format!("Activation denied: {reason}")
@@ -897,8 +1038,12 @@ impl ProManager {
                 .await
             {
                 ProvisionOutcome::Provisioned(p) => {
-                    self.persist_provisioned(&p, now_epoch_ms);
-                    Ok("Activated business licence".to_string())
+                    let ent = self.persist_provisioned(&p, now_epoch_ms);
+                    if ent.allowed {
+                        Ok("Activated business licence".to_string())
+                    } else {
+                        Err("This licence has expired.".to_string())
+                    }
                 }
                 ProvisionOutcome::Denied { reason, message } => Err(if message.is_empty() {
                     format!("Licence denied: {reason}")
@@ -941,14 +1086,26 @@ impl ProManager {
             .await
         {
             ProvisionOutcome::Provisioned(p) => {
-                self.persist_provisioned(&p, now_epoch_ms);
-                Ok(())
+                let ent = self.persist_provisioned(&p, now_epoch_ms);
+                if ent.allowed {
+                    Ok(())
+                } else {
+                    Err("Subscription or licence has expired.".to_string())
+                }
             }
             ProvisionOutcome::Denied { reason, message } => {
-                // Fail-closed: revoke local active entitlement on hard denial.
-                if matches!(
-                    reason.as_str(),
-                    "revoked" | "expired" | "invalid_token" | "device_limit"
+                // Fail-closed: lock local entitlement on hard denial.
+                let reason_lower = reason.trim().to_ascii_lowercase();
+                if matches!(reason_lower.as_str(), "expired" | "licence_expired") {
+                    self.mark_entitlement_expired();
+                } else if matches!(
+                    reason_lower.as_str(),
+                    "revoked"
+                        | "licence_revoked"
+                        | "suspended"
+                        | "invalid_token"
+                        | "device_limit"
+                        | "device_limit_exceeded"
                 ) {
                     self.clear_pro_entitlement();
                 }
@@ -963,7 +1120,7 @@ impl ProManager {
             .settings
             .get_string(KEY_PRO_LICENCE_KEY)
             .unwrap_or_default();
-        let vkey = self.virtual_key();
+        let vkey = self.stored_virtual_key();
         let device_id = self.settings.pro_device_id();
         if !self.is_total_privacy() {
             if !token.is_empty() {
@@ -1038,12 +1195,20 @@ impl ProManager {
     }
 
     pub fn managed_base_url_for_service(&self, service: &ServiceDef) -> Option<String> {
+        self.managed_base_url_for_service_at(service, chrono::Utc::now().timestamp_millis())
+    }
+
+    pub fn managed_base_url_for_service_at(
+        &self,
+        service: &ServiceDef,
+        now_epoch_ms: i64,
+    ) -> Option<String> {
         if service.id != MANAGED_SERVICE_ID {
             return None;
         }
-        let ent = self.entitlement();
+        let ent = self.entitlement_at(now_epoch_ms);
         let quota = self.quota();
-        let vkey = self.virtual_key();
+        let vkey = self.virtual_key_at(now_epoch_ms);
         if !ent.allowed || ent.plan == ProPlan::Unlock || vkey.trim().is_empty() {
             return None;
         }
@@ -1107,25 +1272,9 @@ impl ProManager {
         None
     }
 
-    fn persist_provisioned(&self, p: &ProvisionedPayload, _now_epoch_ms: i64) {
+    fn persist_provisioned(&self, p: &ProvisionedPayload, now_epoch_ms: i64) -> ProEntitlement {
         let plan = ProPlan::from_product_or_plan(&p.plan, "");
-        // The lifetime response carries a placeholder to satisfy the wire contract.
-        // Its entitlement grants tools only. Keep the separate Free credential intact.
-        if plan == ProPlan::Unlock {
-            self.settings.remove(KEY_PRO_VIRTUAL_KEY);
-            self.settings.remove(KEY_PRO_QUOTA);
-        } else if !p.virtual_key.trim().is_empty() {
-            self.settings
-                .put_string(KEY_PRO_VIRTUAL_KEY, &p.virtual_key);
-        }
-        if !p.licence_token.trim().is_empty() {
-            self.settings
-                .put_string(KEY_PRO_LICENCE_KEY, &p.licence_token);
-        }
-        self.settings
-            .put_string(KEY_PRO_PROXY_BASE_URL, &p.proxy_base_url);
-
-        let ent = ProEntitlement {
+        let candidate = ProEntitlement {
             allowed: true,
             plan,
             product_id: if p.licence_id.is_empty() {
@@ -1139,15 +1288,38 @@ impl ProManager {
                 p.status.clone()
             },
             expires_at_epoch_ms: p.expires_at_epoch_ms,
+            grace_period_ends_at_epoch_ms: p.grace_period_ends_at_epoch_ms,
             licence_id: p.licence_id.clone(),
             devices_used: p.devices_used,
             device_limit: p.device_limit,
         };
+        let ent = candidate.effective_at(now_epoch_ms);
+
+        // The lifetime response carries a placeholder to satisfy the wire contract.
+        // Its entitlement grants tools only. Keep the separate Free credential intact.
+        // Expired or disallowed entitlements must never persist a usable virtual key.
+        if !ent.allowed || plan == ProPlan::Unlock {
+            self.settings.remove(KEY_PRO_VIRTUAL_KEY);
+            self.settings.remove(KEY_PRO_QUOTA);
+        } else if !p.virtual_key.trim().is_empty() {
+            self.settings
+                .put_string(KEY_PRO_VIRTUAL_KEY, &p.virtual_key);
+        }
+        if !p.licence_token.trim().is_empty() {
+            self.settings
+                .put_string(KEY_PRO_LICENCE_KEY, &p.licence_token);
+        }
+        self.settings
+            .put_string(KEY_PRO_PROXY_BASE_URL, &p.proxy_base_url);
+
         if let Ok(json) = serde_json::to_string(&ent) {
             self.settings.put_string(KEY_PRO_ENTITLEMENT, &json);
         }
 
-        if plan != ProPlan::Unlock && (p.quota_used.is_some() || p.quota_limit.is_some()) {
+        if ent.allowed
+            && plan != ProPlan::Unlock
+            && (p.quota_used.is_some() || p.quota_limit.is_some())
+        {
             let q = QuotaStatus {
                 period_id: p.quota_period.clone(),
                 used_tokens: p.quota_used.unwrap_or(0),
@@ -1162,6 +1334,18 @@ impl ProManager {
                 self.settings.put_string(KEY_PRO_QUOTA, &qjson);
             }
         }
+        ent
+    }
+
+    fn mark_entitlement_expired(&self) {
+        let mut ent = self.raw_entitlement();
+        ent.allowed = false;
+        ent.plan = ProPlan::Free;
+        ent.status = "expired".to_string();
+        if let Ok(json) = serde_json::to_string(&ent) {
+            self.settings.put_string(KEY_PRO_ENTITLEMENT, &json);
+        }
+        self.settings.remove(KEY_PRO_VIRTUAL_KEY);
     }
 
     fn clear_pro_entitlement(&self) {
@@ -2054,5 +2238,152 @@ mod pro_feature_tests {
         let expired_now = now + (LICENCE_TERM_DAYS + 1) * MILLIS_PER_DAY;
         assert_eq!(effective_feature_plan(&s2, expired_now), ProPlan::Free);
         assert!(is_feature_locked(ProFeature::GestuBuild, &s2, expired_now));
+    }
+
+    #[test]
+    fn canceled_subscription_relocks_strictly_at_expires_at_even_offline_and_without_grace() {
+        let now = 1_766_000_000_000i64;
+        let period_end = now + MILLIS_PER_DAY;
+        let s = fresh_settings();
+        let ent = ProEntitlement {
+            allowed: true,
+            plan: ProPlan::Pro,
+            status: "canceled".to_string(),
+            expires_at_epoch_ms: Some(period_end),
+            // Even if a stale +7d grace deadline were persisted, canceled MUST NOT inherit grace.
+            grace_period_ends_at_epoch_ms: Some(period_end + 7 * MILLIS_PER_DAY),
+            ..Default::default()
+        };
+        s.put_string(KEY_PRO_ENTITLEMENT, &serde_json::to_string(&ent).unwrap());
+
+        // Inside paid period: remains unlocked
+        assert_eq!(effective_feature_plan(&s, period_end - 1), ProPlan::Pro);
+        assert!(!is_feature_locked(
+            ProFeature::MemoryManagement,
+            &s,
+            period_end - 1
+        ));
+
+        // At and after period_end (even inside +7d): relocks all 10 features to Free
+        for t in [period_end, period_end + 3 * MILLIS_PER_DAY] {
+            assert_eq!(effective_feature_plan(&s, t), ProPlan::Free);
+            for f in ALL_FEATURES {
+                assert!(
+                    is_feature_locked(f, &s, t),
+                    "{f:?} must relock once canceled subscription passes expires_at"
+                );
+            }
+            let effective = ent.effective_at(t);
+            assert!(!effective.allowed);
+            assert_eq!(effective.plan, ProPlan::Free);
+            assert_eq!(effective.status, "expired");
+        }
+    }
+
+    #[test]
+    fn active_lite_and_pro_relock_at_expires_at_while_past_due_honors_grace_until_deadline() {
+        let now = 1_766_000_000_000i64;
+        let period_end = now + MILLIS_PER_DAY;
+        let grace_end = period_end + 7 * MILLIS_PER_DAY;
+
+        // Active Lite expires strictly at expires_at_epoch_ms
+        let s_lite = fresh_settings();
+        let lite = ProEntitlement {
+            allowed: true,
+            plan: ProPlan::Lite,
+            status: "active".to_string(),
+            expires_at_epoch_ms: Some(period_end),
+            ..Default::default()
+        };
+        s_lite.put_string(KEY_PRO_ENTITLEMENT, &serde_json::to_string(&lite).unwrap());
+        assert!(!is_feature_locked(
+            ProFeature::MemoryManagement,
+            &s_lite,
+            period_end - 1
+        ));
+        assert!(is_feature_locked(
+            ProFeature::MemoryManagement,
+            &s_lite,
+            period_end
+        ));
+        assert_eq!(effective_feature_plan(&s_lite, period_end), ProPlan::Free);
+
+        // past_due stays unlocked through grace_period_ends_at_epoch_ms, then relocks
+        let s_grace = fresh_settings();
+        let grace = ProEntitlement {
+            allowed: true,
+            plan: ProPlan::Pro,
+            status: "past_due".to_string(),
+            expires_at_epoch_ms: Some(period_end),
+            grace_period_ends_at_epoch_ms: Some(grace_end),
+            ..Default::default()
+        };
+        s_grace.put_string(KEY_PRO_ENTITLEMENT, &serde_json::to_string(&grace).unwrap());
+        assert_eq!(
+            effective_feature_plan(&s_grace, period_end + 3 * MILLIS_PER_DAY),
+            ProPlan::Pro
+        );
+        assert!(!is_feature_locked(
+            ProFeature::MemoryManagement,
+            &s_grace,
+            grace_end - 1
+        ));
+        assert_eq!(effective_feature_plan(&s_grace, grace_end), ProPlan::Free);
+        assert!(is_feature_locked(
+            ProFeature::MemoryManagement,
+            &s_grace,
+            grace_end
+        ));
+        assert_eq!(grace.effective_at(grace_end).status, "expired");
+
+        // past_due without an explicit grace deadline falls back to expires_at_epoch_ms
+        let grace_no_ext = ProEntitlement {
+            allowed: true,
+            plan: ProPlan::Pro,
+            status: "past_due".to_string(),
+            expires_at_epoch_ms: Some(period_end),
+            grace_period_ends_at_epoch_ms: None,
+            ..Default::default()
+        };
+        assert!(grace_no_ext.is_allowed_at(period_end - 1));
+        assert!(!grace_no_ext.is_allowed_at(period_end));
+    }
+
+    #[test]
+    fn non_granting_statuses_and_lifetime_unlock_behave_consistently() {
+        let now = 1_766_000_000_000i64;
+        for bad_status in ["expired", "revoked", "suspended", "on_hold", "none"] {
+            let s = fresh_settings();
+            let ent = ProEntitlement {
+                allowed: true,
+                plan: ProPlan::Pro,
+                status: bad_status.to_string(),
+                expires_at_epoch_ms: Some(now + 30 * MILLIS_PER_DAY),
+                ..Default::default()
+            };
+            s.put_string(KEY_PRO_ENTITLEMENT, &serde_json::to_string(&ent).unwrap());
+            assert_eq!(
+                effective_feature_plan(&s, now),
+                ProPlan::Free,
+                "status={bad_status} must fail closed"
+            );
+            assert!(is_feature_locked(ProFeature::MemoryManagement, &s, now));
+        }
+
+        // One-time Lifetime Unlock stays active regardless of horizon timestamp, unless revoked
+        let active_unlock = ProEntitlement {
+            allowed: true,
+            plan: ProPlan::Unlock,
+            status: "active".to_string(),
+            expires_at_epoch_ms: Some(now - 1000),
+            ..Default::default()
+        };
+        assert!(active_unlock.is_allowed_at(now));
+
+        let revoked_unlock = ProEntitlement {
+            status: "revoked".to_string(),
+            ..active_unlock
+        };
+        assert!(!revoked_unlock.is_allowed_at(now));
     }
 }

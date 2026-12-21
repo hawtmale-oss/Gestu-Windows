@@ -44,6 +44,37 @@ mod consent_tests {
         s.set_memory_writes_enabled(true);
         assert!(!can_save_proposal(&s, Some("memory_store")));
     }
+
+    #[test]
+    fn memory_edit_gate_relocks_when_canceled_entitlement_passes_expiry() {
+        use gestu_llm::pro::{
+            MILLIS_PER_DAY, ProEntitlement, ProFeature, ProPlan, is_feature_locked,
+        };
+        use gestu_storage::settings::KEY_PRO_ENTITLEMENT;
+
+        let s = AppSettings::new(Arc::new(gestu_crypto::InMemorySettings::new()));
+        let now = 1_766_000_000_000i64;
+        let period_end = now + MILLIS_PER_DAY;
+        let ent = ProEntitlement {
+            allowed: true,
+            plan: ProPlan::Lite,
+            status: "canceled".to_string(),
+            expires_at_epoch_ms: Some(period_end),
+            ..Default::default()
+        };
+        s.put_string(KEY_PRO_ENTITLEMENT, &serde_json::to_string(&ent).unwrap());
+
+        assert!(!is_feature_locked(
+            ProFeature::MemoryManagement,
+            &s,
+            period_end - 1
+        ));
+        assert!(is_feature_locked(
+            ProFeature::MemoryManagement,
+            &s,
+            period_end
+        ));
+    }
 }
 
 fn can_save_proposal(settings: &gestu_storage::settings::AppSettings, tool: Option<&str>) -> bool {
@@ -471,10 +502,11 @@ fn record_row(
         }
     };
     let panel = &inputs.memory_panel;
+    let edit_locked = ctrl.is_feature_locked(gestu_llm::pro::ProFeature::MemoryManagement);
     let (editing, confirming, notice) = {
         let state = read_recover(panel);
         (
-            state.editing.as_ref() == Some(&item),
+            !edit_locked && state.editing.as_ref() == Some(&item),
             state.confirming.as_ref() == Some(&item),
             state.notice.clone(),
         )
@@ -603,10 +635,13 @@ fn record_row(
                 p,
                 move |_, cx| {
                     if c.is_feature_locked(gestu_llm::pro::ProFeature::MemoryManagement) {
-                        write_recover(&status).notice = Some((
+                        let mut state = write_recover(&status);
+                        state.editing = None;
+                        state.notice = Some((
                             gestu_llm::pro::ProFeature::MemoryManagement.locked_message(),
                             true,
                         ));
+                        drop(state);
                         cx.refresh_windows();
                         return;
                     }
@@ -624,7 +659,6 @@ fn record_row(
         let panel = panel.clone();
         let original = item.clone();
         let c_edit = ctrl.clone();
-        let edit_locked = ctrl.is_feature_locked(gestu_llm::pro::ProFeature::MemoryManagement);
         actions = actions.child(action_pill_icon(
             format!("{id}-edit"),
             Some(if edit_locked {

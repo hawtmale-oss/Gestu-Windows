@@ -706,6 +706,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pro_manager_enforces_canceled_expiry_past_due_grace_and_expired_refresh() {
+        use crate::catalog::service_by_id;
+        use crate::pro::{MILLIS_PER_DAY, ProFeature, ProPlan};
+
+        let now = 1_766_000_000_000i64;
+        let period_end = now + MILLIS_PER_DAY;
+        let grace_end = period_end + 7 * MILLIS_PER_DAY;
+        let meta = service_by_id("meta");
+
+        // 1. Canceled subscription returns periodEnd + a +7d notAfter; client must strictly
+        //    relock at periodEnd (never granting grace to canceled), then refresh -> expired.
+        let canceled_claim = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}",
+            serde_json::json!({
+                "ok": true,
+                "virtualKey": "msk_canceled_live",
+                "licenceToken": "GESTU2.canceled.sig",
+                "plan": "pro",
+                "status": "canceled",
+                "expiresAt": period_end,
+                "periodEnd": period_end,
+                "notAfter": grace_end,
+                "quotaUsed": 10,
+                "quotaLimit": 1000
+            })
+        );
+        let expired_refresh = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":false,\"reason\":\"expired\",\"message\":\"Licence and grace period have expired.\"}".to_string();
+        let past_due_claim = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}",
+            serde_json::json!({
+                "ok": true,
+                "virtualKey": "msk_grace_live",
+                "licenceToken": "GESTU2.grace.sig",
+                "plan": "pro",
+                "status": "past_due",
+                "expiresAt": period_end,
+                "periodEnd": period_end,
+                "notAfter": grace_end,
+                "quotaUsed": 5,
+                "quotaLimit": 1000
+            })
+        );
+        let already_expired_canceled = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}",
+            serde_json::json!({
+                "ok": true,
+                "virtualKey": "msk_stale_should_not_store",
+                "licenceToken": "GESTU2.stale.sig",
+                "plan": "pro",
+                "status": "canceled",
+                "expiresAt": now - 1000,
+                "periodEnd": now - 1000,
+                "notAfter": now + 6 * MILLIS_PER_DAY
+            })
+        );
+        let base = spawn_http_sequence(vec![
+            canceled_claim,
+            expired_refresh,
+            past_due_claim,
+            already_expired_canceled,
+        ])
+        .await;
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let prov = ProKeyProvisioner::with_endpoints(reqwest::Client::new(), &base, &base);
+        let pro = ProManager::new(settings, prov);
+
+        pro.redeem("GESTU-AAAAA-BBBBB-CCCCC-DDDDD", now)
+            .await
+            .unwrap();
+        // Before period_end: active and routes to managed cloud
+        assert!(pro.is_pro_features_unlocked(period_end - 1));
+        assert!(!pro.is_feature_locked(ProFeature::MemoryManagement, period_end - 1));
+        assert_eq!(pro.virtual_key_at(period_end - 1), "msk_canceled_live");
+        assert!(
+            pro.managed_base_url_for_service_at(&meta, period_end - 1)
+                .is_some()
+        );
+
+        // At period_end (even while offline and inside +7d notAfter): relocks immediately!
+        assert!(!pro.is_pro_features_unlocked(period_end));
+        assert!(pro.is_feature_locked(ProFeature::MemoryManagement, period_end));
+        assert_eq!(pro.effective_plan(period_end), ProPlan::Free);
+        assert_eq!(pro.entitlement_at(period_end).status, "expired");
+        assert!(pro.virtual_key_at(period_end).is_empty());
+        assert!(
+            pro.managed_base_url_for_service_at(&meta, period_end)
+                .is_none()
+        );
+        assert!(pro.has_stored_licence_token());
+
+        // Refresh returns expired -> marks expired, wipes virtual key, keeps seat token for renewal/release
+        let err = pro.refresh(true, period_end + 1000).await.unwrap_err();
+        assert!(err.contains("expired"));
+        assert!(!pro.entitlement_at(period_end + 1000).allowed);
+        assert_eq!(pro.entitlement_at(period_end + 1000).status, "expired");
+        assert!(pro.virtual_key_at(period_end + 1000).is_empty());
+        assert!(pro.has_stored_licence_token());
+
+        // 2. past_due claim honors notAfter grace until grace_end, then relocks
+        pro.redeem("GESTU-EEEEE-FFFFF-GGGGG-HHHHH", now)
+            .await
+            .unwrap();
+        assert!(pro.is_pro_features_unlocked(period_end + 3 * MILLIS_PER_DAY));
+        assert_eq!(
+            pro.virtual_key_at(period_end + 3 * MILLIS_PER_DAY),
+            "msk_grace_live"
+        );
+        assert!(
+            pro.managed_base_url_for_service_at(&meta, period_end + 3 * MILLIS_PER_DAY)
+                .is_some()
+        );
+        assert!(!pro.is_pro_features_unlocked(grace_end));
+        assert!(pro.is_feature_locked(ProFeature::MemoryManagement, grace_end));
+        assert!(pro.virtual_key_at(grace_end).is_empty());
+        assert!(
+            pro.managed_base_url_for_service_at(&meta, grace_end)
+                .is_none()
+        );
+
+        // 3. Even if an older server returns ok=true for a canceled licence past periodEnd,
+        //    redeem fails closed and never persists a usable virtual key.
+        let err = pro
+            .redeem("GESTU-JJJJJ-KKKKK-LLLLL-MMMMM", now)
+            .await
+            .unwrap_err();
+        assert!(err.contains("expired"));
+        assert!(!pro.is_pro_features_unlocked(now));
+        assert!(pro.virtual_key_at(now).is_empty());
+    }
+
+    #[tokio::test]
     async fn total_privacy_blocks_remote_candidates_and_pro_provisioning() {
         use crate::engine::{
             SteerDelivery, SteeringQueue, TurnOptions, is_candidate_allowed_in_total_privacy,

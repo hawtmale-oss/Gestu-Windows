@@ -1855,6 +1855,23 @@ impl AppController {
             arc_ctrl.spawn_update_check();
         }
 
+        // Background startup licence refresh (privacy-gated) so revocations, cancellations,
+        // and auto-renewals reconcile without waiting for a manual click in Settings.
+        if !arc_ctrl.settings.total_privacy_mode()
+            && arc_ctrl.pro_manager.has_stored_licence_token()
+        {
+            let pro_ctrl = arc_ctrl.clone();
+            arc_ctrl.runtime.spawn(async move {
+                let now = Utc::now().timestamp_millis();
+                let ent = pro_ctrl.pro_manager.entitlement_at(now);
+                let need_key = !ent.allowed
+                    || (ent.plan != gestu_llm::pro::ProPlan::Unlock
+                        && pro_ctrl.pro_manager.virtual_key_at(now).is_empty());
+                let _ = pro_ctrl.pro_manager.refresh(need_key, now).await;
+                let _ = pro_ctrl.ui_tx.send(UiNotification::Refresh);
+            });
+        }
+
         let pack = gestu_win::speech::pack::location(&arc_ctrl.data_dir);
         let pack_ready = gestu_win::speech::pack::ready(&pack);
         arc_ctrl

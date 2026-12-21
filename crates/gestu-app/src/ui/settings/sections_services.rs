@@ -710,6 +710,72 @@ fn render_providers_card(
     )
 }
 
+/// Clock-evaluated display state for the Gestu Plans card in Settings -> Services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProCardViewState {
+    is_paid_active: bool,
+    is_expired: bool,
+    is_unlock: bool,
+    is_lite: bool,
+    paid_cloud: bool,
+    has_stored_licence: bool,
+}
+
+impl ProCardViewState {
+    fn resolve(
+        pro_manager: &gestu_llm::pro::ProManager,
+        total_privacy: bool,
+        now_epoch_ms: i64,
+    ) -> Self {
+        let ent = pro_manager.entitlement_at(now_epoch_ms);
+        let effective_plan = pro_manager.effective_plan(now_epoch_ms);
+        let is_paid_active = effective_plan.is_paid();
+        let is_unlock = ent.allowed && ent.plan == gestu_llm::pro::ProPlan::Unlock;
+        let is_lite = !is_unlock && effective_plan == gestu_llm::pro::ProPlan::Lite;
+        let is_expired = !is_paid_active
+            && (ent.status.eq_ignore_ascii_case("expired")
+                || pro_manager.local_licence_state(now_epoch_ms).status
+                    == gestu_llm::pro::LicenceStatus::Expired);
+        let paid_cloud = ent.allowed
+            && !is_unlock
+            && !total_privacy
+            && !pro_manager.virtual_key_at(now_epoch_ms).is_empty();
+        let has_stored_licence = pro_manager.has_stored_licence_token();
+        Self {
+            is_paid_active,
+            is_expired,
+            is_unlock,
+            is_lite,
+            paid_cloud,
+            has_stored_licence,
+        }
+    }
+
+    fn badge_label(self) -> &'static str {
+        if self.is_unlock {
+            "Pro Unlock"
+        } else if self.is_lite {
+            "Lite active"
+        } else if self.is_paid_active {
+            "Pro active"
+        } else if self.is_expired {
+            "Expired"
+        } else {
+            "Free"
+        }
+    }
+
+    fn badge_tone(self) -> BadgeTone {
+        if self.is_paid_active {
+            BadgeTone::Ok
+        } else if self.is_expired {
+            BadgeTone::Warn
+        } else {
+            BadgeTone::Neutral
+        }
+    }
+}
+
 /// The managed route is separate from the editable provider list.
 fn render_free_and_pro_card(
     ctrl: &Arc<AppController>,
@@ -718,15 +784,12 @@ fn render_free_and_pro_card(
 ) -> Div {
     use crate::pro_checkout::ProBilling;
 
-    let ent = ctrl.pro_manager.entitlement();
     let quota = ctrl.pro_manager.quota();
     let now = Utc::now().timestamp_millis();
-    let is_pro_active = ent.allowed || ctrl.pro_manager.is_pro_features_unlocked(now);
-    let unlock = ent.allowed && ent.plan == gestu_llm::pro::ProPlan::Unlock;
-    let paid_cloud = ent.allowed
-        && !unlock
-        && !ctrl.settings.total_privacy_mode()
-        && !ctrl.pro_manager.virtual_key().is_empty();
+    let view =
+        ProCardViewState::resolve(&ctrl.pro_manager, ctrl.settings.total_privacy_mode(), now);
+    let is_pro_active = view.is_paid_active;
+    let paid_cloud = view.paid_cloud;
     let line = hairline(palette);
 
     let c_claim = ctrl.clone();
@@ -822,9 +885,9 @@ fn render_free_and_pro_card(
                 .items_center()
                 .gap(px(8.0))
                 .child(status_badge(
-                    if unlock { "Pro Unlock" } else if is_pro_active { "Pro active" } else { "Free" },
+                    view.badge_label(),
                     Some(if is_pro_active { IconName::CircleCheck } else { IconName::Key }),
-                    if is_pro_active { BadgeTone::Ok } else { BadgeTone::Neutral },
+                    view.badge_tone(),
                     palette,
                 ))
                 .when(paid_cloud, |row| {
@@ -898,6 +961,8 @@ fn render_free_and_pro_card(
                 .text_color(argb_to_hsla(palette.on_surface_variant))
                 .child(if is_pro_active {
                     "Moving to another PC? Release this seat first, then activate there."
+                } else if view.is_expired {
+                    "Your previous plan expired. Refresh if you renewed, or subscribe again below:"
                 } else {
                     "Checkout opens in your browser. After paying, paste the activation code shown on the welcome page:"
                 }),
@@ -933,7 +998,7 @@ fn render_free_and_pro_card(
                         });
                     },
                 ))
-                .when(is_pro_active, |row| {
+                .when(is_pro_active || view.has_stored_licence, |row| {
                     row.child(action_pill_icon(
                         "pro-refresh-btn",
                         Some(IconName::RefreshCw),
@@ -981,6 +1046,15 @@ fn render_free_and_pro_card(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use gestu_crypto::InMemorySettings;
+    use gestu_llm::pro::{MILLIS_PER_DAY, ProEntitlement, ProKeyProvisioner, ProManager, ProPlan};
+    use gestu_storage::settings::{
+        AppSettings, KEY_PRO_ENTITLEMENT, KEY_PRO_LICENCE_KEY, KEY_PRO_LOCAL_LICENCE_ISSUED_AT,
+        KEY_PRO_LOCAL_LICENCE_KEY, KEY_PRO_VIRTUAL_KEY,
+    };
+    use std::sync::Arc;
+
     #[test]
     fn services_editor_pins_add_provider_dropdown_and_no_think_chips() {
         let src = include_str!("sections_services.rs");
@@ -989,5 +1063,68 @@ mod tests {
         assert!(!src.contains(&think_pat));
         let old_label = ["Add Provider (Local", " On-Device & Cloud):"].concat();
         assert!(!src.contains(&old_label));
+    }
+
+    #[test]
+    fn pro_card_view_state_relocks_and_shows_expired_after_canceled_period_end() {
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let pro = ProManager::new(
+            settings.clone(),
+            ProKeyProvisioner::new(reqwest::Client::new()),
+        );
+        let now = 1_766_000_000_000i64;
+        let period_end = now + MILLIS_PER_DAY;
+
+        // Fresh Free state
+        let free = ProCardViewState::resolve(&pro, false, now);
+        assert!(!free.is_paid_active);
+        assert!(!free.is_expired);
+        assert!(!free.paid_cloud);
+        assert!(!free.has_stored_licence);
+        assert_eq!(free.badge_label(), "Free");
+
+        // Canceled monthly Pro with stored licence token & virtual key
+        let ent = ProEntitlement {
+            allowed: true,
+            plan: ProPlan::Pro,
+            status: "canceled".to_string(),
+            expires_at_epoch_ms: Some(period_end),
+            grace_period_ends_at_epoch_ms: Some(period_end + 7 * MILLIS_PER_DAY),
+            ..Default::default()
+        };
+        settings.put_string(KEY_PRO_ENTITLEMENT, &serde_json::to_string(&ent).unwrap());
+        settings.put_string(KEY_PRO_LICENCE_KEY, "GESTU2.seat.sig");
+        settings.put_string(KEY_PRO_VIRTUAL_KEY, "msk_live");
+
+        // Before period_end: active with paid cloud
+        let active = ProCardViewState::resolve(&pro, false, period_end - 1);
+        assert!(active.is_paid_active);
+        assert!(!active.is_expired);
+        assert!(active.paid_cloud);
+        assert_eq!(active.badge_label(), "Pro active");
+
+        // At and after period_end: relocked, shows Expired, hides paid cloud, keeps Refresh/Release available
+        let expired = ProCardViewState::resolve(&pro, false, period_end);
+        assert!(!expired.is_paid_active);
+        assert!(expired.is_expired);
+        assert!(!expired.paid_cloud);
+        assert!(expired.has_stored_licence);
+        assert_eq!(expired.badge_label(), "Expired");
+        assert!(matches!(expired.badge_tone(), BadgeTone::Warn));
+
+        // Expired local Sovereign DeepSeek key also shows Expired
+        let local_settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        local_settings.put_string(KEY_PRO_LOCAL_LICENCE_KEY, "sk-1234567890abcdefghij");
+        local_settings
+            .raw()
+            .put_long(KEY_PRO_LOCAL_LICENCE_ISSUED_AT, now - 400 * MILLIS_PER_DAY);
+        let local_pro = ProManager::new(
+            local_settings,
+            ProKeyProvisioner::new(reqwest::Client::new()),
+        );
+        let local_expired = ProCardViewState::resolve(&local_pro, false, now);
+        assert!(!local_expired.is_paid_active);
+        assert!(local_expired.is_expired);
+        assert_eq!(local_expired.badge_label(), "Expired");
     }
 }
