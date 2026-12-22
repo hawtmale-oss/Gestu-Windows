@@ -1,11 +1,110 @@
 //! One checked dispatch path for physical mouse, keyboard and text events.
 use super::*;
-use crate::control::{self, Frame};
+use crate::activity::CursorMode;
+use crate::control::{self, Frame, MarkTarget};
 use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::POINT,
-    UI::{Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS, WindowsAndMessaging::GetCursorPos},
+    UI::{
+        Input::KeyboardAndMouse::{
+            MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
+        },
+        WindowsAndMessaging::{
+            GetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        },
+    },
 };
+
+#[derive(Clone)]
+pub(crate) struct InputOptions {
+    pub require_confirm: bool,
+    pub claim_action: bool,
+    pub fast_glide: bool,
+    pub mark_hint: Option<MarkTarget>,
+    pub frame_override: Option<Frame>,
+}
+
+impl InputOptions {
+    pub(crate) fn standalone() -> Self {
+        Self {
+            require_confirm: true,
+            claim_action: true,
+            fast_glide: false,
+            mark_hint: None,
+            frame_override: None,
+        }
+    }
+
+    pub(crate) fn macro_step(
+        mark_hint: Option<MarkTarget>,
+        frame_override: Option<Frame>,
+    ) -> Self {
+        Self {
+            require_confirm: false,
+            claim_action: false,
+            fast_glide: true,
+            mark_hint,
+            frame_override,
+        }
+    }
+}
+
+/// Converts physical virtual-desktop pixel `(x, y)` into `0..=65535` normalized coordinates
+/// for `SendInput(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)`.
+pub(super) fn virtual_desktop_abs_coords(
+    x: i32,
+    y: i32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> Option<(i32, i32)> {
+    if vw <= 0 || vh <= 0 {
+        return None;
+    }
+    let map_axis = |v: i32, origin: i32, span: i32| -> i32 {
+        if v <= origin {
+            0
+        } else if v >= origin + span - 1 {
+            65535
+        } else {
+            (((i64::from(v - origin) * 65536) + 32768) / i64::from(span)).clamp(0, 65535) as i32
+        }
+    };
+    Some((map_axis(x, vx, vw), map_axis(y, vy, vh)))
+}
+
+struct DragTrailGuard {
+    from: [i32; 2],
+    last: [i32; 2],
+    active: bool,
+}
+impl DragTrailGuard {
+    fn start(from: [i32; 2]) -> Self {
+        crate::activity::emit_drag_trail(from, from, true);
+        Self {
+            from,
+            last: from,
+            active: true,
+        }
+    }
+    fn update(&mut self, to: [i32; 2]) {
+        self.last = to;
+        crate::activity::emit_drag_trail(self.from, to, true);
+    }
+    fn finish(mut self) {
+        self.active = false;
+        crate::activity::emit_drag_trail(self.from, self.last, false);
+    }
+}
+impl Drop for DragTrailGuard {
+    fn drop(&mut self) {
+        if self.active {
+            crate::activity::emit_drag_trail(self.from, self.last, false);
+        }
+    }
+}
 
 fn cursor() -> Result<(i32, i32), String> {
     let mut p = POINT::default();
@@ -17,13 +116,58 @@ fn target_hwnd_at(p: (i32, i32)) -> HWND {
     target::top_window_at_ignoring_own_overlays(p)
 }
 
+/// Moves the physical pointer to `p` using `SendInput(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE |
+/// MOUSEEVENTF_VIRTUALDESK)` so `WH_MOUSE_LL` sees `LLMHF_INJECTED` and does not trip user
+/// takeover hooks. Verifies with `GetCursorPos` and falls back to `SetCursorPos` only if needed.
+/// Physical cursor ALWAYS stays where it finishes (never restored/teleported back after input).
 fn place(p: (i32, i32), target_hwnd_raw: usize) -> Result<(), String> {
     let target_hwnd = HWND(target_hwnd_raw as *mut _);
     control::check()?;
     capture::display(p.0, p.1)?;
-    unsafe { SetCursorPos(p.0, p.1) }
-        .map_err(|e| target::diagnose_input_error(target_hwnd, e.to_string()))?;
-    if cursor()? != p {
+
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+
+    let mut sent_via_sendinput = false;
+    if let Some((abs_x, abs_y)) = virtual_desktop_abs_coords(p.0, p.1, vx, vy, vw, vh) {
+        let ev = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: abs_x,
+                    dy: abs_y,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ..Default::default()
+                },
+            },
+        };
+        let n = unsafe { SendInput(&[ev], std::mem::size_of::<INPUT>() as i32) };
+        if n == 1 {
+            sent_via_sendinput = true;
+        }
+    }
+
+    let mut landed = cursor()?;
+    if landed != p && sent_via_sendinput {
+        // Brief 1ms re-read in case Win32 input queue hasn't flushed cursor pos yet.
+        std::thread::sleep(Duration::from_millis(1));
+        landed = cursor()?;
+    }
+
+    if landed != p {
+        // Fallback to SetCursorPos for mixed-DPI / sub-pixel virtual desktop rounding.
+        unsafe { SetCursorPos(p.0, p.1) }
+            .map_err(|e| target::diagnose_input_error(target_hwnd, e.to_string()))?;
+        landed = cursor()?;
+    }
+
+    if landed != p {
         let under = target_hwnd_at(p);
         if !target::current_process_elevated()
             && (target::is_window_elevated(target_hwnd) || target::is_window_elevated(under))
@@ -92,24 +236,42 @@ impl Drop for Held {
     }
 }
 
-pub(super) fn point(
+pub(crate) fn point(
     a: &Value,
     x: &str,
     y: &str,
     frame: Option<&Frame>,
 ) -> Result<(i32, i32), String> {
+    if a["coord_space"] == "normalized" {
+        let coord_f = |key: &str| {
+            a[key]
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("Missing or invalid {key}"))
+        };
+        let (nx, ny) = (coord_f(x)?, coord_f(y)?);
+        return frame
+            .ok_or("No frame for normalized coordinates. Capture or observe first.")?
+            .map_normalized(nx, ny);
+    }
+    if a["coord_space"] == "screenshot" {
+        let coord_f = |key: &str| {
+            a[key]
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("Missing or invalid {key}"))
+        };
+        let (sx, sy) = (coord_f(x)?, coord_f(y)?);
+        let (px, py) = frame.ok_or("No frame")?.map(sx, sy)?;
+        return Ok((px.floor() as i32, py.floor() as i32));
+    }
     let coord = |key: &str| {
         a[key]
             .as_i64()
             .and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| format!("Missing or invalid {key}"))
     };
-    let (x, y) = (coord(x)?, coord(y)?);
-    if a["coord_space"] == "screenshot" {
-        let (x, y) = frame.ok_or("No frame")?.map(x as f64, y as f64)?;
-        return Ok((x.floor() as i32, y.floor() as i32));
-    }
-    Ok((x, y))
+    Ok((coord(x)?, coord(y)?))
 }
 
 fn guard(sig: &str) -> Result<(), String> {
@@ -166,7 +328,7 @@ pub(super) fn should_check_before_pixels(
     !named && !tracked && !did_reveal && !restored_after_approval && instant_approval
 }
 
-pub(super) fn resolve_scroll_event(
+pub(crate) fn resolve_scroll_event(
     amount: i64,
     direction: Option<&str>,
 ) -> Result<(MOUSE_EVENT_FLAGS, i32), String> {
@@ -259,11 +421,21 @@ pub async fn run(id: &str, a: Value, ctx: &ToolContext) -> Result<Value, String>
     run_bound(id, a, ctx, None).await
 }
 
-pub(super) async fn run_bound(
+pub(crate) async fn run_bound(
     id: &str,
     a: Value,
     ctx: &ToolContext,
     bound: Option<&target::Window>,
+) -> Result<Value, String> {
+    run_bound_with_options(id, a, ctx, bound, InputOptions::standalone()).await
+}
+
+pub(crate) async fn run_bound_with_options(
+    id: &str,
+    a: Value,
+    ctx: &ToolContext,
+    bound: Option<&target::Window>,
+    opts: InputOptions,
 ) -> Result<Value, String> {
     let mut sig = capture::focus();
     let original = capture::stamp();
@@ -276,7 +448,7 @@ pub(super) async fn run_bound(
     if !keyboard
         && !matches!(
             a.get("coord_space").and_then(Value::as_str),
-            None | Some("screen" | "screenshot")
+            None | Some("screen" | "screenshot" | "normalized")
         )
     {
         return Err("Unknown coordinate space".into());
@@ -288,24 +460,70 @@ pub(super) async fn run_bound(
         || a.get("process_name").is_some();
     let reveal = a["reveal"].as_bool().unwrap_or(explicit_window);
 
+    let has_mark_arg = !keyboard && a.get("mark").is_some();
+    if has_mark_arg && (a.get("x").is_some() || a.get("y").is_some()) {
+        return Err("Specify mark or x/y coordinates separately".into());
+    }
+
     // Keyboard tools NEVER require coord_space or fail because frame_id was passed.
     let uses_coords = match id {
-        "desktop_drag" | "desktop_move_mouse" => true,
+        "desktop_drag" => true,
+        "desktop_move_mouse" => !has_mark_arg,
         "desktop_click" | "desktop_scroll" => a.get("x").is_some() || a.get("y").is_some(),
         _ => false,
     };
-    let frame = if !keyboard
-        && (a["coord_space"] == "screenshot" || (uses_coords && control::explicit().is_some()))
-    {
-        Some(Frame::latest("desktop", &original)?)
+    let needs_frame = !keyboard
+        && (matches!(
+            a.get("coord_space").and_then(Value::as_str),
+            Some("screenshot" | "normalized")
+        ) || has_mark_arg
+            || (uses_coords && control::explicit().is_some()));
+    let frame = if needs_frame {
+        if let Some(f) = opts.frame_override.clone() {
+            Some(f)
+        } else {
+            Some(Frame::latest("desktop", &original)?)
+        }
     } else {
         None
     };
+
+    let resolved_mark: Option<MarkTarget> = if let Some(hint) = opts.mark_hint.clone() {
+        Some(hint)
+    } else if has_mark_arg {
+        let mark_id = a["mark"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .ok_or("Invalid mark id (expected integer >= 1).")?;
+        let f = frame
+            .as_ref()
+            .ok_or("No current frame for mark resolution. Run desktop_observe first.")?;
+        Some(
+            f.resolve_mark(mark_id)
+                .ok_or_else(|| {
+                    format!(
+                        "Unknown mark [{mark_id}] on current frame ({} marks available). Run desktop_observe to refresh marks.",
+                        f.marks_len()
+                    )
+                })?
+                .clone(),
+        )
+    } else {
+        None
+    };
+
     let window_frame = frame.as_ref().and_then(|f| f.window.as_ref());
     if let Some((w, _)) = window_frame
-        && (bound.is_some_and(|win| win != w) || (uses_coords && a["coord_space"] != "screenshot"))
+        && (bound.is_some_and(|win| win != w)
+            || (uses_coords
+                && opts.mark_hint.is_none()
+                && !matches!(
+                    a.get("coord_space").and_then(Value::as_str),
+                    Some("screenshot" | "normalized")
+                )))
     {
-        return Err("Use the matching window and screenshot coordinates".into());
+        return Err("Use the matching window and screenshot/normalized coordinates".into());
     }
     let bound = bound.or_else(|| window_frame.map(|(w, _)| w));
 
@@ -314,7 +532,8 @@ pub(super) async fn run_bound(
         && a["target"].is_string()
         && bound.is_some()
         && a.get("x").is_none()
-        && a.get("y").is_none();
+        && a.get("y").is_none()
+        && resolved_mark.is_none();
 
     let (mut start, mut end) = match id {
         "desktop_drag" => (
@@ -322,9 +541,15 @@ pub(super) async fn run_bound(
             Some(point(&a, "to_x", "to_y", frame.as_ref())?),
         ),
         "desktop_click" if deferred_named => (None, None),
+        "desktop_move_mouse" | "desktop_scroll" | "desktop_click"
+            if resolved_mark.is_some() && a.get("x").is_none() && a.get("y").is_none() =>
+        {
+            let mt = resolved_mark.as_ref().unwrap();
+            (Some((mt.center[0], mt.center[1])), None)
+        }
         "desktop_scroll" | "desktop_click" if a.get("x").is_none() && a.get("y").is_none() => {
             if id == "desktop_click" && a["current_position"] != true {
-                return Err("Supply both x and y or explicitly request current_position".into());
+                return Err("Supply mark, both x and y, or explicitly request current_position".into());
             }
             (None, None)
         }
@@ -510,13 +735,18 @@ pub(super) async fn run_bound(
         None
     };
 
-    let approve_started = Instant::now();
-    if !confirm_desktop(ctx, &label, &detail).await {
-        return Err("Desktop action declined".into());
-    }
-    let approval_elapsed = approve_started.elapsed();
-    let fg_is_self_now = target::is_own_process_window(unsafe { GetForegroundWindow() });
-    let instant_approval = is_instant_approval(approval_elapsed, fg_was_self, fg_is_self_now);
+    let instant_approval = if opts.require_confirm {
+        let approve_started = Instant::now();
+        if !confirm_desktop(ctx, &label, &detail).await {
+            return Err("Desktop action declined".into());
+        }
+        let approval_elapsed = approve_started.elapsed();
+        let fg_is_self_now = target::is_own_process_window(unsafe { GetForegroundWindow() });
+        is_instant_approval(approval_elapsed, fg_was_self, fg_is_self_now)
+    } else {
+        control::check()?;
+        true
+    };
 
     // After approval:
     // - If a bound window is present and reveal == true, activate it whenever it is hidden/minimized,
@@ -722,15 +952,21 @@ pub(super) async fn run_bound(
         return Err("Target appearance changed during approval. Observe again.".into());
     }
 
-    control::claim(
-        "desktop",
-        frame.as_ref(),
-        &format!(
-            "{id}:{start:?}:{end:?}:{button:?}:{}:{delta}:{}",
-            scroll_flag.0, a["keys"]
-        ),
-    )?;
-    control::reset_pixels();
+    if opts.claim_action {
+        control::claim(
+            "desktop",
+            frame.as_ref(),
+            &format!(
+                "{id}:{start:?}:{end:?}:{button:?}:{}:{delta}:{}",
+                scroll_flag.0, a["keys"]
+            ),
+        )?;
+    } else {
+        control::check()?;
+    }
+    if opts.claim_action {
+        control::reset_pixels();
+    }
     capture::invalidate();
 
     let target_hwnd_raw = {
@@ -750,14 +986,71 @@ pub(super) async fn run_bound(
         target_hwnd.0 as usize
     };
 
+    let _control_active = ControlActiveGuard::arm();
     let input_activity = crate::activity::input();
+
+    // Emit 60fps visual Agent Cursor telemetry (Physical mode) with brief capped visual glide.
+    let action_visual_label = if let Some(mt) = &resolved_mark {
+        let short: String = if !mt.name.trim().is_empty() {
+            mt.name.trim().chars().take(28).collect()
+        } else {
+            mt.control_type.clone()
+        };
+        format!("[{}] {short}", mt.id)
+    } else if let Some(t) = a["target"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        t.chars().take(28).collect()
+    } else {
+        match id {
+            "desktop_click" => {
+                if a["double"] == true {
+                    "Double-click".to_string()
+                } else if a["button"] == "right" {
+                    "Right-click".to_string()
+                } else {
+                    "Click".to_string()
+                }
+            }
+            "desktop_drag" => "Drag".to_string(),
+            "desktop_scroll" => "Scroll".to_string(),
+            "desktop_move_mouse" => "Move".to_string(),
+            _ => String::new(),
+        }
+    };
+
+    if let Some(mt) = &resolved_mark {
+        crate::activity::emit_selection_box(
+            mt.rect,
+            &action_visual_label,
+            Some(mt.id),
+            CursorMode::Physical,
+        );
+    }
+
     if let Some(pt) = start {
+        let prev_vis = crate::activity::cursor_visual_snapshot().target;
+        crate::activity::emit_cursor_move(pt.0, pt.1, &action_visual_label, CursorMode::Physical);
+        if id != "desktop_move_mouse" && prev_vis != Some([pt.0, pt.1]) {
+            let glide_cap = if opts.fast_glide { 45 } else { 95 };
+            let glide_ms =
+                u64::from(crate::activity::cursor_visual_snapshot().glide_ms).min(glide_cap);
+            if glide_ms > 0 {
+                hold(glide_ms, &sig, false).await?;
+            }
+        }
         place(pt, target_hwnd_raw)?;
     } else if !instant_approval
         && (id == "desktop_click" || (id == "desktop_scroll" && bound.is_none()))
     {
-        // User moved the mouse to click Approve; restore cursor to the pre-approval position.
+        // User moved the mouse to click Approve; move back to pre-approval target before clicking.
+        crate::activity::emit_cursor_move(
+            here.0,
+            here.1,
+            &action_visual_label,
+            CursorMode::Physical,
+        );
         place(here, target_hwnd_raw)?;
+    } else if id == "desktop_click" || id == "desktop_scroll" {
+        crate::activity::emit_cursor_move(p.0, p.1, &action_visual_label, CursorMode::Physical);
     }
     let mut held = Held::new(target_hwnd_raw);
     for m in mods {
@@ -775,6 +1068,7 @@ pub(super) async fn run_bound(
                 return Err("Pointer moved".into());
             }
             if let Some(dest) = end {
+                let mut trail = DragTrailGuard::start([p.0, p.1]);
                 held.down(mouse(button.0, 0), mouse(button.1, 0))?;
                 let steps = (((p.0 - dest.0).abs() + (p.1 - dest.1).abs()) / 45).clamp(3, 18);
                 let mut last = p;
@@ -789,11 +1083,23 @@ pub(super) async fn run_bound(
                         p.0 + (dest.0 - p.0) * i / steps,
                         p.1 + (dest.1 - p.1) * i / steps,
                     );
+                    crate::activity::emit_cursor_move(last.0, last.1, "Drag", CursorMode::Physical);
+                    trail.update([last.0, last.1]);
                     place(last, target_hwnd_raw)?;
                 }
+                trail.finish();
             } else {
+                let is_double = a["double"] == true;
+                let is_right = a["button"] == "right";
+                crate::activity::emit_click_ripple(
+                    p.0,
+                    p.1,
+                    is_double,
+                    is_right,
+                    CursorMode::Physical,
+                );
                 let pair = [mouse(button.0, 0), mouse(button.1, 0)];
-                let events = if a["double"] == true {
+                let events = if is_double {
                     pair.repeat(2)
                 } else {
                     pair.to_vec()
@@ -832,6 +1138,7 @@ pub(super) async fn run_bound(
     }
     held.release()?;
     drop(input_activity);
+    drop(_control_active);
 
     let mut verification = if id == "desktop_move_mouse" {
         "position_verified"
@@ -887,6 +1194,11 @@ pub(super) async fn run_bound(
     if tracked {
         out["tracked"] = json!(true);
     }
+    if let Some(mt) = &resolved_mark {
+        out["mark"] = json!(mt.id);
+        out["control_name"] = json!(mt.name);
+        out["control_type"] = json!(mt.control_type);
+    }
     if start.is_some() {
         let (x, y) = end.unwrap_or(p);
         out["x"] = json!(x);
@@ -916,6 +1228,90 @@ pub(super) async fn run_bound(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_coord_space_and_virtual_desktop_abs_coords_map_accurately() {
+        let frame = Frame::new(
+            "desktop".into(),
+            "sig".into(),
+            [-1920.0, 100.0, 1920.0, 1080.0],
+            [1280, 720],
+        );
+        assert_eq!(
+            point(
+                &json!({"x": 0, "y": 0, "coord_space": "normalized"}),
+                "x",
+                "y",
+                Some(&frame)
+            )
+            .unwrap(),
+            (-1920, 100)
+        );
+        assert_eq!(
+            point(
+                &json!({"x": 500, "y": 500, "coord_space": "normalized"}),
+                "x",
+                "y",
+                Some(&frame)
+            )
+            .unwrap(),
+            (-960, 640)
+        );
+        assert_eq!(
+            point(
+                &json!({"x": 1000, "y": 1000, "coord_space": "normalized"}),
+                "x",
+                "y",
+                Some(&frame)
+            )
+            .unwrap(),
+            (-1, 1179)
+        );
+        assert!(
+            point(
+                &json!({"x": 1001, "y": 500, "coord_space": "normalized"}),
+                "x",
+                "y",
+                Some(&frame)
+            )
+            .is_err()
+        );
+        assert!(
+            point(
+                &json!({"x": 500, "y": 500, "coord_space": "normalized"}),
+                "x",
+                "y",
+                None
+            )
+            .is_err()
+        );
+
+        // Single 1920x1080 monitor virtual desktop mapping.
+        assert_eq!(
+            virtual_desktop_abs_coords(0, 0, 0, 0, 1920, 1080),
+            Some((0, 0))
+        );
+        assert_eq!(
+            virtual_desktop_abs_coords(1919, 1079, 0, 0, 1920, 1080),
+            Some((65535, 65535))
+        );
+        let (mid_x, mid_y) = virtual_desktop_abs_coords(960, 540, 0, 0, 1920, 1080).unwrap();
+        assert_eq!((i64::from(mid_x) * 1920) / 65536, 960);
+        assert_eq!((i64::from(mid_y) * 1080) / 65536, 540);
+
+        // Multi-monitor negative-origin virtual desktop (-1920..1920, span 3840).
+        assert_eq!(
+            virtual_desktop_abs_coords(-1920, 0, -1920, 0, 3840, 1080),
+            Some((0, 0))
+        );
+        let (zero_x, _) = virtual_desktop_abs_coords(0, 540, -1920, 0, 3840, 1080).unwrap();
+        assert_eq!(-1920 + (i64::from(zero_x) * 3840) / 65536, 0);
+        assert_eq!(
+            virtual_desktop_abs_coords(1919, 1079, -1920, 0, 3840, 1080),
+            Some((65535, 65535))
+        );
+        assert_eq!(virtual_desktop_abs_coords(0, 0, 0, 0, 0, 1080), None);
+    }
 
     #[test]
     fn pairs_and_f() {

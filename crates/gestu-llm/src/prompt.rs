@@ -4,6 +4,17 @@ use gestu_storage::models::{MemoryEntry, ScheduledTask};
 pub const REMOTE_MEMORY_BUDGET_CHARS: usize = 3_200;
 pub const LOCAL_MEMORY_BUDGET_CHARS: usize = 1_200;
 pub const PROMPT_MEMORY_ENTRY_MAX_CHARS: usize = 260;
+const MAX_INLINE_DOMAIN_MEMORIES: usize = 4;
+
+/// Dedicated concise system prompt section for Windows Desktop Control Harness mode.
+pub const DESKTOP_HARNESS_PROMPT_SECTION: &str = "## Windows Desktop Control Harness\n\
+You are operating in expert Windows Desktop Control Harness mode.\n\
+1. **Observe first (`desktop_observe`)**: capture the live window/desktop state with Set-of-Mark `[id]` labels and UIA structure before acting; reuse `window_id` and `frame_id`.\n\
+2. **Act in batches (`desktop_act`) & UIA-first**: prefer structured UIA actions (`desktop_ui_action`, `desktop_ui_tree`, or `[id]` targets) and collapse deterministic multi-step GUI sequences (`focus -> click -> select-all -> type -> enter`) into a single `desktop_act` call with `observe: true` only on the terminal step.\n\
+3. **Desktop tools ONLY for OS/window/app/input ops**: use `desktop_launch_app` (including `ms-settings:` URIs), `desktop_list_windows`, `desktop_window`, `desktop_clipboard_read`, `desktop_clipboard_write`, and keyboard shortcuts (`Ctrl+Tab`, `F6`, `Alt+Space`, `Tab`/Arrows).\n\
+4. **STRICT Anti-Shell Rule**: NEVER use `execute_shell_command` / PowerShell (`Start-Process`, `Get-Process`, `Add-Type`, `WScript.Shell`, `SendKeys`, `user32.dll` P/Invoke, or `-Verb RunAs`) for launching, finding, focusing, moving, inspecting, or clicking GUI apps/windows. Reserve PowerShell strictly for code, git, builds, and CLI scripts.\n\
+5. **UIPI / Elevated Window Stop-Rule**: if an elevated/administrator window blocks input via UIPI, stop immediately and ask the user to click or elevate — never attempt PowerShell/C# UAC workarounds.\n\
+6. **Grounding & Verification**: use Set-of-Mark `[id]` labels or `frame_id` + `coord_space=\"screenshot\"` (never manual crop math); never pass `frame_id` on keyboard tools; avoid blind multi-second `wait_ms` sleeps; verify uncertain outcomes before retrying.";
 
 pub const DEFAULT_HONESTY_RULE: &str =
     "Do not fabricate tool outputs, file contents, citations, or completed work.";
@@ -28,9 +39,9 @@ For a click-only task use finish:true without observe to return Done on delivery
 Use `browser_navigate`, `browser_snapshot(filter=...)` and numbered browser elements. Omit profile and tab_id for the current page unless supplied. Never invent IDs. \
 Use `browser_click` or `browser_type` with `expect_text` for known results. Never use desktop input on the built-in browser.\n\
 Windows OS control (3-tier order):\n\
-1. **OS / Window / Keyboard / Shell first**: find/focus/restore/snap windows via `desktop_list_windows`/`desktop_window`, launch apps & `ms-settings:` pages via `desktop_launch_app` (never PowerShell `Start-Process` — sandboxed PowerShell kills spawned GUI apps on exit; reserve PowerShell for read-only system queries, scripts, and CLI tasks), use `desktop_clipboard_read`/`desktop_clipboard_write` for clipboard text, and prefer keyboard shortcuts (`Ctrl+Tab`, `F6`, `Alt+Space`, `Tab`/Arrows) over pixel hunting.\n\
+1. **OS / Window / Desktop Control first**: NEVER use `execute_shell_command` / PowerShell (`Start-Process`, `Get-Process`, `Add-Type`, `WScript.Shell`, `SendKeys`, `-Verb RunAs`) for launching, finding, focusing, moving, inspecting, or clicking GUI apps/windows — reserve PowerShell strictly for code, git, builds, and CLI scripts. Start with `desktop_observe` (with Set-of-Mark `[id]`), collapse multi-step GUI sequences into a single `desktop_act` call, launch apps & `ms-settings:` pages via `desktop_launch_app`, manage windows via `desktop_list_windows`/`desktop_window`, use `desktop_clipboard_read`/`desktop_clipboard_write` for clipboard text, and prefer keyboard shortcuts (`Ctrl+Tab`, `F6`, `Alt+Space`, `Tab`/Arrows). If UIPI blocks an elevated window, stop and ask the user to click/elevate rather than scripting UAC workarounds.\n\
 2. **Structured UIA second**: `desktop_ui_tree` (filtered with `query`/`interactive_only`) + `desktop_ui_action` (works on covered/scrolled items via `invoke`/`select`/`toggle`/`expand`/`scroll_into_view`/`set_value`) or `desktop_click(target, window_id)` (reuse `window_id`).\n\
-3. **Vision/pixel click fallback only**: `desktop_screenshot` + `desktop_click(coord_space=\"screenshot\", frame_id=...)`; batch deterministic sequences (`focus -> click -> select-all -> type -> enter`) in one turn and put `observe:true` / `expect_title` / `expect_text` on the terminal action; never pass `frame_id` on keyboard tools; avoid blind multi-second `wait_ms` sleeps.\n\
+3. **Vision/pixel click fallback only**: `desktop_screenshot` / `desktop_observe` + `desktop_click(coord_space=\"screenshot\", frame_id=...)`; batch deterministic sequences (`focus -> click -> select-all -> type -> enter`) in one `desktop_act` call and put `observe:true` / `expect_title` / `expect_text` on the terminal action; never pass `frame_id` on keyboard tools; avoid blind multi-second `wait_ms` sleeps.\n\
 Summarize noisy output and state any uncertainty — don't dump raw logs.";
 
 pub const LOCAL_TOOL_USE_SECTION: &str = "## Tool Use\n\
@@ -40,7 +51,7 @@ Built-in `gestu-ui`/`gestu-widget`/`gestu-art` fences are below — NEVER call f
 or tool-search tools to look up Gestu UI/card/widget docs. \
 For arithmetic use the `calculate` tool — NEVER call `execute_shell_command`, PowerShell, or \
 Python; for charts/calculators emit `gestu-widget` JSON. \
-For interactive sites use `browser_*` (never `desktop_*`); for Windows apps & `ms-settings:` use `desktop_list_windows`/`desktop_window`/`desktop_launch_app` (not PowerShell), UIA (`desktop_ui_tree`/`desktop_ui_action`), then `desktop_screenshot`; use `find_tools`/`load_tools` for extra tools.";
+For interactive sites use `browser_*` (never `desktop_*`); for Windows GUI apps, windows & `ms-settings:` NEVER use `execute_shell_command`/PowerShell (`Start-Process`, `Get-Process`, `Add-Type`, `SendKeys`) — use `desktop_observe`, `desktop_act`, `desktop_launch_app`, `desktop_list_windows`, `desktop_window`, and `desktop_ui_action` (PowerShell is strictly for code, git, builds, CLI); use `find_tools`/`load_tools` for extra tools.";
 
 pub const DEFAULT_ACTING_SECTION: &str = "## When to Act\n\
 Take the most reasonable interpretation and proceed; ask at most one clarifying question only \
@@ -297,6 +308,55 @@ fn extract_context_tokens(user_prompt: Option<&str>, workspace_hint: Option<&str
     tokens
 }
 
+/// Formats turn-specific recalled memories for injection into the appended user turn
+/// (keeping the cached system prompt byte-for-byte invariant across turns).
+pub fn format_turn_recalled_memories(
+    entries: &[MemoryEntry],
+    user_prompt: Option<&str>,
+    workspace_hint: Option<&str>,
+    max_entries: usize,
+) -> Option<String> {
+    if entries.is_empty() || max_entries == 0 {
+        return None;
+    }
+    let context_tokens = extract_context_tokens(user_prompt, workspace_hint);
+    if context_tokens.is_empty() {
+        return None;
+    }
+    let mut scored: Vec<(usize, &MemoryEntry)> = entries
+        .iter()
+        .map(|e| (relevance_score(e, &context_tokens), e))
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.hit_count.cmp(&a.1.hit_count))
+            .then_with(|| a.1.key.to_ascii_lowercase().cmp(&b.1.key.to_ascii_lowercase()))
+    });
+    let mut out = String::from("## Turn-Specific Memory Recall\n");
+    for (_, entry) in scored.into_iter().take(max_entries) {
+        out.push_str("- **");
+        out.push_str(&entry.key);
+        out.push_str("**: ");
+        out.push_str(&truncate_memory_display(
+            &entry.content,
+            PROMPT_MEMORY_ENTRY_MAX_CHARS,
+        ));
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn stable_memory_cmp(a: &&MemoryEntry, b: &&MemoryEntry) -> std::cmp::Ordering {
+    b.hit_count
+        .cmp(&a.hit_count)
+        .then_with(|| a.key.to_ascii_lowercase().cmp(&b.key.to_ascii_lowercase()))
+        .then_with(|| a.key.cmp(&b.key))
+}
+
 fn truncate_memory_display(content: &str, max_chars: usize) -> String {
     let single_line = content.split_whitespace().collect::<Vec<_>>().join(" ");
     let count = single_line.chars().count();
@@ -486,12 +546,13 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
         SystemPromptVariant::ChatLocal => LOCAL_MEMORY_BUDGET_CHARS,
     };
     let mut overflow_keys: Vec<String> = Vec::new();
-    let context_tokens = extract_context_tokens(params.user_prompt, params.workspace_hint);
 
-    // Core always-on tier first (preferences & general profile/project facts), skipping any
-    // non-preference entry that directly duplicates an installed or auto-activated skill.
-    let pref_filtered: Vec<&MemoryEntry> = params.preference_memories.iter().collect();
-    let general_filtered: Vec<&MemoryEntry> = params
+    // Core always-on tier first (preferences & general profile/project facts), sorted
+    // deterministically by reinforcement priority + key (never re-ranked per user_prompt!)
+    // so the cached system prompt remains byte-for-byte invariant across turns.
+    let mut pref_filtered: Vec<&MemoryEntry> = params.preference_memories.iter().collect();
+    pref_filtered.sort_by(stable_memory_cmp);
+    let mut general_filtered: Vec<&MemoryEntry> = params
         .general_memories
         .iter()
         .filter(|e| {
@@ -503,53 +564,41 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
             )
         })
         .collect();
+    general_filtered.sort_by(stable_memory_cmp);
 
-    // Rank domain-specific LEARNING & ERROR memories by prompt/workspace relevance (preserving
-    // reinforcement/recency order among ties) and demote off-topic excess to a 1-line index.
-    fn rank_domain<'a>(
+    // Select domain-specific LEARNING & ERROR memories in deterministic priority/key order
+    // (invariant across user_prompt changes for KV-cache prefix stability), keeping up to
+    // MAX_INLINE_DOMAIN_MEMORIES inline and placing remaining entries in the compact recall index.
+    fn select_stable_domain<'a>(
         entries: &'a [MemoryEntry],
         installed_skills: &[String],
         active_skills: &[String],
-        context_tokens: &[String],
     ) -> (Vec<&'a MemoryEntry>, Vec<String>) {
-        let mut kept: Vec<(usize, &'a MemoryEntry)> = entries
+        let mut kept: Vec<&'a MemoryEntry> = entries
             .iter()
             .filter(|e| !memory_suppressed_by_skills(e, false, installed_skills, active_skills))
-            .map(|e| (relevance_score(e, context_tokens), e))
             .collect();
-        kept.sort_by(|a, b| b.0.cmp(&a.0));
-        // When there is a live prompt and >4 domain entries, inject matching entries + top 2
-        // reinforced entries inline, and put the rest in the compact recall index to avoid bloat.
-        if !context_tokens.is_empty() && kept.len() > 4 {
-            let mut inline = Vec::new();
-            let mut indexed = Vec::new();
-            let mut unaligned_kept = 0usize;
-            for (score, e) in kept {
-                if score > 0 || unaligned_kept < 2 {
-                    if score == 0 {
-                        unaligned_kept += 1;
-                    }
-                    inline.push(e);
-                } else {
-                    indexed.push(e.key.clone());
-                }
-            }
-            (inline, indexed)
+        kept.sort_by(stable_memory_cmp);
+        if kept.len() > MAX_INLINE_DOMAIN_MEMORIES {
+            let overflow = kept
+                .split_off(MAX_INLINE_DOMAIN_MEMORIES)
+                .into_iter()
+                .map(|e| e.key.clone())
+                .collect();
+            (kept, overflow)
         } else {
-            (kept.into_iter().map(|(_, e)| e).collect(), Vec::new())
+            (kept, Vec::new())
         }
     }
-    let (learn_inline, learn_indexed) = rank_domain(
+    let (learn_inline, learn_indexed) = select_stable_domain(
         params.learning_memories,
         params.installed_skill_ids,
         params.active_skill_ids,
-        &context_tokens,
     );
-    let (err_inline, err_indexed) = rank_domain(
+    let (err_inline, err_indexed) = select_stable_domain(
         params.error_memories,
         params.installed_skill_ids,
         params.active_skill_ids,
-        &context_tokens,
     );
 
     remaining = append_memory_category(
@@ -895,13 +944,25 @@ mod tests {
             has_tools: true,
             ..Default::default()
         });
+        assert!(
+            !prompt.contains("OS / Window / Keyboard / Shell first"),
+            "Shell must be removed from Tier 1 Windows desktop control"
+        );
         for expected in [
-            "OS / Window / Keyboard / Shell first",
+            "OS / Window / Desktop Control first",
+            "NEVER use `execute_shell_command` / PowerShell",
+            "Start-Process",
+            "Get-Process",
+            "Add-Type",
+            "WScript.Shell",
+            "SendKeys",
+            "-Verb RunAs",
+            "desktop_observe",
+            "desktop_act",
             "desktop_list_windows",
             "desktop_window",
             "desktop_launch_app",
             "ms-settings:",
-            "never PowerShell `Start-Process`",
             "desktop_clipboard_read",
             "desktop_clipboard_write",
             "Structured UIA second",
@@ -917,5 +978,90 @@ mod tests {
                 "ChatRemote prompt missing Windows control rule '{expected}'"
             );
         }
+    }
+
+    #[test]
+    fn desktop_harness_prompt_section_enforces_observe_act_and_anti_shell_rules() {
+        for expected in [
+            "desktop_observe",
+            "desktop_act",
+            "desktop_ui_action",
+            "desktop_launch_app",
+            "desktop_list_windows",
+            "desktop_window",
+            "NEVER use `execute_shell_command` / PowerShell",
+            "Start-Process",
+            "Add-Type",
+            "WScript.Shell",
+            "SendKeys",
+            "-Verb RunAs",
+            "UIPI",
+        ] {
+            assert!(
+                DESKTOP_HARNESS_PROMPT_SECTION.contains(expected),
+                "DESKTOP_HARNESS_PROMPT_SECTION missing '{expected}'"
+            );
+        }
+    }
+
+    #[test]
+    fn system_prompt_memory_ordering_is_kv_cache_invariant_across_different_user_prompts() {
+        use gestu_storage::models::MemoryCategory;
+        let mk = |key: &str, content: &str, hits: i32, cat: MemoryCategory| MemoryEntry {
+            key: key.into(),
+            content: content.into(),
+            category: cat,
+            created_at: 1_797_300_000_000,
+            updated_at: 1_797_300_000_000,
+            hit_count: hits,
+            source: None,
+        };
+        let learnings = vec![
+            mk("zeta_afterburner", "Check GPU fan curve in Afterburner", 1, MemoryCategory::Learning),
+            mk("alpha_rust_tip", "Use Arc for cross-thread sharing", 5, MemoryCategory::Learning),
+            mk("cooking_pasta", "Salt water generously", 2, MemoryCategory::Learning),
+            mk("garden_soil", "Use compost in spring", 1, MemoryCategory::Learning),
+            mk("travel_packing", "Bring adapters", 1, MemoryCategory::Learning),
+            mk("browser_tabs", "Close idle tabs", 3, MemoryCategory::Learning),
+        ];
+        let errors = vec![
+            mk("err_uipi", "Elevated window blocks SendInput", 2, MemoryCategory::Error),
+            mk("err_cargo", "Clean target dir on lock errors", 4, MemoryCategory::Error),
+        ];
+
+        let turn1 = build_chat_system_prompt(&ChatSystemPromptParams {
+            variant: Some(SystemPromptVariant::ChatRemote),
+            soul: "You are Gestu.",
+            has_tools: true,
+            memory_enabled: true,
+            learning_memories: &learnings,
+            error_memories: &errors,
+            user_prompt: Some("Fix the Rust borrow error in cargo"),
+            ..Default::default()
+        });
+        let turn2 = build_chat_system_prompt(&ChatSystemPromptParams {
+            variant: Some(SystemPromptVariant::ChatRemote),
+            soul: "You are Gestu.",
+            has_tools: true,
+            memory_enabled: true,
+            learning_memories: &learnings,
+            error_memories: &errors,
+            user_prompt: Some("Open MSI Afterburner and inspect GPU fan curve"),
+            ..Default::default()
+        });
+        assert_eq!(
+            turn1, turn2,
+            "system prompt must remain byte-for-byte identical across different user prompts for KV-cache stability"
+        );
+
+        // Turn-specific recall still works via user-turn helper without mutating system prompt.
+        let recalled = format_turn_recalled_memories(
+            &learnings,
+            Some("Check MSI Afterburner GPU fan curve"),
+            None,
+            2,
+        )
+        .expect("recalled turn memories");
+        assert!(recalled.contains("zeta_afterburner"));
     }
 }

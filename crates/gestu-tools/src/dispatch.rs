@@ -158,10 +158,10 @@ fn is_shell_tool(canonical: &str) -> bool {
 
 /// Desktop GUI control & screen automation (`ToolPolicy::evaluate_builtin`
 /// treats every `desktop_*` id the same way). Note some `desktop_*` tools
-/// are `ReadOnly` effect (screenshot, active window, list windows, UI tree,
-/// clipboard read) — denied by id, not effect, under Safe / unattended-Standard,
-/// while `desktop_window`, `desktop_launch_app`, and `desktop_clipboard_write`
-/// are `World`.
+/// are `ReadOnly` effect (`desktop_observe`, screenshot, active window, list
+/// windows, UI tree, clipboard read) — denied by id, not effect, under Safe /
+/// unattended-Standard, while `desktop_act`, `desktop_window`,
+/// `desktop_launch_app`, and `desktop_clipboard_write` are `World`.
 fn is_desktop_tool(canonical: &str) -> bool {
     canonical.starts_with("desktop_")
 }
@@ -861,12 +861,15 @@ mod tests {
         assert!(enforce_tool(&std_unattended, "open_url", ToolEffect::World).is_err());
         assert!(enforce_tool(&std_unattended, "memory_store", ToolEffect::LocalState).is_ok());
 
-        // Windows OS window/app/clipboard tools: desktop_list_windows &
-        // desktop_clipboard_read (ReadOnly); desktop_window, desktop_launch_app &
+        // Windows OS window/app/clipboard/SoM/macro tools: desktop_observe,
+        // desktop_list_windows & desktop_clipboard_read (ReadOnly);
+        // desktop_act, desktop_window, desktop_launch_app &
         // desktop_clipboard_write (World).
         let std_attended = scope(SafetyPreset::Standard, false);
         let full_attended = scope(SafetyPreset::FullAccess, false);
         for (id, effect) in [
+            ("desktop_observe", ToolEffect::ReadOnly),
+            ("desktop_act", ToolEffect::World),
             ("desktop_list_windows", ToolEffect::ReadOnly),
             ("desktop_window", ToolEffect::World),
             ("desktop_launch_app", ToolEffect::World),
@@ -1017,6 +1020,10 @@ mod tests {
             "EXECUTE_SHELL_COMMAND",
             "execute_shell_command ",
             "Execute_Shell_Command",
+            "DESKTOP_OBSERVE",
+            "Desktop_Observe ",
+            "DESKTOP_ACT",
+            "Desktop_Act ",
             "DESKTOP_CLICK",
             "Desktop_Screenshot",
             "desktop_screenshot ",
@@ -1054,6 +1061,8 @@ mod tests {
         let exec = scoped_policy(inner, scope(SafetyPreset::Standard, true));
         for v in [
             "EXECUTE_SHELL_COMMAND",
+            "DESKTOP_OBSERVE",
+            "Desktop_Act",
             "Desktop_Click",
             "WEB_SEARCH",
             "FETCH_URL",
@@ -1124,16 +1133,22 @@ mod tests {
     async fn f4_all_builtins_classification_matrix_no_silent_allow() {
         let builtins = f4_all_builtins();
         // Tripwire: a newly added builtin must be classified by a human, not
-        // silently inherit an allow. UI Automation input, OS window/app
-        // management, and clipboard tools are desktop tools.
+        // silently inherit an allow. Set-of-Mark observation, compound macros,
+        // UI Automation input, OS window/app management, and clipboard tools
+        // are desktop tools.
         assert_eq!(
             builtins.len(),
-            111,
+            113,
             "builtin count changed — reclassify f4 matrix: {builtins:?}"
         );
         let effect_of: std::collections::HashMap<&str, ToolEffect> =
             builtins.iter().map(|(id, e)| (id.as_str(), *e)).collect();
 
+        assert_eq!(
+            effect_of.get("desktop_observe"),
+            Some(&ToolEffect::ReadOnly)
+        );
+        assert_eq!(effect_of.get("desktop_act"), Some(&ToolEffect::World));
         assert_eq!(effect_of.get("desktop_ui_action"), Some(&ToolEffect::World));
         assert_eq!(
             effect_of.get("desktop_list_windows"),
@@ -1281,8 +1296,10 @@ mod tests {
             deny(&safe_una, id);
             deny(&std_una, id);
         }
-        // desktop: screenshot/active-window/list-windows/clipboard-read are ReadOnly but denied by prefix.
+        // desktop: observe/screenshot/active-window/list-windows/clipboard-read are ReadOnly but denied by prefix.
         for id in [
+            "desktop_observe",
+            "desktop_act",
             "desktop_screenshot",
             "desktop_active_window",
             "desktop_list_windows",
@@ -2102,6 +2119,8 @@ mod tests {
         assert!(enforce_tool(&std_sc, "fs_write", ToolEffect::World).is_ok());
         let mut full_sub = scope(SafetyPreset::FullAccess, true);
         full_sub.depth = 1;
+        assert!(enforce_tool(&full_sub, "desktop_observe", ToolEffect::ReadOnly).is_err());
+        assert!(enforce_tool(&full_sub, "desktop_act", ToolEffect::World).is_err());
         assert!(enforce_tool(&full_sub, "desktop_click", ToolEffect::World).is_err());
         assert!(enforce_tool(&full_sub, "desktop_list_windows", ToolEffect::ReadOnly).is_err());
         assert!(enforce_tool(&full_sub, "desktop_window", ToolEffect::World).is_err());

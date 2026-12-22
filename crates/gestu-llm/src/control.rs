@@ -3,7 +3,7 @@ use crate::engine::SteeringQueue;
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 use tokio::sync::watch;
 
@@ -19,6 +19,7 @@ pub fn generation() -> u64 {
 #[derive(Clone)]
 pub struct Session {
     once: Option<Arc<std::sync::atomic::AtomicBool>>,
+    consecutive_no_change: Arc<AtomicU8>,
     pub id: String,
     pub generation: u64,
     pub lifetime: Arc<()>,
@@ -54,6 +55,7 @@ impl Session {
             cancel,
             steering,
             once: None,
+            consecutive_no_change: Arc::new(AtomicU8::new(0)),
             pixels: Default::default(),
             consumed: Default::default(),
             frames: Default::default(),
@@ -74,6 +76,13 @@ impl Session {
         self.lifetime = Arc::new(());
         self.id = uuid::Uuid::new_v4().to_string();
         self.generation = generation();
+        self.reset_no_change();
+    }
+    pub fn consecutive_no_change(&self) -> u8 {
+        self.consecutive_no_change.load(Ordering::Acquire)
+    }
+    pub fn reset_no_change(&self) {
+        self.consecutive_no_change.store(0, Ordering::Release);
     }
     pub fn keep_pixels(&self, key: &str, rgb: image::RgbImage) {
         const MAX: usize = 48 * 1024 * 1024;
@@ -153,7 +162,8 @@ pub fn is_control(name: &str) -> bool {
 /// UIA, or tab/page state without mutating OS or browser state.
 pub fn is_control_observation_call(name: &str, arguments: &str) -> bool {
     match name {
-        "desktop_screenshot"
+        "desktop_observe"
+        | "desktop_screenshot"
         | "desktop_ui_tree"
         | "desktop_active_window"
         | "desktop_list_windows"
@@ -180,11 +190,28 @@ pub fn is_control_observation_call(name: &str, arguments: &str) -> bool {
     }
 }
 
-/// Mutating desktop/browser control calls (including `desktop_window`,
-/// `desktop_launch_app`, mouse/keyboard input, UIA actions, and mutating
-/// browser actions) as opposed to read-only observations.
+/// Mutating desktop/browser control calls (including `desktop_act`,
+/// `desktop_window`, `desktop_launch_app`, mouse/keyboard input, UIA actions,
+/// and mutating browser actions) as opposed to read-only observations.
 pub fn is_mutating_control_call(name: &str, arguments: &str) -> bool {
     is_control(name) && !is_control_observation_call(name, arguments)
+}
+
+pub const NO_CHANGE_HINT_TIER_1: &str =
+    "No visible change detected: run desktop_observe to refresh marks";
+pub const NO_CHANGE_HINT_TIER_2: &str =
+    "2 consecutive no-change actions: switch modality — try desktop_ui_action, keyboard shortcut, or zoom crop instead of repeating the same click";
+pub const NO_CHANGE_HINT_TIER_3: &str =
+    "3+ no-change actions: stop retrying this target, inspect desktop_list_windows for focus/popups/UIPI elevation, and re-plan";
+
+/// Returns the tiered `_harness_hint` message for a consecutive no-change streak.
+pub fn no_change_loop_breaker_hint(consecutive_no_change: u8) -> Option<&'static str> {
+    match consecutive_no_change {
+        0 => None,
+        1 => Some(NO_CHANGE_HINT_TIER_1),
+        2 => Some(NO_CHANGE_HINT_TIER_2),
+        _ => Some(NO_CHANGE_HINT_TIER_3),
+    }
 }
 
 #[cfg(test)]
@@ -419,6 +446,83 @@ impl Session {
             sent.store(true, Ordering::Release);
         }
     }
+
+    /// 3-tier No-Change Loop Breaker for mutating `desktop_*` actions:
+    /// - Resets `consecutive_no_change` to `0` on any successful desktop observation
+    ///   (`desktop_observe`, `desktop_screenshot`, `desktop_list_windows`, etc.) or any
+    ///   mutating desktop outcome reporting a real visual/window change.
+    /// - Increments `consecutive_no_change` when a mutating desktop result JSON reports
+    ///   `no_visible_change == true` or (`visual_diff_pct < 0.05 && !window_changed`), and
+    ///   attaches `_harness_hint` guidance for tiers 1, 2, and 3+.
+    pub fn record_desktop_outcome(
+        &self,
+        call: &ToolCallRecord,
+        out: &mut ToolExecutionOutput,
+    ) -> Option<&'static str> {
+        if !call.name.starts_with("desktop_") {
+            return None;
+        }
+        if is_control_observation_call(&call.name, &call.arguments) {
+            if out.succeeded {
+                self.reset_no_change();
+            }
+            return None;
+        }
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&out.content) else {
+            return None;
+        };
+        if !val.is_object() {
+            return None;
+        }
+        let window_changed = val
+            .get("window_changed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let explicit_no_change = val
+            .get("no_visible_change")
+            .and_then(serde_json::Value::as_bool);
+        let visual_diff_pct = val
+            .get("visual_diff_pct")
+            .and_then(serde_json::Value::as_f64);
+        let visual_change = val
+            .get("visual_change")
+            .and_then(serde_json::Value::as_bool);
+
+        let reported_no_change = explicit_no_change == Some(true)
+            || (explicit_no_change != Some(false)
+                && visual_diff_pct.is_some_and(|pct| pct.is_finite() && pct < 0.05)
+                && !window_changed);
+        if reported_no_change {
+            let mut cur = self.consecutive_no_change.load(Ordering::Acquire);
+            let next = loop {
+                let next = cur.saturating_add(1);
+                match self.consecutive_no_change.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break next,
+                    Err(actual) => cur = actual,
+                }
+            };
+            if let Some(hint) = no_change_loop_breaker_hint(next) {
+                val["_harness_hint"] = json!(hint);
+                out.content = val.to_string();
+                return Some(hint);
+            }
+            return None;
+        }
+
+        let reported_real_change = explicit_no_change == Some(false)
+            || window_changed
+            || visual_diff_pct.is_some_and(|pct| pct.is_finite() && pct >= 0.05)
+            || visual_change == Some(true);
+        if reported_real_change {
+            self.reset_no_change();
+        }
+        None
+    }
 }
 #[cfg(test)]
 #[test]
@@ -488,7 +592,7 @@ pub(crate) async fn execute_ordered(
         .filter(|&&idx| {
             matches!(
                 calls[idx].name.as_str(),
-                "desktop_screenshot" | "browser_screenshot"
+                "desktop_observe" | "desktop_screenshot" | "browser_screenshot"
             )
         })
         .count();
@@ -518,11 +622,13 @@ pub(crate) async fn execute_ordered(
             let call = &calls[idx];
             let session = control_session.clone();
             async move {
-                if is_control(&call.name) {
-                    TURN.scope(session, exec.execute_tool(call)).await
+                let mut out = if is_control(&call.name) {
+                    TURN.scope(session.clone(), exec.execute_tool(call)).await
                 } else {
                     exec.execute_tool(call).await
-                }
+                };
+                session.record_desktop_outcome(call, &mut out);
+                out
             }
         }))
         .await;
@@ -561,7 +667,7 @@ pub(crate) async fn execute_ordered(
             blocked = true;
             continue;
         }
-        let out = if crate::control::is_control(&call.name) {
+        let mut out = if crate::control::is_control(&call.name) {
             if owner.is_none() {
                 owner = Some(crate::control::CONTROL_LOCK.lock().await);
             }
@@ -573,6 +679,7 @@ pub(crate) async fn execute_ordered(
             exec.execute_tool(call).await
         };
         control_session.record_click(call, &out);
+        control_session.record_desktop_outcome(call, &mut out);
         if !out.succeeded || receipt_text(&call.name, &call.arguments, &out).is_some() {
             blocked = true;
         }
@@ -851,5 +958,219 @@ mod ordering {
         assert_eq!(out[0].tool_call_id, "r0");
         assert_eq!(out[1].tool_call_id, "r1");
         assert_eq!(out[2].tool_call_id, "r2");
+    }
+
+    #[tokio::test]
+    async fn desktop_observe_is_readonly_and_desktop_act_is_mutating_after_failure() {
+        let _gen_read = TEST_GEN_LOCK.read().await;
+        assert!(is_control("desktop_observe"));
+        assert!(is_control("desktop_act"));
+        assert!(is_control_observation_call("desktop_observe", "{}"));
+        assert!(!is_mutating_control_call("desktop_observe", "{}"));
+        assert!(!is_control_observation_call("desktop_act", "{}"));
+        assert!(is_mutating_control_call("desktop_act", "{}"));
+
+        struct ActFailureExec(Mutex<Vec<String>>);
+        impl ToolExecutor for ActFailureExec {
+            fn tool_schemas(&self) -> Vec<crate::stream::ToolSchema> {
+                Vec::new()
+            }
+            fn is_write_tool(&self, name: &str) -> bool {
+                !is_control_observation_call(name, "{}")
+            }
+            fn execute_tool<'a>(
+                &'a self,
+                c: &'a ToolCallRecord,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecutionOutput> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    self.0.lock().unwrap().push(c.id.clone());
+                    let ok = c.id != "act0";
+                    ToolExecutionOutput {
+                        tool_call_id: c.id.clone(),
+                        tool_name: c.name.clone(),
+                        succeeded: ok,
+                        duration_ms: 1,
+                        content: if ok {
+                            json!({"success": true}).to_string()
+                        } else {
+                            json!({"success": false, "error": "Step failed"}).to_string()
+                        },
+                    }
+                })
+            }
+        }
+
+        let mk = |id: &str, name: &str| ToolCallRecord {
+            id: id.into(),
+            name: name.into(),
+            arguments: "{}".into(),
+            thought_signature: None,
+            responses_reasoning_items: None,
+        };
+        let calls = vec![
+            mk("act0", "desktop_act"),
+            mk("act1", "desktop_act"),
+            mk("obs0", "desktop_observe"),
+        ];
+        let exec = ActFailureExec(Mutex::new(Vec::new()));
+        let session = Session::new(None, None);
+        let results = execute_ordered(&session, &exec, &calls, &[0, 1, 2]).await;
+
+        assert!(!results[0].succeeded);
+        assert!(!results[1].succeeded);
+        assert!(results[1].content.contains("Sequence stopped"));
+        assert!(
+            results[2].succeeded,
+            "desktop_observe must never be blocked by Sequence stopped after a failed mutation"
+        );
+        assert_eq!(exec.0.into_inner().unwrap(), vec!["act0", "obs0"]);
+    }
+
+    #[tokio::test]
+    async fn three_tier_no_change_loop_breaker_escalates_and_resets_cleanly() {
+        let _gen_read = TEST_GEN_LOCK.read().await;
+        struct ScriptedExec(Mutex<std::collections::VecDeque<serde_json::Value>>);
+        impl ToolExecutor for ScriptedExec {
+            fn tool_schemas(&self) -> Vec<crate::stream::ToolSchema> {
+                Vec::new()
+            }
+            fn is_write_tool(&self, name: &str) -> bool {
+                !is_control_observation_call(name, "{}")
+            }
+            fn execute_tool<'a>(
+                &'a self,
+                c: &'a ToolCallRecord,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecutionOutput> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    let body = self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| json!({"success": true}));
+                    ToolExecutionOutput {
+                        tool_call_id: c.id.clone(),
+                        tool_name: c.name.clone(),
+                        succeeded: body["success"].as_bool().unwrap_or(true),
+                        duration_ms: 1,
+                        content: body.to_string(),
+                    }
+                })
+            }
+        }
+
+        let mk = |id: &str, name: &str| ToolCallRecord {
+            id: id.into(),
+            name: name.into(),
+            arguments: "{}".into(),
+            thought_signature: None,
+            responses_reasoning_items: None,
+        };
+        let exec = ScriptedExec(Mutex::new(std::collections::VecDeque::from([
+            // 1. Tier 1 via explicit no_visible_change == true
+            json!({"success": true, "no_visible_change": true, "visual_diff_pct": 0.0, "window_changed": false}),
+            // 2. Non-observing desktop_click without visual diff fields keeps streak at 1
+            json!({"success": true, "delivery": "inserted"}),
+            // 3. Tier 2 via visual_diff_pct < 0.05 && !window_changed (no explicit flag)
+            json!({"success": true, "visual_diff_pct": 0.02, "window_changed": false}),
+            // 4. Tier 3 via explicit no_visible_change == true
+            json!({"success": true, "no_visible_change": true}),
+            // 5. Tier 4 still emits Tier 3+ hint
+            json!({"success": true, "visual_diff_pct": 0.0, "window_changed": false}),
+            // 6. desktop_observe resets consecutive_no_change to 0
+            json!({"success": true, "frame_id": "f-fresh"}),
+            // 7. Fresh tier 1 after reset
+            json!({"success": true, "no_visible_change": true}),
+            // 8. Real visual change (visual_diff_pct >= 0.05) resets to 0
+            json!({"success": true, "visual_diff_pct": 3.4, "window_changed": false}),
+            // 9. Fresh tier 1 again
+            json!({"success": true, "no_visible_change": true}),
+            // 10. Window change resets to 0 even when visual_diff_pct < 0.05
+            json!({"success": true, "visual_diff_pct": 0.0, "window_changed": true}),
+        ])));
+
+        let mut session = Session::new(None, None);
+        assert_eq!(session.consecutive_no_change(), 0);
+
+        async fn run_one(
+            s: &Session,
+            exec_ref: &dyn ToolExecutor,
+            id: &str,
+            name: &str,
+        ) -> serde_json::Value {
+            let calls = vec![ToolCallRecord {
+                id: id.into(),
+                name: name.into(),
+                arguments: "{}".into(),
+                thought_signature: None,
+                responses_reasoning_items: None,
+            }];
+            let mut res = execute_ordered(s, exec_ref, &calls, &[0]).await;
+            let out = res.remove(0);
+            serde_json::from_str::<serde_json::Value>(&out.content).unwrap()
+        }
+
+        // Tier 1
+        let v1 = run_one(&session, &exec, "t1", "desktop_act").await;
+        assert_eq!(session.consecutive_no_change(), 1);
+        assert_eq!(v1["_harness_hint"], NO_CHANGE_HINT_TIER_1);
+
+        // Non-observing desktop_click does not change streak or attach hint
+        let v_noop = run_one(&session, &exec, "t1b", "desktop_click").await;
+        assert_eq!(session.consecutive_no_change(), 1);
+        assert!(v_noop.get("_harness_hint").is_none());
+
+        // Tier 2
+        let v2 = run_one(&session, &exec, "t2", "desktop_click").await;
+        assert_eq!(session.consecutive_no_change(), 2);
+        assert_eq!(v2["_harness_hint"], NO_CHANGE_HINT_TIER_2);
+
+        // Tier 3
+        let v3 = run_one(&session, &exec, "t3", "desktop_act").await;
+        assert_eq!(session.consecutive_no_change(), 3);
+        assert_eq!(v3["_harness_hint"], NO_CHANGE_HINT_TIER_3);
+
+        // Tier 4+ stays on Tier 3+ hint
+        let v4 = run_one(&session, &exec, "t4", "desktop_act").await;
+        assert_eq!(session.consecutive_no_change(), 4);
+        assert_eq!(v4["_harness_hint"], NO_CHANGE_HINT_TIER_3);
+
+        // Observation resets streak to 0
+        let v_obs = run_one(&session, &exec, "t5", "desktop_observe").await;
+        assert_eq!(session.consecutive_no_change(), 0);
+        assert!(v_obs.get("_harness_hint").is_none());
+
+        // Tier 1 again, then real visual diff resets to 0
+        let v6 = run_one(&session, &exec, "t6", "desktop_act").await;
+        assert_eq!(session.consecutive_no_change(), 1);
+        assert_eq!(v6["_harness_hint"], NO_CHANGE_HINT_TIER_1);
+
+        let v7 = run_one(&session, &exec, "t7", "desktop_act").await;
+        assert_eq!(session.consecutive_no_change(), 0);
+        assert!(v7.get("_harness_hint").is_none());
+
+        // Tier 1 again, then window_changed resets to 0
+        let v8 = run_one(&session, &exec, "t8", "desktop_act").await;
+        assert_eq!(session.consecutive_no_change(), 1);
+        assert_eq!(v8["_harness_hint"], NO_CHANGE_HINT_TIER_1);
+
+        let v9 = run_one(&session, &exec, "t9", "desktop_act").await;
+        assert_eq!(session.consecutive_no_change(), 0);
+        assert!(v9.get("_harness_hint").is_none());
+
+        // Renewing the session resets any active streak.
+        let mut fake_out = ToolExecutionOutput {
+            tool_call_id: "x".into(),
+            tool_name: "desktop_act".into(),
+            succeeded: true,
+            duration_ms: 1,
+            content: json!({"success": true, "no_visible_change": true}).to_string(),
+        };
+        session.record_desktop_outcome(&mk("x", "desktop_act"), &mut fake_out);
+        assert_eq!(session.consecutive_no_change(), 1);
+        session.renew();
+        assert_eq!(session.consecutive_no_change(), 0);
     }
 }

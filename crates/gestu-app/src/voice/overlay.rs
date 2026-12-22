@@ -1,10 +1,11 @@
 //! Desktop feedback is independent of the main window and the model runtime.
+mod agent_cursor;
 mod feed;
 mod native;
 mod pulse;
 use super::*;
 use gestu_storage::settings::AppSettings;
-use gestu_tools::activity::{self, Activity};
+use gestu_tools::activity::{self, Activity, CursorSpeed};
 pub(crate) use pulse::Meter;
 use pulse::Signal;
 use std::sync::Weak;
@@ -14,10 +15,22 @@ pub const PRIVATE: &str = "voice_ticker_private";
 pub const COMPACT: &str = "voice_ticker_compact";
 pub const AWAKE: &str = "voice_display_off_awake";
 pub const GLOW: &str = "control_edge_glow";
+pub const AGENT_CURSOR: &str = "agent_cursor_overlay";
+pub const AGENT_CURSOR_SPEED: &str = "agent_cursor_speed";
 pub const POSITION: &str = "voice_ticker_position";
 pub const OPACITY: &str = "voice_ticker_opacity";
 pub const SIZE: &str = "voice_ticker_text";
 pub const WIDTH: &str = "voice_ticker_width";
+
+#[allow(dead_code)]
+pub(crate) fn set_agent_cursor_speed(speed: CursorSpeed) {
+    activity::set_cursor_speed(speed);
+}
+
+#[allow(dead_code)]
+pub(crate) fn agent_cursor_speed() -> CursorSpeed {
+    activity::cursor_speed()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct View {

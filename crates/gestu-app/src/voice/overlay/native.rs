@@ -103,7 +103,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     }
     LRESULT(0)
 }
-struct Layer(HWND);
+pub(super) struct Layer(HWND);
 impl Drop for Layer {
     fn drop(&mut self) {
         unsafe {
@@ -112,7 +112,7 @@ impl Drop for Layer {
     }
 }
 impl Layer {
-    unsafe fn new(edge: bool) -> windows::core::Result<Self> {
+    pub(super) unsafe fn new(edge: bool) -> windows::core::Result<Self> {
         let mut opts = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
         if edge {
             opts |= WS_EX_TRANSPARENT;
@@ -138,7 +138,7 @@ impl Layer {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         Ok(Self(hwnd))
     }
-    unsafe fn hide(&self) {
+    pub(super) unsafe fn hide(&self) {
         let _ = ShowWindow(self.0, SW_HIDE);
     }
     unsafe fn set_click_through(&self, click_through: bool) -> bool {
@@ -170,7 +170,7 @@ impl Layer {
             false
         }
     }
-    unsafe fn present(&self, canvas: &Canvas, x: i32, y: i32, opacity: u8) {
+    pub(super) unsafe fn present(&self, canvas: &Canvas, x: i32, y: i32, opacity: u8) {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -207,13 +207,13 @@ impl Layer {
         }
     }
 }
-struct Canvas {
-    dc: HDC,
+pub(super) struct Canvas {
+    pub(super) dc: HDC,
     bm: HBITMAP,
     old: HGDIOBJ,
     ptr: *mut u32,
-    w: i32,
-    h: i32,
+    pub(super) w: i32,
+    pub(super) h: i32,
 }
 impl Drop for Canvas {
     fn drop(&mut self) {
@@ -225,7 +225,7 @@ impl Drop for Canvas {
     }
 }
 impl Canvas {
-    unsafe fn new(w: i32, h: i32) -> Option<Self> {
+    pub(super) unsafe fn new(w: i32, h: i32) -> Option<Self> {
         if w <= 0 || h <= 0 || (w as i64 * h as i64) > 8_000_000 {
             return None;
         }
@@ -258,11 +258,50 @@ impl Canvas {
             h,
         })
     }
-    unsafe fn pixels(&mut self) -> &mut [u32] {
+    pub(super) unsafe fn pixels(&mut self) -> &mut [u32] {
         std::slice::from_raw_parts_mut(self.ptr, (self.w * self.h) as usize)
     }
-    unsafe fn label(&self, text: &str, mut r: RECT, size: i32, bold: bool, rgb: u32) {
+    pub(super) unsafe fn label(&self, text: &str, mut r: RECT, size: i32, bold: bool, rgb: u32) {
         self.text(text, &mut r, size, bold, rgb, None);
+    }
+
+    pub(super) unsafe fn measure_label(&self, text: &str, size: i32, bold: bool) -> (i32, i32) {
+        if text.is_empty() {
+            return (0, 0);
+        }
+        let font = CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            if bold { 620 } else { 450 },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+        if font.is_invalid() {
+            return (0, 0);
+        }
+        let old = SelectObject(self.dc, font.into());
+        let mut s = text.encode_utf16().collect::<Vec<_>>();
+        let len = s.len();
+        s.extend_from_slice(&[0, 0]);
+        let mut r = RECT::default();
+        let h = DrawTextW(
+            self.dc,
+            &mut s[..len],
+            &mut r,
+            DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+        );
+        SelectObject(self.dc, old);
+        let _ = DeleteObject(font.into());
+        ((r.right - r.left).max(0), h.max(r.bottom - r.top).max(0))
     }
 
     unsafe fn text(
@@ -331,7 +370,7 @@ impl Canvas {
         measured
     }
 }
-unsafe fn monitor(pt: POINT) -> MONITORINFO {
+pub(super) unsafe fn monitor(pt: POINT) -> MONITORINFO {
     let h = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     let mut m = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -648,7 +687,7 @@ impl Aura {
             }
         }
     }
-    unsafe fn tick(&mut self, kind: Option<Activity>) -> bool {
+    unsafe fn tick(&mut self, kind: Option<Activity>, monitor_hint: Option<[i32; 4]>) -> bool {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(0.033);
         self.last = now;
@@ -673,10 +712,15 @@ impl Aura {
             return false;
         }
         let mut redraw = before.1 != self.warm;
-        if self.bands.is_empty() || DISPLAY.get() {
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            self.layout(monitor(pt).rcMonitor);
+        let hinted_bounds = hint_point(monitor_hint).map(|pt| monitor(pt).rcMonitor);
+        let monitor_changed = hinted_bounds.is_some_and(|r| r != self.bounds);
+        if self.bands.is_empty() || DISPLAY.get() || monitor_changed {
+            let bounds = hinted_bounds.unwrap_or_else(|| {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                monitor(pt).rcMonitor
+            });
+            self.layout(bounds);
             redraw = true;
         }
         if before.0 != self.amount || redraw {
@@ -706,6 +750,14 @@ impl Aura {
         self.amount != target || self.warm != color
     }
 }
+fn hint_point(monitor_hint: Option<[i32; 4]>) -> Option<POINT> {
+    let [x, y, w, h] = monitor_hint?;
+    Some(POINT {
+        x: x.saturating_add(w.max(0) / 2),
+        y: y.saturating_add(h.max(0) / 2),
+    })
+}
+
 fn approach(at: f32, to: f32, step: f32) -> f32 {
     if (at - to).abs() <= step {
         to
@@ -748,9 +800,12 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
         let mut shown = false;
         let mut click_through = false;
         let mut aura = Aura::new();
+        let mut agent_cursor = agent_cursor::AgentCursor::new();
         let mut awake = false;
         let mut next = Instant::now();
         let mut show_glow = true;
+        let mut show_agent_cursor = true;
+        let mut last_pref_speed: Option<activity::CursorSpeed> = None;
         let mut reveal = Reveal::default();
         let mut panel: Option<panel::Panel> = None;
         loop {
@@ -766,6 +821,9 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
                 break;
             };
             let activity = activity::current();
+            let cursor_snap = activity::cursor_visual_snapshot();
+            let hooks_armed = !LOCKED.get() && (cursor_snap.control_active || activity::input_active());
+            agent_cursor.sync_takeover_hooks(hooks_armed);
             let is_streaming = c.is_streaming.load(Ordering::Relaxed);
             let active_desktop_tool = has_active_desktop_tool(&c);
             let desired_click_through = should_click_through(activity, active_desktop_tool);
@@ -776,11 +834,15 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
                 let _ = ticker.set_click_through(desired_click_through);
                 click_through = desired_click_through;
             }
-            let changing = aura.tick(if show_glow && !LOCKED.get() {
-                activity
-            } else {
-                None
-            });
+            let changing = aura.tick(
+                if show_glow && !LOCKED.get() {
+                    activity
+                } else {
+                    None
+                },
+                cursor_snap.monitor_hint,
+            );
+            let cursor_active = agent_cursor.tick(&cursor_snap, show_agent_cursor && !LOCKED.get());
             let now = Instant::now();
             let level = c.capture.meter.level(now);
             let phase = if c.tts.is_speaking() {
@@ -822,6 +884,14 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
                 next = now + Duration::from_millis(170);
                 let prefs = c.settings.raw();
                 show_glow = prefs.get_bool(GLOW).unwrap_or(true);
+                show_agent_cursor = prefs.get_bool(AGENT_CURSOR).unwrap_or(true);
+                if let Some(raw_speed) = prefs.get_string(AGENT_CURSOR_SPEED)
+                    && let Some(speed) = activity::CursorSpeed::from_str_opt(&raw_speed)
+                    && last_pref_speed != Some(speed)
+                {
+                    activity::set_cursor_speed(speed);
+                    last_pref_speed = Some(speed);
+                }
                 let desired = c.voice_mode() && prefs.get_bool(AWAKE).unwrap_or(true);
                 if desired != awake {
                     let flags = if desired {
@@ -971,7 +1041,13 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
             drop(c);
             let _ = MsgWaitForMultipleObjectsEx(
                 None,
-                if changing || click_through || is_streaming || activity.is_some() {
+                if changing
+                    || cursor_active
+                    || hooks_armed
+                    || click_through
+                    || is_streaming
+                    || activity.is_some()
+                {
                     16
                 } else if animated {
                     24
@@ -1134,5 +1210,20 @@ mod tests {
             assert_eq!(GetWindowLongPtrW(layer.0, GWL_EXSTYLE) & flag, 0);
             assert!(!layer.set_click_through(false));
         }
+    }
+
+    #[test]
+    fn monitor_hint_resolves_point_and_rect_centers() {
+        assert_eq!(hint_point(None), None);
+        assert_eq!(hint_point(Some([1920, 400, 0, 0])), Some(POINT { x: 1920, y: 400 }));
+        assert_eq!(
+            hint_point(Some([100, 200, 300, 80])),
+            Some(POINT { x: 250, y: 240 })
+        );
+        // Negative width/height is clamped safely without moving backwards.
+        assert_eq!(
+            hint_point(Some([-500, 100, -40, -20])),
+            Some(POINT { x: -500, y: 100 })
+        );
     }
 }

@@ -34,8 +34,8 @@ impl ThinkingDepth {
     }
 
     pub fn from_wire(value: &str) -> Self {
-        match value.trim() {
-            "low" => Self::Low,
+        match value.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "low" => Self::Low,
             "medium" => Self::Medium,
             "high" => Self::High,
             "xhigh" | "max" => Self::Max,
@@ -780,5 +780,19 @@ mod think_tag_tests {
         }
         assert!(reasoning.is_empty());
         assert_eq!(text, sample);
+    }
+
+    #[test]
+    fn thinking_depth_parses_minimal_and_xhigh_wire_tokens() {
+        assert_eq!(ThinkingDepth::from_wire("minimal"), ThinkingDepth::Low);
+        assert_eq!(ThinkingDepth::from_wire("MINIMAL"), ThinkingDepth::Low);
+        assert_eq!(ThinkingDepth::from_wire("low"), ThinkingDepth::Low);
+        assert_eq!(ThinkingDepth::from_wire("medium"), ThinkingDepth::Medium);
+        assert_eq!(ThinkingDepth::from_wire("high"), ThinkingDepth::High);
+        assert_eq!(ThinkingDepth::from_wire("xhigh"), ThinkingDepth::Max);
+        assert_eq!(ThinkingDepth::from_wire("max"), ThinkingDepth::Max);
+        assert_eq!(ThinkingDepth::from_wire("none"), ThinkingDepth::Off);
+        assert_eq!(ThinkingDepth::from_wire("off"), ThinkingDepth::Off);
+        assert_eq!(ThinkingDepth::from_wire(""), ThinkingDepth::Default);
     }
 }

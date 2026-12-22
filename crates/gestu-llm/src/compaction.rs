@@ -516,8 +516,6 @@ impl PromptBudgetArbitrator {
         }
         let m = credentials.model_id.trim().to_ascii_lowercase();
         let base = m.rsplit('/').next().unwrap_or(&m);
-        // Managed proxy borrows the `meta` row for wire dialect only; its 192K BYOK cap must not
-        // clamp Managed Pro (1M) or Free/Lite (596K).
         if credentials.is_free_managed_route
             || base == "gestu-free-flash"
             || base == "gestu-lite-flash"
@@ -530,9 +528,8 @@ impl PromptBudgetArbitrator {
         {
             return 1_000_000;
         }
-        if let Some(limit) = service.request_input_token_limit {
-            return limit;
-        }
+        // BYOK users always get their model's full native context window (up to 1M / 2M);
+        // no artificial BYOK input-token caps are applied.
         if base.starts_with("grok-4-fast") {
             2_000_000
         } else if base.contains("gemini")
@@ -553,8 +550,9 @@ impl PromptBudgetArbitrator {
             || base.starts_with("llama-4-maverick")
             || base.starts_with("muse-ember")
             || base.starts_with("muse-wonder")
-            || base.starts_with("muse-spark-1.2")
-            || base.starts_with("muse-spark-1.3")
+            || base.starts_with("muse-spark")
+            || base.starts_with("muse-glimmer-1.5")
+            || service.id == "meta"
             || base.starts_with("nova-premier")
         {
             1_000_000
@@ -564,7 +562,6 @@ impl PromptBudgetArbitrator {
             || base.starts_with("grok-4-5")
             || base.starts_with("grok-4-6")
             || base.starts_with("grok-4-7")
-            || base.starts_with("muse-spark")
         {
             500_000
         } else if base.contains("gpt-5") || base.contains("gpt-6") {
@@ -594,17 +591,16 @@ impl PromptBudgetArbitrator {
             || base.starts_with("sonar-pro")
         {
             200_000
+        } else if base.starts_with("muse-glimmer") {
+            131_072
         } else {
             DEFAULT_REMOTE_CONTEXT_WINDOW
         }
     }
 
-    /// Returns the proactive compaction trigger threshold (80% managed, 85% local, 87% remote).
+    /// Returns the proactive compaction trigger threshold (80% managed, 85% local, 87% remote BYOK).
     pub fn compaction_threshold_for(service: &ServiceDef, credentials: &ServiceCredentials) -> f64 {
-        if credentials.is_managed_route
-            || credentials.is_free_managed_route
-            || service.request_input_token_limit.is_some()
-        {
+        if credentials.is_managed_route || credentials.is_free_managed_route {
             MANAGED_COMPACTION_THRESHOLD
         } else if crate::catalog::is_local_endpoint(service, credentials) {
             LOCAL_COMPACTION_THRESHOLD
@@ -1388,7 +1384,7 @@ mod tests {
         };
 
         assert!(
-            (PromptBudgetArbitrator::compaction_threshold_for(&meta, &plain) - 0.80).abs() < 1e-6
+            (PromptBudgetArbitrator::compaction_threshold_for(&meta, &plain) - 0.87).abs() < 1e-6
         );
         assert!(
             (PromptBudgetArbitrator::compaction_threshold_for(&openai, &managed) - 0.80).abs()
@@ -2072,7 +2068,7 @@ mod tests {
             ..Default::default()
         };
         let byok_meta = ServiceCredentials {
-            model_id: "muse-ember".into(),
+            model_id: "muse-ember-1.1".into(),
             ..Default::default()
         };
         assert_eq!(
@@ -2087,9 +2083,37 @@ mod tests {
             PromptBudgetArbitrator::resolve_context_window(&meta, &free_managed, None),
             596_000
         );
+        // All BYOK Meta Muse & DeepSeek-V4 models unlock full 1M context without artificial caps.
         assert_eq!(
             PromptBudgetArbitrator::resolve_context_window(&meta, &byok_meta, None),
-            crate::catalog::META_REQUEST_INPUT_TOKEN_LIMIT
+            1_000_000
         );
+        let openrouter = service_by_id("openrouter");
+        let fireworks = service_by_id("fireworksai");
+        let deepseek = service_by_id("deepseek");
+        for (svc, model) in [
+            (&meta, "muse-ember-1.0"),
+            (&meta, "muse-spark-1.3"),
+            (&meta, "muse-spark-1.1"),
+            (&meta, "muse-wonder-1.0"),
+            (&openrouter, "meta/muse-ember-1.1"),
+            (&openrouter, "meta/muse-spark-open"),
+            (&openrouter, "meta/muse-glimmer-1.5"),
+            (&fireworks, "accounts/fireworks/models/muse-spark-open"),
+            (&deepseek, "deepseek-v4"),
+            (&deepseek, "deepseek-flash"),
+            (&fireworks, "accounts/fireworks/models/deepseek-v4p1-flash-1017"),
+        ] {
+            let c = ServiceCredentials {
+                model_id: model.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                PromptBudgetArbitrator::resolve_context_window(svc, &c, None),
+                1_000_000,
+                "expected 1M context window for {}/{model}",
+                svc.id
+            );
+        }
     }
 }

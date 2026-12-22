@@ -7,7 +7,7 @@ use tokio::sync::watch;
 use tracing::warn;
 
 use crate::adapters::{StreamRequest, parse_retry_after_secs};
-use crate::catalog::{ReasoningEffortScale, ReasoningRequestMode, responses_endpoint};
+use crate::catalog::{ReasoningEffortScale, ReasoningRequestMode, ServiceDef, responses_endpoint};
 use crate::messages::{
     MAX_REQUEST_MESSAGE_CHARS, OpenAIMessage, OpenAIToolCall, build_openai_chained_messages,
     build_openai_responses_messages, cap_for_request, with_current_time,
@@ -70,45 +70,77 @@ where
     ))
 }
 
-async fn stream_responses_once<F>(
-    client: &Client,
+pub(crate) fn compute_prompt_cache_key(model_id: &str, system_prompt: Option<&str>) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    model_id.hash(&mut h);
+    if let Some(sys) = system_prompt {
+        sys.chars().take(1024).collect::<String>().hash(&mut h);
+    }
+    format!("gestu-{:016x}", h.finish())
+}
+
+fn supports_native_tool_output_images(service_id: &str) -> bool {
+    matches!(service_id, "openai" | "deepseek" | "meta")
+}
+
+fn resolve_responses_effort(
+    service: &ServiceDef,
+    model_id: &str,
+    thinking_effort: &str,
+) -> Option<String> {
+    let raw = thinking_effort.trim().to_ascii_lowercase();
+    let thinking = ThinkingDepth::from_wire(&raw);
+    let scale = ReasoningEffortScale::for_service_and_model(service.id, model_id);
+    if raw == "minimal" {
+        return Some(scale.minimal().to_string());
+    }
+    if raw == "xhigh" {
+        return Some(
+            scale
+                .xhigh()
+                .or_else(|| scale.max())
+                .unwrap_or_else(|| scale.high())
+                .to_string(),
+        );
+    }
+    if thinking == ThinkingDepth::Default
+        && let Some(pinned) = service.default_responses_effort
+    {
+        return Some(pinned.to_string());
+    }
+    if thinking == ThinkingDepth::Default && scale == ReasoningEffortScale::MetaMuseSpark13 {
+        return Some(scale.medium().to_string());
+    }
+    if thinking == ThinkingDepth::Off
+        && (service.reasoning_off_effort || scale.supports_off())
+        && scale != ReasoningEffortScale::MetaMuseSpark13
+    {
+        return Some("none".to_string());
+    }
+    let s = match thinking {
+        ThinkingDepth::Default | ThinkingDepth::Off => "",
+        ThinkingDepth::Low => scale.low(),
+        ThinkingDepth::Medium => scale.medium(),
+        ThinkingDepth::High => scale.high(),
+        ThinkingDepth::Max => scale.max().unwrap_or_else(|| scale.high()),
+    };
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn build_responses_body(
     req: &StreamRequest<'_>,
+    model_id: &str,
     previous_response_id: Option<&str>,
     include_reasoning_summary: bool,
-    cancel_rx: Option<&watch::Receiver<bool>>,
-    on_event: &mut F,
-) -> Result<StreamingChatResponse, LlmError>
-where
-    F: FnMut(StreamEvent) + Send,
-{
-    let model_id = if req.credentials.model_id.trim().is_empty() {
-        req.service.default_model.unwrap_or("").to_string()
-    } else {
-        req.credentials.model_id.trim().to_string()
-    };
-
+) -> Value {
     let thinking = ThinkingDepth::from_wire(&req.credentials.thinking_effort);
-    let scale = ReasoningEffortScale::for_service_and_model(req.service.id, &model_id);
-    let effort = if thinking == ThinkingDepth::Default
-        && let Some(pinned) = req.service.default_responses_effort
-    {
-        Some(pinned.to_string())
-    } else if thinking == ThinkingDepth::Off && req.service.reasoning_off_effort {
-        Some("none".to_string())
-    } else {
-        let s = match thinking {
-            ThinkingDepth::Default | ThinkingDepth::Off => "",
-            ThinkingDepth::Low => scale.low(),
-            ThinkingDepth::Medium => scale.medium(),
-            ThinkingDepth::High => scale.high(),
-            ThinkingDepth::Max => scale.max().unwrap_or_else(|| scale.high()),
-        };
-        if s.is_empty() {
-            None
-        } else {
-            Some(s.to_string())
-        }
-    };
+    let effort = resolve_responses_effort(req.service, model_id, &req.credentials.thinking_effort);
+    let embed_tool_images = supports_native_tool_output_images(req.service.id);
 
     let chained = previous_response_id.is_some() && req.service.previous_response_id;
     let prepped = with_current_time(
@@ -118,14 +150,14 @@ where
 
     let input_items = if chained {
         let tail = tail_after_last_response(&prepped);
-        let wire = build_openai_chained_messages(req.service, tail, &model_id);
-        build_chained_input(&wire)
+        let wire = build_openai_chained_messages(req.service, tail, model_id);
+        build_chained_input(&wire, embed_tool_images)
     } else {
         let wire = build_openai_responses_messages(
             req.service,
             &prepped,
             req.system_prompt,
-            &model_id,
+            model_id,
             !req.tools.is_empty(),
             thinking,
         );
@@ -138,6 +170,7 @@ where
             req.service.message_phase,
             req.service.typed_assistant_replay,
             replay_required,
+            embed_tool_images,
         )
     };
 
@@ -146,7 +179,7 @@ where
         "input": input_items,
     });
     if !model_id.is_empty() {
-        body["model"] = Value::String(model_id.clone());
+        body["model"] = Value::String(model_id.to_string());
     }
     if chained {
         if let Some(pid) = previous_response_id {
@@ -183,17 +216,38 @@ where
         body["tools"] = Value::Array(convert_tools(req.tools));
     }
 
-    // OpenAI Responses prompt caching: supply a stable prompt_cache_key scoped to model +
-    // static system prompt prefix so multi-turn coding sessions stay hot on the same cache shard.
-    if req.service.id == "openai" && !model_id.is_empty() {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        model_id.hash(&mut h);
-        if let Some(sys) = req.system_prompt {
-            sys.chars().take(1024).collect::<String>().hash(&mut h);
-        }
-        body["prompt_cache_key"] = Value::String(format!("gestu-{:016x}", h.finish()));
+    // OpenAI & Meta Responses prompt caching: supply a stable prompt_cache_key scoped to model +
+    // static system prompt prefix so multi-turn sessions stay hot on the same cache shard.
+    if matches!(req.service.id, "openai" | "meta") && !model_id.is_empty() {
+        body["prompt_cache_key"] = Value::String(compute_prompt_cache_key(model_id, req.system_prompt));
     }
+
+    body
+}
+
+async fn stream_responses_once<F>(
+    client: &Client,
+    req: &StreamRequest<'_>,
+    previous_response_id: Option<&str>,
+    include_reasoning_summary: bool,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    on_event: &mut F,
+) -> Result<StreamingChatResponse, LlmError>
+where
+    F: FnMut(StreamEvent) + Send,
+{
+    let model_id = if req.credentials.model_id.trim().is_empty() {
+        req.service.default_model.unwrap_or("").to_string()
+    } else {
+        req.credentials.model_id.trim().to_string()
+    };
+
+    let body = build_responses_body(
+        req,
+        &model_id,
+        previous_response_id,
+        include_reasoning_summary,
+    );
 
     let url = responses_endpoint(req.service, req.credentials);
     let key = req.credentials.api_key.trim();
@@ -611,7 +665,97 @@ fn replayable_item_from_output(item: &Value) -> Option<Map<String, Value>> {
     Some(kept)
 }
 
-fn build_chained_input(messages: &[OpenAIMessage]) -> Value {
+fn is_synthetic_inline_screenshot_note(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("Desktop view.")
+        || trimmed.starts_with("Browser view")
+        || trimmed.starts_with("Inline image attached from fs_read.")
+}
+
+fn try_fold_inline_screenshot_into_tool_outputs(
+    items: &mut [Value],
+    msg: &OpenAIMessage,
+) -> bool {
+    if msg.role != "user" {
+        return false;
+    }
+    let Some(Value::Array(parts)) = msg.content.as_ref() else {
+        return false;
+    };
+    let converted = convert_user_content(Some(&Value::Array(parts.clone())));
+    let mut image_parts = Vec::new();
+    let mut note_parts = Vec::new();
+    for p in converted {
+        match p.get("type").and_then(|v| v.as_str()) {
+            Some("input_image") => image_parts.push(p),
+            Some("input_text") => {
+                if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                    note_parts.push(t.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if image_parts.is_empty() {
+        return false;
+    }
+    let combined_note = note_parts.join("\n");
+    if !is_synthetic_inline_screenshot_note(&combined_note) {
+        return false;
+    }
+
+    // Find the trailing contiguous run of `function_call_output` items.
+    let mut run_start = items.len();
+    while run_start > 0
+        && items[run_start - 1]
+            .get("type")
+            .and_then(|v| v.as_str())
+            == Some("function_call_output")
+    {
+        run_start -= 1;
+    }
+    if run_start == items.len() {
+        return false;
+    }
+
+    // Prefer the earliest string-output tool in the run that references `_inline_image_path`,
+    // falling back to the last string-output tool in the run.
+    let target_idx = (run_start..items.len())
+        .find(|&i| {
+            items[i]
+                .get("output")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("_inline_image_path"))
+        })
+        .or_else(|| {
+            (run_start..items.len())
+                .rev()
+                .find(|&i| items[i].get("output").is_some_and(|v| v.is_string()))
+        });
+
+    let Some(idx) = target_idx else {
+        return false;
+    };
+    let tool_text = items[idx]
+        .get("output")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let merged_text = if combined_note.trim().is_empty() {
+        tool_text
+    } else if tool_text.is_empty() {
+        combined_note
+    } else {
+        format!("{tool_text}\n{combined_note}")
+    };
+    let mut out_parts = Vec::with_capacity(1 + image_parts.len());
+    out_parts.push(json!({ "type": "input_text", "text": merged_text }));
+    out_parts.extend(image_parts);
+    items[idx]["output"] = Value::Array(out_parts);
+    true
+}
+
+fn build_chained_input(messages: &[OpenAIMessage], embed_tool_images: bool) -> Value {
     let mut items = Vec::new();
     for msg in messages {
         if msg.role == "tool" {
@@ -629,6 +773,9 @@ fn build_chained_input(messages: &[OpenAIMessage]) -> Value {
                 }
             }
         } else {
+            if embed_tool_images && try_fold_inline_screenshot_into_tool_outputs(&mut items, msg) {
+                continue;
+            }
             let content = convert_user_content(msg.content.as_ref());
             if !content.is_empty() {
                 items.push(json!({ "role": msg.role, "content": content }));
@@ -644,6 +791,7 @@ fn build_replay_input(
     message_phase: bool,
     typed_assistant_replay: bool,
     reasoning_replay_required: bool,
+    embed_tool_images: bool,
 ) -> Value {
     let mut items = Vec::new();
     let mut idx = 0;
@@ -767,6 +915,11 @@ fn build_replay_input(
                 }
             }
             _ => {
+                if embed_tool_images && try_fold_inline_screenshot_into_tool_outputs(&mut items, msg)
+                {
+                    idx += 1;
+                    continue;
+                }
                 let content = convert_user_content(msg.content.as_ref());
                 if !content.is_empty() {
                     items.push(json!({ "role": msg.role, "content": content }));
@@ -858,10 +1011,21 @@ fn function_call_input_item(c: &OpenAIToolCall) -> Value {
 }
 
 fn function_call_output_item(msg: &OpenAIMessage) -> Value {
+    let output = match msg.content.as_ref() {
+        Some(Value::Array(parts)) => {
+            let converted = convert_user_content(Some(&Value::Array(parts.clone())));
+            if converted.is_empty() {
+                Value::String(String::new())
+            } else {
+                Value::Array(converted)
+            }
+        }
+        _ => Value::String(assistant_text(msg)),
+    };
     json!({
         "type": "function_call_output",
         "call_id": msg.tool_call_id.as_deref().unwrap_or(""),
-        "output": assistant_text(msg),
+        "output": output,
     })
 }
 
@@ -882,11 +1046,15 @@ fn convert_user_content(content: Option<&Value>) -> Vec<Value> {
                     .get("text")
                     .and_then(|v| v.as_str())
                     .map(|t| json!({ "type": "input_text", "text": t })),
-                Some("image_url") => part
-                    .get("image_url")
-                    .and_then(|v| v.get("url"))
-                    .and_then(|v| v.as_str())
-                    .map(|u| json!({ "type": "input_image", "image_url": u })),
+                Some("image_url") => part.get("image_url").and_then(|v| {
+                    let url = v.get("url").and_then(|u| u.as_str())?;
+                    let detail = v.get("detail").and_then(|d| d.as_str()).unwrap_or("high");
+                    Some(json!({
+                        "type": "input_image",
+                        "image_url": url,
+                        "detail": detail,
+                    }))
+                }),
                 Some("file") => part.get("file").map(|f| {
                     json!({
                         "type": "input_file",
@@ -958,7 +1126,7 @@ mod tests {
             true,
             ThinkingDepth::High,
         );
-        let input = build_replay_input(&wire, false, false, false, true);
+        let input = build_replay_input(&wire, false, false, false, true, true);
         let items = input.as_array().expect("input array");
 
         // Must retain structured function_call + function_call_output with exact call_id
@@ -1053,7 +1221,7 @@ mod tests {
             true,
             ThinkingDepth::Default,
         );
-        let input = build_replay_input(&wire, false, false, false, true);
+        let input = build_replay_input(&wire, false, false, false, true, true);
         let items = input.as_array().expect("input array");
 
         let reasoning_item = items
@@ -1074,5 +1242,126 @@ mod tests {
             .count();
         assert_eq!(call_count, 2);
         assert_eq!(out_count, 2);
+    }
+
+    #[test]
+    fn responses_sends_meta_prompt_cache_key_high_detail_and_native_tool_output_images() {
+        use crate::stream::ServiceCredentials;
+        use gestu_storage::models::Attachment;
+
+        let meta = service_by_id("meta");
+        let deepseek = service_by_id("deepseek");
+        let shot = Attachment {
+            file_name: Some("desktop_screenshot.jpg".into()),
+            mime_type: "image/jpeg".into(),
+            size_bytes: 4,
+            data: "AAAA".into(),
+            uri: None,
+        };
+        let history = vec![
+            make_msg(
+                ChatRole::User,
+                vec![MessagePart::Text("Inspect Task Manager".into())],
+            ),
+            make_msg(
+                ChatRole::Assistant,
+                vec![MessagePart::ToolCall {
+                    id: "call_obs_1".into(),
+                    name: "desktop_observe".into(),
+                    arguments: "{}".into(),
+                    thought_signature: None,
+                    responses_reasoning_items: None,
+                }],
+            ),
+            make_msg(
+                ChatRole::Tool,
+                vec![MessagePart::ToolResult {
+                    tool_call_id: Some("call_obs_1".into()),
+                    tool_name: Some("desktop_observe".into()),
+                    content: r#"{"ok":true,"_inline_image_path":"gestu-frame:1.jpg"}"#.into(),
+                    duration_ms: Some(15),
+                }],
+            ),
+            ChatMessage {
+                attachments: vec![shot],
+                status_note: true,
+                ..make_msg(
+                    ChatRole::User,
+                    vec![MessagePart::Text(
+                        "Desktop view. Use its frame_id and coord_space='screenshot'.".into(),
+                    )],
+                )
+            },
+        ];
+
+        // Meta Responses sends prompt_cache_key, pins Default effort to "medium", and embeds
+        // input_image (with detail: "high") directly inside function_call_output.
+        let meta_creds = ServiceCredentials {
+            api_key: "sk-meta".into(),
+            model_id: "muse-ember-1.1".into(),
+            ..Default::default()
+        };
+        let meta_req = StreamRequest {
+            service: &meta,
+            credentials: &meta_creds,
+            messages: &history,
+            system_prompt: Some("You are Gestu."),
+            tools: &[],
+            previous_response_id: None,
+            request_timeout: None,
+        };
+        let meta_body = build_responses_body(&meta_req, "muse-ember-1.1", None, true);
+        assert!(
+            meta_body["prompt_cache_key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("gestu-")),
+            "expected prompt_cache_key for Meta: {meta_body}"
+        );
+        assert_eq!(meta_body["reasoning"]["effort"], json!("medium"));
+
+        let items = meta_body["input"].as_array().expect("input array");
+        let fco = items
+            .iter()
+            .find(|it| it.get("type") == Some(&json!("function_call_output")))
+            .expect("function_call_output item");
+        let out_arr = fco["output"]
+            .as_array()
+            .expect("native array output with embedded input_image");
+        assert!(out_arr.iter().any(|p| {
+            p.get("type") == Some(&json!("input_image")) && p.get("detail") == Some(&json!("high"))
+        }));
+        // Synthetic inline screenshot user message was folded natively — only the initial user turn remains.
+        let user_count = items
+            .iter()
+            .filter(|it| it.get("role") == Some(&json!("user")))
+            .count();
+        assert_eq!(user_count, 1, "must not leave synthetic user message after folding: {items:?}");
+
+        // Effort token verification across Meta Muse & DeepSeek.
+        assert_eq!(
+            resolve_responses_effort(&meta, "muse-ember-1.1", "minimal").as_deref(),
+            Some("minimal")
+        );
+        assert_eq!(
+            resolve_responses_effort(&meta, "muse-ember-1.1", "xhigh").as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            resolve_responses_effort(&meta, "muse-ember-1.1", "max").as_deref(),
+            Some("max")
+        );
+        assert_eq!(
+            resolve_responses_effort(&meta, "muse-ember-1.1", "off"),
+            None,
+            "must never send 'none' to always-on Meta Muse"
+        );
+        assert_eq!(
+            resolve_responses_effort(&deepseek, "deepseek-v4", "minimal").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            resolve_responses_effort(&deepseek, "deepseek-v4", "off").as_deref(),
+            Some("none")
+        );
     }
 }

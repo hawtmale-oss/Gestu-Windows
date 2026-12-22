@@ -557,27 +557,33 @@ impl ToolRegistry {
             let mut accepted = 0;
             for name in names.iter().filter_map(Value::as_str) {
                 let id = resolve_tool_alias(name.trim());
-                let deferred = if let Some(t) = self.builtin.iter().find(|t| t.id() == id) {
-                    if !self.builtin_visible(t.as_ref()) {
-                        unavailable[name] = if self.is_tool_enabled(id) {
-                            "policy_denied"
-                        } else {
-                            "disabled"
+                let (deferred, track_loaded) =
+                    if let Some(t) = self.builtin.iter().find(|t| t.id() == id) {
+                        if !self.builtin_visible(t.as_ref()) {
+                            unavailable[name] = if self.is_tool_enabled(id) {
+                                "policy_denied"
+                            } else {
+                                "disabled"
+                            }
+                            .into();
+                            continue;
                         }
-                        .into();
+                        let local_deferred = local && !LOCAL_CORE_BUILTIN_TOOLS.contains(&id);
+                        let profile_deferred = !is_desktop_harness_core_builtin(id);
+                        (local_deferred, local_deferred || profile_deferred)
+                    } else if mcp.iter().any(|t| t.id == id) {
+                        (defer_mcp, defer_mcp)
+                    } else {
+                        // A denied private server must be indistinguishable from an absent one.
+                        unavailable[name] = "unsupported".into();
                         continue;
-                    }
-                    local && !LOCAL_CORE_BUILTIN_TOOLS.contains(&id)
-                } else if mcp.iter().any(|t| t.id == id) {
-                    defer_mcp
-                } else {
-                    // A denied private server must be indistinguishable from an absent one.
-                    unavailable[name] = "unsupported".into();
-                    continue;
-                };
+                    };
                 accepted += 1;
-                if deferred && loaded.insert(id.to_owned()) {
-                    count += 1;
+                if track_loaded {
+                    let inserted = loaded.insert(id.to_owned());
+                    if deferred && inserted {
+                        count += 1;
+                    }
                 }
             }
             let mut result = json!({"success":accepted > 0, "newly_loaded":count,
@@ -841,7 +847,8 @@ impl ToolRegistry {
             let job = tool.execute(args.clone(), &self.context);
             let reading = matches!(
                 resolved_name,
-                "desktop_screenshot"
+                "desktop_observe"
+                    | "desktop_screenshot"
                     | "desktop_ui_tree"
                     | "desktop_active_window"
                     | "desktop_list_windows"
@@ -1013,6 +1020,142 @@ impl ToolRegistry {
         }
     }
 
+    fn build_builtin_schema(&self, t: &dyn Tool) -> ToolSchema {
+        let mut schema = t.schema();
+        let surface = match t.id() {
+            "desktop_click" => Some("desktop"),
+            "browser_click" => Some("browser"),
+            _ => None,
+        };
+        if let Some(surface) = surface
+            && !self.is_tool_enabled(&format!("{surface}_screenshot"))
+            && let Some(props) = schema.parameters["properties"].as_object_mut()
+        {
+            for key in ["frame_id", "observe", "coord_space", "track"] {
+                props.remove(key);
+            }
+            if surface == "browser" {
+                // Coordinate browser input otherwise defaults to screenshot pixels.
+                props.insert(
+                    "coord_space".into(),
+                    serde_json::json!({"type":"string","enum":["viewport"]}),
+                );
+            }
+        }
+        if t.id() == "desktop_click" && !self.is_tool_enabled("desktop_ui_tree") {
+            if let Some(props) = schema.parameters["properties"].as_object_mut() {
+                for key in ["window_id", "window_title", "target", "role", "expect_text"] {
+                    props.remove(key);
+                }
+            }
+            schema.description =
+                "Click a Windows point using screen or captured image coordinates.".into();
+        }
+        schema
+    }
+
+    fn find_tools_schema() -> ToolSchema {
+        ToolSchema {
+            name: "find_tools".into(),
+            description: "Search eligible tools. Pass next_offset as offset to continue.".into(),
+            parameters: json!({
+                "type":"object", "properties":{
+                    "query":{"type":"string"},
+                    "offset":{"type":"integer","minimum":0},
+                    "limit":{"type":"integer","minimum":1,"maximum":8}
+                }
+            }),
+        }
+    }
+
+    fn load_tools_schema() -> ToolSchema {
+        ToolSchema {
+            name: "load_tools".into(),
+            description: "Load deferred built-in or MCP tools by name so their full schemas become available on the next step.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "names": { "type": "array", "minItems":1, "maxItems":8, "items": { "type": "string", "maxLength":128 } }
+                },
+                "required": ["names"]
+            }),
+        }
+    }
+
+    /// Returns tool schemas tailored to the requested [`ToolProfile`].
+    pub fn tool_schemas_for_profile(&self, profile: ToolProfile) -> Vec<ToolSchema> {
+        match profile {
+            ToolProfile::Full => self.tool_schemas_for(false),
+            ToolProfile::LocalCore => self.tool_schemas_for(true),
+            ToolProfile::DesktopHarness => self.desktop_harness_tool_schemas(),
+        }
+    }
+
+    /// Returns the lean Desktop Control Harness toolset: all visible `desktop_*` tools
+    /// (with `desktop_observe` and `desktop_act` first) plus `read_result`, `calculate`,
+    /// `find_tools`, and `load_tools`, deferring `execute_shell_command` and other non-desktop
+    /// tools behind `load_tools`.
+    pub fn desktop_harness_tool_schemas(&self) -> Vec<ToolSchema> {
+        let mcp = read_recover(&self.mcp_tools);
+        let loaded = read_recover(&self.loaded_mcp_names);
+        let mut schemas = Vec::new();
+        let mut included: HashSet<&'static str> = HashSet::new();
+
+        for &id in DESKTOP_PRIORITY_TOOL_ORDER {
+            if let Some(t) = self.builtin.iter().find(|t| t.id() == id)
+                && self.builtin_visible(t.as_ref())
+            {
+                schemas.push(self.build_builtin_schema(t.as_ref()));
+                included.insert(t.id());
+            }
+        }
+        for t in &self.builtin {
+            let id = t.id();
+            if id.starts_with("desktop_")
+                && !included.contains(id)
+                && self.builtin_visible(t.as_ref())
+            {
+                schemas.push(self.build_builtin_schema(t.as_ref()));
+                included.insert(id);
+            }
+        }
+        for id in ["read_result", "calculate"] {
+            if let Some(t) = self.builtin.iter().find(|t| t.id() == id)
+                && !included.contains(t.id())
+                && self.builtin_visible(t.as_ref())
+            {
+                schemas.push(self.build_builtin_schema(t.as_ref()));
+                included.insert(t.id());
+            }
+        }
+
+        let mut has_deferred_builtin = false;
+        for t in &self.builtin {
+            let id = t.id();
+            if included.contains(id) || !self.builtin_visible(t.as_ref()) {
+                continue;
+            }
+            if loaded.contains(id) {
+                schemas.push(self.build_builtin_schema(t.as_ref()));
+                included.insert(id);
+            } else {
+                has_deferred_builtin = true;
+            }
+        }
+
+        let allowed_mcp: Vec<_> = mcp.iter().filter(|t| self.mcp_visible(t)).collect();
+        if !allowed_mcp.is_empty() || has_deferred_builtin {
+            schemas.push(Self::find_tools_schema());
+            schemas.push(Self::load_tools_schema());
+        }
+        for t in allowed_mcp {
+            if loaded.contains(&t.id) {
+                schemas.push(t.schema.clone());
+            }
+        }
+        schemas
+    }
+
     fn record_trust(&self, tool_name: &str, succeeded: bool) {
         self.context.trust_ledger.append(TrustLedgerEntry {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1042,10 +1185,68 @@ impl ToolRegistry {
     }
 }
 
+/// Tool schema selection profile for [`ToolRegistry::tool_schemas_for_profile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolProfile {
+    /// Full set of visible built-in tools (remote/cloud default).
+    Full,
+    /// Compact core built-in subset for on-device local models (`LOCAL_CORE_BUILTIN_TOOLS`).
+    LocalCore,
+    /// Lean desktop-control profile: all `desktop_*` tools (`desktop_observe` and `desktop_act`
+    /// first) plus `read_result`, `calculate`, `find_tools`, and `load_tools`, with
+    /// `execute_shell_command` and other non-desktop tools deferred behind `load_tools`.
+    DesktopHarness,
+}
+
+/// Priority ordering for Windows desktop GUI control tools so Set-of-Mark observation
+/// (`desktop_observe`) and compound macros (`desktop_act`) always appear first, ahead of
+/// `execute_shell_command`.
+pub const DESKTOP_PRIORITY_TOOL_ORDER: &[&str] = &[
+    "desktop_observe",
+    "desktop_act",
+    "desktop_launch_app",
+    "desktop_list_windows",
+    "desktop_window",
+    "desktop_ui_tree",
+    "desktop_ui_action",
+    "desktop_click",
+    "desktop_type_text",
+    "desktop_press_keys",
+    "desktop_scroll",
+    "desktop_drag",
+    "desktop_move_mouse",
+    "desktop_active_window",
+    "desktop_screenshot",
+    "desktop_clipboard_read",
+    "desktop_clipboard_write",
+];
+
+fn is_desktop_harness_core_builtin(id: &str) -> bool {
+    id.starts_with("desktop_") || matches!(id, "read_result" | "calculate")
+}
+
 /// Compact core built-in tools preloaded for on-device local models. Keeps message #1 prompt
-/// overhead under ~2K tokens (fitting 4K/8K/16K/32K local contexts cleanly) while leaving all
-/// remaining built-in tools discoverable and loadable on demand via `find_tools` + `load_tools`.
+/// overhead under ~2K tokens (fitting 4K/8K/16K/32K local contexts cleanly) while placing
+/// desktop GUI control tools ahead of `execute_shell_command` and leaving all remaining built-in
+/// tools discoverable and loadable on demand via `find_tools` + `load_tools`.
 pub const LOCAL_CORE_BUILTIN_TOOLS: &[&str] = &[
+    "desktop_observe",
+    "desktop_act",
+    "desktop_launch_app",
+    "desktop_list_windows",
+    "desktop_window",
+    "desktop_ui_tree",
+    "desktop_ui_action",
+    "desktop_click",
+    "desktop_type_text",
+    "desktop_press_keys",
+    "desktop_scroll",
+    "desktop_drag",
+    "desktop_move_mouse",
+    "desktop_active_window",
+    "desktop_screenshot",
+    "desktop_clipboard_read",
+    "desktop_clipboard_write",
     "get_current_time",
     "calculate",
     "web_search",
@@ -1072,21 +1273,6 @@ pub const LOCAL_CORE_BUILTIN_TOOLS: &[&str] = &[
     "browser_type",
     "browser_scroll",
     "browser_tabs",
-    "desktop_list_windows",
-    "desktop_window",
-    "desktop_launch_app",
-    "desktop_active_window",
-    "desktop_ui_tree",
-    "desktop_ui_action",
-    "desktop_click",
-    "desktop_move_mouse",
-    "desktop_drag",
-    "desktop_scroll",
-    "desktop_press_keys",
-    "desktop_type_text",
-    "desktop_screenshot",
-    "desktop_clipboard_read",
-    "desktop_clipboard_write",
     "todo_write",
     "read_result",
 ];
@@ -1114,69 +1300,16 @@ impl ToolExecutor for ToolRegistry {
                 }
                 keep
             })
-            .map(|t| {
-                let mut schema = t.schema();
-                let surface = match t.id() {
-                    "desktop_click" => Some("desktop"),
-                    "browser_click" => Some("browser"),
-                    _ => None,
-                };
-                if let Some(surface) = surface
-                    && !self.is_tool_enabled(&format!("{surface}_screenshot"))
-                    && let Some(props) = schema.parameters["properties"].as_object_mut()
-                {
-                    for key in ["frame_id", "observe", "coord_space", "track"] {
-                        props.remove(key);
-                    }
-                    if surface == "browser" {
-                        // Coordinate browser input otherwise defaults to screenshot pixels.
-                        props.insert(
-                            "coord_space".into(),
-                            serde_json::json!({"type":"string","enum":["viewport"]}),
-                        );
-                    }
-                }
-                if t.id() == "desktop_click" && !self.is_tool_enabled("desktop_ui_tree") {
-                    if let Some(props) = schema.parameters["properties"].as_object_mut() {
-                        for key in ["window_id", "window_title", "target", "role", "expect_text"] {
-                            props.remove(key);
-                        }
-                    }
-                    schema.description =
-                        "Click a Windows point using screen or captured image coordinates.".into();
-                }
-                schema
-            })
+            .map(|t| self.build_builtin_schema(t.as_ref()))
             .collect();
 
         let allowed_mcp: Vec<_> = mcp.iter().filter(|t| self.mcp_visible(t)).collect();
         let defer_mcp = allowed_mcp.len() > 8 || (is_local && !allowed_mcp.is_empty());
         if !allowed_mcp.is_empty() || has_deferred_builtin {
-            schemas.push(ToolSchema {
-                name: "find_tools".into(),
-                description: "Search eligible tools. Pass next_offset as offset to continue."
-                    .into(),
-                parameters: json!({
-                    "type":"object", "properties":{
-                        "query":{"type":"string"},
-                        "offset":{"type":"integer","minimum":0},
-                        "limit":{"type":"integer","minimum":1,"maximum":8}
-                    }
-                }),
-            });
+            schemas.push(Self::find_tools_schema());
         }
         if defer_mcp || has_deferred_builtin {
-            schemas.push(ToolSchema {
-                name: "load_tools".into(),
-                description: "Load deferred built-in or MCP tools by name so their full schemas become available on the next step.".into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "names": { "type": "array", "minItems":1, "maxItems":8, "items": { "type": "string", "maxLength":128 } }
-                    },
-                    "required": ["names"]
-                }),
-            });
+            schemas.push(Self::load_tools_schema());
         }
         for t in allowed_mcp {
             if !defer_mcp || loaded.contains(&t.id) {
@@ -3033,25 +3166,23 @@ mod tests {
                 "core interactive browser tool `{core_browser}` must be preloaded for local models"
             );
         }
-        for core_desktop in [
-            "desktop_list_windows",
-            "desktop_window",
-            "desktop_launch_app",
-            "desktop_active_window",
-            "desktop_ui_tree",
-            "desktop_ui_action",
-            "desktop_click",
-            "desktop_move_mouse",
-            "desktop_drag",
-            "desktop_scroll",
-            "desktop_press_keys",
-            "desktop_type_text",
-            "desktop_screenshot",
-            "desktop_clipboard_read",
-            "desktop_clipboard_write",
-        ] {
+        let shell_core_idx = LOCAL_CORE_BUILTIN_TOOLS
+            .iter()
+            .position(|&id| id == "execute_shell_command")
+            .expect("execute_shell_command in LOCAL_CORE_BUILTIN_TOOLS");
+        for core_desktop in DESKTOP_PRIORITY_TOOL_ORDER {
+            let desktop_core_idx = LOCAL_CORE_BUILTIN_TOOLS
+                .iter()
+                .position(|id| id == core_desktop)
+                .unwrap_or_else(|| {
+                    panic!("core desktop OS tool `{core_desktop}` missing from LOCAL_CORE_BUILTIN_TOOLS")
+                });
             assert!(
-                local_schemas.iter().any(|s| s.name == core_desktop),
+                desktop_core_idx < shell_core_idx,
+                "core desktop tool `{core_desktop}` (idx {desktop_core_idx}) must appear before execute_shell_command (idx {shell_core_idx})"
+            );
+            assert!(
+                local_schemas.iter().any(|s| s.name == *core_desktop),
                 "core desktop OS tool `{core_desktop}` must be preloaded for local models"
             );
         }
@@ -3191,6 +3322,73 @@ mod tests {
         let restored: HashSet<String> = reg.tool_schemas().into_iter().map(|s| s.name).collect();
         assert!(restored.contains("memory_store"));
         assert!(restored.contains("memory_log"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn desktop_harness_profile_prioritizes_observe_act_and_defers_shell() {
+        let tmp = tempfile_dir("desktop_harness_profile");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_tool_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+
+        let schemas = reg.desktop_harness_tool_schemas();
+        let via_profile = reg.tool_schemas_for_profile(ToolProfile::DesktopHarness);
+        let names: Vec<String> = schemas.iter().map(|s| s.name.clone()).collect();
+        let profile_names: Vec<String> = via_profile.iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, profile_names);
+
+        assert_eq!(
+            names.first().map(String::as_str),
+            Some("desktop_observe"),
+            "desktop_observe must be first in DesktopHarness profile, got {names:?}"
+        );
+        assert_eq!(
+            names.get(1).map(String::as_str),
+            Some("desktop_act"),
+            "desktop_act must be second in DesktopHarness profile, got {names:?}"
+        );
+        for required in DESKTOP_PRIORITY_TOOL_ORDER {
+            assert!(
+                names.iter().any(|n| n == required),
+                "DesktopHarness profile missing `{required}`"
+            );
+        }
+        for helper in ["read_result", "calculate", "find_tools", "load_tools"] {
+            assert!(
+                names.iter().any(|n| n == helper),
+                "DesktopHarness profile missing helper `{helper}`"
+            );
+        }
+        assert!(
+            !names.iter().any(|n| n == "execute_shell_command"),
+            "execute_shell_command must be excluded/deferred in DesktopHarness profile, got {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "fs_write"),
+            "fs_write must be deferred in DesktopHarness profile"
+        );
+        assert!(
+            names.len() <= 22,
+            "DesktopHarness profile should stay lean (~18-21 tools), got {}: {names:?}",
+            names.len()
+        );
+
+        // Explicitly loading `execute_shell_command` via `load_tools` makes it available on demand.
+        let loaded = reg
+            .invoke_by_name("load_tools", json!({ "names": ["execute_shell_command"] }))
+            .await;
+        assert!(loaded.succeeded, "load_tools failed: {}", loaded.content);
+        let after_load: Vec<String> = reg
+            .desktop_harness_tool_schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            after_load.iter().any(|n| n == "execute_shell_command"),
+            "execute_shell_command should appear in DesktopHarness after explicit load_tools"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

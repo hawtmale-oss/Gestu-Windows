@@ -861,6 +861,30 @@ impl EnumeratedWindow {
     }
 }
 
+pub(crate) fn parse_window_query_terms(query: Option<&str>) -> Vec<String> {
+    query
+        .map(|raw| {
+            raw.split(['|', ','])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn matches_window_query(title: &str, process_name: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let title_lower = title.to_ascii_lowercase();
+    let proc_lower = process_name.to_ascii_lowercase();
+    let stem = proc_lower.strip_suffix(".exe").unwrap_or(&proc_lower);
+    terms
+        .iter()
+        .any(|q| title_lower.contains(q) || proc_lower.contains(q) || stem.contains(q))
+}
+
 fn enumerate_windows_raw(
     query: Option<&str>,
     include_minimized: bool,
@@ -895,10 +919,7 @@ fn enumerate_windows_raw(
     let mut normal: Vec<EnumeratedWindow> = Vec::new();
     let mut normal_pids: HashSet<u32> = HashSet::new();
     let mut hidden_by_pid: HashMap<u32, (i64, EnumeratedWindow)> = HashMap::new();
-    let query_lower = query
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+    let query_terms = parse_window_query_terms(query);
 
     for item in raw {
         let hwnd = item.hwnd;
@@ -980,15 +1001,8 @@ fn enumerate_windows_raw(
                     continue;
                 }
                 normal_pids.insert(pid);
-                if let Some(q) = query_lower.as_deref() {
-                    let proc_lower = process_name.to_ascii_lowercase();
-                    let stem = proc_lower.strip_suffix(".exe").unwrap_or(&proc_lower);
-                    if !title.to_ascii_lowercase().contains(q)
-                        && !proc_lower.contains(q)
-                        && !stem.contains(q)
-                    {
-                        continue;
-                    }
+                if !matches_window_query(&title, &process_name, &query_terms) {
+                    continue;
                 }
                 let covered = if state == "minimized" || state == "cloaked" {
                     true
@@ -1036,14 +1050,8 @@ fn enumerate_windows_raw(
                 if !looks_like_app_window {
                     continue;
                 }
-                if let Some(q) = query_lower.as_deref() {
-                    let stem = proc_lower.strip_suffix(".exe").unwrap_or(&proc_lower);
-                    if !title.to_ascii_lowercase().contains(q)
-                        && !proc_lower.contains(q)
-                        && !stem.contains(q)
-                    {
-                        continue;
-                    }
+                if !matches_window_query(&title, &process_name, &query_terms) {
+                    continue;
                 }
                 let elevated = *elev_cache
                     .entry(pid)
@@ -1405,13 +1413,14 @@ fn discover_tray_icons(query: Option<&str>) -> Vec<Value> {
                 }
             }
 
-            if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-                let q_lower = q.to_ascii_lowercase();
+            let query_terms = parse_window_query_terms(query);
+            if !query_terms.is_empty() {
                 out.retain(|item| {
                     item["is_overflow_button"] == true
-                        || item["name"]
-                            .as_str()
-                            .is_some_and(|n| n.to_ascii_lowercase().contains(&q_lower))
+                        || item["name"].as_str().is_some_and(|n| {
+                            let lower = n.to_ascii_lowercase();
+                            query_terms.iter().any(|q| lower.contains(q))
+                        })
                 });
             }
             out
@@ -1881,6 +1890,14 @@ async fn try_relaunch_hidden_tray_app(
 }
 
 pub(crate) async fn manage_window(a: Value, ctx: &ToolContext) -> Result<Value, String> {
+    manage_window_confirmed(a, ctx, true).await
+}
+
+pub(crate) async fn manage_window_confirmed(
+    a: Value,
+    ctx: &ToolContext,
+    require_confirm: bool,
+) -> Result<Value, String> {
     let action = a["action"]
         .as_str()
         .map(str::trim)
@@ -1924,15 +1941,20 @@ pub(crate) async fn manage_window(a: Value, ctx: &ToolContext) -> Result<Value, 
 
     let title = window_title(win.handle());
     let proc_name = process_name_for_pid(win.pid).unwrap_or_default();
-    let detail = format!("{action} window '{}' ({proc_name}, id={})", title, win.id);
-    if !confirm_desktop(ctx, &format!("desktop_window:{action}"), &detail).await {
-        return Err("Desktop action declined".into());
+    if require_confirm {
+        let detail = format!("{action} window '{}' ({proc_name}, id={})", title, win.id);
+        if !confirm_desktop(ctx, &format!("desktop_window:{action}"), &detail).await {
+            return Err("Desktop action declined".into());
+        }
+        control::claim(
+            "desktop",
+            None,
+            &format!("desktop_window:{action}:{}", win.id),
+        )?;
+    } else {
+        control::check()?;
     }
-    control::claim(
-        "desktop",
-        None,
-        &format!("desktop_window:{action}:{}", win.id),
-    )?;
+    let _control_active = ControlActiveGuard::arm();
     let _activity = crate::activity::input();
 
     // For hidden_tray apps on focus/restore, prefer safe single-instance exe relaunch BEFORE
@@ -2777,6 +2799,14 @@ fn match_running_window(
 }
 
 pub(crate) async fn launch_app(a: Value, ctx: &ToolContext) -> Result<Value, String> {
+    launch_app_confirmed(a, ctx, true).await
+}
+
+pub(crate) async fn launch_app_confirmed(
+    a: Value,
+    ctx: &ToolContext,
+    require_confirm: bool,
+) -> Result<Value, String> {
     let app_raw = a["app"]
         .as_str()
         .ok_or("Missing required 'app' parameter")?;
@@ -2785,18 +2815,23 @@ pub(crate) async fn launch_app(a: Value, ctx: &ToolContext) -> Result<Value, Str
     let focus_if_running = a["focus_if_running"].as_bool().unwrap_or(true);
     let wait_ms = a["wait_ms"].as_u64().unwrap_or(2500).min(8000);
 
-    let detail = match &req {
-        LaunchRequest::MsSettingsUri(uri) => format!("Launch Settings URI '{uri}'"),
-        LaunchRequest::BuiltinAppUri(uri) => format!("Launch Windows app URI '{uri}'"),
-        LaunchRequest::App { name, args } => match args {
-            Some(ar) => format!("Launch app '{name}' with args '{ar}'"),
-            None => format!("Launch or reveal app '{name}'"),
-        },
-    };
-    if !confirm_desktop(ctx, "desktop_launch_app", &detail).await {
-        return Err("Desktop action declined".into());
+    if require_confirm {
+        let detail = match &req {
+            LaunchRequest::MsSettingsUri(uri) => format!("Launch Settings URI '{uri}'"),
+            LaunchRequest::BuiltinAppUri(uri) => format!("Launch Windows app URI '{uri}'"),
+            LaunchRequest::App { name, args } => match args {
+                Some(ar) => format!("Launch app '{name}' with args '{ar}'"),
+                None => format!("Launch or reveal app '{name}'"),
+            },
+        };
+        if !confirm_desktop(ctx, "desktop_launch_app", &detail).await {
+            return Err("Desktop action declined".into());
+        }
+        control::claim("desktop", None, &format!("desktop_launch_app:{app_raw}"))?;
+    } else {
+        control::check()?;
     }
-    control::claim("desktop", None, &format!("desktop_launch_app:{app_raw}"))?;
+    let _control_active = ControlActiveGuard::arm();
     let _activity = crate::activity::input();
 
     let (query_lower, aliases, uwp_uri_hint, direct_uri, direct_uri_via, launch_args) = match &req {
@@ -3323,7 +3358,7 @@ fn unique(tree: &Value, target: &str, role: Option<&str>) -> Result<Value, Strin
     Ok(matches[0].clone())
 }
 
-pub(super) async fn refresh_point(win: &Window, a: &Value) -> Result<(i32, i32), String> {
+pub(crate) async fn refresh_point(win: &Window, a: &Value) -> Result<(i32, i32), String> {
     let target_label = a["target"].as_str().ok_or("Expected target label")?;
     let role = a["role"].as_str();
     // Use filtered BFS search so large control trees (Task Manager, Electron, browsers)
@@ -3375,9 +3410,11 @@ pub async fn click(mut a: Value, ctx: &ToolContext) -> Result<Value, String> {
     };
     if a.get("target").is_some() {
         if a.get("frame_id").is_some()
+            || a.get("mark").is_some()
             || a.get("x").is_some()
             || a.get("y").is_some()
             || a["coord_space"] == "screenshot"
+            || a["coord_space"] == "normalized"
             || a["current_position"] == true
         {
             return Err("Use a target label or coordinates separately".into());
@@ -3818,6 +3855,28 @@ mod tests {
             classify_tray_control("Steam", "", "", "Button", true, true),
             Some("overflow")
         );
+    }
+
+    #[test]
+    fn multi_term_pipe_and_comma_or_query_matches_titles_and_processes() {
+        let pipe_terms = parse_window_query_terms(Some("afterburner | Task Manager | riva || "));
+        assert_eq!(pipe_terms, vec!["afterburner", "task manager", "riva"]);
+        assert!(matches_window_query("MSI Afterburner", "MSIAfterburner.exe", &pipe_terms));
+        assert!(matches_window_query("Task Manager", "Taskmgr.exe", &pipe_terms));
+        assert!(matches_window_query("Overlay", "RTSS_RivaTuner.exe", &pipe_terms));
+        assert!(!matches_window_query("Notepad", "notepad.exe", &pipe_terms));
+
+        let comma_terms = parse_window_query_terms(Some("notepad, code, , calc"));
+        assert_eq!(comma_terms, vec!["notepad", "code", "calc"]);
+        assert!(matches_window_query("Untitled", "Notepad.exe", &comma_terms));
+        assert!(matches_window_query("main.rs", "Code.exe", &comma_terms));
+        assert!(matches_window_query("Calculator", "CalculatorApp.exe", &comma_terms));
+        assert!(!matches_window_query("Spotify", "Spotify.exe", &comma_terms));
+
+        // Empty / whitespace / delimiter-only queries match everything.
+        assert!(parse_window_query_terms(None).is_empty());
+        assert!(parse_window_query_terms(Some(" | , ")).is_empty());
+        assert!(matches_window_query("Anything", "app.exe", &[]));
     }
 
     #[tokio::test]

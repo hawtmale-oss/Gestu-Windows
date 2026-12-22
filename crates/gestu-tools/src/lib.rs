@@ -3,6 +3,7 @@ pub mod agenda;
 pub mod browser;
 pub mod common;
 pub mod control;
+pub mod desktop_act;
 pub mod desktop_control;
 pub mod dispatch;
 pub mod documents;
@@ -21,10 +22,12 @@ pub mod registry;
 pub mod scoped_fs;
 pub mod shell_jobs;
 pub mod skills;
+pub mod som;
 pub mod subagent;
 pub mod tool_results;
 pub mod tracking;
 pub mod turn;
+pub mod wic_jpeg;
 pub mod win_sandbox;
 pub mod windows_device;
 
@@ -35,6 +38,9 @@ use registry::Tool;
 pub fn all_builtin_tools() -> Vec<Arc<dyn Tool>> {
     let mut tools = Vec::new();
     tools.extend(common::common_tools());
+    tools.extend(desktop_control::desktop_control_tools());
+    tools.extend(windows_device::windows_device_tools());
+    tools.extend(browser::browser_tools());
     tools.extend(scoped_fs::scoped_fs_tools());
     tools.extend(documents::document_tools());
     tools.extend(patch_tool::patch_tools());
@@ -43,9 +49,6 @@ pub fn all_builtin_tools() -> Vec<Arc<dyn Tool>> {
     tools.extend(shell_jobs::shell_job_tools());
     tools.extend(subagent::subagent_tools());
     tools.extend(lsp::lsp_tools());
-    tools.extend(windows_device::windows_device_tools());
-    tools.extend(desktop_control::desktop_control_tools());
-    tools.extend(browser::browser_tools());
     tools.extend(skills::skill_tools());
     tools.extend(email::email_tools());
     tools.extend(agenda::agenda_tools());
@@ -2488,6 +2491,65 @@ mod tests {
         assert!(mcp_write_ok.succeeded);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builtin_tools_order_desktop_and_device_before_shell_git_lsp_subagent() {
+        let ids: Vec<&'static str> = crate::all_builtin_tools()
+            .into_iter()
+            .map(|t| t.id())
+            .collect();
+        let pos = |name: &str| {
+            ids.iter()
+                .position(|&id| id == name)
+                .unwrap_or_else(|| panic!("expected builtin tool '{name}' to be registered"))
+        };
+        let last_desktop = crate::desktop_control::desktop_control_tools()
+            .into_iter()
+            .map(|t| pos(t.id()))
+            .max()
+            .expect("desktop_control_tools non-empty");
+        let last_device = crate::windows_device::windows_device_tools()
+            .into_iter()
+            .map(|t| pos(t.id()))
+            .max()
+            .expect("windows_device_tools non-empty");
+        let first_shell = crate::powershell::powershell_tools()
+            .into_iter()
+            .map(|t| pos(t.id()))
+            .min()
+            .expect("powershell_tools non-empty");
+        let first_git = crate::git_tools::git_tools()
+            .into_iter()
+            .map(|t| pos(t.id()))
+            .min()
+            .expect("git_tools non-empty");
+        let first_lsp = crate::lsp::lsp_tools()
+            .into_iter()
+            .map(|t| pos(t.id()))
+            .min()
+            .expect("lsp_tools non-empty");
+        let first_subagent = crate::subagent::subagent_tools()
+            .into_iter()
+            .map(|t| pos(t.id()))
+            .min()
+            .expect("subagent_tools non-empty");
+
+        for (later_name, later_pos) in [
+            ("powershell_tools", first_shell),
+            ("git_tools", first_git),
+            ("lsp_tools", first_lsp),
+            ("subagent_tools", first_subagent),
+        ] {
+            assert!(
+                last_desktop < later_pos,
+                "desktop_control_tools (max idx {last_desktop}) must precede {later_name} (min idx {later_pos})"
+            );
+            assert!(
+                last_device < later_pos,
+                "windows_device_tools (max idx {last_device}) must precede {later_name} (min idx {later_pos})"
+            );
+        }
     }
 
     fn tempfile_dir(prefix: &str) -> PathBuf {

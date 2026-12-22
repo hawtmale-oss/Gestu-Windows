@@ -3,15 +3,17 @@ mod files;
 use crate::turn_runtime::{read_recover, write_recover};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::Utc;
 use gestu_storage::settings::AppSettings;
+pub use gestu_storage::settings::HarnessSandboxMode;
 use gestu_tools::harness::{
-    BackgroundJobRegistry, FileObservationTracker, HarnessGoalState, HarnessTodoItem, PatchError,
-    PatchSummary, PersistentPowerShellSession, TodoStatus, WorkspaceInstruction,
-    apply_patch_to_dir, discover_workspace_instructions,
+    BackgroundJobRegistry, DesktopHarnessTrace, FileObservationTracker, HarnessGoalState,
+    HarnessTodoItem, PatchError, PatchSummary, PersistentPowerShellSession, TodoStatus,
+    WorkspaceInstruction, apply_patch_to_dir, discover_workspace_instructions,
 };
 use gestu_tools::registry::AttachToJobFn;
 use gestu_tools::skills::{SkillEntry, SkillManager};
@@ -34,52 +36,7 @@ use crate::ui::tokens::{
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_TERMINAL_LINES: usize = 600;
 const SHELL_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HarnessSandboxMode {
-    ReadOnly,
-    WorkspaceWrite,
-    FullAccess,
-}
-
-impl HarnessSandboxMode {
-    pub const ALL: &'static [Self] = &[Self::ReadOnly, Self::WorkspaceWrite, Self::FullAccess];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "Read-Only",
-            Self::WorkspaceWrite => "Workspace",
-            Self::FullAccess => "Full Access",
-        }
-    }
-
-    /// S50: stable persisted id (settings key `harness_sandbox_mode`).
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read_only",
-            Self::WorkspaceWrite => "workspace_write",
-            Self::FullAccess => "full_access",
-        }
-    }
-
-    /// Unknown/absent ids fall back to ReadOnly (safe first-run default).
-    pub fn from_id(id: Option<&str>) -> Self {
-        match id.map(|s| s.trim()) {
-            Some("workspace_write") | Some("workspace") => Self::WorkspaceWrite,
-            Some("full_access") => Self::FullAccess,
-            _ => Self::ReadOnly,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn allows_file_writes(self) -> bool {
-        !matches!(self, Self::ReadOnly)
-    }
-
-    pub fn allows_mutating_shell(self) -> bool {
-        !matches!(self, Self::ReadOnly)
-    }
-}
+const DOUBLE_ESC_WINDOW_MS: u64 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessTab {
@@ -156,6 +113,9 @@ pub struct HarnessWorkspaceState {
     inspector_open: RwLock<bool>,
     goal_paused: RwLock<bool>,
     goal_state: RwLock<HarnessGoalState>,
+    todo_conversation_id: RwLock<Option<String>>,
+    agent_running: AtomicBool,
+    last_esc_ms: AtomicU64,
     transcript: RwLock<Vec<HarnessTranscriptEntry>>,
     directory_entries: RwLock<Vec<WorkspaceFileEntry>>,
     instructions: RwLock<Vec<WorkspaceInstruction>>,
@@ -179,6 +139,7 @@ pub struct HarnessWorkspaceState {
     attach_child_pid: RwLock<Option<AttachToJobFn>>,
     skills_context: RwLock<Option<(AppSettings, PathBuf)>>,
     on_agent_prompt: RwLock<Option<AgentPromptCallback>>,
+    on_interrupt: RwLock<Option<HarnessRefreshCallback>>,
     on_refresh: RwLock<Option<HarnessRefreshCallback>>,
     /// S50: notified on sandbox-mode changes so the controller can persist.
     on_sandbox_mode_change: RwLock<Option<Arc<dyn Fn(HarnessSandboxMode) + Send + Sync>>>,
@@ -245,6 +206,9 @@ impl HarnessWorkspaceState {
             inspector_open: RwLock::new(true),
             goal_paused: RwLock::new(false),
             goal_state: RwLock::new(HarnessGoalState::default()),
+            todo_conversation_id: RwLock::new(None),
+            agent_running: AtomicBool::new(false),
+            last_esc_ms: AtomicU64::new(0),
             transcript: RwLock::new(vec![HarnessTranscriptEntry {
                 id: Uuid::new_v4().to_string(),
                 role: HarnessEntryRole::System,
@@ -267,12 +231,13 @@ impl HarnessWorkspaceState {
             observed_files: RwLock::new(Vec::new()),
             modified_files: RwLock::new(Vec::new()),
             ps_session: Arc::new(tokio::sync::Mutex::new(None)),
-            jobs: Arc::new(BackgroundJobRegistry::new()),
+            jobs: gestu_tools::shell_jobs::shared_bg_jobs(),
             tracker: Arc::new(FileObservationTracker::new()),
             runtime,
             attach_child_pid: RwLock::new(None),
             skills_context: RwLock::new(None),
             on_agent_prompt: RwLock::new(None),
+            on_interrupt: RwLock::new(None),
             on_refresh: RwLock::new(None),
             on_sandbox_mode_change: RwLock::new(None),
         });
@@ -293,8 +258,82 @@ impl HarnessWorkspaceState {
         *write_recover(&self.on_agent_prompt) = Some(cb);
     }
 
+    pub fn set_on_interrupt(&self, cb: HarnessRefreshCallback) {
+        *write_recover(&self.on_interrupt) = Some(cb);
+    }
+
     pub fn set_on_refresh(&self, cb: HarnessRefreshCallback) {
         *write_recover(&self.on_refresh) = Some(cb);
+    }
+
+    pub fn is_agent_running(&self) -> bool {
+        self.agent_running.load(Ordering::SeqCst)
+    }
+
+    pub fn set_agent_running(&self, running: bool) {
+        self.agent_running.store(running, Ordering::SeqCst);
+        self.trigger_refresh();
+    }
+
+    pub fn set_todo_conversation_id(&self, conversation_id: Option<String>) {
+        *write_recover(&self.todo_conversation_id) = conversation_id;
+        self.trigger_refresh();
+    }
+
+    /// Records a completed live desktop action into the Harness goal trace.
+    pub fn record_desktop_action(
+        &self,
+        target_window: Option<String>,
+        last_action: impl Into<String>,
+    ) {
+        write_recover(&self.goal_state).record_desktop_step(target_window, last_action);
+        *write_recover(&self.goal_paused) = false;
+        self.trigger_refresh();
+    }
+
+    /// Updates whether the user has paused/taken over the Desktop Harness run.
+    pub fn mark_desktop_paused(&self, paused: bool) {
+        write_recover(&self.goal_state).mark_desktop_paused(paused);
+        *write_recover(&self.goal_paused) = paused;
+        self.trigger_refresh();
+    }
+
+    /// Initializes/unpauses the live desktop trace at the start of a Desktop Control turn.
+    pub fn reset_desktop_trace_for_turn(&self) {
+        {
+            let mut g = write_recover(&self.goal_state);
+            let trace = g
+                .desktop_trace
+                .get_or_insert_with(DesktopHarnessTrace::default);
+            trace.paused_by_user = false;
+            g.updated_at_ms = Utc::now().timestamp_millis();
+        }
+        *write_recover(&self.goal_paused) = false;
+        self.trigger_refresh();
+    }
+
+    /// Immediate 1-click Take Over / Pause: bumps the global control interrupt generation
+    /// (`gestu_llm::control::interrupt()`), marks the desktop trace paused, and invokes the
+    /// controller's Harness turn cancellation handle.
+    pub fn request_take_over(&self) {
+        gestu_llm::control::interrupt();
+        *write_recover(&self.goal_paused) = true;
+        write_recover(&self.goal_state).mark_desktop_paused(true);
+        if let Some(cb) = read_recover(&self.on_interrupt).clone() {
+            cb();
+        }
+        self.trigger_refresh();
+    }
+
+    /// Tracks double-tap `Escape` within `DOUBLE_ESC_WINDOW_MS` (1000ms) for Take Over.
+    pub fn note_escape_key_at(&self, now_ms: u64) -> bool {
+        let prev = self.last_esc_ms.swap(now_ms, Ordering::SeqCst);
+        if prev > 0 && now_ms.saturating_sub(prev) <= DOUBLE_ESC_WINDOW_MS {
+            self.last_esc_ms.store(0, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
     }
 
     fn trigger_refresh(&self) {
@@ -461,6 +500,42 @@ impl HarnessWorkspaceState {
         read_recover(&self.goal_state).clone()
     }
 
+    /// Returns the live goal & checklist state, combining local Harness state with live
+    /// updates written by the agent's `todo_write` tool (`shell_jobs::current_todo_state`).
+    pub fn live_goal_state(&self) -> HarnessGoalState {
+        let local = read_recover(&self.goal_state).clone();
+        let conv_id = read_recover(&self.todo_conversation_id).clone();
+        let shared = conv_id
+            .as_deref()
+            .and_then(gestu_tools::shell_jobs::current_todo_state)
+            .or_else(|| gestu_tools::shell_jobs::current_todo_state("default"));
+        let Some(remote) = shared else {
+            return local;
+        };
+        let remote_has_content = !remote.goal.is_empty() || !remote.items.is_empty();
+        let local_has_content = !local.goal.is_empty() || !local.items.is_empty();
+        if remote_has_content
+            && (!local_has_content || remote.updated_at_ms >= local.updated_at_ms)
+        {
+            HarnessGoalState {
+                goal: if remote.goal.is_empty() {
+                    local.goal
+                } else {
+                    remote.goal
+                },
+                items: if remote.items.is_empty() {
+                    local.items
+                } else {
+                    remote.items
+                },
+                updated_at_ms: remote.updated_at_ms.max(local.updated_at_ms),
+                desktop_trace: local.desktop_trace.or(remote.desktop_trace),
+            }
+        } else {
+            local
+        }
+    }
+
     pub fn set_goal(&self, objective: impl Into<String>) {
         let mut g = write_recover(&self.goal_state);
         g.set_goal(objective);
@@ -481,7 +556,12 @@ impl HarnessWorkspaceState {
     }
 
     pub fn cycle_todo_status(&self, id: &str) {
+        let live = self.live_goal_state();
         let mut g = write_recover(&self.goal_state);
+        if !g.items.iter().any(|i| i.id == id) && live.items.iter().any(|i| i.id == id) {
+            g.goal = live.goal;
+            g.items = live.items;
+        }
         if let Some(item) = g.items.iter_mut().find(|i| i.id == id) {
             item.status = match item.status {
                 TodoStatus::Pending => TodoStatus::InProgress,
@@ -780,7 +860,7 @@ impl HarnessWorkspaceState {
             return Err(PatchError::Apply {
                 path: self.workspace_root().display().to_string(),
                 line_number: 1,
-                reason: "Sandbox mode is Read-Only; switch to Workspace or Full Access to apply patches.".into(),
+                reason: "Sandbox mode protects workspace files (Read-Only / Desktop Control); switch to Workspace or Full Access to apply patches.".into(),
             });
         }
         let root = self.workspace_root();
@@ -993,7 +1073,7 @@ impl HarnessWorkspaceState {
 
         if !self.sandbox_mode().allows_mutating_shell() && !is_read_only_shell_command(&cmd) {
             self.push_terminal_line(
-                "Blocked in Read-Only sandbox mode: command may modify files or system state. Switch sandbox to Workspace or Full Access to run.",
+                "Blocked in Read-Only / Desktop Control mode: command may modify files or system state. Switch sandbox to Workspace or Full Access to run.",
                 true,
             );
             return;
@@ -1328,6 +1408,7 @@ pub fn render_harness(
             on_save_preview,
         );
     }
+    let st_key = state.clone();
     div()
         .flex_1()
         .min_w_0()
@@ -1337,6 +1418,26 @@ pub fn render_harness(
         .flex_col()
         .bg(argb_to_hsla(palette.background))
         .text_color(argb_to_hsla(palette.on_background))
+        .capture_key_down(move |ev: &gpui_kit::KeyDownEvent, _window, cx| {
+            if !st_key.is_agent_running() {
+                return;
+            }
+            let key = ev.keystroke.key.as_str();
+            let ctrl_mod = ev.keystroke.modifiers.control;
+            let alt_mod = ev.keystroke.modifiers.alt;
+            if ctrl_mod && alt_mod && key == "backspace" {
+                st_key.request_take_over();
+                cx.refresh_windows();
+                cx.stop_propagation();
+            } else if key == "escape" && !ctrl_mod && !alt_mod {
+                let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                if st_key.note_escape_key_at(now_ms) {
+                    st_key.request_take_over();
+                    cx.refresh_windows();
+                    cx.stop_propagation();
+                }
+            }
+        })
         // --- Top Bar + Gold Hairline ---
         .child(render_top_bar(
             ctrl,
@@ -1406,7 +1507,7 @@ fn render_top_bar(
     inspector_open: bool,
     win_width_px: f32,
 ) -> impl IntoElement {
-    let compact_topbar = win_width_px < 940.0;
+    let compact_topbar = win_width_px < 1040.0;
     let line = hairline(palette);
     let st_open = state.clone();
     let st_plan = state.clone();
@@ -1570,6 +1671,7 @@ fn render_top_bar(
                             .bg(argb_to_hsla(palette.surface_container))
                             .children(HarnessSandboxMode::ALL.iter().copied().map(|mode| {
                                 let active = mode == sandbox;
+                                let is_desktop = mode.is_desktop_control();
                                 let st_m = state.clone();
                                 div()
                                     .id(SharedString::from(format!("harness-sb-{mode:?}")))
@@ -1579,7 +1681,16 @@ fn render_top_bar(
                                     .px(px(9.0))
                                     .py(px(4.0))
                                     .rounded(px(GestuRadius::SMALL))
-                                    .when(active, |el| {
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .when(active && is_desktop, |el| {
+                                        el.bg(argb_to_hsla(palette.primary_container))
+                                            .text_color(argb_to_hsla(palette.on_primary_container))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .when(active && !is_desktop, |el| {
                                         el.bg(argb_to_hsla(palette.secondary_container))
                                             .text_color(argb_to_hsla(
                                                 palette.on_secondary_container,
@@ -1596,6 +1707,17 @@ fn render_top_bar(
                                     .on_click(move |_, _, cx| {
                                         st_m.set_sandbox_mode(mode);
                                         cx.refresh_windows();
+                                    })
+                                    .when(is_desktop, |el| {
+                                        el.child(icon(
+                                            IconName::Monitor,
+                                            px(12.0),
+                                            argb_to_hsla(if active {
+                                                palette.on_primary_container
+                                            } else {
+                                                palette.on_surface_variant
+                                            }),
+                                        ))
                                     })
                                     .child(mode.label())
                             })),
@@ -2283,8 +2405,11 @@ fn render_agent_tab(
     prompt_input: &Entity<TextareaState>,
     prompt_has_text: bool,
 ) -> impl IntoElement {
-    let goal = state.goal_state();
+    let goal = state.live_goal_state();
     let goal_paused = state.goal_paused();
+    let sandbox = state.sandbox_mode();
+    let is_running = state.is_agent_running();
+    let desktop_trace = goal.desktop_trace.clone();
     let entries = state.transcript();
     let (done, total) = goal.progress();
     let is_fresh_workspace =
@@ -2292,6 +2417,8 @@ fn render_agent_tab(
 
     let st_pause = state.clone();
     let st_clear_goal = state.clone();
+    let st_takeover_bar = state.clone();
+    let st_takeover_composer = state.clone();
     let st_send = state.clone();
     let pi_read = prompt_input.clone();
     let pi_clear = prompt_input.clone();
@@ -2311,12 +2438,149 @@ fn render_agent_tab(
         .map(str::to_string)
         .unwrap_or_else(|| state.workspace_root().display().to_string());
 
+    let show_control_strip =
+        is_running || sandbox.is_desktop_control() || desktop_trace.is_some();
+    let trace_paused = desktop_trace.as_ref().is_some_and(|t| t.paused_by_user);
+    let control_status_label = if is_running && sandbox.is_desktop_control() {
+        "DESKTOP CONTROL LIVE"
+    } else if is_running {
+        "HARNESS AGENT RUNNING"
+    } else if trace_paused {
+        "PAUSED — YOU HAVE CONTROL"
+    } else {
+        "DESKTOP CONTROL MODE"
+    };
+    let control_summary = if let Some(ref tr) = desktop_trace {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref win) = tr.target_window {
+            parts.push(win.clone());
+        }
+        if let Some(ref act) = tr.last_action {
+            parts.push(act.clone());
+        }
+        if tr.completed_steps > 0 {
+            parts.push(format!("{} steps", tr.completed_steps));
+        }
+        if parts.is_empty() {
+            "Live Windows desktop tools enabled (workspace files protected)".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    } else if sandbox.is_desktop_control() {
+        "Live Windows desktop tools enabled via consent gates · workspace files protected"
+            .to_string()
+    } else {
+        "Executing agent turn...".to_string()
+    };
+
     div()
         .flex_1()
         .min_h_0()
         .w_full()
         .flex()
         .flex_col()
+        // Live Desktop Control / Agent Take Over Banner
+        .when(show_control_strip, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(if is_running {
+                        argb_alpha(palette.error, 0.45)
+                    } else {
+                        argb_alpha(palette.primary, 0.32)
+                    })
+                    .bg(if is_running {
+                        argb_alpha(palette.error_container, 0.42)
+                    } else {
+                        argb_alpha(palette.primary_container, 0.34)
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon(
+                                if is_running {
+                                    IconName::LoaderCircle
+                                } else {
+                                    IconName::Monitor
+                                },
+                                px(14.0),
+                                argb_to_hsla(if is_running {
+                                    palette.error
+                                } else {
+                                    palette.primary
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(argb_to_hsla(if is_running {
+                                        palette.error
+                                    } else {
+                                        palette.primary
+                                    }))
+                                    .child(control_status_label),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(argb_to_hsla(palette.on_background))
+                                    .child(control_summary.clone()),
+                            ),
+                    )
+                    .when(is_running, |row| {
+                        row.child(
+                            div()
+                                .id("harness-take-over")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(11.0))
+                                .py(px(5.0))
+                                .rounded(px(GestuRadius::PILL))
+                                .border_1()
+                                .border_color(argb_alpha(palette.error, 0.65))
+                                .bg(argb_to_hsla(palette.error))
+                                .hover(|s| s.opacity(0.92))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_error))
+                                .on_click(move |_, _, cx| {
+                                    st_takeover_bar.request_take_over();
+                                    cx.refresh_windows();
+                                })
+                                .child(icon(
+                                    IconName::CircleStop,
+                                    px(13.0),
+                                    argb_to_hsla(palette.on_error),
+                                ))
+                                .child("Take Over / Pause (Esc ×2 · Ctrl+Alt+Backspace)"),
+                        )
+                    }),
+            )
+        })
         // Active Goal Banner
         .when(!goal.goal.is_empty(), |el| {
             el.child(
@@ -2681,6 +2945,37 @@ fn render_agent_tab(
                                         .bordered(false),
                                 ),
                         )
+                        .when(is_running, |row| {
+                            row.child(
+                                div()
+                                    .id("harness-composer-take-over")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .rounded(px(GestuRadius::PILL))
+                                    .bg(argb_to_hsla(palette.error))
+                                    .hover(|s| s.opacity(0.92))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(argb_to_hsla(palette.on_error))
+                                    .on_click(move |_, _, cx| {
+                                        st_takeover_composer.request_take_over();
+                                        cx.refresh_windows();
+                                    })
+                                    .child(icon(
+                                        IconName::CircleStop,
+                                        px(13.0),
+                                        argb_to_hsla(palette.on_error),
+                                    ))
+                                    .child("Take Over"),
+                            )
+                        })
                         .child(
                             div()
                                 .id("harness-agent-send")
@@ -3245,7 +3540,7 @@ fn render_file_preview_tab(
                     div().flex_1().min_h_0().w_full().child(
                         Textarea::new(preview_editor)
                             .h(gpui_kit::relative(1.))
-                            .readonly(state.sandbox_mode() == HarnessSandboxMode::ReadOnly)
+                            .readonly(!state.sandbox_mode().allows_file_writes())
                             .appearance(false)
                             .bordered(false),
                     ),
@@ -3260,8 +3555,12 @@ fn render_right_inspector_pane(
     palette: &GestuPalette,
     line: gpui_kit::Hsla,
 ) -> impl IntoElement {
-    let goal = state.goal_state();
+    let goal = state.live_goal_state();
     let (done, total) = goal.progress();
+    let sandbox = state.sandbox_mode();
+    let is_running = state.is_agent_running();
+    let desktop_trace = goal.desktop_trace.clone();
+    let st_takeover_insp = state.clone();
     let jobs = state.jobs.list();
     let observed = state.observed_files();
     let modified = state.modified_files();
@@ -3279,6 +3578,136 @@ fn render_right_inspector_pane(
         .flex()
         .flex_col()
         .gap(px(12.0))
+        // Live Desktop Control Trace Card
+        .when(sandbox.is_desktop_control() || desktop_trace.is_some(), |col| {
+            let trace = desktop_trace.clone().unwrap_or_default();
+            let status_text = if is_running {
+                "LIVE"
+            } else if trace.paused_by_user {
+                "PAUSED"
+            } else {
+                "READY"
+            };
+            let status_color = if is_running {
+                palette.error
+            } else if trace.paused_by_user {
+                palette.tertiary
+            } else {
+                palette.primary
+            };
+            col.child(
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(GestuRadius::CARD))
+                    .border_1()
+                    .border_color(argb_alpha(status_color, 0.45))
+                    .bg(argb_to_hsla(palette.surface_container))
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon(
+                                        IconName::Monitor,
+                                        px(13.5),
+                                        argb_to_hsla(palette.primary),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                                            .child("DESKTOP CONTROL"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(GestuRadius::SNUG))
+                                    .bg(argb_alpha(status_color, 0.16))
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(argb_to_hsla(status_color))
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(argb_to_hsla(palette.on_background))
+                            .truncate()
+                            .child(format!(
+                                "Window: {}",
+                                trace
+                                    .target_window
+                                    .as_deref()
+                                    .unwrap_or("Foreground window")
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family("JetBrains Mono")
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .truncate()
+                            .child(format!(
+                                "Last: {}",
+                                trace.last_action.as_deref().unwrap_or("Idle")
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family("JetBrains Mono")
+                            .text_color(argb_to_hsla(palette.on_surface_variant))
+                            .child(format!("Completed steps: {}", trace.completed_steps)),
+                    )
+                    .when(is_running, |card| {
+                        card.child(
+                            div()
+                                .id("harness-insp-take-over")
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .bg(argb_to_hsla(palette.error))
+                                .hover(|s| s.opacity(0.92))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(argb_to_hsla(palette.on_error))
+                                .on_click(move |_, _, cx| {
+                                    st_takeover_insp.request_take_over();
+                                    cx.refresh_windows();
+                                })
+                                .child(icon(
+                                    IconName::CircleStop,
+                                    px(12.5),
+                                    argb_to_hsla(palette.on_error),
+                                ))
+                                .child("Take Over / Pause (Esc ×2)"),
+                        )
+                    }),
+            )
+        })
         // Goal & Todo Checklist (16px card radius)
         .child(
             div()
@@ -3851,6 +4280,63 @@ mod tests {
         // Unsaved-edit overwrite guard: sync does not re-pend while the
         // same file stays open (user typing is never clobbered).
         assert!(!preview_is_dirty(&content, &content));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_control_mode_take_over_double_esc_and_shared_jobs() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = temp_workspace("gestu-harness-desktop-ctrl");
+        let state = HarnessWorkspaceState::new(dir.clone(), rt.handle().clone());
+
+        // Harness Inspector uses the live shared background job registry.
+        assert!(Arc::ptr_eq(
+            &state.jobs,
+            &gestu_tools::shell_jobs::shared_bg_jobs()
+        ));
+
+        // Desktop Control mode protects workspace file writes while allowing desktop control.
+        state.set_sandbox_mode(HarnessSandboxMode::DesktopControl);
+        assert!(state.sandbox_mode().is_desktop_control());
+        assert!(state.sandbox_mode().allows_desktop_control());
+        assert!(!state.sandbox_mode().allows_file_writes());
+        assert!(!state.sandbox_mode().allows_mutating_shell());
+
+        // Recording desktop actions updates DesktopHarnessTrace, and Take Over interrupts.
+        state.reset_desktop_trace_for_turn();
+        state.record_desktop_action(Some("Settings".into()), "desktop_observe");
+        let trace = state
+            .live_goal_state()
+            .desktop_trace
+            .expect("desktop trace present");
+        assert_eq!(trace.target_window.as_deref(), Some("Settings"));
+        assert_eq!(trace.last_action.as_deref(), Some("desktop_observe"));
+        assert_eq!(trace.completed_steps, 1);
+        assert!(!trace.paused_by_user);
+
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let flag = interrupted.clone();
+        state.set_on_interrupt(Arc::new(move || {
+            flag.store(true, Ordering::SeqCst);
+        }));
+        let gen_before = gestu_llm::control::generation();
+        state.request_take_over();
+        assert!(gestu_llm::control::generation() > gen_before);
+        assert!(interrupted.load(Ordering::SeqCst));
+        assert!(
+            state
+                .live_goal_state()
+                .desktop_trace
+                .unwrap()
+                .paused_by_user
+        );
+
+        // Double-Esc detector triggers within 1000ms and resets afterwards.
+        assert!(!state.note_escape_key_at(10_000));
+        assert!(!state.note_escape_key_at(11_500));
+        assert!(state.note_escape_key_at(12_200));
+        assert!(!state.note_escape_key_at(12_300));
 
         let _ = fs::remove_dir_all(&dir);
     }

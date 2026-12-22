@@ -396,7 +396,7 @@ impl Tool for WindowsShellCommandTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Run a PowerShell command in the workspace (AppContainer sandbox by default; network blocked unless FullAccess or `allow_network`). Avoid broad `Get-ChildItem -Recurse` scans across Desktop, AppData, Program Files, or drive roots; prefer Start Menu `.lnk`s, Registry `Uninstall`/`App Paths`, `Get-Command`/`where.exe`, and shorter `timeout_seconds` for quick lookups. Use `bg_start` for daemons, `calculate` for math, `gestu-widget` for charts.".into(),
+            description: "Run a PowerShell command for code, git, builds, CLI tools, and bulk file scripts ONLY. NEVER use PowerShell (Start-Process, Get-Process, Add-Type, WScript.Shell, SendKeys, -Verb RunAs) to launch GUI apps, list/focus/move windows, read UI, or simulate mouse/keyboard — use desktop_observe, desktop_act, desktop_launch_app, desktop_list_windows, desktop_window, and desktop_ui_action instead. Avoid broad recursive Get-ChildItem over Desktop/AppData/Program Files/drive roots. Use bg_start for daemons, calculate for math, gestu-widget for charts.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -812,8 +812,8 @@ mod tests {
         );
         let desc = &schema.description;
         assert!(
-            desc.contains("Get-ChildItem -Recurse"),
-            "schema description should warn against Get-ChildItem -Recurse: {desc}"
+            desc.contains("Get-ChildItem"),
+            "schema description should warn against broad recursive Get-ChildItem: {desc}"
         );
         assert!(
             desc.contains("Desktop")
@@ -823,13 +823,36 @@ mod tests {
             "schema description should name expensive scan roots: {desc}"
         );
         assert!(
-            desc.contains(".lnk")
-                && desc.contains("Uninstall")
-                && desc.contains("App Paths")
-                && desc.contains("Get-Command")
-                && desc.contains("where.exe")
-                && desc.contains("timeout_seconds"),
-            "schema description should recommend fast lookup alternatives: {desc}"
+            !desc.contains(".lnk")
+                && !desc.contains("App Paths")
+                && !desc.contains("Uninstall")
+                && !desc.contains("Start Menu"),
+            "schema description must not invite PowerShell app/shortcut/registry discovery: {desc}"
+        );
+        assert!(
+            desc.contains("NEVER use PowerShell")
+                && desc.contains("Start-Process")
+                && desc.contains("Get-Process")
+                && desc.contains("Add-Type")
+                && desc.contains("WScript.Shell")
+                && desc.contains("SendKeys")
+                && desc.contains("-Verb RunAs"),
+            "schema description should explicitly forbid PowerShell GUI/input/elevation workarounds: {desc}"
+        );
+        assert!(
+            desc.contains("desktop_observe")
+                && desc.contains("desktop_act")
+                && desc.contains("desktop_launch_app")
+                && desc.contains("desktop_list_windows")
+                && desc.contains("desktop_window")
+                && desc.contains("desktop_ui_action"),
+            "schema description should redirect GUI tasks to desktop_* tools: {desc}"
+        );
+        assert!(
+            desc.contains("bg_start")
+                && desc.contains("calculate")
+                && desc.contains("gestu-widget"),
+            "schema description should keep daemon/math/chart redirects: {desc}"
         );
     }
 

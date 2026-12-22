@@ -455,7 +455,7 @@ impl AppController {
                     "Rate unknown".into()
                 };
                 let mut capabilities = vec!["text"];
-                if service.supports_images {
+                if service.supports_images && gestu_llm::catalog::model_supports_images(&model) {
                     capabilities.push("images");
                 }
                 if service.supports_pdf {
@@ -712,7 +712,7 @@ impl AppController {
             options.push(ThinkingDepth::Medium);
         }
         options.push(ThinkingDepth::High);
-        if accepts_thinking_disable_toggle(svc.id, &model_id) {
+        if accepts_thinking_disable_toggle(svc.id, &model_id) || scale.supports_off() {
             options.push(ThinkingDepth::Off);
         }
         let is_ultra = is_pro && model_id == gestu_llm::pro::ULTRA_MANAGED_MODEL_ALIAS;
@@ -1123,5 +1123,41 @@ mod tests {
             thinking_hint(ThinkingDepth::Off, true),
             "Answer directly, no thinking"
         );
+    }
+
+    #[test]
+    fn meta_muse_and_deepseek_reasoning_scales_expose_expected_picker_tiers() {
+        // Muse Ember 1.1 / Spark Open / Wonder expose distinct Medium + Max, never Off.
+        for (svc, model) in [
+            ("meta", "muse-ember-1.1"),
+            ("openrouter", "meta/muse-ember-1.1"),
+            ("fireworksai", "accounts/fireworks/models/muse-spark-open"),
+            ("meta", "muse-wonder-1.0"),
+        ] {
+            let scale = ReasoningEffortScale::for_service_and_model(svc, model);
+            assert!(scale.has_distinct_medium(), "{svc}/{model}");
+            assert_eq!(scale.max(), Some("max"), "{svc}/{model}");
+            assert!(!scale.supports_off(), "{svc}/{model}");
+            assert!(!accepts_thinking_disable_toggle(svc, model), "{svc}/{model}");
+        }
+
+        // Muse Glimmer 1.5 exposes distinct Medium, Off, and Max (xhigh).
+        let glimmer = ReasoningEffortScale::for_service_and_model(
+            "openrouter",
+            "meta/muse-glimmer-1.5",
+        );
+        assert!(glimmer.has_distinct_medium());
+        assert!(glimmer.supports_off());
+        assert_eq!(glimmer.max(), Some("xhigh"));
+
+        // DeepSeek-V4 exposes Low, High, Off, Max (Medium folded onto High) + vision capability.
+        let ds = ReasoningEffortScale::for_service_and_model("deepseek", "deepseek-v4");
+        assert!(!ds.has_distinct_medium());
+        assert_eq!(ds.max(), Some("max"));
+        assert!(accepts_thinking_disable_toggle("deepseek", "deepseek-v4"));
+        assert!(gestu_llm::catalog::model_supports_images("deepseek-v4"));
+        assert!(gestu_llm::catalog::model_supports_images(
+            "accounts/fireworks/models/deepseek-v4p1-flash-1017"
+        ));
     }
 }

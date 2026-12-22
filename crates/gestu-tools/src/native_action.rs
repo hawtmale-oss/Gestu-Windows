@@ -30,6 +30,8 @@ impl Tool for NativeAction {
                     "window_id": {"type": "string"},
                     "window_title": {"type": "string"},
                     "process_name": {"type": "string"},
+                    "frame_id": {"type": "string", "description": "Optional frame_id from desktop_observe or desktop_screenshot"},
+                    "mark": {"type": "integer", "minimum": 1, "description": "Optional Set-of-Mark ID from desktop_observe"},
                     "automation_id": {"type": "string"},
                     "name": {"type": "string"},
                     "control_type": {"type": "string", "description": "UIA control type filter (e.g. Button, TabItem, ListItem, Edit, CheckBox, TreeItem)"},
@@ -51,8 +53,9 @@ impl Tool for NativeAction {
                     },
                     "value": {"type": "string", "description": "Text value for action='set_value'"},
                     "expect_text": {"type": "string"},
-                    "x": {"type": "integer"},
-                    "y": {"type": "integer"},
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "coord_space": {"type": "string", "enum": ["screen", "screenshot", "normalized"], "description": "Coordinate space for x/y (default 'screen')"},
                     "intent_id": {"type": "string"}
                 },
                 "required": ["action"]
@@ -74,6 +77,203 @@ impl Tool for NativeAction {
 
 fn err_val(msg: impl Into<String>) -> Value {
     json!({"success": false, "error": msg.into()})
+}
+
+unsafe fn emit_uia_visual_cues(
+    el: &IUIAutomationElement,
+    mark: Option<u32>,
+    fallback_action: &str,
+    emit_ripple: bool,
+) -> Option<[i32; 4]> {
+    let rect = unsafe { el.CurrentBoundingRectangle() }.ok()?;
+    let w = (rect.right - rect.left).max(0);
+    let h = (rect.bottom - rect.top).max(0);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let bounds = [rect.left, rect.top, w, h];
+    let cx = rect.left + w / 2;
+    let cy = rect.top + h / 2;
+    let el_name = unsafe { el.CurrentName() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let el_ct = unsafe { el.CurrentControlType() }
+        .map(control_type_name)
+        .unwrap_or("Control");
+    let short: String = if !el_name.trim().is_empty() {
+        el_name.trim().chars().take(28).collect()
+    } else if !el_ct.is_empty() {
+        el_ct.to_string()
+    } else {
+        fallback_action.to_string()
+    };
+    let label = if let Some(m) = mark {
+        format!("UIA [{m}] · {short}")
+    } else {
+        format!("UIA · {short}")
+    };
+    crate::activity::emit_selection_box(bounds, &label, mark, crate::activity::CursorMode::Uia);
+    crate::activity::emit_cursor_move(cx, cy, &label, crate::activity::CursorMode::Uia);
+    if emit_ripple {
+        crate::activity::emit_click_ripple(cx, cy, false, false, crate::activity::CursorMode::Uia);
+    }
+    Some(bounds)
+}
+
+unsafe fn find_element_for_mark(
+    ui: &IUIAutomation,
+    hwnd: HWND,
+    mark: &crate::control::MarkTarget,
+    allow_disabled: bool,
+    cancel: &AtomicBool,
+) -> Result<IUIAutomationElement, String> {
+    let mut pid = 0u32;
+    if !hwnd.0.is_null() {
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    }
+    let matches_mark_identity = |el: &IUIAutomationElement| -> bool {
+        let enabled = unsafe { el.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool());
+        let is_pwd = unsafe { el.CurrentIsPassword() }.map_or(true, |b| b.as_bool());
+        if (!enabled && !allow_disabled) || is_pwd {
+            return false;
+        }
+        if pid != 0 && unsafe { el.CurrentProcessId() }.ok() != Some(pid as i32) {
+            return false;
+        }
+        let ct = unsafe { el.CurrentControlType() }
+            .map(control_type_name)
+            .unwrap_or("Control");
+        let name = unsafe { el.CurrentName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let auto_id = unsafe { el.CurrentAutomationId() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let ct_ok = ct.eq_ignore_ascii_case(&mark.control_type);
+        let id_ok =
+            !mark.automation_id.is_empty() && auto_id.eq_ignore_ascii_case(&mark.automation_id);
+        let name_ok = !mark.name.is_empty() && name.trim().eq_ignore_ascii_case(mark.name.trim());
+        if !mark.automation_id.is_empty() {
+            id_ok && (ct_ok || name_ok || mark.name.is_empty())
+        } else if !mark.name.is_empty() {
+            ct_ok && name_ok
+        } else {
+            ct_ok
+        }
+    };
+
+    // Fast O(1) probe at mark.center (walking up 2 ancestors in case point hits inner Text/Image).
+    if let Ok(mut cur) = unsafe {
+        ui.ElementFromPoint(POINT {
+            x: mark.center[0],
+            y: mark.center[1],
+        })
+    } {
+        let walker = unsafe { ui.ControlViewWalker() }.ok();
+        for _ in 0..3 {
+            if matches_mark_identity(&cur) {
+                return Ok(cur);
+            }
+            let Some(ref w) = walker else {
+                break;
+            };
+            match unsafe { w.GetParentElement(&cur) } {
+                Ok(parent) => cur = parent,
+                Err(_) => break,
+            }
+        }
+    }
+
+    // Occlusion-safe cached BFS within the target window, disambiguating by closest bounding-rect
+    // center to `mark.center` so duplicate labels and covered windows resolve reliably.
+    if hwnd.0.is_null() {
+        return Err("Target window unavailable for mark resolution.".into());
+    }
+    let root = unsafe { ui.ElementFromHandle(hwnd) }
+        .map_err(|e| target::diagnose_input_error(hwnd, e.to_string()))?;
+    let walker = unsafe { ui.ControlViewWalker() }.map_err(|e| e.to_string())?;
+    let cache = build_uia_cache_request(ui)?;
+    let root_cached = unsafe { root.BuildUpdatedCache(&cache) }.map_err(|e| e.to_string())?;
+
+    let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
+    queue.push_back((root_cached, 0));
+    let mut visited = 0usize;
+    let mut best: Option<(i32, IUIAutomationElement)> = None;
+
+    while let Some((el, depth)) = queue.pop_front() {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Native control search interrupted".into());
+        }
+        visited += 1;
+        if visited > 5000 {
+            break;
+        }
+        if depth > 0 {
+            let enabled = unsafe { el.CachedIsEnabled() }.is_ok_and(|b| b.as_bool());
+            let is_pwd = unsafe { el.CachedIsPassword() }.map_or(true, |b| b.as_bool());
+            if (enabled || allow_disabled) && !is_pwd {
+                let rect = unsafe { el.CachedBoundingRectangle() }.unwrap_or_default();
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                if w > 0 && h > 0 {
+                    let cx = rect.left + w / 2;
+                    let cy = rect.top + h / 2;
+                    let dist = (cx - mark.center[0]).abs() + (cy - mark.center[1]).abs();
+                    let ct = unsafe { el.CachedControlType() }
+                        .map(control_type_name)
+                        .unwrap_or("Control");
+                    let el_id = unsafe { el.CachedAutomationId() }
+                        .map(|b| b.to_string())
+                        .unwrap_or_default();
+                    let el_name = unsafe { el.CachedName() }
+                        .map(|b| b.to_string())
+                        .unwrap_or_default();
+
+                    let id_exact = !mark.automation_id.is_empty()
+                        && el_id.eq_ignore_ascii_case(&mark.automation_id);
+                    let name_exact = !mark.name.is_empty()
+                        && el_name.trim().eq_ignore_ascii_case(mark.name.trim());
+                    let ct_exact = ct.eq_ignore_ascii_case(&mark.control_type);
+
+                    let max_dist = if id_exact { 120 } else { 48 };
+                    let identity_ok = id_exact || (ct_exact && (mark.name.is_empty() || name_exact));
+                    if dist <= max_dist && identity_ok {
+                        let mut score = -dist;
+                        if id_exact {
+                            score += 120;
+                        }
+                        if name_exact {
+                            score += 70;
+                        }
+                        if ct_exact {
+                            score += 40;
+                        }
+                        if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                            best = Some((score, el.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if depth >= 20 {
+            continue;
+        }
+        if let Ok(mut child) = unsafe { walker.GetFirstChildElementBuildCache(&el, &cache) } {
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Native control search interrupted".into());
+                }
+                queue.push_back((child.clone(), depth + 1));
+                match unsafe { walker.GetNextSiblingElementBuildCache(&child, &cache) } {
+                    Ok(next) => child = next,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    best.map(|(_, el)| el)
+        .ok_or_else(|| format!("Mark [{}] target control moved or is no longer available.", mark.id))
 }
 
 fn candidate_summary(el: &IUIAutomationElement, index: usize) -> Value {
@@ -199,6 +399,16 @@ unsafe fn find_matching_controls_bfs(
 }
 
 async fn run(a: Value, ctx: &ToolContext) -> Result<Value, Value> {
+    run_with_options(a, ctx, true, true, None).await
+}
+
+pub(crate) async fn run_with_options(
+    mut a: Value,
+    ctx: &ToolContext,
+    require_confirm: bool,
+    claim_action: bool,
+    frame_override: Option<crate::control::Frame>,
+) -> Result<Value, Value> {
     if !ctx.settings.is_tool_enabled("desktop_ui_tree", true) {
         return Err(err_val("UI inspection disabled"));
     }
@@ -225,6 +435,61 @@ async fn run(a: Value, ctx: &ToolContext) -> Result<Value, Value> {
         )));
     }
 
+    if !matches!(
+        a.get("coord_space").and_then(Value::as_str),
+        None | Some("screen" | "screenshot" | "normalized")
+    ) {
+        return Err(err_val("Unknown coordinate space"));
+    }
+
+    // Resolve optional Set-of-Mark ID or screenshot/normalized coordinates via Frame.
+    let mut resolved_mark: Option<crate::control::MarkTarget> = None;
+    let mut frame_win: Option<target::Window> = None;
+    let needs_frame = a.get("mark").is_some()
+        || matches!(
+            a.get("coord_space").and_then(Value::as_str),
+            Some("screenshot" | "normalized")
+        );
+    let active_frame = if needs_frame {
+        let f = match frame_override {
+            Some(f) => f,
+            None => crate::control::Frame::latest("desktop", &capture::stamp()).map_err(err_val)?,
+        };
+        if let Some((w, _)) = &f.window {
+            frame_win = Some(w.clone());
+        }
+        Some(f)
+    } else {
+        None
+    };
+
+    if let Some(mark_val) = a.get("mark") {
+        let mark_id = mark_val
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| err_val("Invalid mark id (expected integer >= 1)."))?;
+        let f = active_frame
+            .as_ref()
+            .ok_or_else(|| err_val("No current frame for mark resolution. Run desktop_observe first."))?;
+        let mt = f
+            .resolve_mark(mark_id)
+            .ok_or_else(|| {
+                err_val(format!(
+                    "Unknown mark [{mark_id}] on current frame ({} marks available). Run desktop_observe to refresh marks.",
+                    f.marks_len()
+                ))
+            })?
+            .clone();
+        resolved_mark = Some(mt);
+    }
+
+    if a.get("x").is_some() || a.get("y").is_some() {
+        let (px, py) = input::point(&a, "x", "y", active_frame.as_ref()).map_err(err_val)?;
+        a["x"] = json!(px);
+        a["y"] = json!(py);
+    }
+
     let has_window_selector = a.get("window_id").is_some()
         || a.get("window_title").is_some()
         || a.get("process_name").is_some();
@@ -246,6 +511,12 @@ async fn run(a: Value, ctx: &ToolContext) -> Result<Value, Value> {
             }));
         }
         Some(selected)
+    } else if let Some(w) = frame_win {
+        Some(w)
+    } else if let Some(mt) = &resolved_mark
+        && mt.hwnd != 0
+    {
+        target::register_hwnd(HWND(mt.hwnd as *mut _), ctx).ok()
     } else {
         None
     };
@@ -274,33 +545,53 @@ async fn run(a: Value, ctx: &ToolContext) -> Result<Value, Value> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let pick_index = a["index"].as_u64().map(|n| n as usize);
+    let mark_id_out = resolved_mark.as_ref().map(|m| m.id);
 
     let scoped = win.clone();
     let sig = capture::stamp();
 
     if action != "get_value" {
-        if !confirm_desktop(
-            ctx,
-            &action,
-            &format!(
-                "{} {} ({}) in {}",
-                name_filter,
-                id_filter,
-                type_filter.as_deref().unwrap_or("*"),
-                if let Some(w) = &win {
-                    json!({"window_id": w.id, "window_title": target::window_title(w.handle())})
-                } else {
-                    read_active_window()["title"].clone()
-                }
-            ),
-        )
-        .await
-        {
-            return Err(err_val("Declined"));
+        if require_confirm {
+            let mark_desc = resolved_mark
+                .as_ref()
+                .map(|m| format!("[{}] {} \"{}\"", m.id, m.control_type, m.name))
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} {} ({})",
+                        name_filter,
+                        id_filter,
+                        type_filter.as_deref().unwrap_or("*")
+                    )
+                });
+            if !confirm_desktop(
+                ctx,
+                &action,
+                &format!(
+                    "{mark_desc} in {}",
+                    if let Some(w) = &win {
+                        json!({"window_id": w.id, "window_title": target::window_title(w.handle())})
+                    } else {
+                        read_active_window()["title"].clone()
+                    }
+                ),
+            )
+            .await
+            {
+                return Err(err_val("Declined"));
+            }
         }
-        crate::control::claim("desktop", None, &action).map_err(err_val)?;
+        if claim_action {
+            crate::control::claim("desktop", None, &action).map_err(err_val)?;
+        } else {
+            crate::control::check().map_err(err_val)?;
+        }
     }
 
+    let _control_active = if action != "get_value" {
+        Some(ControlActiveGuard::arm())
+    } else {
+        None
+    };
     let _activity = if action != "get_value" {
         Some(crate::activity::input())
     } else {
@@ -351,7 +642,20 @@ async fn run(a: Value, ctx: &ToolContext) -> Result<Value, Value> {
 
             let mut pid = 0u32;
             let allow_disabled = action_worker == "get_value";
-            let el = if let Some(w) = &scoped {
+            let el = if let Some(mt) = &resolved_mark {
+                let target_h = scoped
+                    .as_ref()
+                    .map(|w| w.handle())
+                    .unwrap_or_else(|| HWND(mt.hwnd as *mut _));
+                if let Some(w) = &scoped {
+                    w.check().map_err(err_val)?;
+                    pid = w.pid;
+                } else if !target_h.0.is_null() {
+                    GetWindowThreadProcessId(target_h, Some(&mut pid));
+                }
+                find_element_for_mark(&ui, target_h, mt, allow_disabled, &cancel_worker)
+                    .map_err(err_val)?
+            } else if let Some(w) = &scoped {
                 w.check().map_err(err_val)?;
                 pid = w.pid;
                 if id_filter.is_empty() && name_filter.is_empty() && type_filter.is_none() {
@@ -565,6 +869,12 @@ async fn run(a: Value, ctx: &ToolContext) -> Result<Value, Value> {
                 let raw = format!("UI Automation: {e}. Check the result before retrying.");
                 err_val(target::diagnose_input_error(target_hwnd, raw))
             };
+
+            // Emit zero-hijack Agent Cursor visual cues before invoking UIA pattern.
+            if action_worker != "get_value" {
+                let emit_ripple = action_worker != "scroll_into_view";
+                emit_uia_visual_cues(&el, mark_id_out, &action_worker, emit_ripple);
+            }
 
             let mut delivery = "uia";
             let mut extra = serde_json::Map::new();
@@ -810,6 +1120,9 @@ async fn run(a: Value, ctx: &ToolContext) -> Result<Value, Value> {
         .map_err(|_| err_val("Provider timed out. Outcome unknown. Inspect before retrying."))?
         .map_err(|e| err_val(e.to_string()))??;
 
+    if let Some(m) = mark_id_out {
+        out["mark"] = json!(m);
+    }
     if let Some(w) = win {
         out["window_id"] = json!(w.id);
         if let Some(text) = expect {
@@ -817,4 +1130,41 @@ async fn run(a: Value, ctx: &ToolContext) -> Result<Value, Value> {
         }
     }
     Ok(out)
+}
+
+/// Zero-hijack UIA execution for an auto-promoted Set-of-Mark click (confirmation and claim
+/// have already been performed by `desktop_click` or `desktop_act`).
+pub(crate) async fn execute_mark_uia(
+    mark: &crate::control::MarkTarget,
+    action: &str,
+    frame: &crate::control::Frame,
+    bound: Option<&target::Window>,
+    expect_text: Option<&str>,
+    ctx: &ToolContext,
+) -> Result<Value, String> {
+    let mut args = json!({
+        "action": action,
+        "mark": mark.id,
+    });
+    if let Some(w) = bound {
+        args["window_id"] = json!(w.id);
+    }
+    if let Some(txt) = expect_text {
+        args["expect_text"] = json!(txt);
+    }
+    match run_with_options(args, ctx, false, false, Some(frame.clone())).await {
+        Ok(mut out) => {
+            out["zero_hijack"] = json!(true);
+            out["mark"] = json!(mark.id);
+            out["x"] = json!(mark.center[0]);
+            out["y"] = json!(mark.center[1]);
+            out["control_name"] = json!(mark.name);
+            out["control_type"] = json!(mark.control_type);
+            Ok(out)
+        }
+        Err(err_json) => Err(err_json["error"]
+            .as_str()
+            .unwrap_or("UIA mark action failed")
+            .to_string()),
+    }
 }

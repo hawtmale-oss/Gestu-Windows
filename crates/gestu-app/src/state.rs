@@ -11,7 +11,8 @@ use chrono::Utc;
 use gestu_crypto::{DpapiSettings, SettingsStore, get_or_create_db_key};
 use gestu_llm::catalog::{ServiceDef, all_services, service_by_id};
 use gestu_llm::engine::{
-    ChatTurnEngine, ProviderCandidate, TurnEvent, TurnOptions, TurnParams, TurnStats,
+    ChatTurnEngine, ProviderCandidate, ToolExecutionOutput, ToolExecutor, TurnEvent, TurnOptions,
+    TurnParams, TurnStats,
 };
 use gestu_llm::local_llama::{KvCacheQuant, LlamaLaunchConfig, LocalLlamaEngine, LocalModelEntry};
 use gestu_llm::local_models::LocalModelFormat;
@@ -25,8 +26,8 @@ use gestu_storage::email::EmailAccountStore;
 use gestu_storage::models::{
     Attachment, ChatMessage, ChatRole, Conversation, ConversationFolder, CreatedFile,
     LocalEngineLaunchConfig, McpServerConfig, MemoryCategory, MessagePart, Project, ResponseStat,
-    ReviewAnnotation, SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode, WorkTask,
-    WorkTaskStatus, Worktree, WorktreeStatus,
+    ReviewAnnotation, SafetyPreset, ServiceInstance, SharedFolderConfig, ThemeMode,
+    ToolCallRecord, WorkTask, WorkTaskStatus, Worktree, WorktreeStatus,
 };
 use gestu_storage::settings::AppSettings;
 use gestu_storage::{
@@ -1755,7 +1756,7 @@ impl AppController {
             arc_tmp
         };
 
-        // Wire Harness Agent prompt dispatch to ChatTurnEngine + workspace context
+        // Wire Harness Agent prompt dispatch & Take Over / interrupt to ChatTurnEngine + TurnRuntime
         let weak_harness_ctrl = Arc::downgrade(&arc_ctrl);
         arc_ctrl
             .harness
@@ -1764,6 +1765,15 @@ impl AppController {
                     ctrl.run_harness_agent_prompt(prompt);
                 }
             }));
+        let weak_harness_int = Arc::downgrade(&arc_ctrl);
+        arc_ctrl.harness.set_on_interrupt(Arc::new(move || {
+            if let Some(ctrl) = weak_harness_int.upgrade() {
+                ctrl.stop_harness_turn();
+            }
+        }));
+        arc_ctrl
+            .harness
+            .set_todo_conversation_id(arc_ctrl.settings.current_conversation_id());
 
         // Wire depth-bounded `subagent` tool to real isolated ChatTurnEngine child turns,
         // recover any crash-orphaned subagent records from previous runs, and refresh the UI
@@ -3074,9 +3084,27 @@ impl AppController {
         gestu_llm::control::interrupt();
         let conv_id = crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
         self.active_runtime().cancel();
+        if self.harness.is_agent_running() {
+            self.harness_runtime().cancel();
+            self.harness.mark_desktop_paused(true);
+            self.harness.set_agent_running(false);
+        }
         gestu_tools::subagent::SubagentManager::global()
             .kill_for_conversation(&conv_id, &self.data_dir);
         self.cancel_playback();
+    }
+
+    pub fn harness_runtime(&self) -> Arc<TurnRuntime> {
+        self.runtime_for(HARNESS_RUNTIME_ID)
+    }
+
+    /// Immediately interrupt and cancel an in-flight Harness agent turn (including live desktop
+    /// control leases).
+    pub fn stop_harness_turn(&self) {
+        gestu_llm::control::interrupt();
+        self.harness_runtime().cancel();
+        self.harness.set_agent_running(false);
+        let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
     /// Cancel a dispatch's in-flight turn by task id (Projects screen
@@ -4490,22 +4518,7 @@ impl AppController {
                     pinned_sp,
                 )
             {
-                if let Some(last_user) = request_history_seed
-                    .iter_mut()
-                    .rev()
-                    .find(|m| m.role == ChatRole::User && !m.status_note)
-                {
-                    if let Some(MessagePart::Text(t)) = last_user
-                        .parts
-                        .iter_mut()
-                        .find(|p| matches!(p, MessagePart::Text(_)))
-                    {
-                        t.push_str("\n\n");
-                        t.push_str(&tail_note);
-                    } else {
-                        last_user.parts.push(MessagePart::Text(tail_note));
-                    }
-                }
+                append_tail_note_to_last_user(&mut request_history_seed, &tail_note);
             }
 
             let turn_opts = TurnOptions {
@@ -4890,11 +4903,45 @@ Fix these in your next widget, and do not repeat them.",
         if let Some(browser_note) = crate::browser_pane::format_browser_state_for_model() {
             sections.push(browser_note);
         }
+        if let Some(desktop_note) = self.format_desktop_state_for_model() {
+            sections.push(desktop_note);
+        }
         if sections.is_empty() {
             None
         } else {
             Some(sections.join("\n\n"))
         }
+    }
+
+    fn has_desktop_tools_enabled(&self) -> bool {
+        [
+            "desktop_observe",
+            "desktop_act",
+            "desktop_list_windows",
+            "desktop_window",
+            "desktop_launch_app",
+            "desktop_screenshot",
+            "desktop_ui_tree",
+            "desktop_ui_action",
+            "desktop_click",
+            "desktop_active_window",
+        ]
+        .iter()
+        .any(|id| self.registry.is_tool_enabled(id))
+    }
+
+    /// Returns a compact, fast (~<1ms) `[Desktop State]` footer for transient user-turn
+    /// injection (never appended to the system prompt, keeping KV prefix caches intact).
+    fn format_desktop_state_for_model(&self) -> Option<String> {
+        if !self.has_desktop_tools_enabled() {
+            return None;
+        }
+        let (title, process) = foreground_window_summary();
+        Some(format_desktop_state_note(
+            &title,
+            &process,
+            current_process_is_elevated(),
+        ))
     }
 
     fn build_system_prompt_with_context(
@@ -5301,10 +5348,32 @@ Fix these in your next widget, and do not repeat them.",
             return;
         }
 
+        let turn_rt = self.harness_runtime();
+        if turn_rt.begin() {
+            self.harness.append_transcript(
+                HarnessEntryRole::System,
+                "A Harness run is already active. Click Take Over / Pause (Esc ×2) to stop it first.",
+            );
+            return;
+        }
+        turn_rt.reset_for_turn();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        turn_rt.set_cancel(cancel_tx);
+        self.harness.set_agent_running(true);
+
         let workspace_root = self.harness.workspace_root();
         let sandbox = self.harness.sandbox_mode();
         let plan_mode = self.harness.plan_mode();
         let instructions = self.harness.instructions();
+        let harness_conv_id = self
+            .settings
+            .current_conversation_id()
+            .unwrap_or_else(|| HARNESS_RUNTIME_ID.to_string());
+        self.harness
+            .set_todo_conversation_id(Some(harness_conv_id.clone()));
+        if sandbox.is_desktop_control() {
+            self.harness.reset_desktop_trace_for_turn();
+        }
 
         let mut sys_prompt = self.build_system_prompt_with_context(
             &candidates[0],
@@ -5312,27 +5381,45 @@ Fix these in your next widget, and do not repeat them.",
             Some(&workspace_root),
             Some(&prompt),
         );
-        sys_prompt.push_str("\n\n## Gestu Harness Coding Workspace\n");
-        sys_prompt.push_str(&format!(
-            "- Active workspace directory: {}\n- Sandbox mode: {}\n- Plan mode: {}\n- Skill authoring: When asked to create or update a skill, call `skill_create(name, description, instructions, triggers?, scope?)` directly (`scope=\"workspace\"` saves under `.gestu-harness/skills/<name>/SKILL.md`; `scope=\"global\"` installs for all chats and workspaces).\n",
-            workspace_root.display(),
-            sandbox.label(),
-            if plan_mode { "ON (call submit_plan with your steps and wait for approval before modifying files)" } else { "OFF" }
-        ));
-        if matches!(sandbox, HarnessSandboxMode::ReadOnly) {
-            sys_prompt.push_str(
-                "- Sandbox policy: READ-ONLY. Do not write, delete, or mutate workspace files.\n",
-            );
-        }
-        if !instructions.is_empty() {
-            sys_prompt.push_str("\n### Workspace Instructions (GESTU.md)\n");
-            for inst in &instructions {
-                sys_prompt.push_str(&format!(
-                    "\n#### {} ({})\n{}\n",
-                    inst.file_name,
-                    inst.path.display(),
-                    inst.content.trim()
-                ));
+        if sandbox.is_desktop_control() {
+            sys_prompt.push_str("\n\n");
+            sys_prompt.push_str(gestu_llm::prompt::DESKTOP_HARNESS_PROMPT_SECTION);
+            sys_prompt.push_str(&format!(
+                "\n- Active harness mode: {} (live desktop tools enabled via consent gates; workspace file mutations and PowerShell are protected).\n- Plan mode: {}\n",
+                sandbox.label(),
+                if plan_mode {
+                    "ON (outline steps clearly before executing desktop actions)"
+                } else {
+                    "OFF"
+                }
+            ));
+        } else {
+            sys_prompt.push_str("\n\n## Gestu Harness Coding Workspace\n");
+            sys_prompt.push_str(&format!(
+                "- Active workspace directory: {}\n- Sandbox mode: {}\n- Plan mode: {}\n- Skill authoring: When asked to create or update a skill, call `skill_create(name, description, instructions, triggers?, scope?)` directly (`scope=\"workspace\"` saves under `.gestu-harness/skills/<name>/SKILL.md`; `scope=\"global\"` installs for all chats and workspaces).\n",
+                workspace_root.display(),
+                sandbox.label(),
+                if plan_mode {
+                    "ON (call submit_plan with your steps and wait for approval before modifying files)"
+                } else {
+                    "OFF"
+                }
+            ));
+            if matches!(sandbox, HarnessSandboxMode::ReadOnly) {
+                sys_prompt.push_str(
+                    "- Sandbox policy: READ-ONLY. Do not write, delete, or mutate workspace files.\n",
+                );
+            }
+            if !instructions.is_empty() {
+                sys_prompt.push_str("\n### Workspace Instructions (GESTU.md)\n");
+                for inst in &instructions {
+                    sys_prompt.push_str(&format!(
+                        "\n#### {} ({})\n{}\n",
+                        inst.file_name,
+                        inst.path.display(),
+                        inst.content.trim()
+                    ));
+                }
             }
         }
 
@@ -5382,27 +5469,68 @@ Fix these in your next widget, and do not repeat them.",
             });
         }
 
+        // Append compact live browser & desktop context to the trailing transient user message
+        // (NEVER mutating the system prompt, preserving KV prefix cache).
+        let mut ephemeral_notes: Vec<String> = Vec::new();
+        if let Some(browser_note) = crate::browser_pane::format_browser_state_for_model() {
+            ephemeral_notes.push(browser_note);
+        }
+        if let Some(desktop_note) = self.format_desktop_state_for_model() {
+            ephemeral_notes.push(desktop_note);
+        }
+        if !ephemeral_notes.is_empty() {
+            append_tail_note_to_last_user(&mut history, &ephemeral_notes.join("\n\n"));
+        }
+
         // Per-dispatch registry rooted at the harness workspace: the system prompt above
         // names `workspace_root`, the shell tool's cwd is `ctx.workspace_dir`, and the fs
         // tools are confined to that same root — one root for the whole harness turn.
-        let harness_registry = self.build_tool_registry_for_root(
-            workspace_root.clone(),
-            self.settings.current_conversation_id(),
-        );
+        let harness_registry =
+            self.build_tool_registry_for_root(workspace_root.clone(), Some(harness_conv_id));
 
         let this = Arc::clone(self);
         let ws_for_ev = workspace_root.clone();
         self.runtime.spawn(async move {
+            struct HarnessTurnGuard {
+                rt: Arc<TurnRuntime>,
+                harness: Arc<HarnessWorkspaceState>,
+            }
+            impl Drop for HarnessTurnGuard {
+                fn drop(&mut self) {
+                    self.rt.finish_turn();
+                    self.harness.set_agent_running(false);
+                }
+            }
+            let _turn_guard = HarnessTurnGuard {
+                rt: turn_rt.clone(),
+                harness: this.harness.clone(),
+            };
+
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
             let harness_ev = this.harness.clone();
             let ws_ev = ws_for_ev.clone();
+            let rt_ev = turn_rt.clone();
+            let ui_tx_ev = this.ui_tx.clone();
             let fwd = tokio::spawn(async move {
                 let mut got_reply = false;
                 while let Some(ev) = ev_rx.recv().await {
                     match ev {
+                        TurnEvent::Status(status) => {
+                            rt_ev.set_status(status);
+                            let _ = ui_tx_ev.send(UiNotification::Refresh);
+                        }
+                        TurnEvent::TextDelta(delta) => {
+                            rt_ev.append_text(&delta);
+                        }
+                        TurnEvent::ReasoningDelta(delta) => {
+                            rt_ev.append_reasoning(&delta);
+                        }
                         TurnEvent::ToolCallStarted {
-                            name, arguments, ..
+                            id,
+                            name,
+                            arguments,
                         } => {
+                            rt_ev.start_tool(id, name.clone(), &arguments);
                             let arg_preview: String = arguments.chars().take(120).collect();
                             harness_ev.append_transcript(
                                 HarnessEntryRole::System,
@@ -5410,11 +5538,20 @@ Fix these in your next widget, and do not repeat them.",
                             );
                         }
                         TurnEvent::ToolCallFinished {
+                            id,
                             name,
                             content,
                             succeeded,
                             ..
                         } => {
+                            rt_ev.finish_tool(&id, &name);
+                            if succeeded && name.starts_with("desktop_") {
+                                let target_win = extract_desktop_window_hint(&content);
+                                harness_ev.record_desktop_action(target_win, name.clone());
+                            }
+                            if succeeded && name == "todo_write" {
+                                let _ = ui_tx_ev.send(UiNotification::Refresh);
+                            }
                             if succeeded && matches!(name.as_str(), "skill_create" | "skill_delete")
                             {
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
@@ -5456,6 +5593,8 @@ Fix these in your next widget, and do not repeat them.",
                             }
                         }
                         TurnEvent::MessageAppended(msg) => {
+                            rt_ev.note_public_message(&msg);
+                            rt_ev.clear_stream_deltas();
                             if msg.role == ChatRole::Assistant {
                                 let txt = msg.text();
                                 if !txt.trim().is_empty() {
@@ -5478,11 +5617,25 @@ Fix these in your next widget, and do not repeat them.",
 
             let turn_opts = TurnOptions {
                 total_privacy: Some(this.settings.total_privacy_mode()),
-                dry_run: Some(
-                    this.settings.dry_run_mode() || matches!(sandbox, HarnessSandboxMode::ReadOnly),
-                ),
-                wire_tap_agent: Some("main/harness".to_string()),
+                dry_run: Some(harness_effective_dry_run(
+                    this.settings.dry_run_mode(),
+                    sandbox,
+                )),
+                steering_queue: Some(turn_rt.steering_queue.as_ref()),
+                wire_tap_agent: Some(if sandbox.is_desktop_control() {
+                    "main/harness-desktop".to_string()
+                } else {
+                    "main/harness".to_string()
+                }),
                 ..Default::default()
+            };
+
+            let desktop_exec;
+            let executor_ref: &dyn ToolExecutor = if sandbox.is_desktop_control() {
+                desktop_exec = DesktopControlHarnessExecutor::new(harness_registry);
+                &desktop_exec
+            } else {
+                &harness_registry
             };
 
             let res = this
@@ -5495,9 +5648,9 @@ Fix these in your next widget, and do not repeat them.",
                         request_timeout: Some(Duration::from_secs(180)),
                         allow_tools: true,
                     },
-                    Some(&harness_registry),
+                    Some(executor_ref),
                     Some(&ev_tx),
-                    None,
+                    Some(&cancel_rx),
                     turn_opts,
                 )
                 .await;
@@ -5505,6 +5658,13 @@ Fix these in your next widget, and do not repeat them.",
             let got_reply = fwd.await.unwrap_or(false);
 
             match res {
+                Err(LlmError::Cancelled) => {
+                    this.harness.mark_desktop_paused(true);
+                    this.harness.append_transcript(
+                        HarnessEntryRole::System,
+                        "Stopped — you have control.",
+                    );
+                }
                 Err(LlmError::QuotaExceeded {
                     is_free_tier,
                     resets_at,
@@ -6528,12 +6688,10 @@ Fix these in your next widget, and do not repeat them.",
     /// for a save that cannot proceed); gate FIRST, then write
     /// (mirrors `keep_changes`). Denial -> `"Nothing was changed."`.
     pub async fn save_harness_file(&self, path: &Path, content: &str) -> Result<(), String> {
-        if matches!(
-            self.harness.sandbox_mode(),
-            crate::ui::harness::HarnessSandboxMode::ReadOnly
-        ) {
+        if !self.harness.sandbox_mode().allows_file_writes() {
             return Err(
-                "Read-Only sandbox: switch to Workspace or Full Access to edit files.".to_string(),
+                "Read-Only / Desktop Control mode: switch to Workspace or Full Access to edit files."
+                    .to_string(),
             );
         }
         if content.len() > 256 * 1024 {
@@ -9630,6 +9788,390 @@ mod tests {
         assert!(load_compaction_checkpoints(&tmp).is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_control_harness_policy_dry_run_and_desktop_state_footer() {
+        // DesktopControl MUST NOT set dry_run=true (only ReadOnly or global dry_run does).
+        assert!(!harness_effective_dry_run(
+            false,
+            HarnessSandboxMode::DesktopControl
+        ));
+        assert!(harness_effective_dry_run(
+            true,
+            HarnessSandboxMode::DesktopControl
+        ));
+        assert!(harness_effective_dry_run(
+            false,
+            HarnessSandboxMode::ReadOnly
+        ));
+        assert!(!harness_effective_dry_run(
+            false,
+            HarnessSandboxMode::WorkspaceWrite
+        ));
+        assert!(!harness_effective_dry_run(
+            false,
+            HarnessSandboxMode::FullAccess
+        ));
+
+        // DesktopControlHarnessExecutor blocks workspace file writes & shell while allowing desktop_*.
+        assert!(DesktopControlHarnessExecutor::is_blocked_tool(
+            "execute_shell_command"
+        ));
+        assert!(DesktopControlHarnessExecutor::is_blocked_tool("fs_write"));
+        assert!(DesktopControlHarnessExecutor::is_blocked_tool("apply_patch"));
+        assert!(DesktopControlHarnessExecutor::is_blocked_tool("bg_start"));
+        assert!(!DesktopControlHarnessExecutor::is_blocked_tool(
+            "desktop_observe"
+        ));
+        assert!(!DesktopControlHarnessExecutor::is_blocked_tool(
+            "desktop_act"
+        ));
+        assert!(!DesktopControlHarnessExecutor::is_blocked_tool(
+            "desktop_click"
+        ));
+        assert!(!DesktopControlHarnessExecutor::is_blocked_tool("fs_read"));
+        assert!(!DesktopControlHarnessExecutor::is_blocked_tool("todo_write"));
+
+        // DesktopControlHarnessExecutor exposes the lean desktop harness profile:
+        // desktop_observe + desktop_act first, shell/write tools excluded.
+        let tmp = std::env::temp_dir().join(format!("gestu-dc-harness-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let settings = AppSettings::new(Arc::new(gestu_crypto::InMemorySettings::new()));
+        let ctx = Arc::new(ToolContext {
+            settings: settings.clone(),
+            data_dir: tmp.clone(),
+            workspace_dir: tmp.clone(),
+            conversation_id: Some("conv-dc".into()),
+            unattended: false,
+            pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(MemoryStore::new(settings.clone())),
+            task_store: Arc::new(TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(TrustLedgerStore::new(settings)),
+            gates: None,
+            attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
+        });
+        let reg = ToolRegistry::new(ctx, all_builtin_tools());
+        let full_count = <ToolRegistry as ToolExecutor>::tool_schemas(&reg).len();
+        let exec = DesktopControlHarnessExecutor::new(reg);
+        let names: Vec<String> = exec.tool_schemas().into_iter().map(|s| s.name).collect();
+        let names_remote: Vec<String> = exec
+            .tool_schemas_for(false)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let names_local: Vec<String> = exec
+            .tool_schemas_for(true)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, names_remote);
+        assert_eq!(names, names_local);
+        assert_eq!(
+            names.first().map(String::as_str),
+            Some("desktop_observe"),
+            "desktop_observe must lead DesktopControlHarnessExecutor schemas, got {names:?}"
+        );
+        assert_eq!(
+            names.get(1).map(String::as_str),
+            Some("desktop_act"),
+            "desktop_act must be second in DesktopControlHarnessExecutor schemas, got {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "execute_shell_command"),
+            "execute_shell_command must be excluded from DesktopControlHarnessExecutor schemas"
+        );
+        assert!(
+            !names.iter().any(|n| n == "fs_write"),
+            "fs_write must be excluded from DesktopControlHarnessExecutor schemas"
+        );
+        assert!(
+            names.len() < full_count,
+            "DesktopControlHarnessExecutor should stay lean ({} < {})",
+            names.len(),
+            full_count
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Compact [Desktop State] footer formatting & user-message tail append.
+        let note = format_desktop_state_note("Task Manager", "Taskmgr.exe", false);
+        assert!(note.starts_with("[Desktop State]\n"));
+        assert!(note.contains("Task Manager"));
+        assert!(note.contains("Taskmgr.exe"));
+        assert!(note.contains("gestu_elevated: false"));
+
+        let elevated_note = format_desktop_state_note("", "explorer.exe", true);
+        assert!(elevated_note.contains("explorer.exe"));
+        assert!(elevated_note.contains("gestu_elevated: true"));
+
+        let mut msgs = vec![ChatMessage {
+            id: "u1".into(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text("Open calculator".into())],
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 0,
+            stat: None,
+            created_files: Vec::new(),
+        }];
+        append_tail_note_to_last_user(&mut msgs, &note);
+        assert!(msgs[0].text().contains("Open calculator"));
+        assert!(msgs[0].text().contains("[Desktop State]"));
+
+        assert_eq!(
+            extract_desktop_window_hint(r#"{"success":true,"window_title":"Notepad"}"#).as_deref(),
+            Some("Notepad")
+        );
+        assert_eq!(
+            extract_desktop_window_hint(r#"{"active_window":{"title":"Settings"}}"#).as_deref(),
+            Some("Settings")
+        );
+    }
+}
+
+const HARNESS_RUNTIME_ID: &str = "__gestu_harness__";
+
+fn harness_effective_dry_run(global_dry_run: bool, sandbox: HarnessSandboxMode) -> bool {
+    global_dry_run || matches!(sandbox, HarnessSandboxMode::ReadOnly)
+}
+
+fn append_tail_note_to_last_user(history: &mut [ChatMessage], tail_note: &str) {
+    if tail_note.trim().is_empty() {
+        return;
+    }
+    if let Some(last_user) = history
+        .iter_mut()
+        .rev()
+        .find(|m| m.role == ChatRole::User && !m.status_note)
+    {
+        if let Some(MessagePart::Text(t)) = last_user
+            .parts
+            .iter_mut()
+            .find(|p| matches!(p, MessagePart::Text(_)))
+        {
+            t.push_str("\n\n");
+            t.push_str(tail_note);
+        } else {
+            last_user.parts.push(MessagePart::Text(tail_note.to_string()));
+        }
+    }
+}
+
+fn extract_desktop_window_hint(content: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(content.trim()).ok()?;
+    val.get("window_title")
+        .or_else(|| val.get("title"))
+        .or_else(|| val.get("active_window").and_then(|w| w.get("title")))
+        .or_else(|| val.get("window").and_then(|w| w.get("title")))
+        .or_else(|| val.get("process_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect())
+}
+
+fn format_desktop_state_note(fg_title: &str, fg_process: &str, gestu_elevated: bool) -> String {
+    let title = fg_title.trim();
+    let proc_name = fg_process.trim();
+    let fg_desc = match (title.is_empty(), proc_name.is_empty()) {
+        (false, false) => format!("\"{title}\" ({proc_name})"),
+        (false, true) => format!("\"{title}\""),
+        (true, false) => proc_name.to_string(),
+        (true, true) => "(none)".to_string(),
+    };
+    format!("[Desktop State]\nForeground window: {fg_desc} | gestu_elevated: {gestu_elevated}")
+}
+
+#[cfg(windows)]
+fn current_process_is_elevated() -> bool {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(tok);
+        ok && elev.TokenIsElevated != 0
+    })
+}
+
+#[cfg(not(windows))]
+fn current_process_is_elevated() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn foreground_window_summary() -> (String, String) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    };
+    use windows::core::PWSTR;
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return (String::new(), String::new());
+        }
+        let mut title_buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if len > 0 {
+            String::from_utf16_lossy(&title_buf[..len as usize])
+                .trim()
+                .chars()
+                .take(120)
+                .collect::<String>()
+        } else {
+            String::new()
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let process = if pid != 0
+            && let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+        {
+            let mut path_buf = [0u16; 512];
+            let mut path_len = path_buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(path_buf.as_mut_ptr()),
+                &mut path_len,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            if ok && path_len > 0 {
+                let full = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+                Path::new(&full)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        (title, process)
+    }
+}
+
+#[cfg(not(windows))]
+fn foreground_window_summary() -> (String, String) {
+    (String::new(), String::new())
+}
+
+/// Executor wrapper for `HarnessSandboxMode::DesktopControl`.
+///
+/// Desktop tools (`desktop_*`), browser tools, and read-only tools execute live through normal
+/// interactive `ConsentGates` while workspace file mutations and PowerShell stay protected.
+struct DesktopControlHarnessExecutor {
+    inner: ToolRegistry,
+}
+
+impl DesktopControlHarnessExecutor {
+    fn new(inner: ToolRegistry) -> Self {
+        Self { inner }
+    }
+
+    fn is_blocked_tool(name: &str) -> bool {
+        let lower = name.trim().to_ascii_lowercase();
+        let canonical = gestu_tools::registry::resolve_tool_alias(&lower);
+        matches!(
+            canonical,
+            "execute_shell_command"
+                | "bg_start"
+                | "bg_stop"
+                | "fs_write"
+                | "fs_edit"
+                | "fs_delete"
+                | "fs_mkdir"
+                | "fs_move"
+                | "apply_patch"
+                | "git_add"
+                | "git_commit"
+                | "git_push"
+                | "git_reset"
+                | "git_clean"
+                | "git_checkout"
+                | "doc_create_xlsx"
+                | "doc_create_docx"
+                | "doc_pdf"
+        )
+    }
+}
+
+impl ToolExecutor for DesktopControlHarnessExecutor {
+    fn tool_schemas(&self) -> Vec<gestu_llm::stream::ToolSchema> {
+        self.inner
+            .desktop_harness_tool_schemas()
+            .into_iter()
+            .filter(|s| !Self::is_blocked_tool(&s.name))
+            .collect()
+    }
+
+    fn tool_schemas_for(&self, _is_local: bool) -> Vec<gestu_llm::stream::ToolSchema> {
+        self.tool_schemas()
+    }
+
+    fn is_write_tool(&self, name: &str) -> bool {
+        <ToolRegistry as ToolExecutor>::is_write_tool(&self.inner, name)
+    }
+
+    fn execute_tool<'a>(
+        &'a self,
+        call: &'a ToolCallRecord,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecutionOutput> + Send + 'a>> {
+        if Self::is_blocked_tool(&call.name) {
+            let id = call.id.clone();
+            let name = call.name.clone();
+            return Box::pin(async move {
+                ToolExecutionOutput {
+                    tool_call_id: id,
+                    tool_name: name.clone(),
+                    content: json!({
+                        "success": false,
+                        "error": format!(
+                            "Blocked in Desktop Control mode: '{}' is disabled while workspace files and PowerShell are protected. Use desktop_* tools (desktop_observe, desktop_act, desktop_launch_app, desktop_list_windows, desktop_window, desktop_ui_action) or switch Harness mode to Workspace / Full Access.",
+                            name
+                        ),
+                    })
+                    .to_string(),
+                    succeeded: false,
+                    duration_ms: 0,
+                }
+            });
+        }
+        <ToolRegistry as ToolExecutor>::execute_tool(&self.inner, call)
     }
 }
 

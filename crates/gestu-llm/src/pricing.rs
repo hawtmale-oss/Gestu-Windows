@@ -126,9 +126,52 @@ pub fn price_for(service_id: &str, model_id: &str) -> Option<ModelPrice> {
         });
     }
 
+    // Meta Muse families (exact verified per-1M pricing as of Dec 2026)
+    if m.contains("muse-ember-1.1") {
+        return Some(ModelPrice {
+            input_per_million: 0.07,
+            cached_input_per_million: 0.002,
+            output_per_million: 0.35,
+        });
+    }
+    if m.contains("muse-ember") {
+        return Some(ModelPrice {
+            input_per_million: 0.10,
+            cached_input_per_million: 0.004,
+            output_per_million: 0.50,
+        });
+    }
+    if m.contains("muse-spark") {
+        return Some(ModelPrice {
+            input_per_million: 1.25,
+            cached_input_per_million: 0.15,
+            output_per_million: 4.25,
+        });
+    }
+    if m.contains("muse-wonder") {
+        return Some(ModelPrice {
+            input_per_million: 4.00,
+            cached_input_per_million: 0.20,
+            output_per_million: 20.00,
+        });
+    }
+    if m.contains("muse-glimmer-1.5") {
+        return Some(ModelPrice {
+            input_per_million: 0.30,
+            cached_input_per_million: 0.04,
+            output_per_million: 1.20,
+        });
+    }
+    if m.contains("muse-glimmer-30b") || m.contains("muse-glimmer") {
+        return Some(ModelPrice {
+            input_per_million: 0.13,
+            cached_input_per_million: 0.02,
+            output_per_million: 0.90,
+        });
+    }
+
     // Z.ai / GLM / Gestu Managed aliases
-    if m.contains("muse-ember")
-        || m.contains("glm-")
+    if m.contains("glm-")
         || m.starts_with("gestu-free")
         || m.starts_with("gestu-lite")
         || m.starts_with("gestu-pro")
@@ -283,6 +326,88 @@ mod tests {
                 .chars()
                 .count(),
             24
+        );
+    }
+
+    #[test]
+    fn meta_muse_family_pricing_matches_verified_rates() {
+        assert_eq!(
+            price_for("meta", "muse-ember-1.1"),
+            Some(ModelPrice {
+                input_per_million: 0.07,
+                cached_input_per_million: 0.002,
+                output_per_million: 0.35,
+            })
+        );
+        assert_eq!(
+            price_for("openrouter", "meta/muse-ember-1.1"),
+            price_for("meta", "muse-ember-1.1")
+        );
+        assert_eq!(
+            price_for("meta", "muse-ember-1.0"),
+            Some(ModelPrice {
+                input_per_million: 0.10,
+                cached_input_per_million: 0.004,
+                output_per_million: 0.50,
+            })
+        );
+        assert_eq!(
+            price_for("openrouter", "meta/muse-ember"),
+            price_for("meta", "muse-ember-1.0")
+        );
+        for (svc, model) in [
+            ("meta", "muse-spark-1.3"),
+            ("openrouter", "meta/muse-spark-open"),
+            ("fireworksai", "accounts/fireworks/models/muse-spark-open"),
+        ] {
+            assert_eq!(
+                price_for(svc, model),
+                Some(ModelPrice {
+                    input_per_million: 1.25,
+                    cached_input_per_million: 0.15,
+                    output_per_million: 4.25,
+                }),
+                "{svc}/{model}"
+            );
+        }
+        assert_eq!(
+            price_for("meta", "muse-wonder-1.0"),
+            Some(ModelPrice {
+                input_per_million: 4.00,
+                cached_input_per_million: 0.20,
+                output_per_million: 20.00,
+            })
+        );
+        assert_eq!(
+            price_for("openrouter", "meta/muse-glimmer-1.5"),
+            Some(ModelPrice {
+                input_per_million: 0.30,
+                cached_input_per_million: 0.04,
+                output_per_million: 1.20,
+            })
+        );
+        assert_eq!(
+            price_for("deepinfra", "meta-models/Muse-Glimmer-1.5-30B"),
+            price_for("openrouter", "meta/muse-glimmer-1.5")
+        );
+        assert_eq!(
+            price_for("openrouter", "meta/muse-glimmer-30b"),
+            Some(ModelPrice {
+                input_per_million: 0.13,
+                cached_input_per_million: 0.02,
+                output_per_million: 0.90,
+            })
+        );
+        // Local GGUF Glimmer 1.5 remains $0.00.
+        assert_eq!(
+            estimate_cost_usd(
+                "litert",
+                "Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+                100_000,
+                2_000,
+                50_000
+            ),
+            Some(0.0)
         );
     }
 }

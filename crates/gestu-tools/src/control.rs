@@ -3,7 +3,7 @@ use crate::registry::ToolContext;
 use gestu_llm::control::{self, TURN};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::Path,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
@@ -122,6 +122,19 @@ pub fn put_image(dir: &Path, prefix: &str, bytes: Vec<u8>) -> Result<String, Str
     Ok(file.display().to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MarkTarget {
+    pub id: u32,
+    pub rect: [i32; 4],   // physical screen [x, y, w, h]
+    pub center: [i32; 2], // physical screen [cx, cy]
+    pub hwnd: usize,
+    pub name: String,
+    pub automation_id: String,
+    pub control_type: String,
+    pub patterns: Vec<String>,
+    pub offscreen: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub id: String,
@@ -138,6 +151,8 @@ pub struct Frame {
     origin: String,
     captured: Instant,
     epoch: u64,
+    marks: HashMap<u32, MarkTarget>,
+    thumb: Option<crate::tracking::Thumbnail>,
 }
 static FRAMES: Mutex<VecDeque<Frame>> = Mutex::new(VecDeque::new());
 impl Frame {
@@ -154,7 +169,27 @@ impl Frame {
             origin: Uuid::new_v4().to_string(),
             captured: Instant::now(),
             epoch: control::generation(),
+            marks: HashMap::new(),
+            thumb: None,
         }
+    }
+    pub fn set_marks(&mut self, marks: Vec<MarkTarget>) {
+        self.marks = marks.into_iter().map(|m| (m.id, m)).collect();
+    }
+    pub fn resolve_mark(&self, id: u32) -> Option<&MarkTarget> {
+        self.marks.get(&id)
+    }
+    pub fn marks_len(&self) -> usize {
+        self.marks.len()
+    }
+    pub fn marks(&self) -> &HashMap<u32, MarkTarget> {
+        &self.marks
+    }
+    pub fn thumb(&self) -> Option<&crate::tracking::Thumbnail> {
+        self.thumb.as_ref()
+    }
+    pub fn set_thumb(&mut self, thumb: crate::tracking::Thumbnail) {
+        self.thumb = Some(thumb);
     }
     pub fn scale(&self) -> (f64, f64) {
         (
@@ -171,6 +206,28 @@ impl Frame {
         }
         let (sx, sy) = self.scale();
         Ok((self.source[0] + x * sx, self.source[1] + y * sy))
+    }
+    /// Map `[0.0..=1000.0]` normalized frame coordinates to physical screen coordinates.
+    pub fn map_normalized(&self, nx: f64, ny: f64) -> Result<(i32, i32), String> {
+        if !nx.is_finite()
+            || !ny.is_finite()
+            || !(0.0..=1000.0).contains(&nx)
+            || !(0.0..=1000.0).contains(&ny)
+        {
+            return Err("Normalized coordinates must be finite and within 0..=1000.".into());
+        }
+        if self.source[2] <= 0.0 || self.source[3] <= 0.0 {
+            return Err("Invalid frame source extent.".into());
+        }
+        let max_x = (self.source[0] + self.source[2] - 1.0).max(self.source[0]);
+        let max_y = (self.source[1] + self.source[3] - 1.0).max(self.source[1]);
+        let px = (self.source[0] + (nx / 1000.0) * self.source[2])
+            .clamp(self.source[0], max_x)
+            .round() as i32;
+        let py = (self.source[1] + (ny / 1000.0) * self.source[3])
+            .clamp(self.source[1], max_y)
+            .round() as i32;
+        Ok((px, py))
     }
     pub fn publish(self, v: &mut Value) {
         let (sx, sy) = self.scale();
@@ -229,18 +286,33 @@ impl Frame {
                     })
                     .cloned()
             });
-            if let Some(old) = prev.and_then(|f| f.pixels()) {
-                let change = crate::tracking::delta(&old, &rgb);
-                out["visual_change"] = json!(change.is_some());
-                if let Some([x, y, w, h]) = change {
-                    let sx = self.original[2] / rgb.width() as f64;
-                    let sy = self.original[3] / rgb.height() as f64;
-                    out["changed_region"] = json!([
-                        self.original[0] + x as f64 * sx,
-                        self.original[1] + y as f64 * sy,
-                        w as f64 * sx,
-                        h as f64 * sy
-                    ]);
+            if let Some(prev_frame) = prev {
+                if let (Some(old_t), Some(cur_t)) = (prev_frame.thumb(), self.thumb()) {
+                    let change = old_t.delta(cur_t);
+                    out["visual_change"] = json!(change.is_some());
+                    if let Some([x, y, w, h]) = change {
+                        let sx = self.original[2] / cur_t.src_width.max(1) as f64;
+                        let sy = self.original[3] / cur_t.src_height.max(1) as f64;
+                        out["changed_region"] = json!([
+                            self.original[0] + x as f64 * sx,
+                            self.original[1] + y as f64 * sy,
+                            w as f64 * sx,
+                            h as f64 * sy
+                        ]);
+                    }
+                } else if let Some(old) = prev_frame.pixels() {
+                    let change = crate::tracking::delta(&old, &rgb);
+                    out["visual_change"] = json!(change.is_some());
+                    if let Some([x, y, w, h]) = change {
+                        let sx = self.original[2] / rgb.width() as f64;
+                        let sy = self.original[3] / rgb.height() as f64;
+                        out["changed_region"] = json!([
+                            self.original[0] + x as f64 * sx,
+                            self.original[1] + y as f64 * sy,
+                            w as f64 * sx,
+                            h as f64 * sy
+                        ]);
+                    }
                 }
             }
             session.keep_pixels(&self.origin, rgb);
@@ -250,6 +322,12 @@ impl Frame {
         self.origin = parent.origin.clone();
         self.original = parent.original;
         self.captured = parent.captured;
+        if self.marks.is_empty() && !parent.marks.is_empty() {
+            self.marks = parent.marks.clone();
+        }
+        if self.thumb.is_none() {
+            self.thumb = parent.thumb.clone();
+        }
     }
     pub fn extract(&self, area: [f64; 4]) -> Option<image::RgbImage> {
         let src = self.pixels()?;
@@ -309,10 +387,20 @@ impl Frame {
             if old.rect[2..] != now.rect[2..] || old.dpi != now.dpi {
                 return Err("Window resized or DPI changed. Capture it again.".into());
             }
-            frame.source[0] += f64::from(now.rect[0] - old.rect[0]);
-            frame.source[1] += f64::from(now.rect[1] - old.rect[1]);
-            frame.original[0] += f64::from(now.rect[0] - old.rect[0]);
-            frame.original[1] += f64::from(now.rect[1] - old.rect[1]);
+            let dx = now.rect[0] - old.rect[0];
+            let dy = now.rect[1] - old.rect[1];
+            frame.source[0] += f64::from(dx);
+            frame.source[1] += f64::from(dy);
+            frame.original[0] += f64::from(dx);
+            frame.original[1] += f64::from(dy);
+            if dx != 0 || dy != 0 {
+                for mark in frame.marks.values_mut() {
+                    mark.rect[0] += dx;
+                    mark.rect[1] += dy;
+                    mark.center[0] += dx;
+                    mark.center[1] += dy;
+                }
+            }
             *old = now;
             frame.validate(surface, &frame.stamp)?;
         } else {
@@ -405,6 +493,91 @@ mod tests {
         assert!(f.validate("other", "doc").is_err());
         claim("test", Some(&f), "click").unwrap();
         assert!(claim("test", Some(&f), "click").is_err());
+    }
+
+    #[test]
+    fn frame_marks_thumb_and_normalized_coords_work() {
+        let mut frame = Frame::new(
+            "desktop".into(),
+            "sig".into(),
+            [100.0, 200.0, 1920.0, 1080.0],
+            [1920, 1080],
+        );
+        assert_eq!(frame.marks_len(), 0);
+        assert!(frame.resolve_mark(1).is_none());
+        assert!(frame.thumb().is_none());
+
+        let m1 = MarkTarget {
+            id: 1,
+            rect: [140, 260, 120, 36],
+            center: [200, 278],
+            hwnd: 0x1234,
+            name: "Save".into(),
+            automation_id: "btnSave".into(),
+            control_type: "Button".into(),
+            patterns: vec!["invoke".into()],
+            offscreen: false,
+        };
+        let m2 = MarkTarget {
+            id: 7,
+            rect: [300, 260, 80, 32],
+            center: [340, 276],
+            hwnd: 0x1234,
+            name: "Cancel".into(),
+            automation_id: "btnCancel".into(),
+            control_type: "Button".into(),
+            patterns: vec!["invoke".into()],
+            offscreen: false,
+        };
+        // Round-trip serde verification for MarkTarget.
+        let json_str = serde_json::to_string(&m1).unwrap();
+        let parsed: MarkTarget = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed, m1);
+
+        frame.set_marks(vec![m1.clone(), m2.clone()]);
+        assert_eq!(frame.marks_len(), 2);
+        assert_eq!(frame.resolve_mark(1), Some(&m1));
+        assert_eq!(frame.resolve_mark(7), Some(&m2));
+        assert!(frame.resolve_mark(99).is_none());
+
+        // Thumbnail attachment & retrieval.
+        let bgra = vec![90u8; 64 * 64 * 4];
+        let thumb = crate::tracking::Thumbnail::from_bgra(&bgra, 64, 64).unwrap();
+        frame.set_thumb(thumb.clone());
+        assert_eq!(frame.thumb(), Some(&thumb));
+
+        // Normalized [0..=1000] mapping on positive origin.
+        assert_eq!(frame.map_normalized(0.0, 0.0).unwrap(), (100, 200));
+        assert_eq!(frame.map_normalized(500.0, 500.0).unwrap(), (1060, 740));
+        assert_eq!(frame.map_normalized(250.0, 750.0).unwrap(), (580, 1010));
+        assert_eq!(frame.map_normalized(1000.0, 1000.0).unwrap(), (2019, 1279));
+
+        // Normalized mapping on negative multi-monitor origin.
+        let neg = Frame::new(
+            "desktop".into(),
+            "sig".into(),
+            [-1920.0, 0.0, 1920.0, 1080.0],
+            [1280, 720],
+        );
+        assert_eq!(neg.map_normalized(0.0, 0.0).unwrap(), (-1920, 0));
+        assert_eq!(neg.map_normalized(500.0, 500.0).unwrap(), (-960, 540));
+        assert_eq!(neg.map_normalized(1000.0, 1000.0).unwrap(), (-1, 1079));
+
+        // Reject out-of-range and non-finite inputs.
+        for (nx, ny) in [
+            (-0.1, 500.0),
+            (500.0, -1.0),
+            (1000.1, 500.0),
+            (500.0, 1001.0),
+            (f64::NAN, 500.0),
+            (500.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 0.0),
+        ] {
+            assert!(
+                frame.map_normalized(nx, ny).is_err(),
+                "expected error for ({nx}, {ny})"
+            );
+        }
     }
 }
 

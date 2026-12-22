@@ -5,7 +5,6 @@ use tracing::debug;
 use crate::stream::{LlmError, ServiceCredentials};
 
 pub const DEFAULT_OPENAI_COMPATIBLE_BASE_URL: &str = "http://localhost:11434/v1";
-pub const META_REQUEST_INPUT_TOKEN_LIMIT: usize = 192_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ApiProtocol {
@@ -60,8 +59,11 @@ pub enum ReasoningEffortScale {
     DeepSeekV4,
     /// Z.AI GLM-5.3: low / high / max; always thinks and refuses medium.
     Glm53,
-    /// Meta Muse Spark 1.3, Wonder, Ember and the Gestu managed aliases: low / medium / high / max.
+    /// Meta Muse Ember, Spark, Wonder and Gestu managed aliases:
+    /// 6-tier `minimal` / `low` / `medium` / `high` / `xhigh` / `max` (always-on, never `none`).
     MetaMuseSpark13,
+    /// Meta Muse Glimmer 1.5 (30B): `none`/`off` + `low` / `medium` / `high` / `xhigh`.
+    MetaMuseGlimmer15,
 }
 
 impl ReasoningEffortScale {
@@ -70,22 +72,20 @@ impl ReasoningEffortScale {
             return Self::DeepSeekV4;
         }
         let key = model_key(model_id);
-        if matches!(
-            key.as_str(),
-            "muse-spark-1.3"
-                | "muse-wonder-1.0"
-                | "muse-ember-1.0"
-                | crate::pro::MANAGED_MODEL_ALIAS
-                | crate::pro::LITE_MANAGED_MODEL_ALIAS
-                | crate::pro::ULTRA_MANAGED_MODEL_ALIAS
-        ) {
-            return Self::MetaMuseSpark13;
+        if key.starts_with("muse-glimmer-1.5") {
+            return Self::MetaMuseGlimmer15;
         }
-        if key.starts_with("muse-spark")
+        if key.starts_with("muse-ember")
+            || key.starts_with("muse-spark")
             || key.starts_with("muse-wonder")
-            || key.starts_with("muse-ember")
+            || matches!(
+                key.as_str(),
+                crate::pro::MANAGED_MODEL_ALIAS
+                    | crate::pro::LITE_MANAGED_MODEL_ALIAS
+                    | crate::pro::ULTRA_MANAGED_MODEL_ALIAS
+            )
         {
-            return Self::Default;
+            return Self::MetaMuseSpark13;
         }
         if key.starts_with("glm-5.3") {
             return Self::Glm53;
@@ -96,6 +96,17 @@ impl ReasoningEffortScale {
         Self::Default
     }
 
+    pub fn minimal(&self) -> &'static str {
+        match self {
+            Self::MetaMuseSpark13 => "minimal",
+            Self::Default
+            | Self::XaiGrok
+            | Self::DeepSeekV4
+            | Self::Glm53
+            | Self::MetaMuseGlimmer15 => "low",
+        }
+    }
+
     pub fn low(&self) -> &'static str {
         "low"
     }
@@ -103,7 +114,10 @@ impl ReasoningEffortScale {
     pub fn medium(&self) -> &'static str {
         match self {
             Self::DeepSeekV4 | Self::Glm53 => "high",
-            Self::Default | Self::XaiGrok | Self::MetaMuseSpark13 => "medium",
+            Self::Default
+            | Self::XaiGrok
+            | Self::MetaMuseSpark13
+            | Self::MetaMuseGlimmer15 => "medium",
         }
     }
 
@@ -111,12 +125,25 @@ impl ReasoningEffortScale {
         "high"
     }
 
+    pub fn xhigh(&self) -> Option<&'static str> {
+        match self {
+            Self::XaiGrok | Self::MetaMuseSpark13 | Self::MetaMuseGlimmer15 => Some("xhigh"),
+            Self::Default | Self::DeepSeekV4 | Self::Glm53 => None,
+        }
+    }
+
     pub fn max(&self) -> Option<&'static str> {
         match self {
             Self::Default => None,
-            Self::XaiGrok => Some("xhigh"),
+            Self::XaiGrok | Self::MetaMuseGlimmer15 => Some("xhigh"),
             Self::DeepSeekV4 | Self::Glm53 | Self::MetaMuseSpark13 => Some("max"),
         }
+    }
+
+    /// Whether this model family supports explicitly disabling reasoning (`"none"` / `"off"`).
+    /// Always `false` for always-on Meta Muse Ember/Spark/Wonder (which return HTTP 400 on `none`).
+    pub fn supports_off(&self) -> bool {
+        matches!(self, Self::MetaMuseGlimmer15)
     }
 
     /// Whether Medium is a tier of its own here, rather than folded onto High.
@@ -381,6 +408,10 @@ static FIREWORKS_DEFAULTS: &[ModelDefinition] = &[
         subtitle: "DeepSeek V4.1 Flash",
     },
     ModelDefinition {
+        id: "accounts/fireworks/models/muse-spark-open",
+        subtitle: "Muse Spark Open",
+    },
+    ModelDefinition {
         id: "accounts/fireworks/models/kimi-k3p1-pro",
         subtitle: "Kimi K3.1 Pro",
     },
@@ -395,6 +426,25 @@ static FIREWORKS_DEFAULTS: &[ModelDefinition] = &[
     ModelDefinition {
         id: "accounts/fireworks/models/glm-5p3-flash",
         subtitle: "GLM-5.3 Flash",
+    },
+];
+
+static OPENROUTER_DEFAULTS: &[ModelDefinition] = &[
+    ModelDefinition {
+        id: "google/gemma-4-31b-it:free",
+        subtitle: "Google Gemma 4 31B (Free)",
+    },
+    ModelDefinition {
+        id: "meta/muse-ember-1.1",
+        subtitle: "Meta Muse Ember 1.1",
+    },
+    ModelDefinition {
+        id: "meta/muse-spark-open",
+        subtitle: "Meta Muse Spark Open",
+    },
+    ModelDefinition {
+        id: "meta/muse-glimmer-1.5",
+        subtitle: "Meta Muse Glimmer 1.5",
     },
 ];
 
@@ -501,6 +551,10 @@ static SAMBANOVA_RESPONSES_MODELS: &[&str] = &["gpt-oss-120b", "MiniMax-M3", "ge
 
 static META_DEFAULTS: &[ModelDefinition] = &[
     ModelDefinition {
+        id: "muse-ember-1.1",
+        subtitle: "Muse Ember 1.1",
+    },
+    ModelDefinition {
         id: "muse-ember-1.0",
         subtitle: "Muse Ember 1.0",
     },
@@ -509,16 +563,8 @@ static META_DEFAULTS: &[ModelDefinition] = &[
         subtitle: "Muse Spark 1.3",
     },
     ModelDefinition {
-        id: "muse-spark-1.3-contributor",
-        subtitle: "Muse Spark 1.3 Contributor",
-    },
-    ModelDefinition {
         id: "muse-spark-1.2",
         subtitle: "Muse Spark 1.2",
-    },
-    ModelDefinition {
-        id: "muse-spark-1.2-contributor",
-        subtitle: "Muse Spark 1.2 Contributor",
     },
     ModelDefinition {
         id: "muse-spark-1.1",
@@ -640,6 +686,7 @@ pub fn all_services() -> Vec<ServiceDef> {
             chat_url: "https://openrouter.ai/api/v1/chat/completions",
             models_url: Some("https://openrouter.ai/api/v1/models"),
             default_model: Some("google/gemma-4-31b-it:free"),
+            default_models: OPENROUTER_DEFAULTS,
             reasoning_request_mode: ReasoningRequestMode::ReasoningContent
         ),
         // 9. GroqCloud
@@ -905,7 +952,7 @@ pub fn all_services() -> Vec<ServiceDef> {
             chat_url: "https://api.meta.ai/v1/chat/completions",
             responses_url: Some("https://api.meta.ai/v1/responses"),
             models_url: Some("https://api.meta.ai/v1/models"),
-            default_model: Some("muse-ember-1.0"),
+            default_model: Some("muse-ember-1.1"),
             default_models: META_DEFAULTS,
             supports_pdf: true,
             supports_images: true,
@@ -916,11 +963,11 @@ pub fn all_services() -> Vec<ServiceDef> {
             message_phase: true,
             typed_assistant_replay: true,
             previous_response_id: true,
-            request_input_token_limit: Some(META_REQUEST_INPUT_TOKEN_LIMIT),
             default_responses_effort: Some("medium"),
             base_url_editable: true,
             responses_id_prefix: Some("resp_"),
-            accepts_reasoning_effort: true
+            accepts_reasoning_effort: true,
+            reasoning_effort_scale: ReasoningEffortScale::MetaMuseSpark13
         ),
         // 30. OpenAI-Compatible API
         service_row!(
@@ -981,8 +1028,9 @@ pub fn model_supports_images(model_id: &str) -> bool {
     let lower = model_id.to_ascii_lowercase();
     !(lower.contains("deepseek-chat")
         || lower.contains("deepseek-reasoner")
-        || lower.contains("deepseek-v")
-        || lower.contains("deepseek-r")
+        || lower.contains("deepseek-v2")
+        || lower.contains("deepseek-v3")
+        || lower.contains("deepseek-r1")
         || lower.contains("text-only"))
 }
 
@@ -1276,5 +1324,135 @@ pub async fn fetch_models(
         Ok(pinned())
     } else {
         Ok(models)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_byok_service_imposes_artificial_input_token_cap() {
+        for svc in all_services() {
+            assert!(
+                svc.request_input_token_limit.is_none(),
+                "BYOK service '{}' must not impose an artificial input token cap (got {:?})",
+                svc.id,
+                svc.request_input_token_limit
+            );
+        }
+    }
+
+    #[test]
+    fn meta_muse_catalog_defaults_to_ember_1_1_and_removes_retired_contributors() {
+        let meta = service_by_id("meta");
+        assert_eq!(meta.default_model, Some("muse-ember-1.1"));
+        assert_eq!(meta.default_models[0].id, "muse-ember-1.1");
+        assert_eq!(meta.default_models[0].subtitle, "Muse Ember 1.1");
+        assert!(
+            !meta
+                .default_models
+                .iter()
+                .any(|m| m.id.contains("-contributor")),
+            "retired Dec 16 contributor IDs must be removed from META_DEFAULTS"
+        );
+        assert!(meta.default_models.iter().any(|m| m.id == "muse-ember-1.0"));
+        assert!(meta.default_models.iter().any(|m| m.id == "muse-spark-1.3"));
+        assert!(meta.default_models.iter().any(|m| m.id == "muse-wonder-1.0"));
+
+        let fw = service_by_id("fireworksai");
+        assert!(
+            fw.default_models
+                .iter()
+                .any(|m| m.id == "accounts/fireworks/models/muse-spark-open"),
+            "Fireworks defaults must include muse-spark-open"
+        );
+
+        let or = service_by_id("openrouter");
+        assert!(or.default_models.iter().any(|m| m.id == "meta/muse-ember-1.1"));
+        assert!(or.default_models.iter().any(|m| m.id == "meta/muse-spark-open"));
+        assert!(or.default_models.iter().any(|m| m.id == "meta/muse-glimmer-1.5"));
+    }
+
+    #[test]
+    fn model_supports_images_allows_deepseek_v4_and_rejects_legacy_text_only_deepseek() {
+        for multimodal in [
+            "deepseek-flash",
+            "deepseek-v4",
+            "deepseek-v4-pro-0813",
+            "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "muse-ember-1.1",
+            "meta/muse-glimmer-1.5",
+        ] {
+            assert!(
+                model_supports_images(multimodal),
+                "expected multimodal image support for '{multimodal}'"
+            );
+        }
+        for text_only in [
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "deepseek-v2",
+            "deepseek-v2.5",
+            "deepseek-v3",
+            "deepseek-v3-0324",
+            "deepseek-r1",
+            "deepseek-r1-0528",
+            "vendor/model-text-only",
+        ] {
+            assert!(
+                !model_supports_images(text_only),
+                "expected legacy text-only rejection for '{text_only}'"
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_scale_matches_all_meta_muse_and_glimmer_1_5_models() {
+        for (svc, model) in [
+            ("meta", "muse-ember-1.1"),
+            ("meta", "muse-ember-1.0"),
+            ("openrouter", "meta/muse-ember-1.1"),
+            ("meta", "muse-spark-1.3"),
+            ("fireworksai", "accounts/fireworks/models/muse-spark-open"),
+            ("openrouter", "meta/muse-spark-open"),
+            ("meta", "muse-wonder-1.0"),
+            ("openrouter", "meta/muse-wonder"),
+        ] {
+            let scale = ReasoningEffortScale::for_service_and_model(svc, model);
+            assert_eq!(scale, ReasoningEffortScale::MetaMuseSpark13, "{svc}/{model}");
+            assert_eq!(scale.minimal(), "minimal");
+            assert_eq!(scale.low(), "low");
+            assert_eq!(scale.medium(), "medium");
+            assert_eq!(scale.high(), "high");
+            assert_eq!(scale.xhigh(), Some("xhigh"));
+            assert_eq!(scale.max(), Some("max"));
+            assert!(!scale.supports_off());
+            assert!(scale.has_distinct_medium());
+        }
+
+        for (svc, model) in [
+            ("openrouter", "meta/muse-glimmer-1.5"),
+            ("deepinfra", "meta-models/Muse-Glimmer-1.5-30B"),
+        ] {
+            let scale = ReasoningEffortScale::for_service_and_model(svc, model);
+            assert_eq!(
+                scale,
+                ReasoningEffortScale::MetaMuseGlimmer15,
+                "{svc}/{model}"
+            );
+            assert_eq!(scale.minimal(), "low");
+            assert_eq!(scale.xhigh(), Some("xhigh"));
+            assert_eq!(scale.max(), Some("xhigh"));
+            assert!(scale.supports_off());
+        }
+
+        let ds = ReasoningEffortScale::for_service_and_model("deepseek", "deepseek-v4");
+        assert_eq!(ds, ReasoningEffortScale::DeepSeekV4);
+        assert_eq!(ds.minimal(), "low");
+        assert_eq!(ds.medium(), "high");
+        assert_eq!(ds.max(), Some("max"));
+        assert!(!ds.has_distinct_medium());
     }
 }

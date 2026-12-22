@@ -84,6 +84,96 @@ pub struct SafeTensorsConfigMetadata {
     pub context_length: Option<u32>,
 }
 
+/// Curated downloadable local GGUF model catalog entry for Settings / Local AI discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CuratedLocalModel {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub file_name: &'static str,
+    pub primary_repo: &'static str,
+    pub mirror_repos: &'static [&'static str],
+    pub download_url: &'static str,
+    pub size_bytes: u64,
+    pub gpu_memory_mb: u32,
+    pub min_system_ram_gb: u32,
+    pub default_context_tokens: u32,
+    pub max_context_tokens: u32,
+    pub quantization: &'static str,
+    pub architecture: &'static str,
+    pub supports_vision: bool,
+    pub vision_mmproj_note: Option<&'static str>,
+    pub hardware_note: &'static str,
+}
+
+/// Verified HuggingFace GGUF repositories for Meta's open-weight Muse Glimmer 1.5 (30B) multimodal model.
+pub const MUSE_GLIMMER_1_5_30B_GGUF_REPOS: &[&str] = &[
+    "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+    "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+];
+
+/// Returns curated local GGUF models suitable for desktop/workstation Windows PCs.
+pub fn curated_local_models() -> Vec<CuratedLocalModel> {
+    vec![CuratedLocalModel {
+        id: "muse-glimmer-1.5-30b-gguf",
+        display_name: "Muse Glimmer 1.5 30B",
+        file_name: "Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+        primary_repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+        mirror_repos: &["meta-models/Muse-Glimmer-1.5-30B-GGUF"],
+        download_url: "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF",
+        size_bytes: 19_300_000_000,
+        gpu_memory_mb: 20_480,
+        min_system_ram_gb: 32,
+        default_context_tokens: DEFAULT_CONTEXT_TOKENS,
+        max_context_tokens: 1_048_576,
+        quantization: "Q4_K_M",
+        architecture: "muse-glimmer",
+        supports_vision: true,
+        vision_mmproj_note: Some(
+            "Download the companion mmproj-*.gguf vision projector from unsloth/Muse-Glimmer-1.5-30B-GGUF or meta-models/Muse-Glimmer-1.5-30B-GGUF into the same folder to enable desktop screenshot & image vision.",
+        ),
+        hardware_note: "Recommended for 24 GB GPU VRAM or 32 GB+ system RAM (1M native context, desktop GUI vision + controllable reasoning).",
+    }]
+}
+
+/// Converts [`curated_local_models`] into [`LocalModelEntry`] rows for local model pickers and catalogs.
+pub fn curated_local_model_entries() -> Vec<LocalModelEntry> {
+    curated_local_models()
+        .into_iter()
+        .map(|m| LocalModelEntry {
+            id: m.id.to_string(),
+            display_name: m.display_name.to_string(),
+            file_name: m.file_name.to_string(),
+            file_path: None,
+            size_bytes: m.size_bytes,
+            download_url: m.download_url.to_string(),
+            sha256: String::new(),
+            gpu_memory_mb: m.gpu_memory_mb,
+            default_context_tokens: m.default_context_tokens,
+            max_context_tokens: m.max_context_tokens,
+            kv_per_token_bytes: 50_000,
+            is_recommended: true,
+            is_imported: false,
+            format: LocalModelFormat::Gguf.as_str().to_string(),
+            quantization: Some(m.quantization.to_string()),
+            architecture: Some(m.architecture.to_string()),
+            supports_vision: m.supports_vision,
+            mmproj_path: None,
+        })
+        .collect()
+}
+
+fn infer_gguf_family_hints(file_name: &str) -> (Option<String>, Option<u32>) {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.contains("muse-glimmer-1.5") || lower.contains("muse_glimmer_1.5") {
+        return (Some("muse-glimmer".to_string()), Some(1_048_576));
+    }
+    if lower.contains("muse-glimmer") || lower.contains("muse_glimmer") {
+        return (Some("muse-glimmer".to_string()), Some(131_072));
+    }
+    (None, None)
+}
+
 /// Unified metadata for a discovered local model across GGUF, Basalt, and SafeTensors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -509,6 +599,7 @@ pub fn discover_all_local_models_in(
                     let id = allocate_unique_id(base, &mut seen_ids);
                     let quantization = extract_quant_from_filename(file_name);
                     let mmproj_path = find_mmproj_file(&path);
+                    let (architecture, context_length) = infer_gguf_family_hints(file_name);
                     found.push(DiscoveredLocalModel {
                         id,
                         display_name: base.to_string(),
@@ -517,10 +608,10 @@ pub fn discover_all_local_models_in(
                         size_bytes,
                         format: LocalModelFormat::Gguf,
                         quantization,
-                        architecture: None,
+                        architecture,
                         model_type: None,
                         supports_vision: mmproj_path.is_some(),
-                        context_length: None,
+                        context_length,
                         mmproj_path,
                         sibling_basalt_path: None,
                     });
@@ -538,6 +629,7 @@ pub fn discover_all_local_models_in(
                 let id = allocate_unique_id(stem, &mut seen_ids);
                 let quantization = extract_quant_from_filename(file_name);
                 let mmproj_path = find_mmproj_file(&path);
+                let (architecture, context_length) = infer_gguf_family_hints(file_name);
                 found.push(DiscoveredLocalModel {
                     id,
                     display_name: stem.to_string(),
@@ -546,10 +638,10 @@ pub fn discover_all_local_models_in(
                     size_bytes,
                     format: LocalModelFormat::Gguf,
                     quantization,
-                    architecture: None,
+                    architecture,
                     model_type: None,
                     supports_vision: mmproj_path.is_some(),
-                    context_length: None,
+                    context_length,
                     mmproj_path,
                     sibling_basalt_path: None,
                 });
@@ -680,6 +772,7 @@ pub fn resolve_local_model_in(
             return match format {
                 LocalModelFormat::Gguf => {
                     let mmproj_path = find_mmproj_file(&direct);
+                    let (architecture, context_length) = infer_gguf_family_hints(&file_name);
                     Some(DiscoveredLocalModel {
                         id: format!("{CUSTOM_MODEL_ID_PREFIX}{stem}"),
                         display_name: stem,
@@ -688,10 +781,10 @@ pub fn resolve_local_model_in(
                         file_path: direct,
                         format,
                         quantization: extract_quant_from_filename(&file_name),
-                        architecture: None,
+                        architecture,
                         model_type: None,
                         supports_vision: mmproj_path.is_some(),
-                        context_length: None,
+                        context_length,
                         mmproj_path,
                         sibling_basalt_path: None,
                     })
@@ -933,6 +1026,65 @@ mod tests {
         );
         assert_eq!(found[0].file_name, "BigModel-Q4_K_M-00001-of-00003.gguf");
         assert_eq!(found[0].size_bytes, 4096 + 4096 + 2048);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn curated_catalog_and_discovery_support_muse_glimmer_1_5_30b_gguf_with_mmproj() {
+        let curated = curated_local_models();
+        let glimmer = curated
+            .iter()
+            .find(|m| m.id == "muse-glimmer-1.5-30b-gguf")
+            .expect("Muse Glimmer 1.5 30B GGUF must be in curated local catalog");
+        assert_eq!(glimmer.primary_repo, "unsloth/Muse-Glimmer-1.5-30B-GGUF");
+        assert!(
+            glimmer
+                .mirror_repos
+                .contains(&"meta-models/Muse-Glimmer-1.5-30B-GGUF")
+        );
+        assert!(glimmer.supports_vision);
+        assert_eq!(glimmer.max_context_tokens, 1_048_576);
+        assert!(
+            glimmer
+                .vision_mmproj_note
+                .is_some_and(|n| n.contains("mmproj"))
+        );
+
+        let entries = curated_local_model_entries();
+        let entry = entries
+            .iter()
+            .find(|e| e.id == "muse-glimmer-1.5-30b-gguf")
+            .expect("curated entry");
+        assert_eq!(entry.model_format(), LocalModelFormat::Gguf);
+        assert!(entry.supports_vision);
+        assert_eq!(entry.max_context_tokens, 1_048_576);
+
+        // On-disk discovery pairs mmproj and resolves 1M native context + muse-glimmer architecture.
+        let root = make_temp_dir("gestu-glimmer-gguf");
+        let managed = root.join("managed");
+        let library = root.join("library");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(
+            library.join("Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+        std::fs::write(
+            library.join("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"),
+            vec![2u8; 1024],
+        )
+        .unwrap();
+
+        let discovered =
+            discover_unified_local_model_entries_in(&managed, std::slice::from_ref(&library));
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].architecture.as_deref(), Some("muse-glimmer"));
+        assert_eq!(discovered[0].quantization.as_deref(), Some("Q4_K_M"));
+        assert!(discovered[0].supports_vision);
+        assert!(discovered[0].mmproj_path.is_some());
+        assert_eq!(discovered[0].max_context_tokens, 1_048_576);
 
         let _ = std::fs::remove_dir_all(&root);
     }

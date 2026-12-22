@@ -76,6 +76,77 @@ impl SurveyPromptState {
         }
     }
 }
+
+/// Harness execution and sandbox policy persisted under `KEY_HARNESS_SANDBOX_MODE`.
+///
+/// `DesktopControl` decouples live Windows desktop automation from `ReadOnly`'s blanket
+/// `dry_run = true` trap: desktop tools run live through normal interactive consent gates while
+/// workspace file mutations and mutating shell remain protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessSandboxMode {
+    #[default]
+    ReadOnly,
+    #[serde(alias = "desktop")]
+    DesktopControl,
+    #[serde(alias = "workspace")]
+    WorkspaceWrite,
+    FullAccess,
+}
+
+impl HarnessSandboxMode {
+    pub const ALL: &'static [Self] = &[
+        Self::ReadOnly,
+        Self::DesktopControl,
+        Self::WorkspaceWrite,
+        Self::FullAccess,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read-Only",
+            Self::DesktopControl => "Desktop Control",
+            Self::WorkspaceWrite => "Workspace",
+            Self::FullAccess => "Full Access",
+        }
+    }
+
+    /// S50: stable persisted id (settings key `harness_sandbox_mode`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::DesktopControl => "desktop_control",
+            Self::WorkspaceWrite => "workspace_write",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    /// Unknown/absent ids fall back to ReadOnly (safe first-run default).
+    pub fn from_id(id: Option<&str>) -> Self {
+        match id.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("desktop_control") | Some("desktop") => Self::DesktopControl,
+            Some("workspace_write") | Some("workspace") => Self::WorkspaceWrite,
+            Some("full_access") => Self::FullAccess,
+            _ => Self::ReadOnly,
+        }
+    }
+
+    pub fn allows_file_writes(self) -> bool {
+        matches!(self, Self::WorkspaceWrite | Self::FullAccess)
+    }
+
+    pub fn allows_mutating_shell(self) -> bool {
+        matches!(self, Self::WorkspaceWrite | Self::FullAccess)
+    }
+
+    pub fn allows_desktop_control(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+
+    pub fn is_desktop_control(self) -> bool {
+        matches!(self, Self::DesktopControl)
+    }
+}
 pub const KEY_READ_REPLIES_ALOUD: &str = "read_replies_aloud";
 pub const KEY_BROWSER_ENGINE: &str = "browser_engine";
 pub const KEY_CHROME_DEBUG_PORT: &str = "chrome_debug_port";
@@ -992,6 +1063,13 @@ impl AppSettings {
         self.store.put_string(KEY_HARNESS_SANDBOX_MODE, id);
     }
 
+    pub fn harness_sandbox_mode(&self) -> HarnessSandboxMode {
+        HarnessSandboxMode::from_id(self.store.get_string(KEY_HARNESS_SANDBOX_MODE).as_deref())
+    }
+    pub fn set_harness_sandbox_mode(&self, mode: HarnessSandboxMode) {
+        self.set_harness_sandbox_mode_id(mode.id());
+    }
+
     /// Kernel-enforced Windows shell sandbox mode for `execute_shell_command`:
     /// `"auto"` (default: AppContainer workspace-write unless FullAccess),
     /// `"workspace_write"` (AppContainer confined to workspace, network blocked),
@@ -1745,8 +1823,67 @@ mod tests {
     fn harness_sandbox_mode_defaults_read_only_and_round_trips() {
         let settings = test_settings();
         assert_eq!(settings.harness_sandbox_mode_id(), "read_only");
+        assert_eq!(settings.harness_sandbox_mode(), HarnessSandboxMode::ReadOnly);
+
+        for mode in HarnessSandboxMode::ALL.iter().copied() {
+            settings.set_harness_sandbox_mode(mode);
+            assert_eq!(settings.harness_sandbox_mode(), mode);
+            assert_eq!(settings.harness_sandbox_mode_id(), mode.id());
+            assert_eq!(HarnessSandboxMode::from_id(Some(mode.id())), mode);
+            let encoded = serde_json::to_string(&mode).unwrap();
+            let decoded: HarnessSandboxMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+        }
+
+        // Explicit DesktopControl metadata, alias, and policy checks.
+        assert_eq!(HarnessSandboxMode::DesktopControl.id(), "desktop_control");
+        assert_eq!(
+            HarnessSandboxMode::DesktopControl.label(),
+            "Desktop Control"
+        );
+        assert_eq!(
+            HarnessSandboxMode::from_id(Some("desktop_control")),
+            HarnessSandboxMode::DesktopControl
+        );
+        assert_eq!(
+            HarnessSandboxMode::from_id(Some("desktop")),
+            HarnessSandboxMode::DesktopControl
+        );
+        assert_eq!(
+            serde_json::from_str::<HarnessSandboxMode>("\"desktop_control\"").unwrap(),
+            HarnessSandboxMode::DesktopControl
+        );
+        assert_eq!(
+            serde_json::from_str::<HarnessSandboxMode>("\"desktop\"").unwrap(),
+            HarnessSandboxMode::DesktopControl
+        );
+        assert!(HarnessSandboxMode::DesktopControl.is_desktop_control());
+        assert!(HarnessSandboxMode::DesktopControl.allows_desktop_control());
+        assert!(!HarnessSandboxMode::DesktopControl.allows_file_writes());
+        assert!(!HarnessSandboxMode::DesktopControl.allows_mutating_shell());
+        assert!(!HarnessSandboxMode::ReadOnly.allows_desktop_control());
+
+        // Legacy string compatibility & unknown fallback.
+        assert_eq!(
+            HarnessSandboxMode::from_id(Some("workspace")),
+            HarnessSandboxMode::WorkspaceWrite
+        );
+        assert_eq!(
+            serde_json::from_str::<HarnessSandboxMode>("\"workspace\"").unwrap(),
+            HarnessSandboxMode::WorkspaceWrite
+        );
+        assert_eq!(
+            HarnessSandboxMode::from_id(Some("unknown_mode")),
+            HarnessSandboxMode::ReadOnly
+        );
+        assert_eq!(HarnessSandboxMode::from_id(None), HarnessSandboxMode::ReadOnly);
+
         settings.set_harness_sandbox_mode_id("workspace_write");
         assert_eq!(settings.harness_sandbox_mode_id(), "workspace_write");
+        assert_eq!(
+            settings.harness_sandbox_mode(),
+            HarnessSandboxMode::WorkspaceWrite
+        );
     }
 
     #[test]

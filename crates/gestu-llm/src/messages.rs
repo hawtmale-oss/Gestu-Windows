@@ -472,14 +472,20 @@ pub fn to_openai_message(
                 for att in images {
                     parts.push(json!({
                         "type": "image_url",
-                        "image_url": { "url": format!("data:{};base64,{}", att.mime_type, att.data) }
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", att.mime_type, att.data),
+                            "detail": "high"
+                        }
                     }));
                 }
                 if include_previews {
                     for att in &doc_previews {
                         parts.push(json!({
                             "type": "image_url",
-                            "image_url": { "url": format!("data:{};base64,{}", att.mime_type, att.data) }
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", att.mime_type, att.data),
+                                "detail": "high"
+                            }
                         }));
                     }
                 }
@@ -546,9 +552,33 @@ pub fn to_openai_message(
         }
         ChatRole::Tool => {
             let (call_id, _, content, _) = msg.tool_result().unwrap_or((&None, &None, "", None));
+            let images: Vec<_> = if supports_images {
+                msg.attachments
+                    .iter()
+                    .filter(|a| is_raster_image_mime(&a.mime_type))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let wire_content = if images.is_empty() {
+                Value::String(content.to_string())
+            } else {
+                let mut parts = Vec::with_capacity(1 + images.len());
+                parts.push(json!({ "type": "text", "text": content }));
+                for att in images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", att.mime_type, att.data),
+                            "detail": "high"
+                        }
+                    }));
+                }
+                Value::Array(parts)
+            };
             OpenAIMessage {
                 role: "tool".to_string(),
-                content: Some(Value::String(content.to_string())),
+                content: Some(wire_content),
                 tool_calls: None,
                 tool_call_id: call_id.clone(),
                 reasoning_content: None,
@@ -1383,5 +1413,92 @@ mod pdf_extraction_tests {
         assert_eq!(stamped_t1[0], stamped_t2[0]);
         assert!(stamped_t1[1].text().contains("## Current time"));
         assert_eq!(stamped_t1[1].text(), stamped_t2[1].text());
+    }
+
+    #[test]
+    fn active_screenshots_include_high_detail_and_deepseek_v4_retains_images() {
+        let shot = Attachment {
+            file_name: Some("desktop_screenshot.jpg".into()),
+            mime_type: "image/jpeg".into(),
+            size_bytes: 4,
+            data: BASE64.encode(b"\xff\xd8\xff\xd9"),
+            uri: None,
+        };
+        let user_msg = ChatMessage {
+            id: "u-img".into(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text("Desktop view.".into())],
+            attachments: vec![shot.clone()],
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: true,
+            responses_id: None,
+            timestamp_epoch_ms: 0,
+            stat: None,
+            created_files: Vec::new(),
+        };
+
+        let wire = to_openai_message(&user_msg, ReasoningRequestMode::None, true, false);
+        let parts = wire
+            .content
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .expect("multipart image content");
+        let img = parts
+            .iter()
+            .find(|p| p.get("type") == Some(&json!("image_url")))
+            .expect("image_url part");
+        assert_eq!(img["image_url"]["detail"], json!("high"));
+
+        // DeepSeek-V4.1-Flash must NOT strip screenshots.
+        let deepseek = crate::catalog::service_by_id("deepseek");
+        let built = build_openai_responses_messages(
+            &deepseek,
+            &[user_msg],
+            None,
+            "deepseek-v4p1-flash-1017",
+            true,
+            ThinkingDepth::Default,
+        );
+        let built_parts = built[0]
+            .content
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .expect("deepseek-v4 must keep image parts");
+        assert!(
+            built_parts
+                .iter()
+                .any(|p| p.get("type") == Some(&json!("image_url"))
+                    && p["image_url"]["detail"] == json!("high"))
+        );
+
+        // Tool message with direct raster image attachment also carries detail="high".
+        let tool_msg = ChatMessage {
+            id: "t-img".into(),
+            role: ChatRole::Tool,
+            parts: vec![MessagePart::ToolResult {
+                tool_call_id: Some("call_1".into()),
+                tool_name: Some("desktop_observe".into()),
+                content: r#"{"ok":true}"#.into(),
+                duration_ms: Some(12),
+            }],
+            attachments: vec![shot],
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 0,
+            stat: None,
+            created_files: Vec::new(),
+        };
+        let tool_wire = to_openai_message(&tool_msg, ReasoningRequestMode::None, true, false);
+        let tool_parts = tool_wire
+            .content
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .expect("tool multipart content");
+        assert!(tool_parts.iter().any(|p| p["image_url"]["detail"] == json!("high")));
     }
 }

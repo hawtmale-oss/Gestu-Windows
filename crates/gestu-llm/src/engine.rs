@@ -46,8 +46,121 @@ pub const MAX_REPEATED_INTERACTIVE_BATCHES: usize = 12;
 /// down to `KEEP` in a single batch.
 pub const INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE: usize = 4;
 pub const INLINE_SCREENSHOT_KEEP_REMOTE: usize = 2;
+pub const INLINE_SCREENSHOT_BATCH_TRIGGER_LARGE_CTX: usize = 14;
+pub const INLINE_SCREENSHOT_KEEP_LARGE_CTX: usize = 6;
+pub const INLINE_SCREENSHOT_LARGE_CTX_MIN_TOKENS: usize = 500_000;
 pub const INLINE_SCREENSHOT_BATCH_TRIGGER_LOCAL: usize = 3;
 pub const INLINE_SCREENSHOT_KEEP_LOCAL: usize = 1;
+
+/// Selects `(trigger, keep_recent)` for batch inline screenshot pruning based on whether
+/// the target is local and its resolved context window. Models with `>= 500_000` context
+/// (DeepSeek-V4, Meta Muse 1M, Gemini 1M, Grok 500K–2M) defer batch pruning to 14 frames
+/// (keeping 6 recent) so mid-turn pruning does not bust 14K–28K cached prefix tokens.
+pub fn inline_screenshot_window_for(is_local: bool, ctx_window: usize) -> (usize, usize) {
+    if is_local {
+        (
+            INLINE_SCREENSHOT_BATCH_TRIGGER_LOCAL,
+            INLINE_SCREENSHOT_KEEP_LOCAL,
+        )
+    } else if ctx_window >= INLINE_SCREENSHOT_LARGE_CTX_MIN_TOKENS {
+        (
+            INLINE_SCREENSHOT_BATCH_TRIGGER_LARGE_CTX,
+            INLINE_SCREENSHOT_KEEP_LARGE_CTX,
+        )
+    } else {
+        (
+            INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE,
+            INLINE_SCREENSHOT_KEEP_REMOTE,
+        )
+    }
+}
+
+/// Returns `true` when a `desktop_*` tool result completed cleanly without an error,
+/// UIPI elevation block, `no_change`/`no_visible_change` dead-click, or `_harness_hint`
+/// loop-breaker recovery signal.
+pub fn tool_output_is_clean_desktop_progress(
+    tool_name: &str,
+    succeeded: bool,
+    content: &str,
+) -> bool {
+    if !succeeded || !tool_name.starts_with("desktop_") {
+        return false;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(content.trim()) {
+        if val.get("success") == Some(&Value::Bool(false))
+            || val.get("ok") == Some(&Value::Bool(false))
+            || val.get("no_change") == Some(&Value::Bool(true))
+            || val.get("no_visible_change") == Some(&Value::Bool(true))
+            || val.get("changed") == Some(&Value::Bool(false))
+            || val.get("uipi_blocked") == Some(&Value::Bool(true))
+            || val.get("_harness_hint").is_some()
+        {
+            return false;
+        }
+        if val
+            .get("error")
+            .is_some_and(|e| !e.is_null() && e.as_str() != Some(""))
+        {
+            return false;
+        }
+        if val
+            .get("status")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| {
+                let low = s.to_ascii_lowercase();
+                low == "no_change"
+                    || low == "error"
+                    || low == "failed"
+                    || low == "blocked"
+                    || low == "elevated_blocked"
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes an optional single-iteration `thinking_effort` step-down for fast routine GUI
+/// continuations: when `iteration > 0`, the prior iteration executed a clean `desktop_*` step
+/// (no errors, no `no_change` recovery), and configured thinking is `Default` or `Medium`,
+/// steps down to `"minimal"` for Meta Muse (`muse-ember*`/`muse-spark*`/`muse-wonder*`) and
+/// `"low"` for DeepSeek (`deepseek-*`), preserving full effort on `iteration == 0` planning
+/// and whenever an error or recovery occurs.
+pub fn dynamic_gui_continuation_effort(
+    iteration: usize,
+    prev_iter_clean_desktop_step: bool,
+    service_id: &str,
+    model_id: &str,
+    configured_thinking_effort: &str,
+) -> Option<&'static str> {
+    if iteration == 0 || !prev_iter_clean_desktop_step {
+        return None;
+    }
+    let depth = crate::stream::ThinkingDepth::from_wire(configured_thinking_effort);
+    if !matches!(
+        depth,
+        crate::stream::ThinkingDepth::Default | crate::stream::ThinkingDepth::Medium
+    ) {
+        return None;
+    }
+    let key = model_id
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_id)
+        .trim()
+        .to_ascii_lowercase();
+    if key.starts_with("muse-ember")
+        || key.starts_with("muse-spark")
+        || key.starts_with("muse-wonder")
+    {
+        return Some("minimal");
+    }
+    if service_id == "deepseek" || key.starts_with("deepseek-") {
+        return Some("low");
+    }
+    None
+}
 
 /// Maps a control/screenshot tool name to its visual surface (`"desktop"` vs `"browser"`)
 /// so pixel-identical frames emitted by different tools on the same surface (e.g.
@@ -850,6 +963,7 @@ impl ChatTurnEngine {
         let mut consecutive_research_batches = 0usize;
         let mut research_nudge_injected = false;
         let mut force_final_answer = false;
+        let mut prev_iter_clean_desktop_step = false;
         let mut last_attached_screenshot_sig: HashMap<&'static str, u64> = HashMap::new();
 
         let mut active_candidate_idx = 0usize;
@@ -935,6 +1049,7 @@ impl ChatTurnEngine {
                 events_tx,
             );
             if steered > 0 {
+                prev_iter_clean_desktop_step = false;
                 control_session.renew();
                 if let Some(user) = working_history
                     .iter()
@@ -1088,11 +1203,33 @@ impl ChatTurnEngine {
 
             let iter_start = Instant::now();
             let mut free_auth_repaired = false;
+            let iter_effort_override = {
+                let cand = &remote_candidates[active_candidate_idx];
+                let effective_model = if cand.credentials.model_id.trim().is_empty() {
+                    cand.service.default_model.unwrap_or("")
+                } else {
+                    cand.credentials.model_id.trim()
+                };
+                if force_final_answer
+                    || cand.credentials.is_managed_route
+                    || cand.credentials.is_free_managed_route
+                {
+                    None
+                } else {
+                    dynamic_gui_continuation_effort(
+                        iteration,
+                        prev_iter_clean_desktop_step,
+                        cand.service.id,
+                        effective_model,
+                        &cand.credentials.thinking_effort,
+                    )
+                }
+            };
             let completed_stream = loop {
                 let prev_response_id = last_assistant_response_id(&request_history);
                 let allow_overflow_return =
                     overflow_recovery_attempts < MAX_OVERFLOW_RECOVERY_RETRIES;
-                let stream = self.call_with_fallback(
+                let stream = self.call_with_fallback_with_effort(
                     &remote_candidates,
                     &mut active_candidate_idx,
                     &request_history,
@@ -1101,6 +1238,7 @@ impl ChatTurnEngine {
                     prev_response_id.as_deref(),
                     params.request_timeout,
                     allow_overflow_return,
+                    iter_effort_override,
                     events_tx,
                     cancel_rx,
                 );
@@ -2045,6 +2183,9 @@ impl ChatTurnEngine {
 
             let mut batch_output_hasher = DefaultHasher::new();
             let mut deferred_inline_user_msgs: Vec<(ChatMessage, bool)> = Vec::new();
+            let mut batch_had_desktop_tool = false;
+            let mut batch_all_clean_desktop = true;
+            let mut batch_saw_duplicate_frame = false;
 
             for idx in 0..calls.len() {
                 if let Some(orig) = reuse_from_batch[idx]
@@ -2071,6 +2212,18 @@ impl ChatTurnEngine {
                         succeeded: false,
                         duration_ms: 0,
                     });
+                if out.tool_name.starts_with("desktop_") {
+                    batch_had_desktop_tool = true;
+                    if !tool_output_is_clean_desktop_progress(
+                        &out.tool_name,
+                        out.succeeded,
+                        &out.content,
+                    ) {
+                        batch_all_clean_desktop = false;
+                    }
+                } else if !out.succeeded {
+                    batch_all_clean_desktop = false;
+                }
                 let request_content = if target_is_local {
                     ToolResultPruner::cap_local_tool_result(&out.tool_name, &out.content, iteration)
                 } else {
@@ -2151,6 +2304,7 @@ impl ChatTurnEngine {
                         && last_attached_screenshot_sig.get(surface_key) == Some(&img_hash);
 
                     if is_duplicate_frame {
+                        batch_saw_duplicate_frame = true;
                         deferred_inline_user_msgs.push((
                             ChatMessage {
                                 id: Uuid::new_v4().to_string(),
@@ -2249,17 +2403,7 @@ impl ChatTurnEngine {
             for (inline_msg, is_ephemeral_screen_shot) in deferred_inline_user_msgs {
                 request_history.push(inline_msg);
                 if is_ephemeral_screen_shot {
-                    let (trigger, keep) = if target_is_local {
-                        (
-                            INLINE_SCREENSHOT_BATCH_TRIGGER_LOCAL,
-                            INLINE_SCREENSHOT_KEEP_LOCAL,
-                        )
-                    } else {
-                        (
-                            INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE,
-                            INLINE_SCREENSHOT_KEEP_REMOTE,
-                        )
-                    };
+                    let (trigger, keep) = inline_screenshot_window_for(target_is_local, ctx_window);
                     let pruned =
                         prune_inline_screenshots_batch(&mut request_history, trigger, keep);
                     if pruned > 0 {
@@ -2278,6 +2422,7 @@ impl ChatTurnEngine {
             }
 
             if !exchanges.is_empty() {
+                prev_iter_clean_desktop_step = false;
                 // Keep all tool results adjacent to their calls, even in persisted history.
                 if let Some(q) = pending {
                     q.clear_preview();
@@ -2391,6 +2536,12 @@ impl ChatTurnEngine {
                 repeated_batch_count = 1;
             }
             last_batch_output_hash = Some(cur_batch_output_hash);
+            prev_iter_clean_desktop_step = batch_had_desktop_tool
+                && batch_all_clean_desktop
+                && !batch_saw_duplicate_frame
+                && !effective_dry_run
+                && any_progressed
+                && repeated_batch_count <= 1;
 
             // Track consecutive empty / non-progressing search streaks (capped at 4).
             if all_calls_are_search && !any_progressed {
@@ -2654,6 +2805,37 @@ impl ChatTurnEngine {
         events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
         cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<(StreamingChatResponse, Duration), (LlmError, bool)> {
+        self.call_with_fallback_with_effort(
+            candidates,
+            active_idx,
+            messages,
+            system_prompt,
+            tools,
+            previous_response_id,
+            request_timeout,
+            allow_overflow_return,
+            None,
+            events_tx,
+            cancel_rx,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with_fallback_with_effort(
+        &self,
+        candidates: &[ProviderCandidate],
+        active_idx: &mut usize,
+        messages: &[ChatMessage],
+        system_prompt: Option<&str>,
+        tools: &[ToolSchema],
+        previous_response_id: Option<&str>,
+        request_timeout: Option<Duration>,
+        allow_overflow_return: bool,
+        effort_override: Option<&str>,
+        events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+    ) -> Result<(StreamingChatResponse, Duration), (LlmError, bool)> {
         let mut last_error: Option<LlmError> = None;
 
         for (idx, cand) in candidates.iter().enumerate().skip(*active_idx) {
@@ -2676,9 +2858,18 @@ impl ChatTurnEngine {
                 let mut first_decode_token_at: Option<Instant> = None;
                 let mut dsml_filter =
                     (!tools.is_empty()).then(crate::dsml::TextToolCallStreamFilter::new);
+                let mut overridden_creds = None;
+                if idx == *active_idx
+                    && let Some(eff) = effort_override
+                {
+                    let mut cloned = cand.credentials.clone();
+                    cloned.thinking_effort = eff.to_string();
+                    overridden_creds = Some(cloned);
+                }
+                let effective_creds = overridden_creds.as_ref().unwrap_or(&cand.credentials);
                 let req = StreamRequest {
                     service: &cand.service,
-                    credentials: &cand.credentials,
+                    credentials: effective_creds,
                     messages,
                     system_prompt,
                     tools,
@@ -3646,5 +3837,309 @@ mod tests {
         assert_eq!(FULL_ACCESS_MAX_TOOL_ITERATIONS, 150);
         assert_eq!(max_tool_iterations_for(false), 60);
         assert_eq!(max_tool_iterations_for(true), 150);
+    }
+
+    #[test]
+    fn large_context_models_raise_screenshot_batch_trigger_to_14_keeping_6() {
+        assert_eq!(inline_screenshot_window_for(true, 1_000_000), (3, 1));
+        assert_eq!(inline_screenshot_window_for(false, 128_000), (4, 2));
+        assert_eq!(inline_screenshot_window_for(false, 400_000), (4, 2));
+        assert_eq!(inline_screenshot_window_for(false, 500_000), (14, 6));
+        assert_eq!(inline_screenshot_window_for(false, 1_000_000), (14, 6));
+
+        let mk_shot = |i: usize| ChatMessage {
+            id: format!("s{i}"),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text(format!("shot {i}"))],
+            attachments: vec![gestu_storage::models::Attachment {
+                size_bytes: 100,
+                data: "AAAA".into(),
+                mime_type: "image/jpeg".into(),
+                file_name: Some("desktop_screenshot.jpg".into()),
+                uri: None,
+            }],
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: true,
+            responses_id: None,
+            timestamp_epoch_ms: 1,
+            stat: None,
+            created_files: vec![],
+        };
+
+        let (trigger, keep) = inline_screenshot_window_for(false, 1_000_000);
+        let mut hist: Vec<ChatMessage> = (0..13).map(mk_shot).collect();
+        assert_eq!(prune_inline_screenshots_batch(&mut hist, trigger, keep), 0);
+        hist.push(mk_shot(13));
+        assert_eq!(prune_inline_screenshots_batch(&mut hist, trigger, keep), 8);
+        let remaining_images = hist.iter().filter(|m| !m.attachments.is_empty()).count();
+        assert_eq!(remaining_images, 6);
+    }
+
+    #[test]
+    fn dynamic_gui_continuation_effort_steps_down_clean_desktop_steps_only() {
+        // iter == 0 always keeps full planning effort.
+        assert_eq!(
+            dynamic_gui_continuation_effort(0, true, "meta", "muse-ember-1.1", ""),
+            None
+        );
+        assert_eq!(
+            dynamic_gui_continuation_effort(0, true, "deepseek", "deepseek-flash", ""),
+            None
+        );
+
+        // Clean desktop continuation on Default or Medium steps down to minimal (Meta Muse) / low (DeepSeek).
+        assert_eq!(
+            dynamic_gui_continuation_effort(1, true, "meta", "muse-ember-1.1", ""),
+            Some("minimal")
+        );
+        assert_eq!(
+            dynamic_gui_continuation_effort(2, true, "openrouter", "meta/muse-spark-open", "medium"),
+            Some("minimal")
+        );
+        assert_eq!(
+            dynamic_gui_continuation_effort(1, true, "meta", "muse-wonder-1.0", "medium"),
+            Some("minimal")
+        );
+        assert_eq!(
+            dynamic_gui_continuation_effort(1, true, "deepseek", "deepseek-flash", ""),
+            Some("low")
+        );
+        assert_eq!(
+            dynamic_gui_continuation_effort(
+                2,
+                true,
+                "fireworksai",
+                "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+                "medium"
+            ),
+            Some("low")
+        );
+
+        // Respect explicit High / Max / Off / Low user overrides.
+        assert_eq!(
+            dynamic_gui_continuation_effort(1, true, "meta", "muse-ember-1.1", "high"),
+            None
+        );
+        assert_eq!(
+            dynamic_gui_continuation_effort(1, true, "deepseek", "deepseek-flash", "max"),
+            None
+        );
+
+        // Errors, no_change, or UIPI blocks restore full effort for recovery.
+        assert!(!tool_output_is_clean_desktop_progress(
+            "desktop_act",
+            false,
+            r#"{"ok":false}"#
+        ));
+        assert!(!tool_output_is_clean_desktop_progress(
+            "desktop_act",
+            true,
+            r#"{"ok":true,"no_change":true}"#
+        ));
+        assert!(!tool_output_is_clean_desktop_progress(
+            "desktop_click",
+            true,
+            r#"{"status":"no_change"}"#
+        ));
+        assert!(!tool_output_is_clean_desktop_progress(
+            "desktop_click",
+            true,
+            r#"{"uipi_blocked":true}"#
+        ));
+        assert!(!tool_output_is_clean_desktop_progress(
+            "desktop_act",
+            true,
+            r#"{"success":true,"no_visible_change":true}"#
+        ));
+        assert!(!tool_output_is_clean_desktop_progress(
+            "desktop_act",
+            true,
+            r#"{"success":true,"_harness_hint":"Target did not respond; re-observe before retrying."}"#
+        ));
+        assert_eq!(
+            dynamic_gui_continuation_effort(
+                1,
+                tool_output_is_clean_desktop_progress(
+                    "desktop_act",
+                    true,
+                    r#"{"success":true,"no_visible_change":true}"#,
+                ),
+                "meta",
+                "muse-ember-1.1",
+                "",
+            ),
+            None
+        );
+        assert_eq!(
+            dynamic_gui_continuation_effort(
+                1,
+                tool_output_is_clean_desktop_progress(
+                    "desktop_act",
+                    true,
+                    r#"{"success":true,"_harness_hint":"Break click loop."}"#,
+                ),
+                "deepseek",
+                "deepseek-flash",
+                "",
+            ),
+            None
+        );
+        assert!(tool_output_is_clean_desktop_progress(
+            "desktop_observe",
+            true,
+            r#"{"ok":true,"frame_id":"f1"}"#
+        ));
+        assert!(!tool_output_is_clean_desktop_progress(
+            "execute_shell_command",
+            true,
+            r#"{"ok":true}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn engine_steps_down_effort_on_clean_desktop_continuation_and_restores_on_no_change() {
+        struct DesktopEffortExec;
+        impl ToolExecutor for DesktopEffortExec {
+            fn tool_schemas(&self) -> Vec<ToolSchema> {
+                ["desktop_observe", "desktop_act"]
+                    .into_iter()
+                    .map(|n| ToolSchema {
+                        name: n.into(),
+                        description: n.into(),
+                        parameters: json!({"type":"object","properties":{}}),
+                    })
+                    .collect()
+            }
+            fn is_write_tool(&self, name: &str) -> bool {
+                name == "desktop_act"
+            }
+            fn execute_tool<'a>(
+                &'a self,
+                call: &'a ToolCallRecord,
+            ) -> Pin<Box<dyn Future<Output = ToolExecutionOutput> + Send + 'a>> {
+                let id = call.id.clone();
+                let name = call.name.clone();
+                let content = if name == "desktop_observe" {
+                    json!({"ok": true, "window_id": "w1"}).to_string()
+                } else {
+                    json!({"ok": true, "no_change": true}).to_string()
+                };
+                Box::pin(async move {
+                    ToolExecutionOutput {
+                        tool_call_id: id,
+                        tool_name: name,
+                        content,
+                        succeeded: true,
+                        duration_ms: 3,
+                    }
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        tokio::spawn(async move {
+            let responses = [
+                // Iter 0: model calls desktop_observe (succeeds cleanly)
+                concat!(
+                    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"desktop_observe\",\"arguments\":\"{}\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_0\",\"status\":\"completed\",\"output\":[]}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                // Iter 1: model calls desktop_act (returns no_change: true -> recovery)
+                concat!(
+                    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"desktop_act\",\"arguments\":\"{}\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[]}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                // Iter 2: final reply after recovery
+                concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"output\":[]}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ];
+            for body in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                captured_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let engine = ChatTurnEngine::new(reqwest::Client::new(), None);
+        let mut meta = service_by_id("meta");
+        meta.previous_response_id = false; // keep replay simple in mock test
+        let res = engine
+            .run_turn(
+                TurnParams {
+                    candidates: vec![ProviderCandidate {
+                        instance_id: "meta-test".into(),
+                        service: meta,
+                        credentials: ServiceCredentials {
+                            api_key: "sk-meta".into(),
+                            base_url: format!("http://{addr}/v1"),
+                            model_id: "muse-ember-1.1".into(),
+                            thinking_effort: String::new(),
+                            ..Default::default()
+                        },
+                        fallback_display_name: None,
+                    }],
+                    history: vec![ChatMessage {
+                        id: "u0".into(),
+                        role: ChatRole::User,
+                        parts: vec![MessagePart::Text("Click Play".into())],
+                        attachments: vec![],
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: false,
+                        responses_id: None,
+                        timestamp_epoch_ms: 1,
+                        stat: None,
+                        created_files: vec![],
+                    }],
+                    system_prompt: Some("You are Gestu.".into()),
+                    request_timeout: None,
+                    allow_tools: true,
+                },
+                Some(&DesktopEffortExec),
+                None,
+                None,
+            )
+            .await
+            .expect("turn should complete");
+        assert_eq!(res.last().unwrap().text(), "Done");
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let parse_effort = |raw: &str| -> Option<String> {
+            let body = raw.split("\r\n\r\n").nth(1)?;
+            let v: Value = serde_json::from_str(body).ok()?;
+            v.get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .and_then(|e| e.as_str())
+                .map(str::to_string)
+        };
+        // Iter 0: full default ("medium" on Meta Muse)
+        assert_eq!(parse_effort(&reqs[0]).as_deref(), Some("medium"));
+        // Iter 1 (after clean desktop_observe): stepped down to "minimal"
+        assert_eq!(parse_effort(&reqs[1]).as_deref(), Some("minimal"));
+        // Iter 2 (after no_change recovery): restored to "medium"
+        assert_eq!(parse_effort(&reqs[2]).as_deref(), Some("medium"));
     }
 }

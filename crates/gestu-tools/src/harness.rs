@@ -1496,6 +1496,20 @@ pub struct HarnessTodoItem {
     pub notes: Option<String>,
 }
 
+/// Live execution trace for Desktop Control Harness runs (optional & serde-compatible).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopHarnessTrace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action: Option<String>,
+    #[serde(default)]
+    pub completed_steps: u32,
+    #[serde(default)]
+    pub paused_by_user: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessGoalState {
@@ -1503,6 +1517,8 @@ pub struct HarnessGoalState {
     #[serde(default)]
     pub items: Vec<HarnessTodoItem>,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_trace: Option<DesktopHarnessTrace>,
 }
 
 impl HarnessGoalState {
@@ -1511,7 +1527,38 @@ impl HarnessGoalState {
             goal: goal.into().trim().to_string(),
             items: Vec::new(),
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
+            desktop_trace: None,
         }
+    }
+
+    pub fn record_desktop_step(
+        &mut self,
+        target_window: Option<String>,
+        last_action: impl Into<String>,
+    ) {
+        let trace = self.desktop_trace.get_or_insert_with(DesktopHarnessTrace::default);
+        if let Some(win) = target_window.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            trace.target_window = Some(win);
+        }
+        let action = last_action.into();
+        let trimmed = action.trim();
+        if !trimmed.is_empty() {
+            trace.last_action = Some(trimmed.to_string());
+        }
+        trace.completed_steps = trace.completed_steps.saturating_add(1);
+        trace.paused_by_user = false;
+        self.updated_at_ms = chrono::Utc::now().timestamp_millis();
+    }
+
+    pub fn mark_desktop_paused(&mut self, paused: bool) {
+        let trace = self.desktop_trace.get_or_insert_with(DesktopHarnessTrace::default);
+        trace.paused_by_user = paused;
+        self.updated_at_ms = chrono::Utc::now().timestamp_millis();
+    }
+
+    pub fn clear_desktop_trace(&mut self) {
+        self.desktop_trace = None;
+        self.updated_at_ms = chrono::Utc::now().timestamp_millis();
     }
 
     pub fn set_goal(&mut self, goal: impl Into<String>) {
@@ -1926,5 +1973,54 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_harness_trace_serde_roundtrip_and_backwards_compat() {
+        // Legacy HarnessGoalState JSON without desktopTrace deserializes cleanly.
+        let legacy_json = r#"{"goal":"Build report","items":[],"updatedAtMs":1700000000}"#;
+        let legacy: HarnessGoalState = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.goal, "Build report");
+        assert!(legacy.items.is_empty());
+        assert_eq!(legacy.updated_at_ms, 1_700_000_000);
+        assert_eq!(legacy.desktop_trace, None);
+        let reserialized = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !reserialized.contains("desktopTrace"),
+            "None desktop_trace should be omitted: {reserialized}"
+        );
+
+        // Default DesktopHarnessTrace & partial JSON deserialization.
+        let empty_trace: DesktopHarnessTrace = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty_trace, DesktopHarnessTrace::default());
+        assert_eq!(empty_trace.target_window, None);
+        assert_eq!(empty_trace.last_action, None);
+        assert_eq!(empty_trace.completed_steps, 0);
+        assert!(!empty_trace.paused_by_user);
+
+        // Step recording, pause state, and full JSON round-trip.
+        let mut goal = HarnessGoalState::new("Adjust GPU fan curve");
+        goal.record_desktop_step(Some("MSI Afterburner".into()), "desktop_observe");
+        goal.record_desktop_step(None, "desktop_act (click [4])");
+        goal.mark_desktop_paused(true);
+
+        let trace = goal.desktop_trace.as_ref().expect("trace present");
+        assert_eq!(trace.target_window.as_deref(), Some("MSI Afterburner"));
+        assert_eq!(trace.last_action.as_deref(), Some("desktop_act (click [4])"));
+        assert_eq!(trace.completed_steps, 2);
+        assert!(trace.paused_by_user);
+
+        let encoded = serde_json::to_string(&goal).unwrap();
+        assert!(encoded.contains("desktopTrace"), "encoded={encoded}");
+        assert!(encoded.contains("targetWindow"), "encoded={encoded}");
+        assert!(encoded.contains("lastAction"), "encoded={encoded}");
+        assert!(encoded.contains("completedSteps"), "encoded={encoded}");
+        assert!(encoded.contains("pausedByUser"), "encoded={encoded}");
+
+        let decoded: HarnessGoalState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, goal);
+
+        goal.clear_desktop_trace();
+        assert_eq!(goal.desktop_trace, None);
     }
 }

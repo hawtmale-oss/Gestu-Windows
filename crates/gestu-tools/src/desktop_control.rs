@@ -67,19 +67,44 @@ use windows::core::{BOOL, BSTR};
 use crate::gates::DestructiveActionType;
 use crate::registry::{Tool, ToolContext, ToolEffect};
 
-const MAX_TYPED_CHARS: usize = 4000;
+pub(crate) const MAX_TYPED_CHARS: usize = 4000;
 #[path = "capture.rs"]
-mod capture;
+pub(crate) mod capture;
 #[path = "graphics_capture.rs"]
 mod graphics;
 #[path = "desktop_input.rs"]
-mod input;
+pub(crate) mod input;
 #[path = "native_action.rs"]
-mod native;
+pub(crate) mod native;
 #[path = "window_target.rs"]
 pub(crate) mod target;
 
-async fn confirm_desktop(ctx: &ToolContext, action_desc: &str, detail: &str) -> bool {
+static CONTROL_ACTIVE_DEPTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Re-entrant RAII guard arming `activity::set_control_active(true)` while desktop automation
+/// executes so the 60fps Agent Cursor and `WH_MOUSE_LL`/`WH_KEYBOARD_LL` user-takeover hook stay
+/// active across nested macro steps and always disarm cleanly on exit or panic.
+pub(crate) struct ControlActiveGuard;
+
+impl ControlActiveGuard {
+    pub(crate) fn arm() -> Self {
+        if CONTROL_ACTIVE_DEPTH.fetch_add(1, Ordering::AcqRel) == 0 {
+            crate::activity::set_control_active(true);
+        }
+        Self
+    }
+}
+
+impl Drop for ControlActiveGuard {
+    fn drop(&mut self) {
+        if CONTROL_ACTIVE_DEPTH.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::activity::set_control_active(false);
+        }
+    }
+}
+
+pub(crate) async fn confirm_desktop(ctx: &ToolContext, action_desc: &str, detail: &str) -> bool {
     let Some(gates) = &ctx.gates else {
         return true;
     };
@@ -94,6 +119,49 @@ async fn confirm_desktop(ctx: &ToolContext, action_desc: &str, detail: &str) -> 
             ctx.conversation_id.clone(),
         )
         .await
+}
+
+pub struct DesktopObserveTool;
+impl Tool for DesktopObserveTool {
+    fn id(&self) -> &'static str {
+        "desktop_observe"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "Primary desktop perception tool: captures the target window (window_id, window_title, or process_name) or monitor, overlays crisp numbered Set-of-Mark corner pills ([1], [2], ...) on interactive UIA elements onto an annotated JPEG while keeping raw Frame pixels clean for zoom/diffing, and returns frame_id, marks_legend, visual_diff_pct, and settled_ms.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "window_id": {"type": "string", "description": "Target window_id from desktop_list_windows"},
+                    "window_title": {"type": "string", "description": "Unique visible window title substring"},
+                    "process_name": {"type": "string", "description": "Target process name (e.g. Taskmgr.exe)"},
+                    "annotate": {"type": "boolean", "description": "Overlay numbered Set-of-Mark badges on interactive UIA elements (default true)"},
+                    "query": {"type": "string", "description": "Optional case-insensitive filter (supports | or , OR-terms) on element name/automation_id/type"},
+                    "max_marks": {"type": "integer", "minimum": 1, "maximum": 80, "description": "Max numbered marks to render (default 45, cap 80)"},
+                    "settle": {"type": "boolean", "description": "Wait adaptively for UI surface animation to settle before annotating (default false)"},
+                    "settle_ms": {"type": "integer", "minimum": 0, "maximum": 3000, "description": "Max adaptive settle window in ms when settle=true (default 500, cap 3000)"},
+                    "include_offscreen": {"type": "boolean", "description": "Include offscreen UIA elements if intersecting frame (default false; use desktop_ui_tree for offscreen inspection)"},
+                    "monitor_x": {"type": "integer", "description": "Optional screen X selecting which monitor to observe"},
+                    "monitor_y": {"type": "integer", "description": "Optional screen Y selecting which monitor to observe"}
+                }
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            crate::som::observe(args, ctx, None)
+                .await
+                .unwrap_or_else(|e| json!({"success": false, "error": e}))
+        })
+    }
 }
 
 pub struct DesktopActiveWindowTool;
@@ -120,7 +188,7 @@ impl Tool for DesktopActiveWindowTool {
     }
 }
 
-fn read_active_window() -> Value {
+pub(crate) fn read_active_window() -> Value {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
@@ -156,7 +224,7 @@ fn read_active_window() -> Value {
     }
 }
 
-fn read_active_window_for(ctx: &ToolContext) -> Value {
+pub(crate) fn read_active_window_for(ctx: &ToolContext) -> Value {
     let mut out = read_active_window();
     if out["success"] == true {
         let hwnd = unsafe { GetForegroundWindow() };
@@ -184,7 +252,7 @@ impl Tool for DesktopListWindowsTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Optional case-insensitive substring filter on title or process_name"},
+                    "query": {"type": "string", "description": "Optional case-insensitive filter on title or process_name; supports | or , OR-terms (e.g. 'afterburner|task manager|riva')"},
                     "include_minimized": {"type": "boolean", "description": "Include minimized and cloaked windows (default true)"},
                     "include_hidden_tray": {"type": "boolean", "description": "Also surface hidden top-level windows of non-system tray apps (state='hidden_tray') AND a tray_icons array discovered via UIA on the taskbar notification area, overflow chevron, and open overflow popup with click_x/click_y (default false)"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Max windows to return (default 40)"}
@@ -305,11 +373,12 @@ impl Tool for DesktopMoveMouseTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Move the mouse pointer to screen (x, y). Pass coord_space='screenshot' with frame_id to use coordinates directly from desktop_screenshot.".into(),
+            description: "Move the mouse pointer to a Set-of-Mark ID (mark) or (x, y). Pass coord_space='screenshot' or 'normalized' (0..1000) with frame_id from desktop_observe / desktop_screenshot.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id": {"type":"string","description":"ID from the desktop image"},
+                    "frame_id": {"type":"string","description":"ID from desktop_observe or desktop_screenshot"},
+                    "mark": {"type":"integer","minimum":1,"description":"Set-of-Mark ID from desktop_observe"},
                     "window_id": {"type":"string"},
                     "window_title": {"type":"string"},
                     "process_name": {"type":"string"},
@@ -318,11 +387,10 @@ impl Tool for DesktopMoveMouseTool {
                     "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
                     "timeout_ms": {"type":"integer","maximum":10000},
                     "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
-                    "x": { "type": "integer" },
-                    "y": { "type": "integer" },
-                    "coord_space": { "type": "string", "enum": ["screen", "screenshot"] }
-                },
-                "required": ["x", "y"]
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "coord_space": { "type": "string", "enum": ["screen", "screenshot", "normalized"] }
+                }
             }),
         }
     }
@@ -339,6 +407,223 @@ impl Tool for DesktopMoveMouseTool {
     }
 }
 
+pub(crate) async fn execute_mark_click(
+    a: Value,
+    ctx: &ToolContext,
+    require_confirm: bool,
+    claim_action: bool,
+    fast_glide: bool,
+    frame_override: Option<crate::control::Frame>,
+) -> Result<Value, String> {
+    if a.get("target").is_some()
+        || a.get("x").is_some()
+        || a.get("y").is_some()
+        || a["current_position"] == true
+    {
+        return Err("Specify mark separately from target or x/y coordinates.".into());
+    }
+    let mark_id = a["mark"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n >= 1)
+        .ok_or("Invalid mark id (expected integer >= 1).")?;
+
+    let button = a["button"].as_str().unwrap_or("left");
+    if !matches!(button, "left" | "right" | "middle") {
+        return Err("Unknown mouse button".into());
+    }
+    if let Some(m) = a["modifiers"].as_str()
+        && !m.trim().is_empty()
+        && parse_combo(&format!("{m}+a")).is_none()
+    {
+        return Err("Unknown modifier".into());
+    }
+
+    let frame = match frame_override {
+        Some(f) => f,
+        None => crate::control::Frame::latest("desktop", &capture::stamp())?,
+    };
+    let mark = frame
+        .resolve_mark(mark_id)
+        .ok_or_else(|| {
+            format!(
+                "Unknown mark [{mark_id}] on current frame ({} marks available). Run desktop_observe to refresh marks.",
+                frame.marks_len()
+            )
+        })?
+        .clone();
+
+    let explicit_window = a.get("window_id").is_some()
+        || a.get("window_title").is_some()
+        || a.get("process_name").is_some();
+    let reveal = a["reveal"].as_bool().unwrap_or(explicit_window);
+    let bound = if explicit_window {
+        Some(if reveal {
+            target::select_any(&a, ctx)?
+        } else {
+            target::select(&a, ctx)?
+        })
+    } else if let Some((w, _)) = &frame.window {
+        Some(w.clone())
+    } else if mark.hwnd != 0 {
+        target::register_hwnd(HWND(mark.hwnd as *mut _), ctx).ok()
+    } else {
+        None
+    };
+
+    // Proactive UIPI check before prompting or acting.
+    if !target::current_process_elevated() {
+        let check_hwnd = bound
+            .as_ref()
+            .map(|w| w.handle())
+            .unwrap_or_else(|| {
+                if mark.hwnd != 0 {
+                    HWND(mark.hwnd as *mut _)
+                } else {
+                    target::top_window_at_ignoring_own_overlays((mark.center[0], mark.center[1]))
+                }
+            });
+        if !check_hwnd.0.is_null() && target::is_window_elevated(check_hwnd) {
+            return Err(target::uipi_blocked_error());
+        }
+    }
+
+    let expect_text = if a.get("expect_text").is_some() {
+        Some(
+            a["expect_text"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Invalid expected text")?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+
+    let prefer_uia = a["prefer_uia"].as_bool().unwrap_or(true);
+    let double = a["double"] == true;
+    let has_mods = a["modifiers"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
+    let tracked = a["track"] == true;
+    let uia_action = if prefer_uia
+        && button == "left"
+        && !double
+        && !has_mods
+        && !tracked
+        && ctx.settings.is_tool_enabled("desktop_ui_tree", true)
+    {
+        crate::som::preferred_uia_action(&mark.control_type, &mark.patterns)
+    } else {
+        None
+    };
+
+    let mut already_confirmed = !require_confirm;
+    let mut already_claimed = !claim_action;
+
+    if let Some(action) = uia_action {
+        if !already_confirmed {
+            let detail = format!(
+                "mark [{}] {} '{}' via zero-hijack UIA {action} in {}",
+                mark.id,
+                mark.control_type,
+                mark.name,
+                bound
+                    .as_ref()
+                    .map(|w| format!("'{}' ({})", target::window_title(w.handle()), w.id))
+                    .unwrap_or_else(|| read_active_window()["title"].to_string())
+            );
+            if !confirm_desktop(ctx, &format!("desktop_click [{}]", mark.id), &detail).await {
+                return Err("Desktop action declined".into());
+            }
+            already_confirmed = true;
+        }
+        if !already_claimed {
+            crate::control::claim(
+                "desktop",
+                Some(&frame),
+                &format!("mark_click:{}:{action}", mark.id),
+            )?;
+            already_claimed = true;
+        } else {
+            crate::control::check()?;
+        }
+
+        match native::execute_mark_uia(
+            &mark,
+            action,
+            &frame,
+            bound.as_ref(),
+            expect_text.as_deref(),
+            ctx,
+        )
+        .await
+        {
+            Ok(mut out) => {
+                if a["observe"] == true {
+                    if !ctx.settings.is_tool_enabled("desktop_screenshot", true) {
+                        out["observation_error"] = json!("Desktop screenshots disabled");
+                    } else {
+                        let mut view = json!({ "fresh": true });
+                        if let Some(w) = &bound {
+                            view["window_id"] = json!(w.id);
+                        }
+                        match capture::shot(&view, ctx).await {
+                            Ok(v) => {
+                                if let Some(obj) = v.as_object() {
+                                    out.as_object_mut().unwrap().extend(obj.clone());
+                                }
+                            }
+                            Err(e) => out["observation_error"] = json!(e),
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            Err(uia_err) => {
+                let lower = uia_err.to_ascii_lowercase();
+                if crate::control::check().is_err()
+                    || lower.contains("interrupted")
+                    || lower.contains("uipi")
+                    || lower.contains("administrator")
+                {
+                    return Err(uia_err);
+                }
+                // Fall back smoothly to exact `mark.center` physical click without re-prompting.
+            }
+        }
+    }
+
+    let mut phys_args = a.clone();
+    if let Some(obj) = phys_args.as_object_mut() {
+        obj.remove("mark");
+        obj.remove("frame_id");
+        obj.remove("prefer_uia");
+        obj.insert("x".into(), json!(mark.center[0]));
+        obj.insert("y".into(), json!(mark.center[1]));
+        obj.insert("coord_space".into(), json!("screen"));
+    }
+
+    let opts = input::InputOptions {
+        require_confirm: !already_confirmed,
+        claim_action: !already_claimed,
+        fast_glide,
+        mark_hint: Some(mark.clone()),
+        frame_override: None,
+    };
+    let mut out =
+        input::run_bound_with_options("desktop_click", phys_args, ctx, bound.as_ref(), opts)
+            .await?;
+    if let Some(w) = &bound {
+        out["window_id"] = json!(w.id);
+        if let Some(txt) = expect_text {
+            let wait = a["timeout_ms"].as_u64().unwrap_or(1200).min(10000);
+            target::verify(&mut out, w, &txt, wait).await;
+        }
+    }
+    Ok(out)
+}
+
 pub struct DesktopClickTool;
 impl Tool for DesktopClickTool {
     fn id(&self) -> &'static str {
@@ -350,11 +635,13 @@ impl Tool for DesktopClickTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Click a Windows control or coordinates once. Pass target + window_id/window_title/process_name for local UIA click, or x/y with coord_space='screenshot' + frame_id. When a window selector is provided, reveal defaults to true so covered or minimized windows are restored cleanly before clicking.".into(),
+            description: "Click a Windows control once by Set-of-Mark ID (mark, auto-promoting standard single left-clicks to zero-hijack UIA when supported), by target label, or by (x, y) with coord_space='normalized' (0..1000), 'screenshot', or 'screen'. Physical cursor stays where it finishes.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id": {"type":"string","description":"ID from the desktop image (for coord_space='screenshot')"},
+                    "frame_id": {"type":"string","description":"ID from desktop_observe or desktop_screenshot"},
+                    "mark": {"type":"integer","minimum":1,"description":"Set-of-Mark ID from desktop_observe (auto-promotes to zero-hijack UIA when prefer_uia=true)"},
+                    "prefer_uia": {"type":"boolean","description":"Auto-promote standard single left-click on a mark to zero-hijack UIA Invoke/Select/Toggle/Expand (default true)"},
                     "intent_id": {"type":"string","description":"Reuse for the same intended action"},
                     "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
                     "timeout_ms": {"type":"integer","maximum":10000},
@@ -371,11 +658,11 @@ impl Tool for DesktopClickTool {
                     "expect_text":{"type":"string","description":"Check visible window text after dispatch"},
                     "current_position":{"type":"boolean","description":"Click at the pointer without a label or coordinates"},
                     "modifiers":{"type":"string","description":"Example ctrl+shift"},
-                    "x": { "type": "integer" },
-                    "y": { "type": "integer" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
                     "double": { "type": "boolean" },
-                    "coord_space": { "type": "string", "enum": ["screen", "screenshot"] }
+                    "coord_space": { "type": "string", "enum": ["screen", "screenshot", "normalized"] }
                 }
             }),
         }
@@ -386,7 +673,9 @@ impl Tool for DesktopClickTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let result = if [
+            let result = if args.get("mark").is_some() {
+                execute_mark_click(args, ctx, true, true, false, None).await
+            } else if [
                 "target",
                 "window_id",
                 "window_title",
@@ -420,7 +709,8 @@ impl Tool for DesktopScrollTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id": {"type":"string","description":"ID from the desktop image (only needed with coord_space='screenshot')"},
+                    "frame_id": {"type":"string","description":"ID from desktop_observe or desktop_screenshot (for mark or coord_space='screenshot'/'normalized')"},
+                    "mark": {"type":"integer","minimum":1,"description":"Optional Set-of-Mark ID from desktop_observe to scroll at"},
                     "window_id": {"type":"string"},
                     "window_title": {"type":"string"},
                     "process_name": {"type":"string"},
@@ -429,11 +719,11 @@ impl Tool for DesktopScrollTool {
                     "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
                     "timeout_ms": {"type":"integer","maximum":10000},
                     "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
-                    "coord_space":{"type":"string","enum":["screen","screenshot"]},
+                    "coord_space":{"type":"string","enum":["screen","screenshot","normalized"]},
                     "amount": { "type": "integer" },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Optional scroll direction ('up'/'down' vertical wheel, 'left'/'right' horizontal wheel)" },
-                    "x": { "type": "integer" },
-                    "y": { "type": "integer" }
+                    "x": { "type": "number" },
+                    "y": { "type": "number" }
                 },
                 "required": ["amount"]
             }),
@@ -595,7 +885,7 @@ fn vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     }
 }
 
-fn parse_combo(combo: &str) -> Option<(Vec<VIRTUAL_KEY>, VIRTUAL_KEY)> {
+pub(crate) fn parse_combo(combo: &str) -> Option<(Vec<VIRTUAL_KEY>, VIRTUAL_KEY)> {
     let parts: Vec<&str> = combo
         .split('+')
         .map(str::trim)
@@ -837,8 +1127,14 @@ impl Tool for DesktopScreenshotTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id":{"type":"string"}, "coord_space":{"type":"string","enum":["screen","screenshot"]},
+                    "frame_id":{"type":"string"}, "coord_space":{"type":"string","enum":["screen","screenshot","normalized"]},
                     "window_id":{"type":"string"},"window_title":{"type":"string"},"process_name":{"type":"string"},
+                    "annotate":{"type":"boolean","description":"Overlay numbered Set-of-Mark badges on interactive UIA elements and return marks_legend (default false)"},
+                    "query":{"type":"string","description":"Optional Set-of-Mark element filter when annotate=true"},
+                    "max_marks":{"type":"integer","minimum":1,"maximum":80,"description":"Max Set-of-Mark badges when annotate=true (default 45, cap 80)"},
+                    "settle":{"type":"boolean","description":"Wait adaptively for UI surface settle before encoding"},
+                    "settle_ms":{"type":"integer","minimum":0,"maximum":3000,"description":"Max adaptive settle duration in ms"},
+                    "include_offscreen":{"type":"boolean","description":"Include offscreen UIA elements when annotate=true (default false)"},
                     "monitor_x":{"type":"integer"}, "monitor_y":{"type":"integer"},
                     "wait_for_change_ms":{"type":"integer","minimum":0,"maximum":2500,"description":"Wait locally for visible change before encoding."},
                     "wait_ms":{"type":"integer","minimum":0,"maximum":10000},
@@ -904,6 +1200,12 @@ impl Tool for DesktopScreenshotTool {
                 };
             }
 
+            if args["annotate"] == true {
+                return crate::som::observe(args, ctx, None)
+                    .await
+                    .unwrap_or_else(|e| json!({"success": false, "error": e}));
+            }
+
             let shot_args = if args.get("process_name").is_some() {
                 match target::select(&args, ctx) {
                     Ok(win) => {
@@ -954,12 +1256,12 @@ impl Tool for DesktopDragTool {
                     "timeout_ms": {"type":"integer","maximum":10000},
                     "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
                     "modifiers":{"type":"string","description":"Example ctrl+shift"},
-                    "from_x": { "type": "integer" },
-                    "from_y": { "type": "integer" },
-                    "to_x": { "type": "integer" },
-                    "to_y": { "type": "integer" },
+                    "from_x": { "type": "number" },
+                    "from_y": { "type": "number" },
+                    "to_x": { "type": "number" },
+                    "to_y": { "type": "number" },
                     "button": { "type": "string", "enum": ["left", "right"] },
-                    "coord_space": { "type": "string", "enum": ["screen", "screenshot"] }
+                    "coord_space": { "type": "string", "enum": ["screen", "screenshot", "normalized"] }
                 },
                 "required": ["from_x", "from_y", "to_x", "to_y"]
             }),
@@ -1588,6 +1890,8 @@ mod control_bench;
 
 pub fn desktop_control_tools() -> Vec<Arc<dyn Tool>> {
     vec![
+        Arc::new(DesktopObserveTool),
+        Arc::new(crate::desktop_act::DesktopActTool),
         Arc::new(DesktopActiveWindowTool),
         Arc::new(DesktopListWindowsTool),
         Arc::new(DesktopWindowTool),
@@ -2010,5 +2314,87 @@ mod desktop_tests {
         let maxed = UiTreeOptions::from_args(&json!({"max_depth": 99, "max_elements": 999}));
         assert_eq!(maxed.max_depth, 20);
         assert_eq!(maxed.max_elements, 300);
+    }
+
+    #[test]
+    fn desktop_observe_and_desktop_act_registered_first_with_som_and_normalized_schemas() {
+        let tools = desktop_control_tools();
+        assert_eq!(tools[0].id(), "desktop_observe");
+        assert_eq!(tools[0].effect(), ToolEffect::ReadOnly);
+        assert_eq!(tools[1].id(), "desktop_act");
+        assert_eq!(tools[1].effect(), ToolEffect::World);
+
+        let by_id = |id: &str| tools.iter().find(|t| t.id() == id).cloned().unwrap();
+
+        let obs_props = &by_id("desktop_observe").schema().parameters["properties"];
+        for key in [
+            "window_id",
+            "window_title",
+            "process_name",
+            "annotate",
+            "query",
+            "max_marks",
+            "settle",
+            "settle_ms",
+            "include_offscreen",
+        ] {
+            assert!(
+                obs_props[key].is_object(),
+                "desktop_observe missing property '{key}'"
+            );
+        }
+
+        let act_props = &by_id("desktop_act").schema().parameters["properties"];
+        for key in [
+            "steps",
+            "window_id",
+            "window_title",
+            "process_name",
+            "observe",
+            "annotate",
+            "settle_ms",
+        ] {
+            assert!(
+                act_props[key].is_object(),
+                "desktop_act missing property '{key}'"
+            );
+        }
+
+        // mark + coord_space="normalized" wired across click, move_mouse, scroll, and ui_action.
+        for id in [
+            "desktop_click",
+            "desktop_move_mouse",
+            "desktop_scroll",
+            "desktop_ui_action",
+        ] {
+            let props = &by_id(id).schema().parameters["properties"];
+            assert!(props["mark"].is_object(), "{id} missing 'mark' property");
+            let cs = props["coord_space"]["enum"].as_array().unwrap();
+            assert!(
+                cs.iter().any(|v| v == "normalized"),
+                "{id} missing 'normalized' in coord_space enum"
+            );
+        }
+
+        // desktop_click exposes prefer_uia and desktop_screenshot exposes optional annotate.
+        assert!(by_id("desktop_click").schema().parameters["properties"]["prefer_uia"].is_object());
+        assert!(
+            by_id("desktop_screenshot").schema().parameters["properties"]["annotate"].is_object()
+        );
+    }
+
+    #[test]
+    fn control_active_guard_is_reentrant_and_disarms_on_last_drop() {
+        let g1 = ControlActiveGuard::arm();
+        assert!(crate::activity::takeover_enabled());
+        {
+            let g2 = ControlActiveGuard::arm();
+            assert!(crate::activity::takeover_enabled());
+            drop(g2);
+            // Outer guard still holds control active!
+            assert!(crate::activity::takeover_enabled());
+        }
+        drop(g1);
+        assert!(!crate::activity::takeover_enabled());
     }
 }

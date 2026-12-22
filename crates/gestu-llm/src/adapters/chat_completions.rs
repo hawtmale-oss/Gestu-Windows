@@ -143,6 +143,137 @@ fn flexible_content_to_string(v: Option<&Value>) -> String {
     }
 }
 
+fn build_chat_completions_body(req: &StreamRequest<'_>, model_id: &str) -> Value {
+    let raw_effort = req.credentials.thinking_effort.trim().to_ascii_lowercase();
+    let thinking = ThinkingDepth::from_wire(&raw_effort);
+    let scale = ReasoningEffortScale::for_service_and_model(req.service.id, model_id);
+    let is_managed = req.credentials.is_managed_route || req.credentials.is_free_managed_route;
+    let can_disable = accepts_thinking_disable_toggle(req.service.id, model_id) || is_managed;
+
+    let prepped = with_current_time(
+        &cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS),
+        None,
+    );
+    let wire_messages = build_openai_messages(
+        req.service,
+        &prepped,
+        req.system_prompt,
+        model_id,
+        !req.tools.is_empty(),
+        thinking,
+    );
+
+    let is_local = crate::catalog::is_local_endpoint(req.service, req.credentials);
+    let mut body = json!({
+        "messages": wire_messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if is_local {
+        body["cache_prompt"] = Value::Bool(true);
+    }
+    if !model_id.is_empty() {
+        body["model"] = Value::String(model_id.to_string());
+    }
+    if !req.tools.is_empty() {
+        let tools_json: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }
+                })
+            })
+            .collect();
+        body["tools"] = Value::Array(tools_json);
+    }
+
+    // Prevent Meta Muse (including OpenRouter `meta/muse-*` and direct `meta`) from defaulting
+    // to 11.58s TTFT `max` effort when the user leaves thinking at Default.
+    let pin_meta_default_medium =
+        !is_managed && (req.service.id == "meta" || scale == ReasoningEffortScale::MetaMuseSpark13);
+    let effort = if raw_effort == "minimal" {
+        scale.minimal()
+    } else if raw_effort == "xhigh" {
+        scale
+            .xhigh()
+            .or_else(|| scale.max())
+            .unwrap_or_else(|| scale.high())
+    } else {
+        match thinking {
+            ThinkingDepth::Default => {
+                if pin_meta_default_medium {
+                    scale.medium()
+                } else {
+                    ""
+                }
+            }
+            ThinkingDepth::Off => {
+                if scale.supports_off() {
+                    "none"
+                } else {
+                    ""
+                }
+            }
+            ThinkingDepth::Low => scale.low(),
+            ThinkingDepth::Medium => scale.medium(),
+            ThinkingDepth::High => scale.high(),
+            ThinkingDepth::Max => scale.max().unwrap_or("high"),
+        }
+    };
+    if req.service.id == "openrouter" {
+        match thinking {
+            ThinkingDepth::Default => {
+                if !effort.is_empty() {
+                    body["reasoning"] = json!({ "effort": effort });
+                }
+            }
+            ThinkingDepth::Off => {
+                if scale == ReasoningEffortScale::MetaMuseSpark13 {
+                    // Always-on Meta Muse rejects `none`/disabled; clamp to minimal effort.
+                    body["reasoning"] = json!({ "effort": scale.minimal() });
+                } else {
+                    body["reasoning"] = json!({ "enabled": false });
+                }
+            }
+            ThinkingDepth::Low
+            | ThinkingDepth::Medium
+            | ThinkingDepth::High
+            | ThinkingDepth::Max => {
+                if !effort.is_empty() {
+                    body["reasoning"] = json!({ "effort": effort });
+                }
+            }
+        }
+    } else {
+        if !effort.is_empty() && req.service.accepts_reasoning_effort {
+            body["reasoning_effort"] = Value::String(effort.to_string());
+        }
+        if thinking == ThinkingDepth::Off && can_disable {
+            body["thinking"] = json!({ "type": "disabled" });
+        }
+        if is_local && thinking == ThinkingDepth::Off {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
+    }
+
+    // OpenAI & Meta Chat Completions prompt cache affinity key.
+    if (req.service.id == "openai" || (req.service.id == "meta" && !is_managed))
+        && !model_id.is_empty()
+    {
+        body["prompt_cache_key"] = Value::String(
+            crate::adapters::responses::compute_prompt_cache_key(model_id, req.system_prompt),
+        );
+    }
+
+    body
+}
+
 pub async fn stream_chat_completions<F>(
     client: &Client,
     req: StreamRequest<'_>,
@@ -166,88 +297,7 @@ where
         req.credentials.model_id.trim().to_string()
     };
 
-    let thinking = ThinkingDepth::from_wire(&req.credentials.thinking_effort);
-    let scale = ReasoningEffortScale::for_service_and_model(req.service.id, &model_id);
-    let can_disable = accepts_thinking_disable_toggle(req.service.id, &model_id)
-        || req.credentials.is_managed_route
-        || req.credentials.is_free_managed_route;
-
-    let prepped = with_current_time(
-        &cap_for_request(req.messages, MAX_REQUEST_MESSAGE_CHARS),
-        None,
-    );
-    let wire_messages = build_openai_messages(
-        req.service,
-        &prepped,
-        req.system_prompt,
-        &model_id,
-        !req.tools.is_empty(),
-        thinking,
-    );
-
-    let is_local = crate::catalog::is_local_endpoint(req.service, req.credentials);
-    let mut body = json!({
-        "messages": wire_messages,
-        "stream": true,
-        "stream_options": { "include_usage": true },
-    });
-    if is_local {
-        body["cache_prompt"] = Value::Bool(true);
-    }
-    if !model_id.is_empty() {
-        body["model"] = Value::String(model_id.clone());
-    }
-    if !req.tools.is_empty() {
-        let tools_json: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    }
-                })
-            })
-            .collect();
-        body["tools"] = Value::Array(tools_json);
-    }
-
-    let effort = match thinking {
-        ThinkingDepth::Default | ThinkingDepth::Off => "",
-        ThinkingDepth::Low => scale.low(),
-        ThinkingDepth::Medium => scale.medium(),
-        ThinkingDepth::High => scale.high(),
-        ThinkingDepth::Max => scale.max().unwrap_or("high"),
-    };
-    if req.service.id == "openrouter" {
-        match thinking {
-            ThinkingDepth::Default => {}
-            ThinkingDepth::Off => {
-                body["reasoning"] = json!({ "enabled": false });
-            }
-            ThinkingDepth::Low
-            | ThinkingDepth::Medium
-            | ThinkingDepth::High
-            | ThinkingDepth::Max => {
-                if !effort.is_empty() {
-                    body["reasoning"] = json!({ "effort": effort });
-                }
-            }
-        }
-    } else {
-        if !effort.is_empty() && req.service.accepts_reasoning_effort {
-            body["reasoning_effort"] = Value::String(effort.to_string());
-        }
-        if thinking == ThinkingDepth::Off && can_disable {
-            body["thinking"] = json!({ "type": "disabled" });
-        }
-        if is_local && thinking == ThinkingDepth::Off {
-            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-        }
-    }
+    let body = build_chat_completions_body(&req, &model_id);
 
     let url = resolve_url(req.service, req.credentials, req.service.chat_url);
     let mut http_req = client.post(&url).json(&body);
@@ -485,4 +535,167 @@ fn chunk_to_events(chunk: ChatChunkDto) -> Vec<StreamEvent> {
         }
     }
     events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::service_by_id;
+    use crate::stream::ServiceCredentials;
+    use gestu_storage::models::{ChatMessage, ChatRole, MessagePart};
+
+    fn user_msg(text: &str) -> ChatMessage {
+        ChatMessage {
+            id: "u1".into(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text(text.into())],
+            attachments: Vec::new(),
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 0,
+            stat: None,
+            created_files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn openrouter_and_direct_meta_muse_pin_default_to_medium_and_send_cache_key() {
+        let msgs = vec![user_msg("Open Calculator")];
+
+        // OpenRouter meta/muse-ember-1.1 on Default explicitly sends effort: "medium"
+        // so it never falls into 11.58s `max` TTFT.
+        let or = service_by_id("openrouter");
+        let or_default = ServiceCredentials {
+            api_key: "sk-or".into(),
+            model_id: "meta/muse-ember-1.1".into(),
+            ..Default::default()
+        };
+        let body_or = build_chat_completions_body(
+            &StreamRequest {
+                service: &or,
+                credentials: &or_default,
+                messages: &msgs,
+                system_prompt: Some("You are Gestu."),
+                tools: &[],
+                previous_response_id: None,
+                request_timeout: None,
+            },
+            "meta/muse-ember-1.1",
+        );
+        assert_eq!(body_or["reasoning"]["effort"], json!("medium"));
+
+        // OpenRouter meta/muse-ember-1.1 on "minimal" sends effort: "minimal".
+        let or_minimal = ServiceCredentials {
+            thinking_effort: "minimal".into(),
+            ..or_default.clone()
+        };
+        let body_or_min = build_chat_completions_body(
+            &StreamRequest {
+                service: &or,
+                credentials: &or_minimal,
+                messages: &msgs,
+                system_prompt: Some("You are Gestu."),
+                tools: &[],
+                previous_response_id: None,
+                request_timeout: None,
+            },
+            "meta/muse-ember-1.1",
+        );
+        assert_eq!(body_or_min["reasoning"]["effort"], json!("minimal"));
+
+        // OpenRouter meta/muse-glimmer-1.5 supports Off (enabled: false) and Max (xhigh).
+        let or_glimmer_off = ServiceCredentials {
+            api_key: "sk-or".into(),
+            model_id: "meta/muse-glimmer-1.5".into(),
+            thinking_effort: "off".into(),
+            ..Default::default()
+        };
+        let body_glimmer_off = build_chat_completions_body(
+            &StreamRequest {
+                service: &or,
+                credentials: &or_glimmer_off,
+                messages: &msgs,
+                system_prompt: Some("You are Gestu."),
+                tools: &[],
+                previous_response_id: None,
+                request_timeout: None,
+            },
+            "meta/muse-glimmer-1.5",
+        );
+        assert_eq!(body_glimmer_off["reasoning"]["enabled"], json!(false));
+
+        // Direct Meta AI sends reasoning_effort: "medium" on Default + prompt_cache_key,
+        // and never sends "none" on Off.
+        let meta = service_by_id("meta");
+        let meta_default = ServiceCredentials {
+            api_key: "sk-meta".into(),
+            model_id: "muse-ember-1.1".into(),
+            ..Default::default()
+        };
+        let body_meta = build_chat_completions_body(
+            &StreamRequest {
+                service: &meta,
+                credentials: &meta_default,
+                messages: &msgs,
+                system_prompt: Some("You are Gestu."),
+                tools: &[],
+                previous_response_id: None,
+                request_timeout: None,
+            },
+            "muse-ember-1.1",
+        );
+        assert_eq!(body_meta["reasoning_effort"], json!("medium"));
+        assert!(
+            body_meta["prompt_cache_key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("gestu-")),
+            "expected prompt_cache_key for direct Meta chat completions: {body_meta}"
+        );
+
+        let meta_off = ServiceCredentials {
+            thinking_effort: "off".into(),
+            ..meta_default
+        };
+        let body_meta_off = build_chat_completions_body(
+            &StreamRequest {
+                service: &meta,
+                credentials: &meta_off,
+                messages: &msgs,
+                system_prompt: Some("You are Gestu."),
+                tools: &[],
+                previous_response_id: None,
+                request_timeout: None,
+            },
+            "muse-ember-1.1",
+        );
+        assert!(body_meta_off.get("reasoning_effort").is_none());
+
+        // Direct OpenAI also sends prompt_cache_key on Chat Completions.
+        let openai = service_by_id("openai");
+        let openai_creds = ServiceCredentials {
+            api_key: "sk-oai".into(),
+            model_id: "gpt-6-astra".into(),
+            ..Default::default()
+        };
+        let body_oai = build_chat_completions_body(
+            &StreamRequest {
+                service: &openai,
+                credentials: &openai_creds,
+                messages: &msgs,
+                system_prompt: Some("You are Gestu."),
+                tools: &[],
+                previous_response_id: None,
+                request_timeout: None,
+            },
+            "gpt-6-astra",
+        );
+        assert!(
+            body_oai["prompt_cache_key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("gestu-"))
+        );
+    }
 }
