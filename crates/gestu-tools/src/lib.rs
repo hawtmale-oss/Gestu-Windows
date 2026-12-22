@@ -7,6 +7,7 @@ pub mod desktop_act;
 pub mod desktop_control;
 pub mod dispatch;
 pub mod documents;
+pub mod elevated_broker;
 pub mod email;
 pub mod gates;
 pub mod git;

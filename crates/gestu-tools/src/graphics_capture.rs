@@ -199,9 +199,39 @@ impl Drop for UnmapGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
 struct SignalState {
     ready: bool,
     arrived_ms: u64,
+    arrived_seq: u64,
+}
+
+/// Freshness boundary recorded when flushing pre-existing queued frames from a pooled WGC stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FreshnessCutoff {
+    /// Minimum monotonic arrival timestamp (ms) required for post-flush `FrameArrived` signals.
+    pub min_arrived_ms: u64,
+    /// `FrameArrived` sequence number at flush time; fresh signals must strictly exceed this.
+    pub min_arrived_seq: u64,
+    /// Highest `Direct3D11CaptureFrame::SystemRelativeTime` (100ns ticks) observed before or
+    /// during flush; any newly popped frame must be strictly newer when timestamps are available.
+    pub min_frame_rel_time_100ns: Option<i64>,
+}
+
+impl FreshnessCutoff {
+    /// Returns `true` iff a `FrameArrived` signal arrived strictly after this flush cutoff.
+    pub(crate) fn signal_is_fresh(&self, arrived_seq: u64, arrived_ms: u64) -> bool {
+        arrived_seq > self.min_arrived_seq && arrived_ms >= self.min_arrived_ms
+    }
+
+    /// Returns `true` iff a popped WGC frame's `SystemRelativeTime` (100ns ticks) is strictly
+    /// newer than the newest frame seen or discarded up to this cutoff.
+    pub(crate) fn frame_is_fresh(&self, frame_rel_time_100ns: Option<i64>) -> bool {
+        match (self.min_frame_rel_time_100ns, frame_rel_time_100ns) {
+            (Some(flushed_ts), Some(candidate_ts)) => candidate_ts > flushed_ts,
+            _ => true,
+        }
+    }
 }
 
 pub struct Stream {
@@ -212,7 +242,7 @@ pub struct Stream {
     signal: Arc<(Mutex<SignalState>, Condvar)>,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     scratch: Vec<u8>,
-    last_dims: Option<(u32, u32, Instant)>,
+    last_seen_rel_time_100ns: Option<i64>,
 }
 
 impl Stream {
@@ -260,18 +290,13 @@ impl Stream {
                 2,
                 size,
             )?;
-            let signal = Arc::new((
-                Mutex::new(SignalState {
-                    ready: false,
-                    arrived_ms: 0,
-                }),
-                Condvar::new(),
-            ));
+            let signal = Arc::new((Mutex::new(SignalState::default()), Condvar::new()));
             let signal_cb = signal.clone();
             let token = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
                 let (lock, cvar) = &*signal_cb;
                 if let Ok(mut state) = lock.lock() {
                     state.ready = true;
+                    state.arrived_seq = state.arrived_seq.wrapping_add(1);
                     state.arrived_ms = monotonic_ms().max(1);
                 }
                 cvar.notify_one();
@@ -305,7 +330,7 @@ impl Stream {
                 signal,
                 staging: None,
                 scratch: Vec::new(),
-                last_dims: None,
+                last_seen_rel_time_100ns: None,
             })
         }
     }
@@ -314,41 +339,48 @@ impl Stream {
         unsafe { self.shared.device.GetDeviceRemovedReason() }.is_ok()
     }
 
-    pub fn last_arrived_ms(&self) -> u64 {
-        let (lock, _) = &*self.signal;
-        lock.lock().map(|s| s.arrived_ms).unwrap_or(0)
+    fn record_frame_rel_time(&mut self, frame: &Direct3D11CaptureFrame) -> Option<i64> {
+        let ts = frame.SystemRelativeTime().ok().map(|t| t.Duration);
+        if let Some(val) = ts {
+            self.last_seen_rel_time_100ns = Some(match self.last_seen_rel_time_100ns {
+                Some(prev) => prev.max(val),
+                None => val,
+            });
+        }
+        ts
     }
 
-    /// Drop all queued frames in the WinRT frame pool without performing any GPU readback.
-    pub fn discard_queued(&mut self) {
-        while let Ok(frame) = self.pool.TryGetNextFrame() {
-            let _ = frame.Close();
-        }
-        let (lock, _) = &*self.signal;
-        if let Ok(mut state) = lock.lock() {
+    /// Drain and immediately close every pre-existing queued frame in `frame_pool` with zero GPU
+    /// readback, returning the number of discarded frames and the post-flush freshness cutoff.
+    pub(crate) fn flush_queued_frames_with_cutoff(&mut self) -> (usize, FreshnessCutoff) {
+        let (min_arrived_seq, min_arrived_ms) = {
+            let (lock, _) = &*self.signal;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             state.ready = false;
+            let now_ms = monotonic_ms().max(last_invalidated_ms()).max(1);
+            (state.arrived_seq, now_ms)
+        };
+
+        let mut flushed = 0usize;
+        while let Ok(frame) = self.pool.TryGetNextFrame() {
+            let guard = FrameGuard(frame);
+            let _ = self.record_frame_rel_time(&guard.0);
+            flushed += 1;
+            // `guard` drops immediately here, closing the stale frame with zero GPU copy.
         }
+
+        let cutoff = FreshnessCutoff {
+            min_arrived_ms,
+            min_arrived_seq,
+            min_frame_rel_time_100ns: self.last_seen_rel_time_100ns,
+        };
+        (flushed, cutoff)
     }
 
-    /// Return the most recently readback frame held in the reusable scratch buffer, if any.
-    pub fn cached_frame(&self) -> Option<(&[u8], u32, u32, Instant)> {
-        let (w, h, at) = self.last_dims?;
-        let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-        if self.scratch.len() == expected {
-            Some((&self.scratch, w, h, at))
-        } else {
-            None
-        }
-    }
-
-    /// Clone the last cached frame out of the reusable scratch buffer.
-    pub fn clone_cached_frame(&self) -> Option<CapturedFrame> {
-        let (buf, width, height, _) = self.cached_frame()?;
-        Some(CapturedFrame {
-            bgra: buf.to_vec(),
-            width,
-            height,
-        })
+    /// Drain and immediately close every pre-existing queued frame in the WinRT frame pool
+    /// with zero GPU readback.
+    pub fn flush_queued_frames(&mut self) -> usize {
+        self.flush_queued_frames_with_cutoff().0
     }
 
     /// Drain all queued frames, closing older ones with zero GPU copy, and return only the newest.
@@ -361,6 +393,20 @@ impl Stream {
         latest
     }
 
+    /// Drain queued frames and return only the newest frame strictly newer than `cutoff`,
+    /// immediately closing any stale or superseded frames with zero GPU copy.
+    fn drain_latest_fresh_guard(&mut self, cutoff: FreshnessCutoff) -> Option<FrameGuard> {
+        let mut latest: Option<FrameGuard> = None;
+        while let Ok(frame) = self.pool.TryGetNextFrame() {
+            let guard = FrameGuard(frame);
+            let rel_time = guard.0.SystemRelativeTime().ok().map(|t| t.Duration);
+            if cutoff.frame_is_fresh(rel_time) {
+                latest = Some(guard);
+            }
+        }
+        latest
+    }
+
     /// Non-blocking fetch of the next single frame, closing it on every exit path.
     #[allow(dead_code)]
     pub fn next(&mut self) -> Result<Option<CapturedFrame>> {
@@ -368,6 +414,7 @@ impl Stream {
             return Ok(None);
         };
         let frame = FrameGuard(frame);
+        let _ = self.record_frame_rel_time(&frame.0);
         match self.read_frame_into_scratch(&frame.0)? {
             Some((width, height)) => Ok(Some(CapturedFrame {
                 bgra: self.scratch.clone(),
@@ -384,6 +431,7 @@ impl Stream {
         let Some(guard) = self.drain_latest_guard() else {
             return Ok(None);
         };
+        let _ = self.record_frame_rel_time(&guard.0);
         match self.read_frame_into_scratch(&guard.0)? {
             Some((width, height)) => Ok(Some(CapturedFrame {
                 bgra: self.scratch.clone(),
@@ -391,6 +439,63 @@ impl Stream {
                 height,
             })),
             None => Ok(None),
+        }
+    }
+
+    fn drain_latest_fresh(&mut self, cutoff: FreshnessCutoff) -> Result<Option<CapturedFrame>> {
+        let Some(guard) = self.drain_latest_fresh_guard(cutoff) else {
+            return Ok(None);
+        };
+        let _ = self.record_frame_rel_time(&guard.0);
+        match self.read_frame_into_scratch(&guard.0)? {
+            Some((width, height)) => Ok(Some(CapturedFrame {
+                bgra: self.scratch.clone(),
+                width,
+                height,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Flush all pre-existing queued frames in the WinRT frame pool with zero GPU readback,
+    /// then wait up to `timeout` for DWM to deliver a genuinely new post-flush frame.
+    /// Returns `Ok(None)` if no new frame arrives within `timeout` (never returning stale queued frames).
+    pub fn wait_fresh_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
+        let (_, cutoff) = self.flush_queued_frames_with_cutoff();
+        if timeout.is_zero() {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (lock, cvar) = &*self.signal;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut fresh_signal =
+                state.ready && cutoff.signal_is_fresh(state.arrived_seq, state.arrived_ms);
+            if !fresh_signal {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    drop(state);
+                    return self.drain_latest_fresh(cutoff);
+                }
+                let (guard, wait_res) = cvar
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                fresh_signal =
+                    state.ready && cutoff.signal_is_fresh(state.arrived_seq, state.arrived_ms);
+                if wait_res.timed_out() && !fresh_signal {
+                    drop(state);
+                    return self.drain_latest_fresh(cutoff);
+                }
+            }
+            state.ready = false;
+            drop(state);
+            if let Some(frame) = self.drain_latest_fresh(cutoff)? {
+                return Ok(Some(frame));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
         }
     }
 
@@ -495,7 +600,6 @@ impl Stream {
                 };
                 let pitch = map.RowPitch as usize;
                 if pitch < stride || map.pData.is_null() {
-                    self.last_dims = None;
                     return Ok(None);
                 }
                 if pitch == stride {
@@ -509,7 +613,6 @@ impl Stream {
                     }
                 }
             }
-            self.last_dims = Some((cw, ch, Instant::now()));
             // If the captured window grew beyond the current pool size, recreate the pool for subsequent frames.
             if content.Width > desc.Width as i32 || content.Height > desc.Height as i32 {
                 if let Ok(winrt_device) = self.shared.winrt_device.resolve() {
@@ -834,5 +937,64 @@ mod tests {
         let (still_live, expired2) = pool.checkout(&3, t0 + Duration::from_secs(17));
         assert_eq!(still_live, Some("c"));
         assert!(expired2.is_empty());
+    }
+
+    #[test]
+    fn freshness_cutoff_rejects_pre_flush_signals_and_stale_frame_timestamps() {
+        let cutoff = FreshnessCutoff {
+            min_arrived_ms: 2_000,
+            min_arrived_seq: 14,
+            min_frame_rel_time_100ns: Some(18_500_000),
+        };
+
+        // Pre-flush / same-sequence signal must be rejected even if timestamp is recent.
+        assert!(!cutoff.signal_is_fresh(14, 2_010));
+        assert!(!cutoff.signal_is_fresh(10, 2_500));
+        // Higher sequence but pre-cutoff monotonic timestamp (e.g. delayed pre-invalidation event).
+        assert!(!cutoff.signal_is_fresh(15, 1_999));
+        // Strictly newer sequence at or after cutoff timestamp is accepted.
+        assert!(cutoff.signal_is_fresh(15, 2_000));
+        assert!(cutoff.signal_is_fresh(16, 2_016));
+
+        // Frame timestamps equal to or older than the flushed stale frame are rejected.
+        assert!(!cutoff.frame_is_fresh(Some(18_000_000)));
+        assert!(!cutoff.frame_is_fresh(Some(18_500_000)));
+        // Strictly newer post-flush DWM frame timestamp is accepted.
+        assert!(cutoff.frame_is_fresh(Some(18_660_000)));
+        // Missing frame timestamp falls back to accepting (pool already flushed).
+        assert!(cutoff.frame_is_fresh(None));
+
+        // When the pool was empty before flush (`min_frame_rel_time_100ns == None`), any newly
+        // arriving frame timestamp is fresh.
+        let empty_pool_cutoff = FreshnessCutoff {
+            min_arrived_ms: 500,
+            min_arrived_seq: 3,
+            min_frame_rel_time_100ns: None,
+        };
+        assert!(empty_pool_cutoff.frame_is_fresh(Some(1)));
+        assert!(!empty_pool_cutoff.signal_is_fresh(3, 500));
+        assert!(empty_pool_cutoff.signal_is_fresh(4, 500));
+    }
+
+    #[test]
+    fn freshness_cutoff_preserves_monotonic_watermark_across_consecutive_flushes() {
+        // Simulates flush_pre_settle() discarding a 2-second-old frame (ts = 10_000_000),
+        // followed immediately by wait_fresh_frame() flushing an already-empty pool.
+        // Keeping `last_seen_rel_time_100ns` ensures the second cutoff still rejects <= 10_000_000.
+        let mut last_seen_rel_time_100ns: Option<i64> = Some(5_000_000);
+        for flushed_ts in [8_000_000i64, 10_000_000i64] {
+            last_seen_rel_time_100ns = Some(
+                last_seen_rel_time_100ns
+                    .map_or(flushed_ts, |prev| prev.max(flushed_ts)),
+            );
+        }
+        let second_flush_cutoff = FreshnessCutoff {
+            min_arrived_ms: 2_500,
+            min_arrived_seq: 9,
+            min_frame_rel_time_100ns: last_seen_rel_time_100ns,
+        };
+        assert!(!second_flush_cutoff.frame_is_fresh(Some(8_000_000)));
+        assert!(!second_flush_cutoff.frame_is_fresh(Some(10_000_000)));
+        assert!(second_flush_cutoff.frame_is_fresh(Some(10_160_000)));
     }
 }

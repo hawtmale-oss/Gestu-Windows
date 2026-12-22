@@ -170,10 +170,21 @@ impl<'a> MakeWriter<'a> for DailyLogWriter {
 }
 
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let first_arg = args.next();
+    if first_arg.as_deref()
+        == Some(std::ffi::OsStr::new(
+            gestu_tools::elevated_broker::BROKER_ARG,
+        ))
+    {
+        let handshake_path = PathBuf::from(args.next().unwrap_or_default());
+        std::process::exit(
+            gestu_tools::elevated_broker::run_broker_from_handshake_path(&handshake_path),
+        );
+    }
     // Run native inference outside the UI process. Check this before startup,
     // single-instance activation, background work or opening the user profile.
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new(gestu_win::speech::WORKER_ARG)) {
+    if first_arg.as_deref() == Some(std::ffi::OsStr::new(gestu_win::speech::WORKER_ARG)) {
         let mode = args.next().unwrap_or_default();
         let mode_str = mode.to_string_lossy().into_owned();
         let root = PathBuf::from(args.next().unwrap_or_default());

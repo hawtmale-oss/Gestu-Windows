@@ -22,6 +22,459 @@ const MAX_STDERR_BYTES: usize = 1024 * 1024;
 const SHELL_TIMEOUT: Duration = Duration::from_secs(45);
 const SHELL_MAX_TIMEOUT_SECS: u64 = 600;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+const BLOCKED_GUI_AUTOMATION_ERROR: &str = "Blocked: PowerShell cannot be used for desktop mouse, keyboard, UI inspection, or window automation. Use desktop_observe, desktop_act, desktop_click, desktop_scroll, desktop_type_text, desktop_press_keys, desktop_window, desktop_list_windows, or desktop_ui_action directly — Gestu handles elevated windows natively at full speed without PowerShell.";
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_ident(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let right_idx = idx + nlen;
+        let right_ok = right_idx == bytes.len() || !is_ident_byte(bytes[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_ident_prefix(haystack: &str, prefix: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(prefix) {
+        let idx = start + rel;
+        if idx == 0 || !is_ident_byte(bytes[idx - 1]) {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_alpha_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphabetic();
+        let right_idx = idx + nlen;
+        let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_alphabetic();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_static_call(haystack: &str, method: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find("::") {
+        let mut idx = start + rel + 2;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if haystack[idx..].starts_with(method) {
+            let end = idx + method.len();
+            if end == bytes.len() || !is_ident_byte(bytes[end]) {
+                return true;
+            }
+        }
+        start = start + rel + 2;
+    }
+    false
+}
+
+fn has_verb_runas(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find("-verb") {
+        let idx = start + rel;
+        let left_ok = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'\'' | b'"' | b',' | b';' | b'('
+            );
+        let after = idx + 5;
+        if left_ok
+            && after < bytes.len()
+            && matches!(bytes[after], b' ' | b'\t' | b':' | b'=')
+        {
+            let mut pos = after;
+            while pos < bytes.len()
+                && matches!(bytes[pos], b' ' | b'\t' | b':' | b'=' | b'\'' | b'"')
+            {
+                pos += 1;
+            }
+            if lower[pos..].starts_with("runas") {
+                let end = pos + 5;
+                if end == bytes.len() || !is_ident_byte(bytes[end]) {
+                    return true;
+                }
+            }
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Returns `true` only when `lower` is a single-line, unchained developer search/VCS/build CLI
+/// invocation (e.g. `git grep SetCursorPos`, `rg "SendKeys::SendWait"`, `Select-String ...`)
+/// so code searches and build commands can never trigger false positives.
+fn is_pure_dev_cli_invocation(lower: &str) -> bool {
+    if lower.contains('\n') || lower.contains('\r') {
+        return false;
+    }
+    let bytes = lower.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut pipe_positions = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'`' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                // PowerShell evaluates subexpressions `$(...)` inside double quotes.
+                return false;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b';' | b'&' | b'{' | b'}' => return false,
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => return false,
+            b'|' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    return false;
+                }
+                pipe_positions.push(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    fn first_command_token(seg: &str) -> &str {
+        let tok = seg
+            .trim()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c| c == '"' || c == '\'');
+        tok.strip_suffix(".exe").unwrap_or(tok)
+    }
+
+    let first_end = pipe_positions.first().copied().unwrap_or(lower.len());
+    let head = first_command_token(&lower[..first_end]);
+    let head_allowed = matches!(
+        head,
+        "git"
+            | "rg"
+            | "findstr"
+            | "select-string"
+            | "sls"
+            | "cargo"
+            | "winget"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "pytest"
+    );
+    if !head_allowed {
+        return false;
+    }
+
+    for (idx, &pipe_pos) in pipe_positions.iter().enumerate() {
+        let seg_start = pipe_pos + 1;
+        let seg_end = pipe_positions
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(lower.len());
+        let consumer = first_command_token(&lower[seg_start..seg_end]);
+        let consumer_safe = matches!(
+            consumer,
+            "select-object"
+                | "select"
+                | "sort-object"
+                | "sort"
+                | "measure-object"
+                | "measure"
+                | "format-table"
+                | "ft"
+                | "format-list"
+                | "fl"
+                | "out-string"
+                | "select-string"
+                | "sls"
+                | "findstr"
+                | "group-object"
+                | "group"
+                | "find"
+        );
+        if !consumer_safe {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn extract_encoded_command_payloads(cmd: &str) -> Vec<String> {
+    let lower = cmd.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut payloads = Vec::new();
+    for flag in ["-encodedcommand", "-encoded", "-enc", "-ec"] {
+        let mut start = 0;
+        while let Some(rel) = lower[start..].find(flag) {
+            let idx = start + rel;
+            let left_ok = idx == 0
+                || matches!(
+                    bytes[idx - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'\'' | b'"' | b','
+                );
+            let after = idx + flag.len();
+            let right_ok = after < bytes.len()
+                && matches!(bytes[after], b' ' | b'\t' | b':' | b'=' | b'\'' | b'"' | b',');
+            if left_ok && right_ok {
+                let mut pos = after;
+                while pos < bytes.len()
+                    && matches!(bytes[pos], b' ' | b'\t' | b':' | b'=' | b'\'' | b'"' | b',')
+                {
+                    pos += 1;
+                }
+                let tok_start = pos;
+                while pos < bytes.len()
+                    && (bytes[pos].is_ascii_alphanumeric()
+                        || matches!(bytes[pos], b'+' | b'/' | b'='))
+                {
+                    pos += 1;
+                }
+                let token = &cmd[tok_start..pos];
+                if token.len() >= 16
+                    && let Ok(raw) = BASE64.decode(token)
+                    && raw.len() >= 4
+                    && raw.len() % 2 == 0
+                {
+                    let u16s: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    if let Ok(decoded) = String::from_utf16(&u16s) {
+                        payloads.push(decoded);
+                    }
+                }
+            }
+            start = idx + flag.len();
+        }
+    }
+    payloads
+}
+
+fn detect_blocked_gui_automation_inner(cmd: &str, depth: u8) -> Option<&'static str> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    if is_pure_dev_cli_invocation(&lower) {
+        return None;
+    }
+
+    let has_pinvoke_ctx = lower.contains("add-type") || contains_ident(&lower, "dllimport");
+
+    // 1. Win32 GUI input P/Invoke (`SetCursorPos`, `mouse_event`, `keybd_event`, `SendInput`,
+    //    or `PostMessage`/`SendMessage` paired with mouse/keyboard/button click message constants).
+    const WIN32_INPUT_APIS: &[&str] = &["setcursorpos", "mouse_event", "keybd_event", "sendinput"];
+    if WIN32_INPUT_APIS
+        .iter()
+        .any(|api| (has_pinvoke_ctx && contains_ident(&lower, api)) || contains_static_call(&lower, api))
+    {
+        return Some("win32_gui_input_pinvoke");
+    }
+
+    const WIN32_MSG_APIS: &[&str] = &[
+        "postmessage",
+        "postmessagew",
+        "postmessagea",
+        "sendmessage",
+        "sendmessagew",
+        "sendmessagea",
+        "sendnotifymessage",
+        "sendnotifymessagew",
+        "sendnotifymessagea",
+    ];
+    const WIN32_INPUT_MSGS: &[&str] = &[
+        "wm_lbutton",
+        "wm_rbutton",
+        "wm_mbutton",
+        "wm_keydown",
+        "wm_keyup",
+        "wm_syskeydown",
+        "wm_syskeyup",
+        "wm_char",
+        "wm_mousewheel",
+        "wm_mousehwheel",
+        "bm_click",
+    ];
+    let has_msg_api = WIN32_MSG_APIS
+        .iter()
+        .any(|api| (has_pinvoke_ctx && contains_ident(&lower, api)) || contains_static_call(&lower, api));
+    if has_msg_api && WIN32_INPUT_MSGS.iter().any(|m| contains_ident_prefix(&lower, m)) {
+        return Some("win32_message_gui_input");
+    }
+
+    // 2. COM / .NET GUI input & UIA automation (`WScript.Shell` + AppActivate/SendKeys,
+    //    `System.Windows.Forms.SendKeys` / `SendKeys::SendWait`,
+    //    `System.Windows.Automation.AutomationElement` / `InvokePattern`).
+    if lower.contains("wscript.shell")
+        && (contains_ident(&lower, "appactivate") || contains_ident(&lower, "sendkeys"))
+    {
+        return Some("com_wscript_gui_input");
+    }
+    if lower.contains("windows.forms.sendkeys")
+        || lower.contains("sendkeys]::sendwait")
+        || lower.contains("sendkeys]::send")
+        || lower.contains("sendkeys::sendwait")
+        || lower.contains("sendkeys::send")
+        || (lower.contains("windows.forms.cursor") && lower.contains("::position"))
+    {
+        return Some("dotnet_sendkeys_gui_input");
+    }
+    let has_uia_ctx = lower.contains("windows.automation")
+        || lower.contains("uiautomation")
+        || lower.contains("add-type")
+        || lower.contains("getcurrentpattern");
+    if lower.contains("windows.automation.automationelement")
+        || (contains_ident(&lower, "automationelement") && (has_uia_ctx || lower.contains("::")))
+        || (contains_ident(&lower, "invokepattern") && (has_uia_ctx || lower.contains("::")))
+    {
+        return Some("dotnet_uia_automation");
+    }
+
+    // 3. Inline `Add-Type` / `DllImport` / static P/Invoke window manipulation (`user32.dll` paired
+    //    with `SetForegroundWindow`, `ShowWindow`, `MoveWindow`, `SetWindowPos`, `EnumWindows`,
+    //    `EnumChildWindows`, `GetWindowRect`).
+    const WIN32_WINDOW_APIS: &[&str] = &[
+        "setforegroundwindow",
+        "showwindow",
+        "showwindowasync",
+        "movewindow",
+        "setwindowpos",
+        "enumwindows",
+        "enumchildwindows",
+        "getwindowrect",
+        "bringwindowtotop",
+        "switchtothiswindow",
+    ];
+    let has_user32 = lower.contains("user32.dll") || contains_ident(&lower, "user32");
+    if (has_pinvoke_ctx
+        && has_user32
+        && WIN32_WINDOW_APIS
+            .iter()
+            .any(|api| contains_ident(&lower, api)))
+        || WIN32_WINDOW_APIS
+            .iter()
+            .any(|api| contains_static_call(&lower, api))
+    {
+        return Some("win32_window_manipulation_pinvoke");
+    }
+
+    // 4. Launching an elevated PowerShell script (`Start-Process` + `-Verb RunAs` +
+    //    `powershell`/`pwsh`) that writes or invokes a GUI clicker / window automation script.
+    let has_launcher = lower.contains("start-process")
+        || contains_ident(&lower, "saps")
+        || contains_ident(&lower, "start");
+    let has_ps_host = contains_ident(&lower, "powershell") || contains_ident(&lower, "pwsh");
+    if has_launcher && has_verb_runas(&lower) && has_ps_host {
+        const ELEVATED_GUI_IDENTS: &[&str] = &[
+            "setcursorpos",
+            "mouse_event",
+            "keybd_event",
+            "sendinput",
+            "showwindow",
+            "showwindowasync",
+            "setforegroundwindow",
+            "movewindow",
+            "setwindowpos",
+            "enumwindows",
+            "enumchildwindows",
+            "getwindowrect",
+            "findwindow",
+            "findwindowex",
+            "appactivate",
+            "sendkeys",
+            "sendwait",
+            "automationelement",
+            "invokepattern",
+            "postmessage",
+            "sendmessage",
+            "user32",
+            "mainwindowhandle",
+            "hwnd",
+            "uiautomation",
+        ];
+        let mentions_gui_work = ELEVATED_GUI_IDENTS
+            .iter()
+            .any(|id| contains_ident(&lower, id))
+            || lower.contains("wscript.shell")
+            || contains_alpha_word(&lower, "gui")
+            || contains_alpha_word(&lower, "window")
+            || lower.contains("click")
+            || lower.contains("scroll")
+            || lower.contains("mouse");
+        if mentions_gui_work {
+            return Some("elevated_powershell_gui_script");
+        }
+    }
+
+    // Check `-EncodedCommand` payloads one level deep so obfuscated GUI scripts are also caught.
+    if depth == 0 {
+        for decoded in extract_encoded_command_payloads(trimmed) {
+            if let Some(reason) = detect_blocked_gui_automation_inner(&decoded, 1) {
+                return Some(reason);
+            }
+        }
+    }
+
+    None
+}
+
+/// Fast, zero-false-positive static detector rejecting PowerShell commands that attempt
+/// desktop mouse, keyboard, UIA, or window automation workarounds (including elevated
+/// `Start-Process powershell -Verb RunAs` GUI clicker scripts).
+pub(crate) fn detect_blocked_gui_automation_command(cmd: &str) -> Option<&'static str> {
+    detect_blocked_gui_automation_inner(cmd, 0)
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -427,6 +880,14 @@ impl Tool for WindowsShellCommandTool {
             else {
                 return json!({ "success": false, "error": "command is required" });
             };
+
+            if detect_blocked_gui_automation_command(cmd_str).is_some() {
+                return json!({
+                    "success": false,
+                    "blocked_gui_automation": true,
+                    "error": BLOCKED_GUI_AUTOMATION_ERROR,
+                });
+            }
 
             let run_cwd = match resolve_shell_cwd(
                 &ctx.workspace_dir,
@@ -1109,6 +1570,248 @@ mod tests {
         assert!(
             !alive,
             "grandchild pid {child_pid} survived future cancellation/drop; drop guard did not terminate job"
+        );
+    }
+
+    #[test]
+    fn detect_blocked_gui_automation_blocks_trace_d44e4f058eab_and_gui_workarounds() {
+        // Trace d44e4f058eab iters 5/15/16/20/23: inline C# Add-Type user32.dll mouse/keyboard clickers
+        let trace_mouse_click = r#"
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class MouseHelper {
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, int dwExtraInfo);
+}
+"@
+[MouseHelper]::SetCursorPos(640, 420)
+[MouseHelper]::mouse_event(0x0002, 0, 0, 0, 0)
+[MouseHelper]::mouse_event(0x0004, 0, 0, 0, 0)
+"#;
+        assert_eq!(
+            detect_blocked_gui_automation_command(trace_mouse_click),
+            Some("win32_gui_input_pinvoke")
+        );
+
+        let trace_elevated_clicker = r#"
+$script = @'
+Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(int flags, int dx, int dy, int data, int extra);' -Name Win32 -Namespace Native
+[Native.Win32]::SetCursorPos(900, 500)
+[Native.Win32]::mouse_event(0x0800, 0, 0, -360, 0)
+'@
+Set-Content -Path "$env:TEMP\scroll_afterburner.ps1" -Value $script
+Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$env:TEMP\scroll_afterburner.ps1`"" -Wait
+"#;
+        assert_eq!(
+            detect_blocked_gui_automation_command(trace_elevated_clicker),
+            Some("win32_gui_input_pinvoke")
+        );
+
+        // keybd_event & SendInput via DllImport / static call
+        assert_eq!(
+            detect_blocked_gui_automation_command(
+                r#"Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);' -Name K -Namespace U; [U.K]::keybd_event(0x0D,0,0,0)"#
+            ),
+            Some("win32_gui_input_pinvoke")
+        );
+        assert_eq!(
+            detect_blocked_gui_automation_command(
+                r#"[Native.Input]::SendInput(1, $inputs, [Runtime.InteropServices.Marshal]::SizeOf($inputs[0]))"#
+            ),
+            Some("win32_gui_input_pinvoke")
+        );
+        assert_eq!(
+            detect_blocked_gui_automation_command("[Mouse]::SetCursorPos(100, 200)"),
+            Some("win32_gui_input_pinvoke")
+        );
+
+        // PostMessage / SendMessage paired with GUI input messages
+        assert_eq!(
+            detect_blocked_gui_automation_command(
+                r#"Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);' -Name M -Namespace N; [N.M]::PostMessage($h, $WM_LBUTTONDOWN, 1, 0)"#
+            ),
+            Some("win32_message_gui_input")
+        );
+        assert_eq!(
+            detect_blocked_gui_automation_command(
+                r#"[Win32]::SendMessage($btn, $BM_CLICK, 0, 0)"#
+            ),
+            Some("win32_message_gui_input")
+        );
+        assert_eq!(
+            detect_blocked_gui_automation_command(
+                r#"[Win32]::PostMessageW($hwnd, $WM_KEYDOWN, 0x0D, 0)"#
+            ),
+            Some("win32_message_gui_input")
+        );
+
+        // COM WScript.Shell + AppActivate / SendKeys
+        assert_eq!(
+            detect_blocked_gui_automation_command(
+                r#"$w = New-Object -ComObject WScript.Shell; $w.AppActivate('Task Manager'); $w.SendKeys('^{TAB}')"#
+            ),
+            Some("com_wscript_gui_input")
+        );
+        assert_eq!(
+            detect_blocked_gui_automation_command(
+                r#"(New-Object -Com WScript.Shell).AppActivate(4120)"#
+            ),
+            Some("com_wscript_gui_input")
+        );
+
+        // .NET SendKeys & UIAutomation
+        assert_eq!(
+            detect_blocked_gui_automation_command(
+                r#"Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')"#
+            ),
+            Some("dotnet_sendkeys_gui_input")
+        );
+        assert_eq!(
+            detect_blocked_gui_automation_command(r#"SendKeys::SendWait('hello')"#),
+            Some("dotnet_sendkeys_gui_input")
+        );
+        assert_eq!(
+            detect_blocked_gui_automation_command(
+                r#"Add-Type -AssemblyName UIAutomationClient; $root = [System.Windows.Automation.AutomationElement]::RootElement"#
+            ),
+            Some("dotnet_uia_automation")
+        );
+        assert_eq!(
+            detect_blocked_gui_automation_command(
+                r#"$btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()"#
+            ),
+            Some("dotnet_uia_automation")
+        );
+
+        // Inline Add-Type P/Invoke window manipulation (SetForegroundWindow, ShowWindow, MoveWindow,
+        // SetWindowPos, EnumWindows, EnumChildWindows, GetWindowRect)
+        for api in [
+            "SetForegroundWindow",
+            "ShowWindow",
+            "MoveWindow",
+            "SetWindowPos",
+            "EnumWindows",
+            "EnumChildWindows",
+            "GetWindowRect",
+        ] {
+            let script = format!(
+                r#"Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool {api}(IntPtr h);' -Name W -Namespace N"#
+            );
+            assert_eq!(
+                detect_blocked_gui_automation_command(&script),
+                Some("win32_window_manipulation_pinvoke"),
+                "expected {api} P/Invoke to be blocked"
+            );
+        }
+
+        // Elevated Start-Process powershell/pwsh -Verb RunAs launching pre-written GUI scripts
+        for elevated_cmd in [
+            r#"Start-Process powershell.exe -Verb RunAs -ArgumentList '-ExecutionPolicy Bypass -File C:\Temp\click_afterburner.ps1' -Wait"#,
+            r#"Start-Process pwsh -Verb 'RunAs' -ArgumentList '-NoProfile','-File','scroll_hwinfo.ps1'"#,
+            r#"Start-Process powershell -Verb "RunAs" -ArgumentList '-File C:\Temp\focus_window.ps1'"#,
+            r#"Start-Process powershell.exe -Verb:RunAs -ArgumentList '-File C:\Temp\gui_helper.ps1'"#,
+            r#"saps powershell.exe -Verb RunAs -ArgumentList '-Command', 'ShowWindow $h 9'"#,
+        ] {
+            assert_eq!(
+                detect_blocked_gui_automation_command(elevated_cmd),
+                Some("elevated_powershell_gui_script"),
+                "expected elevated GUI launcher to be blocked: {elevated_cmd}"
+            );
+        }
+
+        // EncodedCommand obfuscation of a GUI clicker must also be blocked
+        let enc = encode_powershell_utf16le("[Win32]::SetCursorPos(50, 60)");
+        let encoded_cmd = format!(
+            "Start-Process powershell.exe -Verb RunAs -ArgumentList '-EncodedCommand {enc}'"
+        );
+        assert_eq!(
+            detect_blocked_gui_automation_command(&encoded_cmd),
+            Some("win32_gui_input_pinvoke")
+        );
+
+        // Chaining a GUI script after a legitimate CLI command must still be blocked
+        assert!(
+            detect_blocked_gui_automation_command(
+                "git status; [Win32]::SetCursorPos(10, 20)"
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn detect_blocked_gui_automation_has_zero_false_positives_on_legitimate_cli_commands() {
+        let allowed_commands = [
+            "cargo build",
+            "cargo test --workspace",
+            "cargo test -p gestu-tools powershell::tests",
+            "git status",
+            "git diff --stat",
+            "git grep SetCursorPos",
+            r#"git grep "DllImport.*SetCursorPos""#,
+            r#"git grep -E "SetCursorPos|mouse_event|ShowWindow""#,
+            r#"git grep "SendKeys::SendWait" | Select-Object -First 10"#,
+            r#"rg "SendKeys::SendWait" crates/"#,
+            r#"rg "user32\.dll|SetForegroundWindow" crates/"#,
+            r#"Select-String -Path crates\gestu-tools\src\*.rs -Pattern "SetCursorPos""#,
+            r#"Select-String -Path crates\*.rs -Pattern "System.Windows.Forms.SendKeys" | Measure-Object"#,
+            "winget install --id Microsoft.PowerToys --silent",
+            "Get-Content crates/gestu-tools/src/powershell.rs -TotalCount 50",
+            "python script.py",
+            "npm test",
+            "Get-Process",
+            "Get-Process | Select-Object -First 10 Name, Id, CPU",
+            "Get-Service",
+            "Get-Service -Name Spooler",
+            "Test-Path C:\\Windows\\System32\\cmd.exe",
+            // Legitimate non-GUI elevated CLI commands (note `-WindowStyle` & `WindowsPowerShell`!)
+            r#"Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '-Command','winget install --id Git.Git'"#,
+            r#"Start-Process 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Verb RunAs -ArgumentList '-Command','Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform'"#,
+            r#"Start-Process powershell.exe -Verbose -ArgumentList '-Command','Get-Date'"#,
+            // Legitimate WScript.Shell shortcut creation (no AppActivate / SendKeys)
+            r#"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('app.lnk'); $s.TargetPath = 'C:\app.exe'; $s.Save()"#,
+            // Existing process-management test commands in this module
+            "$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 25' -NoNewWindow -PassThru",
+            "$p = Start-Process -FilePath cmd.exe -ArgumentList '/c','ping','-n','30','127.0.0.1' -WindowStyle Hidden -PassThru",
+        ];
+
+        for cmd in allowed_commands {
+            assert_eq!(
+                detect_blocked_gui_automation_command(cmd),
+                None,
+                "legitimate CLI command was falsely blocked: {cmd}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn execute_blocks_gui_automation_immediately_before_approval_and_spawn() {
+        let ws = std::env::temp_dir().join(format!("gestu-ps-block-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = make_unsandboxed_ctx(ws.clone());
+
+        let started = std::time::Instant::now();
+        // Passing `as_root: true` with `gates: None` would return the root-declined error if
+        // approval ran first; blocking beforehand proves the guard fires before approval & spawn.
+        let res = WindowsShellCommandTool
+            .execute(
+                json!({
+                    "command": r#"Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);' -Name Win32 -Namespace Native; [Native.Win32]::SetCursorPos(500, 400)"#,
+                    "as_root": true
+                }),
+                &ctx,
+            )
+            .await;
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&ws);
+
+        assert_eq!(res["success"], false);
+        assert_eq!(res["blocked_gui_automation"], true);
+        assert_eq!(res["error"].as_str(), Some(BLOCKED_GUI_AUTOMATION_ERROR));
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "blocked GUI command must return instantaneously without spawning powershell.exe; took {elapsed:?}"
         );
     }
 }

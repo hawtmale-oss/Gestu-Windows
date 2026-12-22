@@ -471,22 +471,8 @@ pub(crate) async fn execute_mark_click(
         None
     };
 
-    // Proactive UIPI check before prompting or acting.
-    if !target::current_process_elevated() {
-        let check_hwnd = bound
-            .as_ref()
-            .map(|w| w.handle())
-            .unwrap_or_else(|| {
-                if mark.hwnd != 0 {
-                    HWND(mark.hwnd as *mut _)
-                } else {
-                    target::top_window_at_ignoring_own_overlays((mark.center[0], mark.center[1]))
-                }
-            });
-        if !check_hwnd.0.is_null() && target::is_window_elevated(check_hwnd) {
-            return Err(target::uipi_blocked_error());
-        }
-    }
+    // Elevated windows are transparently routed through the persistent Elevated Desktop Broker
+    // by `native::execute_mark_uia` and `input::run_bound_with_options`.
 
     let expect_text = if a.get("expect_text").is_some() {
         Some(
@@ -586,6 +572,8 @@ pub(crate) async fn execute_mark_click(
                     || lower.contains("interrupted")
                     || lower.contains("uipi")
                     || lower.contains("administrator")
+                    || lower.contains("uac")
+                    || lower.contains("elevated desktop broker")
                 {
                     return Err(uia_err);
                 }

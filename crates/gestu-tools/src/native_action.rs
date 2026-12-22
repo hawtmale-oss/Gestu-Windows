@@ -79,27 +79,20 @@ fn err_val(msg: impl Into<String>) -> Value {
     json!({"success": false, "error": msg.into()})
 }
 
-unsafe fn emit_uia_visual_cues(
-    el: &IUIAutomationElement,
+fn emit_uia_visual_cues_from_meta(
+    bounds: [i32; 4],
+    el_name: &str,
+    el_ct: &str,
     mark: Option<u32>,
     fallback_action: &str,
     emit_ripple: bool,
-) -> Option<[i32; 4]> {
-    let rect = unsafe { el.CurrentBoundingRectangle() }.ok()?;
-    let w = (rect.right - rect.left).max(0);
-    let h = (rect.bottom - rect.top).max(0);
+) {
+    let [left, top, w, h] = bounds;
     if w <= 0 || h <= 0 {
-        return None;
+        return;
     }
-    let bounds = [rect.left, rect.top, w, h];
-    let cx = rect.left + w / 2;
-    let cy = rect.top + h / 2;
-    let el_name = unsafe { el.CurrentName() }
-        .map(|b| b.to_string())
-        .unwrap_or_default();
-    let el_ct = unsafe { el.CurrentControlType() }
-        .map(control_type_name)
-        .unwrap_or("Control");
+    let cx = left + w / 2;
+    let cy = top + h / 2;
     let short: String = if !el_name.trim().is_empty() {
         el_name.trim().chars().take(28).collect()
     } else if !el_ct.is_empty() {
@@ -117,6 +110,34 @@ unsafe fn emit_uia_visual_cues(
     if emit_ripple {
         crate::activity::emit_click_ripple(cx, cy, false, false, crate::activity::CursorMode::Uia);
     }
+}
+
+unsafe fn extract_element_visual_meta(el: &IUIAutomationElement) -> Option<([i32; 4], String, String)> {
+    let rect = unsafe { el.CurrentBoundingRectangle() }.ok()?;
+    let w = (rect.right - rect.left).max(0);
+    let h = (rect.bottom - rect.top).max(0);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let bounds = [rect.left, rect.top, w, h];
+    let el_name = unsafe { el.CurrentName() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let el_ct = unsafe { el.CurrentControlType() }
+        .map(control_type_name)
+        .unwrap_or("Control")
+        .to_string();
+    Some((bounds, el_name, el_ct))
+}
+
+unsafe fn emit_uia_visual_cues(
+    el: &IUIAutomationElement,
+    mark: Option<u32>,
+    fallback_action: &str,
+    emit_ripple: bool,
+) -> Option<[i32; 4]> {
+    let (bounds, el_name, el_ct) = unsafe { extract_element_visual_meta(el) }?;
+    emit_uia_visual_cues_from_meta(bounds, &el_name, &el_ct, mark, fallback_action, emit_ripple);
     Some(bounds)
 }
 
@@ -412,6 +433,7 @@ pub(crate) async fn run_with_options(
     if !ctx.settings.is_tool_enabled("desktop_ui_tree", true) {
         return Err(err_val("UI inspection disabled"));
     }
+    crate::elevated_broker::set_default_data_dir(&ctx.data_dir);
     let action = a["action"]
         .as_str()
         .map(str::trim)
@@ -544,7 +566,6 @@ pub(crate) async fn run_with_options(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let pick_index = a["index"].as_u64().map(|n| n as usize);
     let mark_id_out = resolved_mark.as_ref().map(|m| m.id);
 
     let scoped = win.clone();
@@ -597,21 +618,203 @@ pub(crate) async fn run_with_options(
     } else {
         None
     };
-    let lease = gestu_llm::control::TURN.try_with(|s| s.lease()).ok();
-    let generation = gestu_llm::control::generation();
-    let expired = Arc::new(AtomicBool::new(false));
-    struct Cancel(Arc<AtomicBool>);
-    impl Drop for Cancel {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
+
+    let target_hwnd = win
+        .as_ref()
+        .map(|w| w.handle())
+        .or_else(|| {
+            resolved_mark
+                .as_ref()
+                .filter(|m| m.hwnd != 0)
+                .map(|m| HWND(m.hwnd as *mut _))
+        })
+        .or_else(|| {
+            let (Some(x), Some(y)) = (
+                a.get("x").and_then(Value::as_i64),
+                a.get("y").and_then(Value::as_i64),
+            ) else {
+                return None;
+            };
+            let h = target::top_window_at_ignoring_own_overlays((x as i32, y as i32));
+            (!h.0.is_null()).then_some(h)
+        })
+        .unwrap_or_else(|| unsafe { GetForegroundWindow() });
+
+    let use_broker = !target::current_process_elevated()
+        && !target_hwnd.0.is_null()
+        && target::is_window_elevated(target_hwnd);
+
+    let mut out = if use_broker {
+        let mut emitted_from_mark = false;
+        if action != "get_value"
+            && let Some(mt) = &resolved_mark
+        {
+            let emit_ripple = action != "scroll_into_view";
+            emit_uia_visual_cues_from_meta(
+                mt.rect,
+                &mt.name,
+                &mt.control_type,
+                Some(mt.id),
+                &action,
+                emit_ripple,
+            );
+            emitted_from_mark = true;
+        }
+
+        let data_dir = ctx.data_dir.clone();
+        let hwnd_raw = target_hwnd.0 as usize as u64;
+        let args_for_broker = a.clone();
+        let mark_for_broker = resolved_mark.clone();
+        let mut broker_out = tokio::task::spawn_blocking(move || {
+            crate::elevated_broker::ui_action(&data_dir, hwnd_raw, args_for_broker, mark_for_broker)
+        })
+        .await
+        .map_err(|e| err_val(e.to_string()))??;
+
+        let visual_bounds = broker_out.as_object_mut().and_then(|obj| {
+            let b = obj.remove("_visual_bounds")?;
+            let n = obj
+                .remove("_visual_name")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            let ct = obj
+                .remove("_visual_control_type")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "Control".to_string());
+            let arr = b.as_array()?;
+            if arr.len() == 4 {
+                let rect = [
+                    arr[0].as_i64()? as i32,
+                    arr[1].as_i64()? as i32,
+                    arr[2].as_i64()? as i32,
+                    arr[3].as_i64()? as i32,
+                ];
+                Some((rect, n, ct))
+            } else {
+                None
+            }
+        });
+        if action != "get_value"
+            && !emitted_from_mark
+            && let Some((bounds, el_name, el_ct)) = visual_bounds
+        {
+            let emit_ripple = action != "scroll_into_view";
+            emit_uia_visual_cues_from_meta(
+                bounds,
+                &el_name,
+                &el_ct,
+                mark_id_out,
+                &action,
+                emit_ripple,
+            );
+        }
+        broker_out["via_elevated_broker"] = json!(true);
+        broker_out
+    } else {
+        let lease = gestu_llm::control::TURN.try_with(|s| s.lease()).ok();
+        let generation = gestu_llm::control::generation();
+        let expired = Arc::new(AtomicBool::new(false));
+        struct Cancel(Arc<AtomicBool>);
+        impl Drop for Cancel {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _cancel = Cancel(expired.clone());
+        let cancel_worker = expired.clone();
+
+        let a_worker = a.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let scoped_hwnd = scoped.as_ref().map(|w| w.handle());
+            let check = || -> Result<(), Value> {
+                if cancel_worker.load(Ordering::Acquire)
+                    || lease.as_ref().is_some_and(|l| !l.valid())
+                    || generation != gestu_llm::control::generation()
+                    || (scoped.is_none() && capture::stamp() != sig)
+                    || scoped.as_ref().is_some_and(|w| w.check().is_err())
+                {
+                    return Err(err_val("Native control interrupted"));
+                }
+                Ok(())
+            };
+            execute_uia_action_impl(
+                scoped_hwnd,
+                &a_worker,
+                resolved_mark.as_ref(),
+                mark_id_out,
+                true,
+                &cancel_worker,
+                &check,
+            )
+        });
+
+        tokio::time::timeout(Duration::from_secs(4), task)
+            .await
+            .map_err(|_| err_val("Provider timed out. Outcome unknown. Inspect before retrying."))?
+            .map_err(|e| err_val(e.to_string()))??
+    };
+
+    if let Some(m) = mark_id_out {
+        out["mark"] = json!(m);
+    }
+    if let Some(w) = win {
+        out["window_id"] = json!(w.id);
+        if let Some(text) = expect {
+            target::verify(&mut out, &w, &text, 1200).await;
         }
     }
-    let _cancel = Cancel(expired.clone());
-    let cancel_worker = expired.clone();
+    Ok(out)
+}
 
-    let action_worker = action.clone();
-    let a_worker = a.clone();
-    let task = tokio::task::spawn_blocking(move || unsafe {
+pub(crate) fn execute_uia_action_broker(
+    hwnd: HWND,
+    args: &Value,
+    mark: Option<&crate::control::MarkTarget>,
+) -> Result<Value, Value> {
+    let cancel = AtomicBool::new(false);
+    let scoped_hwnd = (!hwnd.0.is_null()).then_some(hwnd);
+    let mark_id = mark.map(|m| m.id);
+    let check = || -> Result<(), Value> {
+        if let Some(h) = scoped_hwnd
+            && !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(h)).as_bool() }
+        {
+            return Err(err_val("Target window closed before UI Automation action ran."));
+        }
+        Ok(())
+    };
+    execute_uia_action_impl(scoped_hwnd, args, mark, mark_id, false, &cancel, &check)
+}
+
+fn execute_uia_action_impl(
+    scoped_hwnd: Option<HWND>,
+    a_worker: &Value,
+    resolved_mark: Option<&crate::control::MarkTarget>,
+    mark_id_out: Option<u32>,
+    emit_local_cues: bool,
+    cancel_worker: &AtomicBool,
+    check: &dyn Fn() -> Result<(), Value>,
+) -> Result<Value, Value> {
+    let action_worker = a_worker["action"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err_val("Missing action"))?
+        .to_ascii_lowercase();
+    let id_filter = a_worker["automation_id"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let name_filter = a_worker["name"].as_str().unwrap_or("").trim().to_string();
+    let type_filter = a_worker["control_type"]
+        .as_str()
+        .or_else(|| a_worker["role"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let pick_index = a_worker["index"].as_u64().map(|n| n as usize);
+
+    unsafe {
         let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let result = (|| -> Result<Value, Value> {
             let coord = |key: &str| -> Result<i32, Value> {
@@ -624,10 +827,14 @@ pub(crate) async fn run_with_options(
             // For action == "focus", restore/reveal the target window first instead of failing
             // with "Focus requires foreground".
             if action_worker == "focus"
-                && let Some(w) = &scoped
+                && let Some(h) = scoped_hwnd
             {
-                target::activate_window(w.handle()).map_err(err_val)?;
-                if id_filter.is_empty() && name_filter.is_empty() && type_filter.is_none() {
+                target::activate_window(h).map_err(err_val)?;
+                if id_filter.is_empty()
+                    && name_filter.is_empty()
+                    && type_filter.is_none()
+                    && resolved_mark.is_none()
+                {
                     return Ok(json!({
                         "success": true,
                         "delivery": "window_activate",
@@ -642,31 +849,40 @@ pub(crate) async fn run_with_options(
 
             let mut pid = 0u32;
             let allow_disabled = action_worker == "get_value";
-            let el = if let Some(mt) = &resolved_mark {
-                let target_h = scoped
-                    .as_ref()
-                    .map(|w| w.handle())
-                    .unwrap_or_else(|| HWND(mt.hwnd as *mut _));
-                if let Some(w) = &scoped {
-                    w.check().map_err(err_val)?;
-                    pid = w.pid;
-                } else if !target_h.0.is_null() {
+            let el = if let Some(mt) = resolved_mark {
+                let target_h = scoped_hwnd.unwrap_or_else(|| HWND(mt.hwnd as *mut _));
+                if !target_h.0.is_null() {
+                    if !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(target_h)).as_bool()
+                        || !IsWindowVisible(target_h).as_bool()
+                        || IsIconic(target_h).as_bool()
+                    {
+                        return Err(err_val(
+                            "Window unavailable or minimized. Restore it with desktop_window(action='restore') and inspect again.",
+                        ));
+                    }
                     GetWindowThreadProcessId(target_h, Some(&mut pid));
                 }
-                find_element_for_mark(&ui, target_h, mt, allow_disabled, &cancel_worker)
+                find_element_for_mark(&ui, target_h, mt, allow_disabled, cancel_worker)
                     .map_err(err_val)?
-            } else if let Some(w) = &scoped {
-                w.check().map_err(err_val)?;
-                pid = w.pid;
+            } else if let Some(h) = scoped_hwnd {
+                if !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(h)).as_bool()
+                    || !IsWindowVisible(h).as_bool()
+                    || IsIconic(h).as_bool()
+                {
+                    return Err(err_val(
+                        "Window unavailable or minimized. Restore it with desktop_window(action='restore') and inspect again.",
+                    ));
+                }
+                GetWindowThreadProcessId(h, Some(&mut pid));
                 if id_filter.is_empty() && name_filter.is_empty() && type_filter.is_none() {
                     return Err(err_val(
                         "Specify name, automation_id, or control_type/role (or use desktop_window to focus/manage the window itself).",
                     ));
                 }
 
-                let root = ui.ElementFromHandle(w.handle()).map_err(|e| {
-                    err_val(target::diagnose_input_error(w.handle(), e.to_string()))
-                })?;
+                let root = ui
+                    .ElementFromHandle(h)
+                    .map_err(|e| err_val(target::diagnose_input_error(h, e.to_string())))?;
 
                 // Pass 1: Fast native UIA property FindAll for exact automation_id or name.
                 let mut matches: Vec<IUIAutomationElement> = Vec::new();
@@ -724,14 +940,13 @@ pub(crate) async fn run_with_options(
                         &name_filter,
                         type_filter.as_deref(),
                         allow_disabled,
-                        &cancel_worker,
+                        cancel_worker,
                     )
                     .map_err(err_val)?;
                 }
 
                 if matches.is_empty() {
-                    if !target::current_process_elevated() && target::is_window_elevated(w.handle())
-                    {
+                    if !target::current_process_elevated() && target::is_window_elevated(h) {
                         return Err(json!({
                             "success": false,
                             "elevated": true,
@@ -848,33 +1063,25 @@ pub(crate) async fn run_with_options(
                 }
             }
 
-            let target_hwnd = scoped
-                .as_ref()
-                .map(|w| w.handle())
-                .unwrap_or_else(|| GetForegroundWindow());
-
-            let check = || -> Result<(), Value> {
-                if cancel_worker.load(Ordering::Acquire)
-                    || lease.as_ref().is_some_and(|l| !l.valid())
-                    || generation != gestu_llm::control::generation()
-                    || (scoped.is_none() && capture::stamp() != sig)
-                    || scoped.as_ref().is_some_and(|w| w.check().is_err())
-                {
-                    return Err(err_val("Native control interrupted"));
-                }
-                Ok(())
-            };
+            let target_hwnd = scoped_hwnd.unwrap_or_else(|| GetForegroundWindow());
 
             let uia_err = |e: windows::core::Error| -> Value {
                 let raw = format!("UI Automation: {e}. Check the result before retrying.");
                 err_val(target::diagnose_input_error(target_hwnd, raw))
             };
 
-            // Emit zero-hijack Agent Cursor visual cues before invoking UIA pattern.
-            if action_worker != "get_value" {
-                let emit_ripple = action_worker != "scroll_into_view";
-                emit_uia_visual_cues(&el, mark_id_out, &action_worker, emit_ripple);
-            }
+            // Emit zero-hijack Agent Cursor visual cues locally, or capture metadata for the parent.
+            let visual_meta = if action_worker != "get_value" {
+                if emit_local_cues {
+                    let emit_ripple = action_worker != "scroll_into_view";
+                    emit_uia_visual_cues(&el, mark_id_out, &action_worker, emit_ripple);
+                    None
+                } else {
+                    extract_element_visual_meta(&el)
+                }
+            } else {
+                None
+            };
 
             let mut delivery = "uia";
             let mut extra = serde_json::Map::new();
@@ -887,9 +1094,9 @@ pub(crate) async fn run_with_options(
                 "invoke" => {
                     // WinForms' UIA provider can activate an obscured window during Invoke.
                     // Deliver the push-button notification to its parent without synthesizing mouse input.
-                    let message = scoped.as_ref().and_then(|win| {
+                    let message = scoped_hwnd.and_then(|win_h| {
                         use windows::Win32::UI::WindowsAndMessaging::*;
-                        if GetForegroundWindow() == win.handle()
+                        if GetForegroundWindow() == win_h
                             || el.CurrentControlType().ok() != Some(UIA_ButtonControlTypeId)
                         {
                             return None;
@@ -900,7 +1107,7 @@ pub(crate) async fn run_with_options(
                         let class = String::from_utf16_lossy(&class[..n]).to_ascii_lowercase();
                         if !class.starts_with("windowsforms")
                             || !class.contains(".button.")
-                            || GetAncestor(h, GA_ROOT) != win.handle()
+                            || GetAncestor(h, GA_ROOT) != win_h
                         {
                             return None;
                         }
@@ -942,14 +1149,14 @@ pub(crate) async fn run_with_options(
                         delivery = "legacy_iaccessible";
                     } else {
                         use windows::Win32::{Foundation::WPARAM, UI::WindowsAndMessaging::*};
-                        let w = scoped.as_ref().ok_or_else(|| {
+                        let win_h = scoped_hwnd.ok_or_else(|| {
                             err_val("Invoke unavailable. Try action='select'/'toggle'/'expand' or desktop_click.")
                         })?;
                         let h = el.CurrentNativeWindowHandle().map_err(uia_err)?;
                         let mut class = [0u16; 64];
                         let n = GetClassNameW(h, &mut class).max(0) as usize;
                         if el.CurrentControlType().ok() != Some(UIA_ButtonControlTypeId)
-                            || GetAncestor(h, GA_ROOT) != w.handle()
+                            || GetAncestor(h, GA_ROOT) != win_h
                             || !String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("Button")
                         {
                             return Err(err_val(
@@ -1104,6 +1311,11 @@ pub(crate) async fn run_with_options(
             if scrolled_into_view {
                 out["scrolled_into_view"] = json!(true);
             }
+            if let Some((bounds, el_name, el_ct)) = visual_meta {
+                out["_visual_bounds"] = json!(bounds);
+                out["_visual_name"] = json!(el_name);
+                out["_visual_control_type"] = json!(el_ct);
+            }
             if let Some(obj) = out.as_object_mut() {
                 obj.extend(extra);
             }
@@ -1113,23 +1325,7 @@ pub(crate) async fn run_with_options(
             CoUninitialize();
         }
         result
-    });
-
-    let mut out = tokio::time::timeout(Duration::from_secs(4), task)
-        .await
-        .map_err(|_| err_val("Provider timed out. Outcome unknown. Inspect before retrying."))?
-        .map_err(|e| err_val(e.to_string()))??;
-
-    if let Some(m) = mark_id_out {
-        out["mark"] = json!(m);
     }
-    if let Some(w) = win {
-        out["window_id"] = json!(w.id);
-        if let Some(text) = expect {
-            target::verify(&mut out, &w, &text, 1200).await;
-        }
-    }
-    Ok(out)
 }
 
 /// Zero-hijack UIA execution for an auto-promoted Set-of-Mark click (confirmation and claim

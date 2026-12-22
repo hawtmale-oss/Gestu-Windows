@@ -843,21 +843,9 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
                 let cur_default_win = active_win_ref.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let cur_frame = frame_ref.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
-                // Proactive UIPI check on explicit/default target window before executing mutating step.
-                if !target::current_process_elevated()
-                    && !matches!(step_clone.op, MacroOp::LaunchApp | MacroOp::WaitSettle)
-                {
-                    let mut probe = step_args.clone();
-                    apply_default_window(&mut probe, &cur_default_win);
-                    if (probe.get("window_id").is_some()
-                        || probe.get("window_title").is_some()
-                        || probe.get("process_name").is_some())
-                        && let Ok(w) = target::select_any(&probe, ctx)
-                        && target::is_window_elevated(w.handle())
-                    {
-                        return Err(target::uipi_blocked_error());
-                    }
-                }
+                // Elevated windows are routed seamlessly through the persistent Elevated Desktop
+                // Broker by each step handler (`manage_window_confirmed`, `execute_mark_click`,
+                // `desktop_input`, `native_action`).
 
                 match step_clone.op {
                     MacroOp::FocusWindow => {

@@ -403,6 +403,247 @@ pub(super) fn build_type_text_inputs(text: &str) -> Vec<INPUT> {
     out
 }
 
+struct BrokerHeld {
+    events: Vec<INPUT>,
+}
+
+impl BrokerHeld {
+    fn new() -> Self {
+        Self { events: Vec::new() }
+    }
+
+    fn send_raw(events: &[INPUT]) -> Result<(), String> {
+        let n = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) } as usize;
+        if n != events.len() {
+            return Err(format!(
+                "Windows accepted {n}/{} elevated broker input events.",
+                events.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn down(&mut self, event: INPUT, release: INPUT) -> Result<(), String> {
+        Self::send_raw(&[event])?;
+        self.events.push(release);
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<(), String> {
+        while let Some(up) = self.events.last() {
+            Self::send_raw(&[*up])?;
+            self.events.pop();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BrokerHeld {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+fn place_direct_broker(p: (i32, i32)) -> Result<(), String> {
+    capture::display(p.0, p.1)?;
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+
+    let mut sent_via_sendinput = false;
+    if let Some((abs_x, abs_y)) = virtual_desktop_abs_coords(p.0, p.1, vx, vy, vw, vh) {
+        let ev = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: abs_x,
+                    dy: abs_y,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ..Default::default()
+                },
+            },
+        };
+        let n = unsafe { SendInput(&[ev], std::mem::size_of::<INPUT>() as i32) };
+        if n == 1 {
+            sent_via_sendinput = true;
+        }
+    }
+
+    let mut landed = cursor()?;
+    if landed != p && sent_via_sendinput {
+        std::thread::sleep(Duration::from_millis(1));
+        landed = cursor()?;
+    }
+
+    if landed != p {
+        unsafe { SetCursorPos(p.0, p.1) }.map_err(|e| e.to_string())?;
+        landed = cursor()?;
+    }
+
+    if landed != p {
+        return Err("Windows constrained or moved the pointer during elevated move.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn broker_move(x: i32, y: i32) -> Result<(), String> {
+    place_direct_broker((x, y))
+}
+
+pub(crate) fn broker_click(
+    x: Option<i32>,
+    y: Option<i32>,
+    button: &str,
+    double: bool,
+    modifiers: Option<&str>,
+) -> Result<(), String> {
+    let btn = match button {
+        "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => return Err("Unknown mouse button".into()),
+    };
+    let mods = if let Some(m) = modifiers.map(str::trim).filter(|s| !s.is_empty()) {
+        parse_combo(&format!("{m}+a")).ok_or("Unknown modifier")?.0
+    } else {
+        vec![]
+    };
+    if let (Some(px), Some(py)) = (x, y) {
+        place_direct_broker((px, py))?;
+    }
+    let mut held = BrokerHeld::new();
+    for m in mods {
+        held.down(vk_input(m, false), vk_input(m, true))?;
+    }
+    let pair = [mouse(btn.0, 0), mouse(btn.1, 0)];
+    let events = if double { pair.repeat(2) } else { pair.to_vec() };
+    if let Err(e) = BrokerHeld::send_raw(&events) {
+        let _ = BrokerHeld::send_raw(&[pair[1]]);
+        return Err(e);
+    }
+    held.release()
+}
+
+pub(crate) fn broker_drag(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    button: &str,
+    modifiers: Option<&str>,
+) -> Result<(), String> {
+    let btn = match button {
+        "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => return Err("Unknown mouse button".into()),
+    };
+    let mods = if let Some(m) = modifiers.map(str::trim).filter(|s| !s.is_empty()) {
+        parse_combo(&format!("{m}+a")).ok_or("Unknown modifier")?.0
+    } else {
+        vec![]
+    };
+    place_direct_broker((from_x, from_y))?;
+    let mut held = BrokerHeld::new();
+    for m in mods {
+        held.down(vk_input(m, false), vk_input(m, true))?;
+    }
+    held.down(mouse(btn.0, 0), mouse(btn.1, 0))?;
+    let steps = (((from_x - to_x).abs() + (from_y - to_y).abs()) / 45).clamp(3, 18);
+    for i in 1..=steps {
+        std::thread::sleep(Duration::from_millis(6));
+        let next = (
+            from_x + (to_x - from_x) * i / steps,
+            from_y + (to_y - from_y) * i / steps,
+        );
+        place_direct_broker(next)?;
+    }
+    held.release()
+}
+
+pub(crate) fn broker_scroll(
+    x: Option<i32>,
+    y: Option<i32>,
+    direction: Option<&str>,
+    ticks: i32,
+) -> Result<(), String> {
+    let (flag, delta) = resolve_scroll_event(i64::from(ticks), direction)?;
+    if let (Some(px), Some(py)) = (x, y) {
+        place_direct_broker((px, py))?;
+    }
+    BrokerHeld::send_raw(&[mouse(flag, delta as u32)])
+}
+
+pub(crate) fn broker_type_text(text: &str) -> Result<(), String> {
+    if text.is_empty() || text.chars().count() > MAX_TYPED_CHARS {
+        return Err("Expected 1 to 4000 characters".into());
+    }
+    let all_inputs = build_type_text_inputs(text);
+    for chunk in all_inputs.chunks(128) {
+        BrokerHeld::send_raw(chunk)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn broker_press_keys(keys: &str, hold_ms: u64) -> Result<(), String> {
+    let strokes = keys
+        .split(',')
+        .map(|s| parse_combo(s).ok_or_else(|| format!("Unknown key in {s}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if strokes.is_empty() || strokes.len() > 32 {
+        return Err("Expected 1 to 32 chords".into());
+    }
+    let hold_dur = Duration::from_millis(hold_ms.min(2000));
+    let mut held = BrokerHeld::new();
+    for (i, (mods, key)) in strokes.into_iter().enumerate() {
+        if i != 0 {
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        for m in mods {
+            held.down(vk_input(m, false), vk_input(m, true))?;
+        }
+        held.down(vk_input(key, false), vk_input(key, true))?;
+        if !hold_dur.is_zero() {
+            std::thread::sleep(hold_dur);
+        }
+        held.release()?;
+    }
+    Ok(())
+}
+
+async fn activate_hwnd_for_input(hwnd_raw: usize, data_dir: &std::path::Path) -> Result<(), String> {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if !target::current_process_elevated() && !hwnd.0.is_null() && target::is_window_elevated(hwnd)
+    {
+        let dir = data_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::elevated_broker::window_action(
+                &dir,
+                hwnd_raw as u64,
+                "focus",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        tokio::task::spawn_blocking(move || target::activate_window(HWND(hwnd_raw as *mut _)))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+}
+
 pub async fn run(id: &str, a: Value, ctx: &ToolContext) -> Result<Value, String> {
     let has_window_selector = a.get("window_id").is_some()
         || a.get("window_title").is_some()
@@ -437,6 +678,7 @@ pub(crate) async fn run_bound_with_options(
     bound: Option<&target::Window>,
     opts: InputOptions,
 ) -> Result<Value, String> {
+    crate::elevated_broker::set_default_data_dir(&ctx.data_dir);
     let mut sig = capture::focus();
     let original = capture::stamp();
     let observe = a["observe"] == true;
@@ -614,23 +856,8 @@ pub(crate) async fn run_bound_with_options(
         (MOUSEEVENTF_WHEEL, 0)
     };
 
-    // Proactive UIPI check: if target window is running elevated while Gestu is not,
-    // fail immediately with a crystal-clear diagnostic instead of sending silently blocked input.
-    {
-        let pre_target_hwnd = if let Some(w) = bound {
-            w.handle()
-        } else if let Some(p) = start {
-            target_hwnd_at(p)
-        } else {
-            unsafe { GetForegroundWindow() }
-        };
-        if !target::current_process_elevated()
-            && !pre_target_hwnd.0.is_null()
-            && target::is_window_elevated(pre_target_hwnd)
-        {
-            return Err(target::uipi_blocked_error());
-        }
-    }
+    // Elevated targets are routed through the persistent Elevated Desktop Broker after approval
+    // and Agent Cursor telemetry rather than failing early under UIPI.
 
     let mut p = start.unwrap_or(here);
     let named = id == "desktop_click" && a["target"].is_string() && bound.is_some();
@@ -769,9 +996,7 @@ pub(crate) async fn run_bound_with_options(
         if should_activate {
             restored_from_hidden = not_visible;
             let hwnd_raw = w.handle().0 as usize;
-            tokio::task::spawn_blocking(move || target::activate_window(HWND(hwnd_raw as *mut _)))
-                .await
-                .map_err(|e| e.to_string())??;
+            activate_hwnd_for_input(hwnd_raw, &ctx.data_dir).await?;
             tokio::time::sleep(Duration::from_millis(40)).await;
             if reveal {
                 did_reveal = true;
@@ -816,11 +1041,7 @@ pub(crate) async fn run_bound_with_options(
                     .filter(|&raw| target::is_valid_visible_window(HWND(raw as *mut _)))
             });
         if let Some(hwnd_raw) = restore_hwnd_raw {
-            let act_res = tokio::task::spawn_blocking(move || {
-                target::activate_window(HWND(hwnd_raw as *mut _))
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+            let act_res = activate_hwnd_for_input(hwnd_raw, &ctx.data_dir).await;
             if let Err(e) = act_res
                 && !target::current_process_elevated()
                 && target::is_window_elevated(HWND(hwnd_raw as *mut _))
@@ -866,11 +1087,7 @@ pub(crate) async fn run_bound_with_options(
             if !w.contains(p) {
                 if reveal {
                     let hwnd_raw = w.handle().0 as usize;
-                    tokio::task::spawn_blocking(move || {
-                        target::activate_window(HWND(hwnd_raw as *mut _))
-                    })
-                    .await
-                    .map_err(|e| e.to_string())??;
+                    activate_hwnd_for_input(hwnd_raw, &ctx.data_dir).await?;
                     did_reveal = true;
                     sig = capture::focus();
                 }
@@ -969,21 +1186,32 @@ pub(crate) async fn run_bound_with_options(
     }
     capture::invalidate();
 
-    let target_hwnd_raw = {
+    let (target_hwnd_raw, use_elevated_broker) = {
         let target_hwnd = if let Some(w) = bound {
             w.handle()
-        } else if let Some(pt) = start {
-            target_hwnd_at(pt)
+        } else if !keyboard {
+            target_hwnd_at(p)
         } else {
             unsafe { GetForegroundWindow() }
         };
-        if !target::current_process_elevated()
-            && !target_hwnd.0.is_null()
-            && target::is_window_elevated(target_hwnd)
-        {
-            return Err(target::uipi_blocked_error());
-        }
-        target_hwnd.0 as usize
+        let point_elevated = !keyboard && {
+            let under = target_hwnd_at(p);
+            !under.0.is_null() && target::is_window_elevated(under)
+        };
+        let end_elevated = end.is_some_and(|pt| {
+            let under = target_hwnd_at(pt);
+            !under.0.is_null() && target::is_window_elevated(under)
+        });
+        let fg_elevated = {
+            let fg = unsafe { GetForegroundWindow() };
+            !fg.0.is_null() && target::is_window_elevated(fg)
+        };
+        let needs_broker = !target::current_process_elevated()
+            && ((!target_hwnd.0.is_null() && target::is_window_elevated(target_hwnd))
+                || point_elevated
+                || end_elevated
+                || (keyboard && fg_elevated));
+        (target_hwnd.0 as usize, needs_broker)
     };
 
     let _control_active = ControlActiveGuard::arm();
@@ -1026,71 +1254,61 @@ pub(crate) async fn run_bound_with_options(
         );
     }
 
-    if let Some(pt) = start {
-        let prev_vis = crate::activity::cursor_visual_snapshot().target;
-        crate::activity::emit_cursor_move(pt.0, pt.1, &action_visual_label, CursorMode::Physical);
-        if id != "desktop_move_mouse" && prev_vis != Some([pt.0, pt.1]) {
-            let glide_cap = if opts.fast_glide { 45 } else { 95 };
-            let glide_ms =
-                u64::from(crate::activity::cursor_visual_snapshot().glide_ms).min(glide_cap);
-            if glide_ms > 0 {
-                hold(glide_ms, &sig, false).await?;
-            }
-        }
-        place(pt, target_hwnd_raw)?;
-    } else if !instant_approval
-        && (id == "desktop_click" || (id == "desktop_scroll" && bound.is_none()))
-    {
-        // User moved the mouse to click Approve; move back to pre-approval target before clicking.
-        crate::activity::emit_cursor_move(
-            here.0,
-            here.1,
-            &action_visual_label,
-            CursorMode::Physical,
-        );
-        place(here, target_hwnd_raw)?;
-    } else if id == "desktop_click" || id == "desktop_scroll" {
-        crate::activity::emit_cursor_move(p.0, p.1, &action_visual_label, CursorMode::Physical);
-    }
-    let mut held = Held::new(target_hwnd_raw);
-    for m in mods {
-        held.down(vk_input(m, false), vk_input(m, true))?;
-    }
-    if !did_reveal && !restored_after_approval {
-        check_target()?;
-    } else {
-        control::check()?;
-    }
-
-    match id {
-        "desktop_click" | "desktop_drag" => {
-            if start.is_some() && cursor()? != p {
-                return Err("Pointer moved".into());
-            }
-            if let Some(dest) = end {
-                let mut trail = DragTrailGuard::start([p.0, p.1]);
-                held.down(mouse(button.0, 0), mouse(button.1, 0))?;
-                let steps = (((p.0 - dest.0).abs() + (p.1 - dest.1).abs()) / 45).clamp(3, 18);
-                let mut last = p;
-                for i in 1..=steps {
-                    // Dragging titlebars, resize borders, or across windows intentionally changes
-                    // foreground rect/window; keep control::check() + pointer-takeover check active.
-                    hold(6, &sig, false).await?;
-                    if cursor()? != last {
-                        return Err("Pointer taken over. Drag interrupted.".into());
-                    }
-                    last = (
-                        p.0 + (dest.0 - p.0) * i / steps,
-                        p.1 + (dest.1 - p.1) * i / steps,
-                    );
-                    crate::activity::emit_cursor_move(last.0, last.1, "Drag", CursorMode::Physical);
-                    trail.update([last.0, last.1]);
-                    place(last, target_hwnd_raw)?;
+    if use_elevated_broker {
+        let mut broker_pt = start;
+        if let Some(pt) = start {
+            let prev_vis = crate::activity::cursor_visual_snapshot().target;
+            crate::activity::emit_cursor_move(
+                pt.0,
+                pt.1,
+                &action_visual_label,
+                CursorMode::Physical,
+            );
+            if id != "desktop_move_mouse" && prev_vis != Some([pt.0, pt.1]) {
+                let glide_cap = if opts.fast_glide { 45 } else { 95 };
+                let glide_ms =
+                    u64::from(crate::activity::cursor_visual_snapshot().glide_ms).min(glide_cap);
+                if glide_ms > 0 {
+                    hold(glide_ms, &sig, false).await?;
                 }
-                trail.finish();
-            } else {
+            }
+        } else if !instant_approval
+            && (id == "desktop_click" || (id == "desktop_scroll" && bound.is_none()))
+        {
+            crate::activity::emit_cursor_move(
+                here.0,
+                here.1,
+                &action_visual_label,
+                CursorMode::Physical,
+            );
+            broker_pt = Some(here);
+        } else if id == "desktop_click" || id == "desktop_scroll" {
+            crate::activity::emit_cursor_move(
+                p.0,
+                p.1,
+                &action_visual_label,
+                CursorMode::Physical,
+            );
+        }
+
+        if !did_reveal && !restored_after_approval {
+            check_target()?;
+        } else {
+            control::check()?;
+        }
+
+        let data_dir = ctx.data_dir.clone();
+        let button_name = a["button"].as_str().unwrap_or("left").to_string();
+        let modifiers_opt = a["modifiers"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        match id {
+            "desktop_click" => {
                 let is_double = a["double"] == true;
-                let is_right = a["button"] == "right";
+                let is_right = button_name == "right";
                 crate::activity::emit_click_ripple(
                     p.0,
                     p.1,
@@ -1098,45 +1316,219 @@ pub(crate) async fn run_bound_with_options(
                     is_right,
                     CursorMode::Physical,
                 );
-                let pair = [mouse(button.0, 0), mouse(button.1, 0)];
-                let events = if is_double {
-                    pair.repeat(2)
-                } else {
-                    pair.to_vec()
+                let req = crate::elevated_broker::BrokerRequest::Click {
+                    x: broker_pt.map(|pt| pt.0),
+                    y: broker_pt.map(|pt| pt.1),
+                    button: button_name,
+                    double: is_double,
+                    modifiers: modifiers_opt,
                 };
-                if let Err(e) = insert(&events, target_hwnd_raw) {
-                    let _ = insert(&[pair[1]], target_hwnd_raw);
-                    return Err(e);
+                tokio::task::spawn_blocking(move || {
+                    crate::elevated_broker::execute_input(&data_dir, req)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+            }
+            "desktop_drag" => {
+                let dest = end.ok_or("Missing drag destination")?;
+                let mut trail = DragTrailGuard::start([p.0, p.1]);
+                crate::activity::emit_cursor_move(dest.0, dest.1, "Drag", CursorMode::Physical);
+                trail.update([dest.0, dest.1]);
+                let req = crate::elevated_broker::BrokerRequest::Drag {
+                    from_x: p.0,
+                    from_y: p.1,
+                    to_x: dest.0,
+                    to_y: dest.1,
+                    button: button_name,
+                    modifiers: modifiers_opt,
+                };
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::elevated_broker::execute_input(&data_dir, req)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                trail.finish();
+                res?;
+            }
+            "desktop_move_mouse" => {
+                let req = crate::elevated_broker::BrokerRequest::Move { x: p.0, y: p.1 };
+                tokio::task::spawn_blocking(move || {
+                    crate::elevated_broker::execute_input(&data_dir, req)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+            }
+            "desktop_scroll" => {
+                let ticks = a["amount"]
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or("Invalid scroll amount")?;
+                let direction = a["direction"].as_str().map(str::to_string);
+                let req = crate::elevated_broker::BrokerRequest::Scroll {
+                    x: broker_pt.map(|pt| pt.0),
+                    y: broker_pt.map(|pt| pt.1),
+                    direction,
+                    ticks,
+                };
+                tokio::task::spawn_blocking(move || {
+                    crate::elevated_broker::execute_input(&data_dir, req)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+            }
+            "desktop_type_text" => {
+                let req = crate::elevated_broker::BrokerRequest::TypeText {
+                    text: text.to_string(),
+                };
+                tokio::task::spawn_blocking(move || {
+                    crate::elevated_broker::execute_input(&data_dir, req)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+            }
+            "desktop_press_keys" => {
+                let keys_str = a["keys"].as_str().ok_or("Missing keys")?.to_string();
+                let hold_ms = a["hold_ms"].as_u64().unwrap_or(0).min(2000);
+                let req = crate::elevated_broker::BrokerRequest::PressKeys {
+                    keys: keys_str,
+                    hold_ms,
+                };
+                tokio::task::spawn_blocking(move || {
+                    crate::elevated_broker::execute_input(&data_dir, req)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+            }
+            _ => return Err("Unsupported input".into()),
+        }
+    } else {
+        if let Some(pt) = start {
+            let prev_vis = crate::activity::cursor_visual_snapshot().target;
+            crate::activity::emit_cursor_move(
+                pt.0,
+                pt.1,
+                &action_visual_label,
+                CursorMode::Physical,
+            );
+            if id != "desktop_move_mouse" && prev_vis != Some([pt.0, pt.1]) {
+                let glide_cap = if opts.fast_glide { 45 } else { 95 };
+                let glide_ms =
+                    u64::from(crate::activity::cursor_visual_snapshot().glide_ms).min(glide_cap);
+                if glide_ms > 0 {
+                    hold(glide_ms, &sig, false).await?;
                 }
             }
+            place(pt, target_hwnd_raw)?;
+        } else if !instant_approval
+            && (id == "desktop_click" || (id == "desktop_scroll" && bound.is_none()))
+        {
+            // User moved the mouse to click Approve; move back to pre-approval target before clicking.
+            crate::activity::emit_cursor_move(
+                here.0,
+                here.1,
+                &action_visual_label,
+                CursorMode::Physical,
+            );
+            place(here, target_hwnd_raw)?;
+        } else if id == "desktop_click" || id == "desktop_scroll" {
+            crate::activity::emit_cursor_move(
+                p.0,
+                p.1,
+                &action_visual_label,
+                CursorMode::Physical,
+            );
         }
-        "desktop_scroll" => insert(&[mouse(scroll_flag, delta as u32)], target_hwnd_raw)?,
-        "desktop_type_text" => {
-            let all_inputs = build_type_text_inputs(text);
-            for chunk in all_inputs.chunks(128) {
-                guard(&sig)?;
-                insert(chunk, target_hwnd_raw)?;
-            }
+        let mut held = Held::new(target_hwnd_raw);
+        for m in mods {
+            held.down(vk_input(m, false), vk_input(m, true))?;
         }
-        "desktop_press_keys" => {
-            for (i, (mods, key)) in strokes.into_iter().enumerate() {
-                if i != 0 {
-                    // Allow focus-changing multi-chord hotkeys (e.g. Alt+Tab, Win) unless
-                    // the user interrupted control (checked via control::check()).
-                    hold(16, &sig, false).await?;
+        if !did_reveal && !restored_after_approval {
+            check_target()?;
+        } else {
+            control::check()?;
+        }
+
+        match id {
+            "desktop_click" | "desktop_drag" => {
+                if start.is_some() && cursor()? != p {
+                    return Err("Pointer moved".into());
                 }
-                for m in mods {
-                    held.down(vk_input(m, false), vk_input(m, true))?;
+                if let Some(dest) = end {
+                    let mut trail = DragTrailGuard::start([p.0, p.1]);
+                    held.down(mouse(button.0, 0), mouse(button.1, 0))?;
+                    let steps = (((p.0 - dest.0).abs() + (p.1 - dest.1).abs()) / 45).clamp(3, 18);
+                    let mut last = p;
+                    for i in 1..=steps {
+                        // Dragging titlebars, resize borders, or across windows intentionally changes
+                        // foreground rect/window; keep control::check() + pointer-takeover check active.
+                        hold(6, &sig, false).await?;
+                        if cursor()? != last {
+                            return Err("Pointer taken over. Drag interrupted.".into());
+                        }
+                        last = (
+                            p.0 + (dest.0 - p.0) * i / steps,
+                            p.1 + (dest.1 - p.1) * i / steps,
+                        );
+                        crate::activity::emit_cursor_move(
+                            last.0,
+                            last.1,
+                            "Drag",
+                            CursorMode::Physical,
+                        );
+                        trail.update([last.0, last.1]);
+                        place(last, target_hwnd_raw)?;
+                    }
+                    trail.finish();
+                } else {
+                    let is_double = a["double"] == true;
+                    let is_right = a["button"] == "right";
+                    crate::activity::emit_click_ripple(
+                        p.0,
+                        p.1,
+                        is_double,
+                        is_right,
+                        CursorMode::Physical,
+                    );
+                    let pair = [mouse(button.0, 0), mouse(button.1, 0)];
+                    let events = if is_double {
+                        pair.repeat(2)
+                    } else {
+                        pair.to_vec()
+                    };
+                    if let Err(e) = insert(&events, target_hwnd_raw) {
+                        let _ = insert(&[pair[1]], target_hwnd_raw);
+                        return Err(e);
+                    }
                 }
-                held.down(vk_input(key, false), vk_input(key, true))?;
-                hold(a["hold_ms"].as_u64().unwrap_or(0).min(2000), &sig, false).await?;
-                held.release()?;
             }
+            "desktop_scroll" => insert(&[mouse(scroll_flag, delta as u32)], target_hwnd_raw)?,
+            "desktop_type_text" => {
+                let all_inputs = build_type_text_inputs(text);
+                for chunk in all_inputs.chunks(128) {
+                    guard(&sig)?;
+                    insert(chunk, target_hwnd_raw)?;
+                }
+            }
+            "desktop_press_keys" => {
+                for (i, (mods, key)) in strokes.into_iter().enumerate() {
+                    if i != 0 {
+                        // Allow focus-changing multi-chord hotkeys (e.g. Alt+Tab, Win) unless
+                        // the user interrupted control (checked via control::check()).
+                        hold(16, &sig, false).await?;
+                    }
+                    for m in mods {
+                        held.down(vk_input(m, false), vk_input(m, true))?;
+                    }
+                    held.down(vk_input(key, false), vk_input(key, true))?;
+                    hold(a["hold_ms"].as_u64().unwrap_or(0).min(2000), &sig, false).await?;
+                    held.release()?;
+                }
+            }
+            "desktop_move_mouse" => {}
+            _ => return Err("Unsupported input".into()),
         }
-        "desktop_move_mouse" => {}
-        _ => return Err("Unsupported input".into()),
+        held.release()?;
     }
-    held.release()?;
     drop(input_activity);
     drop(_control_active);
 
@@ -1184,7 +1576,7 @@ pub(crate) async fn run_bound_with_options(
 
     let mut out = json!({
         "success": true,
-        "delivery": "inserted",
+        "delivery": if use_elevated_broker { "elevated_broker" } else { "inserted" },
         "verification": verification,
         "active_window": read_active_window_for(ctx),
     });

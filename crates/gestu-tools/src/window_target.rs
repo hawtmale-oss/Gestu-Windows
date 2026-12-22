@@ -724,6 +724,7 @@ impl Window {
 }
 
 pub(crate) fn register_hwnd(hwnd: HWND, ctx: &ToolContext) -> Result<Window, String> {
+    crate::elevated_broker::set_default_data_dir(&ctx.data_dir);
     let owner = owner(ctx);
     let identified = Window::identify_any(hwnd, token())?;
     let mut entries = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1602,6 +1603,7 @@ fn find_window_by_selector(
 
 fn select_impl(a: &Value, ctx: &ToolContext, allow_non_visible: bool) -> Result<Window, String> {
     control::check()?;
+    crate::elevated_broker::set_default_data_dir(&ctx.data_dir);
     let owner = owner(ctx);
     let title = a["window_title"]
         .as_str()
@@ -1889,6 +1891,127 @@ async fn try_relaunch_hidden_tray_app(
     Ok(Some((exe_path, None)))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_window_action_local(
+    hwnd: HWND,
+    action: &str,
+    x_arg: Option<i32>,
+    y_arg: Option<i32>,
+    width_arg: Option<i32>,
+    height_arg: Option<i32>,
+    snap_arg: Option<&str>,
+    monitor_index: Option<usize>,
+    was_hidden_tray: bool,
+) -> Result<(), String> {
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+            return Err("Target window closed or no longer exists before action ran.".into());
+        }
+        let elevated_blocked = !current_process_elevated() && is_window_elevated(hwnd);
+
+        match action {
+            "focus" => {
+                activate_window(hwnd)?;
+                if was_hidden_tray {
+                    verify_revealed_hidden_window(hwnd)?;
+                }
+            }
+            "restore" => {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                activate_window(hwnd)?;
+                if was_hidden_tray {
+                    verify_revealed_hidden_window(hwnd)?;
+                }
+            }
+            "minimize" => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                std::thread::sleep(Duration::from_millis(25));
+                if !IsIconic(hwnd).as_bool() && elevated_blocked {
+                    return Err(uipi_blocked_error());
+                }
+            }
+            "maximize" => {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = activate_window(hwnd);
+                std::thread::sleep(Duration::from_millis(25));
+                if !IsZoomed(hwnd).as_bool() && elevated_blocked {
+                    return Err(uipi_blocked_error());
+                }
+            }
+            "move_resize" => {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                }
+                let cur = window_rect(hwnd);
+                let x = x_arg.unwrap_or(cur[0]);
+                let y = y_arg.unwrap_or(cur[1]);
+                let w = width_arg.unwrap_or(cur[2].max(100));
+                let h = height_arg.unwrap_or(cur[3].max(100));
+                let insets = dwm_frame_insets(hwnd);
+                let [ax, ay, aw, ah] = compensate_dwm_rect([x, y, w, h], insets);
+                if let Err(e) = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    ax,
+                    ay,
+                    aw,
+                    ah,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                ) {
+                    return Err(diagnose_input_error(
+                        hwnd,
+                        format!("SetWindowPos failed: {e}"),
+                    ));
+                }
+            }
+            "snap" => {
+                let snap = snap_arg.unwrap_or("");
+                let work = monitor_work_area(hwnd, monitor_index);
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                }
+                let cur = window_rect(hwnd);
+                let desired = compute_snap_rect(work, cur, snap)?;
+                let insets = dwm_frame_insets(hwnd);
+                let [ax, ay, aw, ah] = compensate_dwm_rect(desired, insets);
+                if let Err(e) = SetWindowPos(hwnd, Some(HWND_TOP), ax, ay, aw, ah, SWP_SHOWWINDOW) {
+                    return Err(diagnose_input_error(
+                        hwnd,
+                        format!("SetWindowPos failed: {e}"),
+                    ));
+                }
+                // If snapping across monitors with different DPI changed DWM border insets,
+                // apply one quick refinement pass so edges sit pixel-flush.
+                let new_insets = dwm_frame_insets(hwnd);
+                if new_insets != insets {
+                    let [bx, by, bw, bh] = compensate_dwm_rect(desired, new_insets);
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOP), bx, by, bw, bh, SWP_SHOWWINDOW);
+                }
+                let _ = activate_window(hwnd);
+            }
+            "close" => {
+                if let Err(e) = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) {
+                    return Err(diagnose_input_error(hwnd, format!("WM_CLOSE failed: {e}")));
+                }
+            }
+            _ => return Err("Unknown action".into()),
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn manage_window(a: Value, ctx: &ToolContext) -> Result<Value, String> {
     manage_window_confirmed(a, ctx, true).await
 }
@@ -1967,9 +2090,29 @@ pub(crate) async fn manage_window_confirmed(
             try_relaunch_hidden_tray_app(win.pid, &proc_name, &before_visible, 1500).await?
         {
             let revealed_raw = revealed.hwnd_raw;
-            let _ =
-                tokio::task::spawn_blocking(move || activate_window(HWND(revealed_raw as *mut _)))
-                    .await;
+            if revealed.elevated && !current_process_elevated() {
+                let data_dir = ctx.data_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::elevated_broker::window_action(
+                        &data_dir,
+                        revealed_raw as u64,
+                        "focus",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                    )
+                })
+                .await;
+            } else {
+                let _ = tokio::task::spawn_blocking(move || {
+                    activate_window(HWND(revealed_raw as *mut _))
+                })
+                .await;
+            }
             capture::invalidate();
             let reg = register_hwnd(revealed.hwnd(), ctx)?;
             return Ok(json!({
@@ -1991,124 +2134,49 @@ pub(crate) async fn manage_window_confirmed(
 
     let hwnd_raw = win.handle().0 as usize;
     let action_clone = action.clone();
-    let args_clone = a.clone();
-    tokio::task::spawn_blocking(move || unsafe {
-        let hwnd = HWND(hwnd_raw as *mut _);
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return Err("Target window closed before action ran.".into());
-        }
-        let elevated_blocked = !current_process_elevated() && is_window_elevated(hwnd);
+    let x_arg = a["x"].as_i64().map(|n| n as i32);
+    let y_arg = a["y"].as_i64().map(|n| n as i32);
+    let w_arg = a["width"].as_i64().map(|n| n as i32);
+    let h_arg = a["height"].as_i64().map(|n| n as i32);
+    let snap_owned = snap_arg.map(str::to_string);
+    let mon_idx = a["monitor_index"].as_u64().map(|n| n as usize);
+    let use_broker = !current_process_elevated() && is_window_elevated(win.handle());
 
-        match action_clone.as_str() {
-            "focus" => {
-                activate_window(hwnd)?;
-                if was_hidden_tray {
-                    verify_revealed_hidden_window(hwnd)?;
-                }
-            }
-            "restore" => {
-                if !IsWindowVisible(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                }
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                activate_window(hwnd)?;
-                if was_hidden_tray {
-                    verify_revealed_hidden_window(hwnd)?;
-                }
-            }
-            "minimize" => {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                std::thread::sleep(Duration::from_millis(25));
-                if !IsIconic(hwnd).as_bool() && elevated_blocked {
-                    return Err(uipi_blocked_error());
-                }
-            }
-            "maximize" => {
-                if !IsWindowVisible(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                }
-                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-                let _ = activate_window(hwnd);
-                std::thread::sleep(Duration::from_millis(25));
-                if !IsZoomed(hwnd).as_bool() && elevated_blocked {
-                    return Err(uipi_blocked_error());
-                }
-            }
-            "move_resize" => {
-                if !IsWindowVisible(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                }
-                if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-                }
-                let cur = window_rect(hwnd);
-                let x = args_clone["x"].as_i64().map(|n| n as i32).unwrap_or(cur[0]);
-                let y = args_clone["y"].as_i64().map(|n| n as i32).unwrap_or(cur[1]);
-                let w = args_clone["width"]
-                    .as_i64()
-                    .map(|n| n as i32)
-                    .unwrap_or(cur[2].max(100));
-                let h = args_clone["height"]
-                    .as_i64()
-                    .map(|n| n as i32)
-                    .unwrap_or(cur[3].max(100));
-                let insets = dwm_frame_insets(hwnd);
-                let [ax, ay, aw, ah] = compensate_dwm_rect([x, y, w, h], insets);
-                if let Err(e) = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOP),
-                    ax,
-                    ay,
-                    aw,
-                    ah,
-                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                ) {
-                    return Err(diagnose_input_error(
-                        hwnd,
-                        format!("SetWindowPos failed: {e}"),
-                    ));
-                }
-            }
-            "snap" => {
-                let snap = args_clone["snap"].as_str().unwrap_or("");
-                let mon_idx = args_clone["monitor_index"].as_u64().map(|n| n as usize);
-                let work = monitor_work_area(hwnd, mon_idx);
-                if !IsWindowVisible(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                }
-                if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-                }
-                let cur = window_rect(hwnd);
-                let desired = compute_snap_rect(work, cur, snap)?;
-                let insets = dwm_frame_insets(hwnd);
-                let [ax, ay, aw, ah] = compensate_dwm_rect(desired, insets);
-                if let Err(e) = SetWindowPos(hwnd, Some(HWND_TOP), ax, ay, aw, ah, SWP_SHOWWINDOW) {
-                    return Err(diagnose_input_error(
-                        hwnd,
-                        format!("SetWindowPos failed: {e}"),
-                    ));
-                }
-                // If snapping across monitors with different DPI changed DWM border insets,
-                // apply one quick refinement pass so edges sit pixel-flush.
-                let new_insets = dwm_frame_insets(hwnd);
-                if new_insets != insets {
-                    let [bx, by, bw, bh] = compensate_dwm_rect(desired, new_insets);
-                    let _ = SetWindowPos(hwnd, Some(HWND_TOP), bx, by, bw, bh, SWP_SHOWWINDOW);
-                }
-                let _ = activate_window(hwnd);
-            }
-            "close" => {
-                if let Err(e) = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) {
-                    return Err(diagnose_input_error(hwnd, format!("WM_CLOSE failed: {e}")));
-                }
-            }
-            _ => return Err("Unknown action".into()),
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    if use_broker {
+        let data_dir = ctx.data_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::elevated_broker::window_action(
+                &data_dir,
+                hwnd_raw as u64,
+                &action_clone,
+                x_arg,
+                y_arg,
+                w_arg,
+                h_arg,
+                snap_owned,
+                mon_idx,
+                was_hidden_tray,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    } else {
+        tokio::task::spawn_blocking(move || {
+            execute_window_action_local(
+                HWND(hwnd_raw as *mut _),
+                &action_clone,
+                x_arg,
+                y_arg,
+                w_arg,
+                h_arg,
+                snap_owned.as_deref(),
+                mon_idx,
+                was_hidden_tray,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
 
     capture::invalidate();
     let still_exists = unsafe { IsWindow(Some(win.handle())).as_bool() };
@@ -2891,10 +2959,29 @@ pub(crate) async fn launch_app_confirmed(
                 .await?;
                 if let Some((exe, Some(found))) = relaunch {
                     let found_raw = found.hwnd_raw;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        activate_window(HWND(found_raw as *mut _))
-                    })
-                    .await;
+                    if found.elevated && !current_process_elevated() {
+                        let data_dir = ctx.data_dir.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::elevated_broker::window_action(
+                                &data_dir,
+                                found_raw as u64,
+                                "focus",
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                false,
+                            )
+                        })
+                        .await;
+                    } else {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            activate_window(HWND(found_raw as *mut _))
+                        })
+                        .await;
+                    }
                     capture::invalidate();
                     let win = register_hwnd(found.hwnd(), ctx)?;
                     return Ok(json!({
@@ -2993,10 +3080,29 @@ pub(crate) async fn launch_app_confirmed(
                 }
             } else {
                 let hwnd_raw = running.hwnd_raw;
-                let act_res =
+                let act_res = if running.elevated && !current_process_elevated() {
+                    let data_dir = ctx.data_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::elevated_broker::window_action(
+                            &data_dir,
+                            hwnd_raw as u64,
+                            "focus",
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                        )
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                } else {
                     tokio::task::spawn_blocking(move || activate_window(HWND(hwnd_raw as *mut _)))
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| e.to_string())?
+                };
                 if act_res.is_ok() {
                     capture::invalidate();
                     let win = register_hwnd(running.hwnd(), ctx)?;
@@ -3021,6 +3127,7 @@ pub(crate) async fn launch_app_confirmed(
                         "success": true,
                         "app": app_raw,
                         "already_running": true,
+                        "window_found": false,
                         "launched_via": "running_elevated_window",
                         "window_id": win.id,
                         "title": running.title,
@@ -3029,7 +3136,7 @@ pub(crate) async fn launch_app_confirmed(
                         "state": running.state,
                         "elevated": true,
                         "rect": running.rect,
-                        "note": "App is already running elevated (Administrator) while Gestu is not. Windows UIPI blocks focusing elevated windows automatically; ask the user or run Gestu as Administrator.",
+                        "note": act_res.err().unwrap_or_else(|| "App is already running elevated (Administrator) while Gestu is not. Approve the Windows UAC elevation prompt or run Gestu as Administrator.".into()),
                     }));
                 }
             }
@@ -3203,26 +3310,45 @@ impl Drop for CancelOnDrop {
     }
 }
 
+pub(crate) fn inspect_ui_tree_local(hwnd: HWND, opts: &UiTreeOptions) -> Value {
+    let cancel = AtomicBool::new(false);
+    inspect_ui_tree(hwnd, opts, &cancel)
+}
+
 pub async fn read(win: &Window, a: &Value, remember: bool) -> Result<Value, String> {
     let opts = UiTreeOptions::from_args(a);
     let filter_sig = opts.filter_signature();
     let depth = opts.max_depth;
     let limit = opts.max_elements;
-    let w = win.clone();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let _guard = CancelOnDrop(cancel.clone());
-    let cancel_worker = cancel.clone();
-    let opts_worker = opts.clone();
-    let job = tokio::task::spawn_blocking(move || {
-        inspect_ui_tree(w.handle(), &opts_worker, &cancel_worker)
-    });
-    let mut result = tokio::time::timeout(Duration::from_secs(4), job)
+    let elevated = is_pid_elevated(win.pid);
+    let use_broker = elevated && !current_process_elevated();
+
+    let mut result = if use_broker {
+        let hwnd_raw = win.handle().0 as usize;
+        let opts_worker = opts.clone();
+        let data_dir = crate::elevated_broker::default_data_dir();
+        tokio::task::spawn_blocking(move || {
+            crate::elevated_broker::ui_tree(&data_dir, hwnd_raw as u64, &opts_worker)
+        })
         .await
-        .map_err(|_| {
-            cancel.store(true, Ordering::Release);
-            "UI Automation provider timed out".to_string()
-        })?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())??
+    } else {
+        let w = win.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _guard = CancelOnDrop(cancel.clone());
+        let cancel_worker = cancel.clone();
+        let opts_worker = opts.clone();
+        let job = tokio::task::spawn_blocking(move || {
+            inspect_ui_tree(w.handle(), &opts_worker, &cancel_worker)
+        });
+        tokio::time::timeout(Duration::from_secs(4), job)
+            .await
+            .map_err(|_| {
+                cancel.store(true, Ordering::Release);
+                "UI Automation provider timed out".to_string()
+            })?
+            .map_err(|e| e.to_string())?
+    };
     control::check()?;
     win.check_exists()?;
     let state = window_state(win.handle());
@@ -3247,10 +3373,11 @@ pub async fn read(win: &Window, a: &Value, remember: bool) -> Result<Value, Stri
             win.id, win.id
         ));
     }
-    let elevated = is_pid_elevated(win.pid);
     if elevated {
         result["elevated"] = json!(true);
-        if !current_process_elevated()
+        if use_broker {
+            result["via_elevated_broker"] = json!(true);
+        } else if !current_process_elevated()
             && result["controls"].as_array().is_some_and(|c| c.len() <= 3)
             && result.get("note").is_none()
         {

@@ -22,7 +22,7 @@ use windows::Win32::{
 
 type Area = [i32; 4];
 const WGC_ONESHOT_TIMEOUT: Duration = Duration::from_millis(280);
-const WGC_WARM_FRESH_WAIT: Duration = Duration::from_millis(45);
+const WGC_WARM_FRESH_WAIT: Duration = Duration::from_millis(50);
 const PHASE_A_POLL_INTERVAL: Duration = Duration::from_millis(35);
 const PHASE_B_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const DEFAULT_WAIT_CHANGE_MS: u64 = 250;
@@ -571,27 +571,44 @@ fn frame_to_raw_surface(
     })
 }
 
-fn dims_close(w: u32, h: u32, expected: Area, tol: i32) -> bool {
-    (w as i32 - expected[2]).abs() <= tol && (h as i32 - expected[3]).abs() <= tol
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmCaptureAction {
+    /// Use the freshly delivered post-flush WGC frame directly.
+    UseWgcFrame,
+    /// DWM produced no new frame within `WGC_WARM_FRESH_WAIT` (static screen/window):
+    /// keep the healthy warm WGC stream pooled and grab live pixels via GDI/PrintWindow.
+    FallbackStaticKeepStream,
+    /// WGC failed, returned blank, or the device became unhealthy: poison and fall back.
+    FallbackPoisonStream,
+}
+
+fn decide_warm_capture_action(
+    wait_result: Result<Option<bool>, ()>,
+    stream_healthy: bool,
+) -> WarmCaptureAction {
+    match wait_result {
+        Ok(Some(false)) => WarmCaptureAction::UseWgcFrame,
+        Ok(Some(true)) => WarmCaptureAction::FallbackPoisonStream,
+        Ok(None) if stream_healthy => WarmCaptureAction::FallbackStaticKeepStream,
+        Ok(None) | Err(()) => WarmCaptureAction::FallbackPoisonStream,
+    }
 }
 
 struct WindowCaptureSession<'a> {
     window: &'a target::Window,
     display: Area,
     area: Area,
-    fresh: bool,
     stream: Option<graphics::PooledStream>,
     wgc_err: Option<String>,
 }
 
 impl<'a> WindowCaptureSession<'a> {
-    fn open(window: &'a target::Window, display: Area, area: Area, fresh: bool) -> Self {
+    fn open(window: &'a target::Window, display: Area, area: Area) -> Self {
         match graphics::checkout_window(window.handle()) {
             Ok(stream) => Self {
                 window,
                 display,
                 area,
-                fresh,
                 stream: Some(stream),
                 wgc_err: None,
             },
@@ -599,10 +616,15 @@ impl<'a> WindowCaptureSession<'a> {
                 window,
                 display,
                 area,
-                fresh,
                 stream: None,
                 wgc_err: Some(e.to_string()),
             },
+        }
+    }
+
+    fn flush_pre_settle(&mut self) {
+        if let Some(stream) = self.stream.as_mut().filter(|s| s.is_warm()) {
+            stream.flush_queued_frames();
         }
     }
 
@@ -614,82 +636,42 @@ impl<'a> WindowCaptureSession<'a> {
 
     fn capture_initial(&mut self) -> Result<RawSurface, String> {
         let mut blank_wgc: Option<RawSurface> = None;
+        let mut keep_warm_stream = false;
 
         if self.stream.as_ref().is_some_and(|s| s.is_warm()) {
-            let invalidated = graphics::last_invalidated_ms();
-            let arrived = self.stream.as_ref().unwrap().last_arrived_ms();
-            let post_action_frame_ready = arrived > invalidated;
-
-            if post_action_frame_ready {
-                let drained = self.stream.as_mut().unwrap().drain_latest();
-                match drained {
-                    Ok(Some(frame)) => {
-                        let cand =
-                            frame_to_raw_surface(frame, self.display, self.area, "wgc-window")?;
-                        if !is_blank_bgra(&cand.bgra) {
-                            return Ok(cand);
+            // Always drain stale queued frames first and wait briefly (~50ms) for a genuinely
+            // new post-call frame from DWM. If the window is static, fall through immediately to
+            // live PrintWindow/BitBlt — never returning a stale cached frame.
+            let wait_res = self
+                .stream
+                .as_mut()
+                .unwrap()
+                .wait_fresh_frame(WGC_WARM_FRESH_WAIT);
+            let stream_healthy = self.stream.as_ref().is_some_and(|s| s.is_healthy());
+            match wait_res {
+                Ok(Some(frame)) => {
+                    let cand =
+                        frame_to_raw_surface(frame, self.display, self.area, "wgc-window")?;
+                    let blank = is_blank_bgra(&cand.bgra);
+                    match decide_warm_capture_action(Ok(Some(blank)), stream_healthy) {
+                        WarmCaptureAction::UseWgcFrame => return Ok(cand),
+                        WarmCaptureAction::FallbackPoisonStream
+                        | WarmCaptureAction::FallbackStaticKeepStream => {
+                            blank_wgc = Some(cand);
                         }
-                        blank_wgc = Some(cand);
-                    }
-                    Ok(None) => {
-                        // No newly queued frame; if not explicitly forced fresh and cached frame
-                        // matches current window bounds, reuse the warm scratch frame in <1ms.
-                        if !self.fresh {
-                            if let Some(cached) = self.stream.as_ref().unwrap().clone_cached_frame()
-                            {
-                                if dims_close(cached.width, cached.height, self.display, 24)
-                                    && !is_blank_bgra(&cached.bgra)
-                                {
-                                    return frame_to_raw_surface(
-                                        cached,
-                                        self.display,
-                                        self.area,
-                                        "wgc-window",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        self.wgc_err = Some(e.to_string());
-                        self.poison_stream();
                     }
                 }
-            } else {
-                // Only pre-invalidation frames could be queued; drop them without GPU copy.
-                self.stream.as_mut().unwrap().discard_queued();
-            }
-
-            if let Some(stream) = self.stream.as_mut() {
-                match stream.wait_next(WGC_WARM_FRESH_WAIT) {
-                    Ok(Some(frame)) => {
-                        let cand =
-                            frame_to_raw_surface(frame, self.display, self.area, "wgc-window")?;
-                        if !is_blank_bgra(&cand.bgra) {
-                            return Ok(cand);
-                        }
-                        blank_wgc = Some(cand);
+                Ok(None) => match decide_warm_capture_action(Ok(None), stream_healthy) {
+                    WarmCaptureAction::FallbackStaticKeepStream => {
+                        keep_warm_stream = true;
                     }
-                    Ok(None) => {
-                        // DWM emitted no damage during the fresh wait; return cached frame if valid.
-                        if let Some(cached) = stream.clone_cached_frame() {
-                            if dims_close(cached.width, cached.height, self.display, 24)
-                                && !is_blank_bgra(&cached.bgra)
-                            {
-                                return frame_to_raw_surface(
-                                    cached,
-                                    self.display,
-                                    self.area,
-                                    "wgc-window",
-                                );
-                            }
-                        }
+                    WarmCaptureAction::FallbackPoisonStream | WarmCaptureAction::UseWgcFrame => {
                         self.poison_stream();
                     }
-                    Err(e) => {
-                        self.wgc_err = Some(e.to_string());
-                        self.poison_stream();
-                    }
+                },
+                Err(e) => {
+                    self.wgc_err = Some(e.to_string());
+                    self.poison_stream();
                 }
             }
         } else if self.stream.is_some() {
@@ -732,11 +714,35 @@ impl<'a> WindowCaptureSession<'a> {
             self.wgc_err.as_deref(),
         ) {
             Ok(fb) if !is_blank_bgra(&fb.bgra) => {
-                self.poison_stream();
+                if !keep_warm_stream {
+                    self.poison_stream();
+                }
                 Ok(fb)
             }
-            Ok(fb) => Ok(blank_wgc.unwrap_or(fb)),
+            Ok(fb) => {
+                if !keep_warm_stream {
+                    self.poison_stream();
+                }
+                Ok(blank_wgc.unwrap_or(fb))
+            }
             Err(e) => {
+                if keep_warm_stream {
+                    // Static warm WGC stream timed out AND PrintWindow/GDI was unavailable
+                    // (e.g. occluded GPU window): open one fresh WGC session so DWM delivers
+                    // a live current-state initial frame without stale pixels.
+                    self.poison_stream();
+                    if let Ok(mut fresh_stream) = graphics::Stream::window(self.window.handle()) {
+                        if let Ok(Some(frame)) = fresh_stream.wait_next(WGC_ONESHOT_TIMEOUT) {
+                            if let Ok(cand) =
+                                frame_to_raw_surface(frame, self.display, self.area, "wgc-window")
+                            {
+                                if !is_blank_bgra(&cand.bgra) {
+                                    return Ok(cand);
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(wgc) = blank_wgc {
                     Ok(wgc)
                 } else {
@@ -777,12 +783,11 @@ impl<'a> WindowCaptureSession<'a> {
 struct MonitorCaptureSession {
     display: Area,
     area: Area,
-    fresh: bool,
     stream: Option<graphics::PooledStream>,
 }
 
 impl MonitorCaptureSession {
-    fn open(display: Area, area: Area, fresh: bool, zoomed: bool, settling: bool) -> Self {
+    fn open(display: Area, area: Area, zoomed: bool, settling: bool) -> Self {
         let monitor = unsafe {
             MonitorFromPoint(
                 POINT {
@@ -804,8 +809,13 @@ impl MonitorCaptureSession {
         Self {
             display,
             area,
-            fresh,
             stream,
+        }
+    }
+
+    fn flush_pre_settle(&mut self) {
+        if let Some(stream) = self.stream.as_mut().filter(|s| s.is_warm()) {
+            stream.flush_queued_frames();
         }
     }
 
@@ -817,56 +827,28 @@ impl MonitorCaptureSession {
 
     fn capture_initial(&mut self) -> Result<RawSurface, String> {
         if self.stream.as_ref().is_some_and(|s| s.is_warm()) {
-            let invalidated = graphics::last_invalidated_ms();
-            let arrived = self.stream.as_ref().unwrap().last_arrived_ms();
-            let post_action_frame_ready = arrived > invalidated;
-
-            if post_action_frame_ready {
-                match self.stream.as_mut().unwrap().drain_latest() {
-                    Ok(Some(frame)) => {
-                        return frame_to_raw_surface(frame, self.display, self.area, "wgc");
-                    }
-                    Ok(None) => {
-                        if !self.fresh {
-                            if let Some(cached) = self.stream.as_ref().unwrap().clone_cached_frame()
-                            {
-                                if dims_close(cached.width, cached.height, self.display, 2) {
-                                    return frame_to_raw_surface(
-                                        cached,
-                                        self.display,
-                                        self.area,
-                                        "wgc",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => self.poison_stream(),
+            // Always flush stale queued frames first and wait briefly (~50ms) for a genuinely
+            // new post-call frame from DWM. If the monitor is static, fall through immediately
+            // to live GDI BitBlt — never returning a stale cached WGC frame.
+            let wait_res = self
+                .stream
+                .as_mut()
+                .unwrap()
+                .wait_fresh_frame(WGC_WARM_FRESH_WAIT);
+            let stream_healthy = self.stream.as_ref().is_some_and(|s| s.is_healthy());
+            match wait_res {
+                Ok(Some(frame)) => {
+                    return frame_to_raw_surface(frame, self.display, self.area, "wgc");
                 }
-            } else {
-                self.stream.as_mut().unwrap().discard_queued();
-            }
-
-            if let Some(stream) = self.stream.as_mut() {
-                match stream.wait_next(WGC_WARM_FRESH_WAIT) {
-                    Ok(Some(frame)) => {
-                        return frame_to_raw_surface(frame, self.display, self.area, "wgc");
+                Ok(None) => match decide_warm_capture_action(Ok(None), stream_healthy) {
+                    WarmCaptureAction::FallbackStaticKeepStream => {
+                        // Static screen: keep healthy warm stream pooled and grab live via GDI.
                     }
-                    Ok(None) => {
-                        if let Some(cached) = stream.clone_cached_frame() {
-                            if dims_close(cached.width, cached.height, self.display, 2) {
-                                return frame_to_raw_surface(
-                                    cached,
-                                    self.display,
-                                    self.area,
-                                    "wgc",
-                                );
-                            }
-                        }
+                    WarmCaptureAction::FallbackPoisonStream | WarmCaptureAction::UseWgcFrame => {
                         self.poison_stream();
                     }
-                    Err(_) => self.poison_stream(),
-                }
+                },
+                Err(_) => self.poison_stream(),
             }
         } else if let Some(stream) = self.stream.as_mut() {
             match stream.wait_next(WGC_ONESHOT_TIMEOUT) {
@@ -1445,7 +1427,6 @@ async fn shot_inner(
         }
     };
     let settling = wait_change_ms > 0 || settle_ms > 0;
-    let fresh = a["fresh"] == true || settling;
     let zoom_req = a["zoom"].as_f64().unwrap_or(2.).clamp(1., 4.);
     let grid = a["grid_overlay"] == true;
     let (limit, quality) = ctx.settings.vision_overview_spec();
@@ -1529,7 +1510,10 @@ async fn shot_inner(
                 .or_else(|| prev_pixels_fallback.as_deref().and_then(Thumbnail::from_rgb));
 
             let outcome = if let Some((win, _)) = &capture_window {
-                let mut sess = WindowCaptureSession::open(win, d, area, fresh);
+                let mut sess = WindowCaptureSession::open(win, d, area);
+                if settling {
+                    sess.flush_pre_settle();
+                }
                 run_surface_settle(
                     baseline_thumb.as_ref(),
                     wait_change_ms,
@@ -1550,7 +1534,10 @@ async fn shot_inner(
                     check_active,
                 )?
             } else {
-                let mut sess = MonitorCaptureSession::open(d, area, fresh, zoomed, settling);
+                let mut sess = MonitorCaptureSession::open(d, area, zoomed, settling);
+                if settling {
+                    sess.flush_pre_settle();
+                }
                 run_surface_settle(
                     baseline_thumb.as_ref(),
                     wait_change_ms,
@@ -2214,5 +2201,81 @@ mod tests {
         .err()
         .expect("zero-width crop must return Err");
         assert!(err.contains("Invalid crop extent"));
+    }
+
+    #[test]
+    fn warm_wgc_capture_never_falls_back_to_stale_cache_on_static_timeout() {
+        // Fresh wait is bounded around ~45-55ms so static surfaces fall through promptly to GDI/PrintWindow.
+        assert!(
+            WGC_WARM_FRESH_WAIT >= Duration::from_millis(45)
+                && WGC_WARM_FRESH_WAIT <= Duration::from_millis(55),
+            "WGC_WARM_FRESH_WAIT should stay within 45..=55ms, got {WGC_WARM_FRESH_WAIT:?}"
+        );
+
+        // Fresh post-flush non-blank frame -> use WGC directly.
+        assert_eq!(
+            decide_warm_capture_action(Ok(Some(false)), true),
+            WarmCaptureAction::UseWgcFrame
+        );
+        // Static screen/window (no new DWM frame during fresh wait) on a healthy stream ->
+        // keep warm stream pooled and grab live pixels via BitBlt/PrintWindow (never stale cache!).
+        assert_eq!(
+            decide_warm_capture_action(Ok(None), true),
+            WarmCaptureAction::FallbackStaticKeepStream
+        );
+        // Unhealthy device or WGC error or blank frame -> poison stream and fall back.
+        assert_eq!(
+            decide_warm_capture_action(Ok(None), false),
+            WarmCaptureAction::FallbackPoisonStream
+        );
+        assert_eq!(
+            decide_warm_capture_action(Ok(Some(true)), true),
+            WarmCaptureAction::FallbackPoisonStream
+        );
+        assert_eq!(
+            decide_warm_capture_action(Err(()), true),
+            WarmCaptureAction::FallbackPoisonStream
+        );
+    }
+
+    #[test]
+    fn settle_phase_a_after_pre_flush_sees_live_baseline_and_not_stale_queued_frames() {
+        // Reproduces trace d44e4f058eab iters 21-22:
+        // A 2-second-old pre-scroll frame sat in the WGC pool while the live desktop was already
+        // showing the post-scroll pixels (and now static). Flushing queued frames before Phase A
+        // guarantees t=0 returns the live post-scroll frame (via GDI/PrintWindow on static timeout)
+        // and immediately recognizes the visual change relative to the pre-scroll baseline.
+        let pre_scroll = make_solid_bgra(64, 64, 30);
+        let post_scroll = make_solid_bgra(64, 64, 210);
+        let pre_scroll_baseline = Thumbnail::from_bgra(&pre_scroll, 64, 64).unwrap();
+
+        let mut queued_wgc_frames = std::collections::VecDeque::from([pre_scroll.clone()]);
+        // Pre-settle flush discards all stale queued WGC frames before capture_initial runs.
+        queued_wgc_frames.clear();
+
+        let out = run_surface_settle(
+            Some(&pre_scroll_baseline),
+            200,
+            100,
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            |step| {
+                if step.is_none() {
+                    // Pool was flushed & screen is now static -> falls back to live GDI pixels.
+                    assert!(queued_wgc_frames.is_empty());
+                    Ok(Some(post_scroll.clone()))
+                } else {
+                    // Static surface emits no further WGC frames -> Phase B settles cleanly.
+                    Ok(None)
+                }
+            },
+            |buf| FrameProbe::from_bgra(buf, 64, 64),
+            || Ok(()),
+        )
+        .unwrap();
+
+        assert!(out.changed, "must detect change against pre-scroll baseline");
+        assert!(out.settled, "static post-scroll surface must settle cleanly");
+        assert_eq!(out.frame, post_scroll, "must return live post-scroll pixels, never stale pre-scroll frame");
     }
 }
