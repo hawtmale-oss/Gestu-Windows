@@ -9,7 +9,7 @@ per-user MSI, optionally code-sign it, publish it to the website, and
 verify it before announcing. Signing is **one secret away**: until a
 certificate is configured the same pipeline produces an unsigned MSI and
 everything below still works, just with a SmartScreen warning (see
-[Signing](#signing-users-certificate)).
+[Signing](#3-signing-microsoft-artifact-signing)).
 
 - Repository: `hawtmale-oss/Gestu-Windows`
 - Installer: `dist\Gestu-<version>.msi` (WiX v3, per-user, see `wix\Product.wxs`)
@@ -135,76 +135,112 @@ are copied from `C:\Windows\System32` when present.
 
 ---
 
-## 3. Signing (user's certificate)
+## 3. Signing (Microsoft Artifact Signing)
 
-No certificate ships with this repo or environment. Signing is wired so that
-all it takes is supplying one certificate; CI and local commands are below.
+No certificate or credentials ship with this repo. Release signing uses
+**Microsoft Artifact Signing** (formerly Azure Trusted Signing) so private keys
+never live in exportable `.pfx` files or on developer machines.
+
+> **Important Azure subscription requirement:** Microsoft Artifact Signing does
+> **not** support free, trial, or **sponsored** Azure subscriptions (including
+> Microsoft for Startups / Azure Sponsorship credits). Add a separate
+> **Pay-As-You-Go** subscription in the same Azure tenant solely for the
+> Artifact Signing resource (Basic tier is $9.99/month for up to 5,000
+> signatures/month).
+
+### One-time Azure setup
+
+1. In the Azure Portal, switch to a **paid Pay-As-You-Go subscription** and
+   create an **Artifact Signing** account (Basic tier, e.g. `East US`).
+2. Under **Identity validations**, create a **Public** organization validation
+   using your registered legal company name, registered address, and `gestu.ca`
+   domain email.
+3. Once validation is approved, create a **Public Trust** **Certificate Profile**.
+4. Under **Access control (IAM)** on the Artifact Signing account:
+   - Assign your developer user the **`Artifact Signing Certificate Profile Signer`**
+     role (for local signing via `az login`).
+   - For GitHub Actions, create an Entra **App Registration** with a
+     **Federated Credential** targeting `hawtmale-oss/Gestu-Windows` (tag/branch
+     subject) and assign that service principal the same
+     **`Artifact Signing Certificate Profile Signer`** role.
 
 ### What gets signed, and in what order
 
-1. `Gestu.exe` — **before** packaging, so the signed binary is the one inside
-   the MSI.
-2. `Gestu-<version>.msi` — after packaging. Signing the MSI alone does not
-   sign the exe inside it, hence both.
+1. `dist\Gestu.exe` and `dist\gestu-cli.exe` — **before** running
+   `scripts/build-msi.ps1`, so the signed binaries are what land inside the MSI.
+2. `dist\Gestu-<version>.msi` — **after** packaging. Signing the MSI alone does
+   not sign the executables inside it.
+3. Recompute the MSI `SHA256` **after** signing and update `dl.gestu.ca`
+   (`Gestu-<version>.msi`, `gestu-windows-latest.msi`, `windows-latest.json`).
 
-Use SHA-256 digests and a countersignature timestamp
-(`http://timestamp.digicert.com`) so signatures stay valid after the
-certificate expires.
+All signatures use SHA-256 digests and an RFC 3161 timestamp
+(`http://timestamp.acs.microsoft.com`) so signatures remain valid after the
+short-lived leaf certificate expires.
 
-### Locally
+### Locally (`scripts/sign-release.ps1`)
+
+Prerequisites on the signing workstation:
+- Windows 10/11 SDK (`signtool.exe` x64)
+- Azure CLI (`winget install Microsoft.AzureCLI`) signed in via `az login`
+- .NET 10 Runtime x64 (`winget install Microsoft.DotNet.Runtime.10`) for `Microsoft.ArtifactSigning.Client`
+
+Sign in with Azure CLI (`az login` — make sure you target the tenant holding
+your Artifact Signing account) and set the three environment variables once per
+shell (or pass `-Endpoint`, `-AccountName`, `-CertificateProfileName`):
 
 ```powershell
-# Sign the exe (before running build-msi.ps1), from the repo root:
-signtool sign /fd SHA256 /sha1 <CERT_THUMBPRINT> `
-  /tr http://timestamp.digicert.com /td SHA256 dist\Gestu.exe
+$env:AZURE_SIGNING_ENDPOINT     = "https://eus.codesigning.azure.net/"
+$env:AZURE_SIGNING_ACCOUNT      = "<your-artifact-signing-account>"
+$env:AZURE_SIGNING_CERT_PROFILE = "<your-public-trust-cert-profile>"
 
-# ...build the MSI (step 2)...
+# 1. Sign both staged executables BEFORE building the MSI:
+.\scripts\sign-release.ps1 -Files dist\Gestu.exe, dist\gestu-cli.exe
 
-# Sign the MSI:
-signtool sign /fd SHA256 /sha1 <CERT_THUMBPRINT> `
-  /tr http://timestamp.digicert.com /td SHA256 dist\Gestu-<version>.msi
+# 2. Build the MSI (step 2 above)...
 
-# Verify:
-signtool verify /pa /v dist\Gestu-<version>.msi
+# 3. Sign the produced MSI:
+.\scripts\sign-release.ps1 -Files dist\Gestu-<version>.msi
+
+# 4. Verify MSI metadata/payloads and Authenticode signatures:
+.\scripts\build-msi.ps1 -VerifyMsi dist\Gestu-<version>.msi
+.\scripts\sign-release.ps1 -VerifyOnly -Files dist\Gestu.exe, dist\gestu-cli.exe, dist\Gestu-<version>.msi
 ```
 
-(`signtool.exe` ships with the Windows SDK; if it is not on `PATH`, use
-`C:\Program Files (x86)\Windows Kits\10\bin\<version>\x64\signtool.exe`.)
+`scripts/sign-release.ps1` automatically locates x64 `signtool.exe` from the
+Windows SDK and downloads/caches `Microsoft.ArtifactSigning.Client`
+(`Azure.CodeSigning.Dlib.dll`) under `%LOCALAPPDATA%\Gestu\artifact-signing-client`.
 
-### In CI (one secret away)
+### In CI (GitHub Actions OIDC)
 
-Configure two repository secrets — **Settings → Secrets and variables →
-Actions** — and the `release` job signs automatically:
+Configure these repository secrets/variables under **Settings → Secrets and
+variables → Actions** and the `release` job signs automatically on `v*` tags:
 
-| Secret | Value |
-|---|---|
-| `WIN_CERTIFICATE_BASE64` | The `.pfx` (PKCS#12) code-signing certificate, base64-encoded so it fits in a secret. Produce it with: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx"))` |
-| `WIN_CERTIFICATE_PASSWORD` | The password protecting that `.pfx` |
+| Name | Where | Value |
+|---|---|---|
+| `AZURE_CLIENT_ID` | Secret | Entra App Registration client ID |
+| `AZURE_TENANT_ID` | Secret | Entra tenant ID |
+| `AZURE_SUBSCRIPTION_ID` | Secret | Paid Pay-As-You-Go Azure subscription ID |
+| `AZURE_SIGNING_ENDPOINT` | Secret or Variable | Regional endpoint, e.g. `https://eus.codesigning.azure.net/` |
+| `AZURE_SIGNING_ACCOUNT` | Secret or Variable | Artifact Signing account name |
+| `AZURE_SIGNING_CERT_PROFILE` | Secret or Variable | Public Trust certificate profile name |
 
-How the job uses them (the `import-cert` step checks
-`WIN_CERTIFICATE_BASE64` in step `env:` and sets `outputs.enabled`, so
-**absent secrets ⇒ unsigned build, green pipeline, no failure**):
-
-1. Decodes the base64 to `%RUNNER_TEMP%\gestu-signing.pfx` and imports it
-   into `Cert:\CurrentUser\My` via `Import-PfxCertificate`, publishing the
-   thumbprint as `SIGN_THUMBPRINT` (and resolving `signtool.exe` to
-   `SIGNTOOL_PATH`) through `$GITHUB_ENV`.
-2. Signs `dist\Gestu.exe` before packaging.
-3. Signs the produced MSI after packaging.
-4. Removes the imported certificate and deletes the temp `.pfx`
-   (`if: always()` cleanup step).
-
-**Never commit a `.pfx` to the repo**, and rotate the certificate without
-touching any code — replacing the two secrets is the whole change.
+Behavior:
+- **None configured** ⇒ unsigned build, green pipeline, no failure.
+- **Partially configured** ⇒ fails fast so a misconfiguration never ships an
+  unsigned release silently.
+- **All configured** ⇒ logs in via OIDC (`azure/login@v2`), signs `Gestu.exe`
+  and `gestu-cli.exe` via `azure/artifact-signing-action@v2`, builds the MSI,
+  signs the MSI, verifies all three Authenticode signatures, runs
+  `build-msi.ps1 -VerifyMsi`, and hashes the signed MSI.
 
 ### SmartScreen expectation
 
-Until a certificate (especially an EV/OV cert with reputation) has signed
-enough downloads over time, Windows SmartScreen will still show *“Windows
-protected your PC”* for the MSI. Signing gives users a verifiable publisher
-and a trusted install prompt; it does not instantly remove the warning.
-Expect the warning on day one and plan the announcement copy accordingly
-(“More info → Run anyway”) for early releases.
+Signing immediately replaces **"Unknown publisher"** with your verified company
+name. Because Windows SmartScreen evaluates reputation per publisher/file over
+time, early downloads of a brand-new signing identity may still show an initial
+prompt until reputation builds. Submit each new signed MSI to the
+[Microsoft Security Intelligence portal](https://www.microsoft.com/en-us/wdsi/filesubmission)
+(**Software developer** option) right after signing to accelerate clearance.
 
 ---
 

@@ -84,20 +84,24 @@ jobs:
   # and uploads both as a workflow artifact. It does NOT create the GitHub
   # Release itself -- publishing stays a manual step (see docs/RELEASE.md).
   #
-  # Optional code-signing secrets (configure in repo Settings > Secrets and
-  # variables > Actions; the job stays green and unsigned when they are absent):
-  #   WIN_CERTIFICATE_BASE64    Base64-encoded .pfx/.p12 code-signing cert.
-  #                             e.g. ([Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx")))
-  #   WIN_CERTIFICATE_PASSWORD  Password for that .pfx file.
-  # The import step checks for WIN_CERTIFICATE_BASE64 via step env and sets an
-  # output flag (`steps.import-cert.outputs.enabled`) for the signing steps,
-  # because GitHub Actions does not allow `secrets` directly inside `if:`.
-  # No certificate configured means no signing attempt and no failure.
+  # Optional Microsoft Artifact Signing (Azure) configuration — set in repo
+  # Settings > Secrets and variables > Actions. When none of these are set,
+  # the job stays green and builds an unsigned MSI. If only a subset is set,
+  # the job fails fast so a partial misconfiguration never ships unsigned.
+  #   AZURE_CLIENT_ID             Entra app registration client ID (OIDC federated credential)
+  #   AZURE_TENANT_ID             Entra tenant ID
+  #   AZURE_SUBSCRIPTION_ID       Paid Pay-As-You-Go Azure subscription ID (sponsorships unsupported)
+  #   AZURE_SIGNING_ENDPOINT      Regional endpoint, e.g. https://eus.codesigning.azure.net/
+  #   AZURE_SIGNING_ACCOUNT       Artifact Signing account name
+  #   AZURE_SIGNING_CERT_PROFILE  Public Trust certificate profile name
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
     env:
       CARGO_TERM_COLOR: always
       RELEASE_TARGET: x86_64-pc-windows-msvc
@@ -148,50 +152,62 @@ jobs:
           Copy-Item -Path "target\$env:RELEASE_TARGET\release\gestu-cli.exe" -Destination "dist\gestu-cli.exe" -Force
           Get-Item "dist\Gestu.exe", "dist\gestu-cli.exe"
 
-      # Import the optional code-signing certificate into the per-user cert
-      # store and publish its thumbprint + the signtool path for later steps.
-      - name: Import signing certificate (if configured)
-        id: import-cert
+      # Check whether Microsoft Artifact Signing is configured via Secrets/Variables.
+      - name: Check Azure Artifact Signing configuration
+        id: signing-config
         shell: pwsh
         env:
-          WIN_CERTIFICATE_BASE64: ${{ secrets.WIN_CERTIFICATE_BASE64 }}
-          WIN_CERTIFICATE_PASSWORD: ${{ secrets.WIN_CERTIFICATE_PASSWORD }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT || vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT || vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ secrets.AZURE_SIGNING_CERT_PROFILE || vars.AZURE_SIGNING_CERT_PROFILE }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:WIN_CERTIFICATE_BASE64)) {
-            Write-Host "No signing certificate configured; building unsigned MSI."
+          $required = @(
+            "AZURE_CLIENT_ID",
+            "AZURE_TENANT_ID",
+            "AZURE_SUBSCRIPTION_ID",
+            "AZURE_SIGNING_ENDPOINT",
+            "AZURE_SIGNING_ACCOUNT",
+            "AZURE_SIGNING_CERT_PROFILE"
+          )
+          $present = @($required | Where-Object { -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          if ($present.Count -eq 0) {
+            Write-Host "No Azure Artifact Signing configuration found; building unsigned MSI."
             "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             exit 0
           }
-          $pfxPath = Join-Path $env:RUNNER_TEMP "gestu-signing.pfx"
-          [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CERTIFICATE_BASE64))
-          $password = ConvertTo-SecureString -String $env:WIN_CERTIFICATE_PASSWORD -AsPlainText -Force
-          $cert = Import-PfxCertificate -FilePath $pfxPath -Password $password -CertStoreLocation "Cert:\CurrentUser\My"
-          "SIGN_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
-          if (-not $signtool) {
-            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+          if ($present.Count -ne $required.Count) {
+            $missing = @($required | Where-Object { $present -notcontains $_ })
+            throw "Incomplete Azure Artifact Signing configuration. Missing: $($missing -join ', ')"
           }
-          if (-not $signtool) {
-            throw "signtool.exe not found on this runner"
-          }
-          "SIGNTOOL_PATH=$signtool" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Signing certificate imported; thumbprint $($cert.Thumbprint)"
+          Write-Host "Azure Artifact Signing enabled for account '$($env:AZURE_SIGNING_ACCOUNT)'."
 
-      # Sign the EXE before packaging so the signed binary is what lands
+      - name: Azure login (OIDC)
+        if: steps.signing-config.outputs.enabled == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # Sign both EXEs before packaging so the signed binaries are what land
       # inside the MSI (signing the MSI afterwards does not sign its payload).
-      - name: Sign Gestu.exe (if configured)
-        if: steps.import-cert.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          & $env:SIGNTOOL_PATH sign /fd SHA256 /sha1 $env:SIGN_THUMBPRINT /tr http://timestamp.digicert.com /td SHA256 "dist\Gestu.exe"
-          if ($LASTEXITCODE -ne 0) {
-            throw "signtool failed for Gestu.exe with exit code $LASTEXITCODE"
-          }
-          & $env:SIGNTOOL_PATH sign /fd SHA256 /sha1 $env:SIGN_THUMBPRINT /tr http://timestamp.digicert.com /td SHA256 "dist\gestu-cli.exe"
-          if ($LASTEXITCODE -ne 0) {
-            throw "signtool failed for gestu-cli.exe with exit code $LASTEXITCODE"
-          }
+      - name: Sign Gestu.exe and gestu-cli.exe (if configured)
+        if: steps.signing-config.outputs.enabled == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT || vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT || vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_CERT_PROFILE || vars.AZURE_SIGNING_CERT_PROFILE }}
+          files: |
+            ${{ github.workspace }}\dist\Gestu.exe
+            ${{ github.workspace }}\dist\gestu-cli.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
       # build-msi.ps1 needs WiX Toolset v3 (candle.exe / light.exe). Install
       # it only when the runner does not already provide it.
@@ -226,13 +242,21 @@ jobs:
           Write-Host "MSI: $($msis[0].FullName)"
 
       - name: Sign MSI (if configured)
-        if: steps.import-cert.outputs.enabled == 'true'
+        if: steps.signing-config.outputs.enabled == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT || vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT || vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_CERT_PROFILE || vars.AZURE_SIGNING_CERT_PROFILE }}
+          files: ${{ env.MSI_PATH }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify Authenticode signatures (if configured)
+        if: steps.signing-config.outputs.enabled == 'true'
         shell: pwsh
-        run: |
-          & $env:SIGNTOOL_PATH sign /fd SHA256 /sha1 $env:SIGN_THUMBPRINT /tr http://timestamp.digicert.com /td SHA256 $env:MSI_PATH
-          if ($LASTEXITCODE -ne 0) {
-            throw "signtool failed for MSI with exit code $LASTEXITCODE"
-          }
+        run: .\scripts\sign-release.ps1 -VerifyOnly -Files "dist\Gestu.exe", "dist\gestu-cli.exe", $env:MSI_PATH
 
       - name: Verify final MSI metadata and both payloads against staged binaries
         shell: pwsh
@@ -259,12 +283,3 @@ jobs:
             dist/${{ env.MSI_NAME }}
             dist/${{ env.MSI_NAME }}.sha256
           if-no-files-found: error
-
-      - name: Remove signing certificate (if configured)
-        if: ${{ always() && steps.import-cert.outputs.enabled == 'true' }}
-        shell: pwsh
-        run: |
-          if ($env:SIGN_THUMBPRINT) {
-            Remove-Item -Path "Cert:\CurrentUser\My\$env:SIGN_THUMBPRINT" -Force -ErrorAction SilentlyContinue
-          }
-          Remove-Item -Path (Join-Path $env:RUNNER_TEMP "gestu-signing.pfx") -Force -ErrorAction SilentlyContinue
