@@ -60,6 +60,22 @@ pub const ASR_MODELS: &[SherpaAsrModel] = &[
         builtin_in_pack: false,
     },
     SherpaAsrModel {
+        id: "whisper-large-v3-turbo",
+        display_name: "Whisper Large-v3-Turbo (Best Accents)",
+        summary: "809M Whisper v3 Turbo int8 · strongest accuracy on UK, Liverpool/Scouse, Irish, Scottish & regional accents · fast 4-layer CPU decoder",
+        badge: "Best Accents",
+        approx_size_mb: 989,
+        kind: SherpaAsrKind::Whisper,
+        repo: "csukuangfj/sherpa-onnx-whisper-turbo",
+        commit: "2ca6ff69fc878651b770880507669577ac41c2ff",
+        encoder_path: "turbo-encoder.int8.onnx",
+        decoder_path: "turbo-decoder.int8.onnx",
+        joiner_path: None,
+        tokens_path: "turbo-tokens.txt",
+        max_chunk_secs: 26,
+        builtin_in_pack: false,
+    },
+    SherpaAsrModel {
         id: "whisper-distil-small.en",
         display_name: "Whisper Distil-Small English",
         summary: "Fast upgraded English recognizer · sharper on technical terms & names than Whisper Base",
@@ -426,6 +442,9 @@ mod tests {
         assert!(is_installed(&pack_root, builtin));
         assert!(!is_removable(data_dir, builtin));
 
+        let turbo = by_id("whisper-large-v3-turbo").unwrap();
+        assert_eq!(turbo.kind, SherpaAsrKind::Whisper);
+        assert_eq!(turbo.repo, "csukuangfj/sherpa-onnx-whisper-turbo");
         let parakeet = by_id("parakeet-tdt-0.6b-v2").unwrap();
         assert!(!is_installed(data_dir, parakeet));
         // Requested missing model falls back cleanly to built-in Whisper Base.

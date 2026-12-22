@@ -91,7 +91,21 @@ impl Preview {
                 break;
             }
         }
-        let Some((take, count)) = anchor else { return };
+        // When streaming Zipformer mangles a regional accent so no recent word
+        // matches the offline recognizer's accurate transcript (either no anchor
+        // at all, or the last anchor is 3+ words stale), trust the offline model
+        // for the full captured prefix rather than keeping Zipformer's gibberish.
+        let (take, count) = match anchor {
+            Some((t, c)) if t >= a.len().saturating_sub(2) => (t, c),
+            _ if a.len() >= 2
+                && b.len() >= 2
+                && a.len().abs_diff(b.len()) <= (a.len() / 2).max(3) =>
+            {
+                (a.len(), b.len())
+            }
+            Some((t, c)) => (t, c),
+            None => return,
+        };
         if self.prefix.as_ref().is_some_and(|(k, _)| k.len() > take) {
             return;
         }
@@ -141,7 +155,7 @@ impl Preview {
             match rx.try_recv() {
                 Ok(r) => {
                     self.pending = None;
-                    self.slow = r.elapsed > Duration::from_millis(600);
+                    self.slow = r.elapsed > Duration::from_millis(1400);
                     let corrected = if r.rolling {
                         join_window(&self.shown, &r.text)
                     } else {
@@ -231,6 +245,15 @@ mod tests {
             "Open the right folder and save this"
         );
         assert_eq!(p.caption("OPEN THE NEW DOCUMENT"), "Open the new document");
+        p.reset();
+        // Heavy regional accent where Zipformer has zero exact-word matches
+        // with Whisper/Parakeet still adopts the accurate offline revision.
+        p.correct("LOOK AT DE BAR CON", "Look at the back one");
+        assert_eq!(
+            p.caption("LOOK AT DE BAR CON PLEASE"),
+            "Look at the back one please"
+        );
+        assert_eq!(p.caption("SOMETHING COMPLETELY NEW"), "Something completely new");
         p.reset();
         assert_eq!(
             p.caption("OPEN THE WRONG FOLDER AND SAVE"),

@@ -2979,7 +2979,7 @@ pub fn render_voice(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(argb_to_hsla(palette.on_surface_variant))
-                                .child("Upgrade from Whisper Base to NVIDIA Parakeet TDT 0.6B v2 for dramatically sharper accuracy, automatic punctuation, and long-utterance support on CPU."),
+                                .child("Upgrade from Whisper Base to NVIDIA Parakeet TDT 0.6B v2 (fastest general English) or Whisper Large-v3-Turbo (best for UK, Liverpool/Scouse, Irish & regional accents)."),
                         )
                         .child(asr_rows),
                 )

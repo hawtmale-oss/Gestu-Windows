@@ -326,16 +326,33 @@ pub fn is_end_phrase(text: &str) -> bool {
                 | "enough"
                 | "that s enough"
                 | "thats enough"
+                | "that s all"
+                | "thats all"
+                | "all done"
+                | "i m done"
+                | "im done"
+                | "we re done"
+                | "leave it"
                 | "stop recording"
                 | "mute mic"
+                | "mute the mic"
+                | "mute microphone"
                 | "stop listening"
+                | "stop listenin"
                 | "stopped listening"
                 | "soft listening"
+                | "stop voice"
+                | "end voice"
                 | "end voice chat"
                 | "end voice mode"
                 | "goodbye gestu"
+                | "bye gestu"
                 | "stop voice chat"
                 | "turn off voice"
+                | "turn off mic"
+                | "turn off the mic"
+                | "switch off voice"
+                | "shut off voice"
         )
     };
     if is_core(&norm) {
@@ -351,6 +368,8 @@ pub fn is_end_phrase(text: &str) -> bool {
                 if matches!(
                     *first,
                     "uh" | "um"
+                        | "er"
+                        | "erm"
                         | "oh"
                         | "ah"
                         | "eh"
@@ -359,12 +378,15 @@ pub fn is_end_phrase(text: &str) -> bool {
                         | "well"
                         | "so"
                         | "yeah"
+                        | "aye"
+                        | "right"
                         | "ok"
                         | "okay"
                         | "alright"
                         | "please"
                         | "no"
                         | "hey"
+                        | "cheers"
                         | "gestu"
                         | "jenny"
                 ) =>
@@ -375,7 +397,7 @@ pub fn is_end_phrase(text: &str) -> bool {
         }
     }
     while let Some(last) = words.last() {
-        if matches!(*last, "please" | "now" | "gestu" | "jenny") {
+        if matches!(*last, "please" | "now" | "mate" | "cheers" | "gestu" | "jenny") {
             words.pop();
         } else {
             break;

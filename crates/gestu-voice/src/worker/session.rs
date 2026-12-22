@@ -157,13 +157,18 @@ fn control(text: &str) -> Option<Control> {
         | "hey guest two" | "hey guest 2" | "hey guest to" | "hey guest too" | "hey guest you"
         | "hey gest two" | "hey gest 2" | "hey gest to" | "hey gess two" | "hey gess to"
         | "hey gestoo" | "hey gas two" | "hey jes two" | "hey gets two" | "hey gets to"
-        | "hey just two" | "hey jester" | "hey gesture" | "hay gestu" | "hay guess two"
-        | "hay guess too" | "hay guess to" | "a gestu" | "a guess two" | "hey g" | "hey gee"
-        | "hey jee" | "hey ji" | "hey je" | "hey ge" | "hay g" | "h g" | "hi g" | "agent"
-        | "hey agent" | "hay agent" | "hi agent" | "yo agent" | "a agent" | "hey a gent"
-        | "hey agents" | "hey asian" | "hey aging" | "okay agent" | "ok agent"
-        | "one more thing" | "one more ting" | "one more think" | "one more things"
-        | "one more tings" | "1 more thing" | "1 more ting" => Some(Control::Wake),
+        | "hey just two" | "hey jester" | "hey gesture" | "hey gesto" | "hey gesta"
+        | "hey gester" | "hey jesto" | "hey chester" | "hey justo" | "hey jess" | "hey jest"
+        | "hey gess" | "hey gest" | "hi gestu" | "hi guess two" | "hi guest" | "hi jester"
+        | "hi gesture" | "okay gestu" | "ok gestu" | "alright gestu" | "all right gestu"
+        | "hay gestu" | "hay guess two" | "hay guess too" | "hay guess to" | "a gestu"
+        | "a guess two" | "hey g" | "hey gee" | "hey jee" | "hey ji" | "hey je" | "hey ge"
+        | "hay g" | "h g" | "hi g" | "agent" | "hey agent" | "hay agent" | "hi agent"
+        | "yo agent" | "a agent" | "hey a gent" | "hey agents" | "hey asian" | "hey aging"
+        | "okay agent" | "ok agent" | "one more thing" | "one more ting" | "one more think"
+        | "one more things" | "one more tings" | "1 more thing" | "1 more ting" => {
+            Some(Control::Wake)
+        }
         // Jenny's British pronunciation often decodes as a soft J and a weak H.
         phrase
             if matches!(
@@ -182,8 +187,8 @@ fn control(text: &str) -> Option<Control> {
         | "and stop talking"
         | "stop speaking"
         | "stop reading"
-        | "stop voice"
         | "stop it"
+        | "stop there"
         | "please stop"
         | "okay stop"
         | "ok stop"
@@ -193,21 +198,34 @@ fn control(text: &str) -> Option<Control> {
         | "jenny stop"
         | "stop jenny"
         | "be quiet"
+        | "quiet please"
         | "shut up"
         | "never mind"
         | "nevermind"
         | "hold on"
+        | "hold on a sec"
+        | "hold on a second"
+        | "hang on"
+        | "hang on a sec"
+        | "hang on a second"
         | "wait a second"
         | "wait a sec"
+        | "just a sec"
+        | "just a second"
+        | "just a moment"
+        | "one sec"
+        | "one second"
+        | "bear with me"
+        | "pause"
+        | "pause please"
         | "excuse me"
         | "skip that"
         | "next command"
         | "cut it out"
         | "alright stop"
         | "all right stop"
-        | "hang on"
         | "let me interrupt" => Some(Control::Interrupt),
-        "go to sleep" => Some(Control::Sleep),
+        "go to sleep" | "sleep now" | "go on standby" | "standby" => Some(Control::Sleep),
         "chill out"
         | "chillout"
         | "chill"
@@ -220,16 +238,33 @@ fn control(text: &str) -> Option<Control> {
         | "enough"
         | "that s enough"
         | "thats enough"
+        | "that s all"
+        | "thats all"
+        | "all done"
+        | "i m done"
+        | "im done"
+        | "we re done"
+        | "leave it"
         | "stop recording"
         | "mute mic"
+        | "mute the mic"
+        | "mute microphone"
         | "stop listening"
+        | "stop listenin"
         | "stopped listening"
         | "soft listening"
+        | "stop voice"
+        | "end voice"
         | "end voice chat"
         | "end voice mode"
         | "goodbye gestu"
+        | "bye gestu"
         | "stop voice chat"
-        | "turn off voice" => Some(Control::End),
+        | "turn off voice"
+        | "turn off mic"
+        | "turn off the mic"
+        | "switch off voice"
+        | "shut off voice" => Some(Control::End),
         other if is_standalone_interrupt(other) => Some(Control::Interrupt),
         _ => None,
     }
@@ -248,6 +283,8 @@ fn strip_end_fillers(norm: &str) -> String {
                 if matches!(
                     *first,
                     "uh" | "um"
+                        | "er"
+                        | "erm"
                         | "oh"
                         | "ah"
                         | "eh"
@@ -256,12 +293,15 @@ fn strip_end_fillers(norm: &str) -> String {
                         | "well"
                         | "so"
                         | "yeah"
+                        | "aye"
+                        | "right"
                         | "ok"
                         | "okay"
                         | "alright"
                         | "please"
                         | "no"
                         | "hey"
+                        | "cheers"
                         | "gestu"
                         | "jenny"
                 ) =>
@@ -272,7 +312,7 @@ fn strip_end_fillers(norm: &str) -> String {
         }
     }
     while let Some(last) = words.last() {
-        if matches!(*last, "please" | "now" | "gestu" | "jenny") {
+        if matches!(*last, "please" | "now" | "mate" | "cheers" | "gestu" | "jenny") {
             words.pop();
         } else {
             break;
@@ -287,8 +327,11 @@ fn strip_end_fillers(norm: &str) -> String {
 /// avoiding false wakes from ambient conversation like "they said hey gestu".
 fn strip_wake_prefix(text: &str) -> Option<String> {
     let mut trimmed = text.trim();
-    // Skip a single brief conversational filler before the wake phrase (e.g. "Uh, hey agent, ...")
-    for filler in ["uh", "um", "oh", "ah", "well", "so", "yeah", "ok", "okay"] {
+    // Skip a single brief conversational filler before the wake phrase (e.g. "Erm, hey agent, ...")
+    for filler in [
+        "uh", "um", "er", "erm", "oh", "ah", "well", "so", "yeah", "aye", "right", "alright", "ok",
+        "okay",
+    ] {
         let lower_tmp = trimmed.to_ascii_lowercase();
         if let Some(after_filler) = lower_tmp.strip_prefix(filler)
             && after_filler
@@ -306,6 +349,10 @@ fn strip_wake_prefix(text: &str) -> Option<String> {
     let lower = trimmed.to_ascii_lowercase();
     for prefix in [
         "hey gestu",
+        "hi gestu",
+        "okay gestu",
+        "ok gestu",
+        "alright gestu",
         "hey guess two",
         "hey guess too",
         "hey guess to",
@@ -314,13 +361,22 @@ fn strip_wake_prefix(text: &str) -> Option<String> {
         "hey guest too",
         "hey guest to",
         "hey guest you",
+        "hey guest",
+        "hi guest",
         "hey gest two",
         "hey gest to",
         "hey gest you",
+        "hey gesto",
+        "hey gesta",
+        "hey gester",
         "hey jest you",
         "hey jesu",
+        "hey jesto",
         "hey jester",
         "hey gesture",
+        "hey chester",
+        "hey justo",
+        "hey jess",
         "hey agent",
         "hay agent",
         "hi agent",
@@ -407,6 +463,8 @@ impl Mode {
                 if matches!(
                     first,
                     "uh" | "um"
+                        | "er"
+                        | "erm"
                         | "oh"
                         | "ah"
                         | "eh"
@@ -417,12 +475,19 @@ impl Mode {
                         | "so"
                         | "well"
                         | "yeah"
+                        | "aye"
+                        | "right"
+                        | "alright"
                         | "ok"
                         | "okay"
                 ) {
                     control(rest)
                 } else {
-                    None
+                    let stripped = strip_end_fillers(&norm);
+                    (stripped != norm)
+                        .then(|| control(&stripped))
+                        .flatten()
+                        .filter(|c| *c == Control::End)
                 }
             })
         } else {
@@ -1255,6 +1320,21 @@ mod tests {
         assert_eq!(listen.command("Okay that's enough."), Some("CONTROL:END"));
         assert_eq!(listen.command("Chillout"), Some("CONTROL:END"));
         assert_eq!(listen.command("Soft listening."), Some("CONTROL:END"));
+        assert_eq!(listen.command("Erm, stop voice mate."), Some("CONTROL:END"));
+        assert_eq!(listen.command("Alright, turn off the mic."), Some("CONTROL:END"));
+        assert_eq!(listen.command("Cheers, all done."), Some("CONTROL:END"));
+        assert_eq!(
+            strip_wake_prefix("Erm, hey guest, open my browser."),
+            Some("open my browser.".to_string())
+        );
+        assert_eq!(
+            strip_wake_prefix("Alright, hi Gestu, check the weather."),
+            Some("check the weather.".to_string())
+        );
+        assert_eq!(
+            crate::interruption_remainder("Alright, hang on a sec, change that."),
+            Some("change that.")
+        );
         assert_eq!(listen.command("Is that enough detail?"), None);
         assert_eq!(listen.command("I had enough coffee."), None);
         assert_eq!(listen.command("Let's chill out after we finish this game."), None);

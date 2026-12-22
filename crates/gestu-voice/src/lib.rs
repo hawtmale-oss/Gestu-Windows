@@ -13,11 +13,39 @@ pub const WORKER_ARG: &str = "--gestu-speech-worker";
 /// Explicit playback cues only. Leave the request (including proper names,
 /// punctuation and numbers) intact. Never forward arbitrary speaker audio.
 pub fn interruption_remainder(text: &str) -> Option<&str> {
-    let text = text.trim();
+    let mut text = text.trim();
+    for filler in ["alright", "okay", "ok", "right", "er", "erm", "uh", "um"] {
+        if let Some(prefix) = text.get(..filler.len())
+            && prefix.eq_ignore_ascii_case(filler)
+        {
+            let rest = &text[filler.len()..];
+            if rest
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_alphanumeric())
+            {
+                text = rest.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ':' | '—')
+                });
+                break;
+            }
+        }
+    }
     for cue in [
+        "hold on a second",
+        "hold on a sec",
         "hold on",
+        "hang on a second",
+        "hang on a sec",
+        "hang on",
         "wait a second",
         "wait a sec",
+        "just a second",
+        "just a moment",
+        "just a sec",
+        "one second",
+        "one sec",
+        "bear with me",
         "stop speaking",
         "stop talking",
         "stopped talking",
@@ -25,9 +53,12 @@ pub fn interruption_remainder(text: &str) -> Option<&str> {
         "one more ting",
         "excuse me",
         "hey gestu",
+        "hi gestu",
+        "okay gestu",
+        "ok gestu",
+        "hey guest",
         "hey agent",
         "hey g",
-        "hang on",
         "let me interrupt",
     ] {
         if let Some(prefix) = text.get(..cue.len())
