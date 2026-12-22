@@ -837,6 +837,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redeem_and_refresh_accept_both_not_after_and_not_after_camel_keys() {
+        use crate::pro::{MILLIS_PER_DAY, ProPlan};
+
+        let now = 1_766_000_000_000i64;
+        let period_end = now + 30 * MILLIS_PER_DAY;
+        let grace_end = period_end + 7 * MILLIS_PER_DAY;
+
+        // Matches live gestu-entitlement-service responses, which emit both `not_after` and
+        // `notAfter` alongside legacy snake_case aliases.
+        let claim_both_active = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}",
+            serde_json::json!({
+                "ok": true,
+                "virtualKey": "msk_dual_active",
+                "proxyBaseUrl": "https://api.gestu.ca/v1",
+                "expiresAt": period_end,
+                "licenceToken": "GESTU2.dual.active.sig",
+                "licenceId": "lic_dual_active",
+                "plan": "gestu_pro_yearly",
+                "status": "active",
+                "periodEnd": period_end,
+                "licence_key": "GESTU2.dual.active.sig",
+                "licence_id": "lic_dual_active",
+                "not_after": grace_end,
+                "notAfter": grace_end,
+                "current_period_end": period_end,
+                "quotaUsed": 0,
+                "quotaLimit": 1500000
+            })
+        );
+        let refresh_both_grace = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}",
+            serde_json::json!({
+                "ok": true,
+                "virtualKey": "msk_dual_grace",
+                "proxyBaseUrl": "https://api.gestu.ca/v1",
+                "expiresAt": period_end,
+                "licenceToken": "GESTU2.dual.grace.sig",
+                "licenceId": "lic_dual_active",
+                "plan": "gestu_pro_yearly",
+                "status": "past_due",
+                "periodEnd": period_end,
+                "licence_key": "GESTU2.dual.grace.sig",
+                "licence_id": "lic_dual_active",
+                "not_after": grace_end,
+                "notAfter": grace_end,
+                "current_period_end": period_end
+            })
+        );
+        let claim_snake_only_grace = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}",
+            serde_json::json!({
+                "ok": true,
+                "virtualKey": "msk_snake_grace",
+                "proxyBaseUrl": "https://api.gestu.ca/v1",
+                "expiresAt": period_end,
+                "licenceToken": "GESTU2.snake.grace.sig",
+                "licenceId": "lic_snake_grace",
+                "plan": "gestu_pro_yearly",
+                "status": "past_due",
+                "periodEnd": period_end,
+                "not_after": grace_end
+            })
+        );
+
+        let base = spawn_http_sequence(vec![
+            claim_both_active,
+            refresh_both_grace,
+            claim_snake_only_grace,
+        ])
+        .await;
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let prov = ProKeyProvisioner::with_endpoints(reqwest::Client::new(), &base, &base);
+        let pro = ProManager::new(settings, prov);
+
+        let msg = pro
+            .redeem("GESTU-AAAAA-BBBBB-CCCCC-DDDDD", now)
+            .await
+            .expect("claim with both not_after and notAfter must succeed");
+        assert!(msg.contains("GESTU_PRO_YEARLY"));
+        let ent = pro.entitlement_at(now);
+        assert!(ent.allowed);
+        assert_eq!(ent.plan, ProPlan::Pro);
+        assert_eq!(ent.grace_period_ends_at_epoch_ms, None);
+
+        pro.refresh(true, now)
+            .await
+            .expect("refresh with both not_after and notAfter must succeed");
+        let refreshed = pro.entitlement_at(now);
+        assert!(refreshed.allowed);
+        assert_eq!(refreshed.plan, ProPlan::Pro);
+        assert_eq!(refreshed.grace_period_ends_at_epoch_ms, Some(grace_end));
+
+        pro.redeem("GESTU-EEEEE-FFFFF-GGGGG-HHHHH", now)
+            .await
+            .expect("claim with snake_case-only not_after must succeed");
+        let snake_ent = pro.entitlement_at(now);
+        assert!(snake_ent.allowed);
+        assert_eq!(snake_ent.plan, ProPlan::Pro);
+        assert_eq!(snake_ent.grace_period_ends_at_epoch_ms, Some(grace_end));
+    }
+
+    #[tokio::test]
     async fn total_privacy_blocks_remote_candidates_and_pro_provisioning() {
         use crate::engine::{
             SteerDelivery, SteeringQueue, TurnOptions, is_candidate_allowed_in_total_privacy,

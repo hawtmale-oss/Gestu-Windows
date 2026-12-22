@@ -464,8 +464,10 @@ pub struct ProvisionResponse {
     pub status: String,
     #[serde(default)]
     pub period_end: i64,
-    #[serde(default, alias = "not_after")]
+    #[serde(default)]
     pub not_after: i64,
+    #[serde(default, rename = "not_after")]
+    pub not_after_snake: i64,
     #[serde(default)]
     pub quota_period: String,
     #[serde(default)]
@@ -518,9 +520,14 @@ impl From<ProvisionResponse> for ProvisionedPayload {
             .then_some(r.period_end)
             .or_else(|| (r.expires_at > 0).then_some(r.expires_at));
         let status_lower = r.status.trim().to_ascii_lowercase();
+        let effective_not_after = if r.not_after > 0 {
+            r.not_after
+        } else {
+            r.not_after_snake
+        };
         let grace_period_ends_at_epoch_ms = if matches!(status_lower.as_str(), "past_due" | "grace")
         {
-            (r.not_after > 0).then_some(r.not_after)
+            (effective_not_after > 0).then_some(effective_not_after)
         } else {
             None
         };
