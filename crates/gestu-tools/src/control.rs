@@ -203,7 +203,7 @@ impl Frame {
         }
         Ok(())
     }
-    /// Lookup for observation only. Actions must continue to use latest().
+    /// Lookup for observation only. Actions use latest().
     pub fn for_crop(surface: &str, stamp: &str) -> Result<Self, String> {
         Self::lookup(surface, stamp, true)
     }
@@ -280,18 +280,30 @@ impl Frame {
     }
     fn lookup(surface: &str, stamp: &str, reading: bool) -> Result<Self, String> {
         let owner = owner();
-        let mut frame = FRAMES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .rev()
-            .find(|f| {
-                f.owner == owner
-                    && f.surface == surface
-                    && (!reading || explicit().is_none_or(|id| f.id == id))
-            })
-            .cloned()
-            .ok_or("No current frame for this target. Capture it first.")?;
+        let req_id = explicit();
+        let mut frame = {
+            let frames = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+            let newest = frames
+                .iter()
+                .rev()
+                .find(|f| f.owner == owner && f.surface == surface)
+                .ok_or("No current frame for this target. Capture it first.")?;
+            if let Some(id) = req_id.as_deref() {
+                frames
+                    .iter()
+                    .rev()
+                    .find(|f| {
+                        f.owner == owner
+                            && f.surface == surface
+                            && f.id == id
+                            && (reading || f.origin == newest.origin)
+                    })
+                    .cloned()
+                    .ok_or("Stale frame or changed target. Request a fresh view before acting.")?
+            } else {
+                newest.clone()
+            }
+        };
         if let Some((win, old)) = &mut frame.window {
             let now = win.bounds()?;
             if old.rect[2..] != now.rect[2..] || old.dpi != now.dpi {
@@ -400,7 +412,7 @@ mod tests {
 mod approval_tests {
     use super::*;
     #[tokio::test]
-    async fn sibling_crops_share_original_but_only_latest_can_drive_input() {
+    async fn sibling_crops_preserve_explicit_frame_ids_until_fresh_capture() {
         let ctx = crate::tests::test_context(
             gestu_storage::settings::AppSettings::new(std::sync::Arc::new(
                 gestu_crypto::InMemorySettings::new(),
@@ -426,18 +438,33 @@ mod approval_tests {
             })
             .await;
             let orig = json!({"frame_id":out["frame_id"]});
+            let mut crop_a_out = json!({});
+            let mut crop_b_out = json!({});
             scope(&ctx, &orig, async {
                 let f = Frame::for_crop("crop-test", "visible").unwrap();
                 assert!(Frame::for_crop("crop-test", "other").is_err());
-                let mut child = Frame::new(
+                let mut child_a = Frame::new(
                     "crop-test".into(),
                     "visible".into(),
                     [10., 20., 64., 32.],
                     [128, 64],
                 );
-                child.inherit(&f);
-                child.publish(&mut json!({}));
-                assert!(Frame::latest("crop-test", "visible").is_err());
+                child_a.inherit(&f);
+                child_a.publish(&mut crop_a_out);
+
+                let mut child_b = Frame::new(
+                    "crop-test".into(),
+                    "visible".into(),
+                    [90., 10., 60., 40.],
+                    [120, 80],
+                );
+                child_b.inherit(&f);
+                child_b.publish(&mut crop_b_out);
+
+                // Overview frame_id still resolves cleanly after sibling crops A and B.
+                let resolved_orig = Frame::latest("crop-test", "visible").unwrap();
+                assert_eq!(resolved_orig.id, out["frame_id"].as_str().unwrap());
+
                 let base = Frame::for_crop("crop-test", "visible").unwrap();
                 let sibling = base.extract([90., 10., 60., 40.]).unwrap();
                 assert_eq!(sibling.get_pixel(0, 0).0, [90, 10, 12]);
@@ -447,6 +474,47 @@ mod approval_tests {
                 json!({})
             })
             .await;
+
+            // Crop A frame_id still resolves cleanly after crop B was published.
+            let crop_a_args = json!({"frame_id": crop_a_out["frame_id"]});
+            scope(&ctx, &crop_a_args, async {
+                let resolved_a = Frame::latest("crop-test", "visible").unwrap();
+                assert_eq!(resolved_a.id, crop_a_out["frame_id"].as_str().unwrap());
+                assert_eq!(resolved_a.source, [10., 20., 64., 32.]);
+                json!({})
+            })
+            .await;
+
+            // Wrong/unknown explicit frame_id is still rejected.
+            scope(&ctx, &json!({"frame_id": "nonexistent-frame"}), async {
+                assert!(Frame::latest("crop-test", "visible").is_err());
+                json!({})
+            })
+            .await;
+
+            // Publishing a fresh full capture (new origin) invalidates overview and sibling crops.
+            scope(&ctx, &json!({}), async {
+                let fresh = Frame::new(
+                    "crop-test".into(),
+                    "visible".into(),
+                    [0., 0., 160., 80.],
+                    [80, 40],
+                );
+                fresh.publish(&mut json!({}));
+                json!({})
+            })
+            .await;
+            scope(&ctx, &crop_a_args, async {
+                assert!(Frame::latest("crop-test", "visible").is_err());
+                json!({})
+            })
+            .await;
+            scope(&ctx, &orig, async {
+                assert!(Frame::latest("crop-test", "visible").is_err());
+                json!({})
+            })
+            .await;
+
             TURN.scope(
                 control::Session::new(None, None),
                 scope(&ctx, &orig, async {

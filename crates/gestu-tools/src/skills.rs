@@ -410,6 +410,7 @@ pub fn bundled_skills() -> Vec<SkillFrontmatter> {
         "---\nname: research-brief\ndescription: Synthesize multi-source findings into a concise, cited executive brief.\ntriggers: [research, compare, brief]\n---\nProduce a crisp summary with:\n- Bottom-line recommendation\n- Key findings with sources\n- Tradeoffs and open risks\n",
         "---\nname: skill-creator\ndescription: Create or update reusable Gestu SKILL.md workflows cleanly in Harness or Chat using the built-in skill_create tool.\ntriggers: [create a skill, create skill, make a skill, new skill, build a skill, write a skill, add a skill, custom skill, own skill, into a skill, as a skill, author a skill, update skill, update a skill]\n---\nWhen the user asks you to create or update a Gestu skill:\n1. ALWAYS call `skill_create(name, description, instructions, triggers?, scope?)` — do NOT guess arbitrary folders or write malformed SKILL.md files manually.\n2. Choose a short lowercase kebab-case `name` (e.g. `release-check`), a clear 1-sentence `description`, 2-5 concise `triggers` phrases, and actionable step-by-step markdown `instructions`.\n3. Choose `scope=\"workspace\"` for project-specific skills inside the current Harness repo (`.gestu-harness/skills/<name>/SKILL.md`), or `scope=\"global\"` (default) so the skill works across all chats, projects, and Harness (`<data_dir>/skills/<name>/SKILL.md`).\n4. After `skill_create` succeeds, report the skill's `/<name>` slash trigger, scope, and saved file path.\n",
         "---\nname: subagents\ndescription: Delegate parallel research, shell verification, isolated git-worktree coding, and isolated-profile web browsing cleanly using Gestu's built-in subagent tools.\ntriggers: [subagent, subagents, spawn worker, parallel agents, delegate task, fan out, multi-agent, worktree worker, background worker]\n---\nWhen orchestrating work with Gestu subagents in Harness or Chat:\n1. **Pick the right mode** (explicit `mode` is validated — do not invent unknown modes):\n   - `readonly` (default): Safe research, codebase exploration, log/git inspection, read-only PowerShell (strictly sandboxed, no writes/network), and isolated web research.\n   - `shell`: Run builds, test suites, linters, or CLI commands in the workspace without creating a git worktree.\n   - `worktree`: Parallel code edits on an isolated git worktree branch (`gestu/sub-*`) with full file/patch/shell tools so multiple workers never collide on the same working tree.\n   - Pass `workspace` explicitly if you want a subagent to target a specific project/repo folder instead of the default workspace.\n2. **Sync vs Async parallel fan-out**:\n   - Use `subagent` for a single focused delegation whose answer you need right away.\n   - Use `subagent_spawn` to launch multiple independent workers in parallel (returns `agent_id` immediately), then collect results with `subagent_status(agent_id, wait_seconds=15..60)` — never tight-poll with `wait_seconds=0` in a loop.\n   - Use `subagent_message(agent_id, message, wait?)` to continue an existing worker with its full multi-turn history and worktree intact.\n   - Use `subagent_list` to inspect active/persisted workers and `subagent_kill(agent_id, remove_worktree?)` to cancel stalled workers or clean up finished worktrees + `gestu/sub-*` branches.\n3. **Isolated browser profiles & multi-tab browsing**:\n   - Every subagent automatically gets its own isolated WebView2 browser profile (`sub-<id>`) unless you pass a custom `browser_profile` name (or `browser_profile: \"none\"` to disable browser access). Separate profiles isolate cookies, logins, localStorage, and tabs so subagents never clobber the user's `default` profile or each other.\n   - Inside a browser-enabled worker (or the parent), use `browser_tabs(action=\"list\"|\"new\"|\"switch\"|\"close\")` to work across multiple tabs in parallel, and pass `tab_id` / `profile` on `browser_*` tools to target a specific tab without stealing focus.\n   - **Destructive cleanup rule**: Purging browser profiles (`browser_tabs(action=\"purge_profile\" | \"purge_subagent_profiles\")`) permanently deletes saved cookies and profile data on disk. Subagents cannot purge profiles; only the parent may invoke purge actions, and Gestu always requires explicit interactive user approval.\n4. **Write crisp, self-contained prompts**:\n   - Give each worker a distinct `role` (2–5 words), exact file paths or URLs, concrete scope boundaries (which files it owns), and the exact output format to return.\n   - Subagents cannot spawn nested subagents (depth is bounded at 1); synthesize all worker outputs yourself and verify builds/tests before finishing.\n",
+        "---\nname: windows-control\ndescription: Expert Windows OS, window, tray, UI Automation, and keyboard-first desktop control playbook.\ntriggers: [windows control, desktop, desktop app, windows app, window, system tray, tray, minimized, minimize, maximize, task manager, task-manager, taskmgr, settings, ms-settings, clipboard, click, screenshot, screen, monitor, focus, launch, launch app, open app, open the app, open window, open notepad, open settings, open task manager, open afterburner, open calculator, open discord, open chrome, open spotify, open explorer, bring to front, switch to, snap window, afterburner]\n---\nPlan first using this Windows control playbook:\n1. **Discover before screenshotting**:\n   - Call `desktop_list_windows` first for off-screen, minimized, covered, or tray apps (reuse `window_id`; `include_hidden_tray: true` returns `tray_icons` with click coords for Afterburner/Discord).\n   - Launch apps & `ms-settings:` via `desktop_launch_app` (not PowerShell `Start-Process`); reserve PowerShell for read-only queries/CLI.\n2. **Off-screen, tray, scroll & clipboard**:\n   - Minimized/covered: `desktop_window(\"focus\"|\"restore\")` by `window_id`/`window_title`/`process_name`; tray: `desktop_launch_app` or click `tray_icons`.\n   - Nav & scroll: `desktop_ui_action(\"expand\"|\"select\"|\"scroll_into_view\")` (`invoke`/`toggle`/`set_value` work covered), `desktop_scroll(direction=\"up\"|\"down\"|\"left\"|\"right\")`, or `Ctrl+Tab`/`F6`/`Alt+Space`/Arrows.\n   - Multi-monitor/UIA: `desktop_window(\"snap\"|\"move_resize\")`; `desktop_ui_tree(query, interactive_only=true)`.\n   - Clipboard: `desktop_clipboard_read` / `desktop_clipboard_write` for copying/reading text across apps.\n3. **Batch & verify fast**:\n   - Batch steps in one turn (`focus` + `ctrl+a` + `desktop_type_text` + `enter` with `observe=true`); never pass `frame_id` on keyboard tools; use `wait_for_change_ms`/`expect_text`/`expect_title` over `wait_ms`.\n4. **UIPI / elevated windows**:\n   - If `elevated: true` or UIPI blocks input, stop retrying — explain immediately and use read-only/PowerShell/user guidance.\n",
     ];
     raw_docs
         .iter()
@@ -1256,6 +1257,90 @@ mod tests {
         assert!(prompt_sec.contains("Auto-Activated Skill: `subagents`"));
         assert!(prompt_sec.contains("browser_profile"));
         assert!(prompt_sec.contains("purge_profile"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_windows_control_skill_triggers_on_desktop_intents_and_stays_silent_otherwise() {
+        let root = std::env::temp_dir().join(format!("gestu-skill-win-{}", uuid::Uuid::new_v4()));
+        let data = root.join("data");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = make_ctx(data.clone(), ws.clone());
+
+        let mgr = SkillManager::new(ctx.settings.clone(), data.clone(), Some(ws.clone()));
+        let all = mgr.list_skills();
+        let skill = all
+            .iter()
+            .find(|s| s.id == "windows-control" && s.source == SkillSource::Bundled)
+            .expect("bundled `windows-control` skill must be present");
+        assert!(skill.enabled);
+        assert!(mgr.is_skill_accessible(skill));
+        assert!(
+            skill.body.chars().count() <= 1_500,
+            "windows-control body should fit local 1500-char auto-activation cap without truncation, got {}",
+            skill.body.chars().count()
+        );
+
+        // Zero-body-token baseline on unrelated coding/chat prompts.
+        for unrelated in [
+            "What is 2 + 2?",
+            "Explain Rust ownership and lifetimes",
+            "What is OpenAI's latest API pricing?",
+            "Open src/main.rs and check the imports",
+            "Explain open source licensing",
+            "Build a React app for my dashboard",
+            "Deploy the app to production",
+        ] {
+            let sec = mgr
+                .render_prompt_section_for(Some(unrelated), false)
+                .expect("skills section");
+            assert!(
+                !sec.contains("Auto-Activated Skill: `windows-control`"),
+                "unrelated prompt `{unrelated}` must not trigger windows-control"
+            );
+        }
+
+        // Desktop / window / tray / app / monitor / task-manager / settings / click / launch intents trigger.
+        for intent in [
+            "Open MSI Afterburner from the system tray",
+            "Switch Task Manager to the Performance tab",
+            "Focus the minimized Discord window",
+            "Move Chrome to my second monitor",
+            "Launch Windows Settings",
+            "Click the Save button on screen",
+            "Open Notepad and type hello",
+            "/windows-control",
+        ] {
+            let local_sec = mgr
+                .render_prompt_section_for(Some(intent), true)
+                .expect("skills section");
+            assert!(
+                local_sec.contains("Auto-Activated Skill: `windows-control`"),
+                "intent `{intent}` must trigger windows-control"
+            );
+            for expected in [
+                "desktop_list_windows",
+                "include_hidden_tray: true",
+                "tray_icons",
+                "desktop_window",
+                "desktop_launch_app",
+                "Start-Process",
+                "scroll_into_view",
+                "desktop_scroll",
+                "\"left\"|\"right\"",
+                "desktop_clipboard_read",
+                "desktop_clipboard_write",
+                "wait_for_change_ms",
+                "elevated: true",
+            ] {
+                assert!(
+                    local_sec.contains(expected),
+                    "local auto-activated windows-control missing `{expected}`"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

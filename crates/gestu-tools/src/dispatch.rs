@@ -158,8 +158,10 @@ fn is_shell_tool(canonical: &str) -> bool {
 
 /// Desktop GUI control & screen automation (`ToolPolicy::evaluate_builtin`
 /// treats every `desktop_*` id the same way). Note some `desktop_*` tools
-/// are `ReadOnly` effect (screenshot, active window) — denied by id, not
-/// effect, under Safe / unattended-Standard.
+/// are `ReadOnly` effect (screenshot, active window, list windows, UI tree,
+/// clipboard read) — denied by id, not effect, under Safe / unattended-Standard,
+/// while `desktop_window`, `desktop_launch_app`, and `desktop_clipboard_write`
+/// are `World`.
 fn is_desktop_tool(canonical: &str) -> bool {
     canonical.starts_with("desktop_")
 }
@@ -234,6 +236,11 @@ fn category_label(canonical: &str, effect: ToolEffect) -> &'static str {
         "start a nested dispatch"
     } else if is_shell_tool(canonical) {
         "run commands"
+    } else if matches!(
+        canonical,
+        "desktop_clipboard_read" | "desktop_clipboard_write"
+    ) {
+        "access the clipboard"
     } else if is_desktop_tool(canonical) {
         "control the screen"
     } else if is_network_tool(canonical) {
@@ -853,6 +860,37 @@ mod tests {
         assert!(enforce_tool(&std_unattended, "fs_write", ToolEffect::World).is_ok());
         assert!(enforce_tool(&std_unattended, "open_url", ToolEffect::World).is_err());
         assert!(enforce_tool(&std_unattended, "memory_store", ToolEffect::LocalState).is_ok());
+
+        // Windows OS window/app/clipboard tools: desktop_list_windows &
+        // desktop_clipboard_read (ReadOnly); desktop_window, desktop_launch_app &
+        // desktop_clipboard_write (World).
+        let std_attended = scope(SafetyPreset::Standard, false);
+        let full_attended = scope(SafetyPreset::FullAccess, false);
+        for (id, effect) in [
+            ("desktop_list_windows", ToolEffect::ReadOnly),
+            ("desktop_window", ToolEffect::World),
+            ("desktop_launch_app", ToolEffect::World),
+            ("desktop_clipboard_read", ToolEffect::ReadOnly),
+            ("desktop_clipboard_write", ToolEffect::World),
+        ] {
+            assert!(enforce_tool(&safe, id, effect).is_err(), "{id} safe");
+            assert!(
+                enforce_tool(&safe_unattended, id, effect).is_err(),
+                "{id} safe unattended"
+            );
+            assert!(
+                enforce_tool(&std_unattended, id, effect).is_err(),
+                "{id} std unattended"
+            );
+            assert!(
+                enforce_tool(&std_attended, id, effect).is_ok(),
+                "{id} std attended"
+            );
+            assert!(
+                enforce_tool(&full_attended, id, effect).is_ok(),
+                "{id} full attended"
+            );
+        }
     }
 
     fn test_tool_context(
@@ -1086,16 +1124,34 @@ mod tests {
     async fn f4_all_builtins_classification_matrix_no_silent_allow() {
         let builtins = f4_all_builtins();
         // Tripwire: a newly added builtin must be classified by a human, not
-        // silently inherit an allow. UI Automation input is a desktop mutation.)
+        // silently inherit an allow. UI Automation input, OS window/app
+        // management, and clipboard tools are desktop tools.
         assert_eq!(
             builtins.len(),
-            106,
+            111,
             "builtin count changed — reclassify f4 matrix: {builtins:?}"
         );
         let effect_of: std::collections::HashMap<&str, ToolEffect> =
             builtins.iter().map(|(id, e)| (id.as_str(), *e)).collect();
 
         assert_eq!(effect_of.get("desktop_ui_action"), Some(&ToolEffect::World));
+        assert_eq!(
+            effect_of.get("desktop_list_windows"),
+            Some(&ToolEffect::ReadOnly)
+        );
+        assert_eq!(effect_of.get("desktop_window"), Some(&ToolEffect::World));
+        assert_eq!(
+            effect_of.get("desktop_launch_app"),
+            Some(&ToolEffect::World)
+        );
+        assert_eq!(
+            effect_of.get("desktop_clipboard_read"),
+            Some(&ToolEffect::ReadOnly)
+        );
+        assert_eq!(
+            effect_of.get("desktop_clipboard_write"),
+            Some(&ToolEffect::World)
+        );
         for read in [
             "get_battery_status",
             "list_email_folders",
@@ -1225,18 +1281,26 @@ mod tests {
             deny(&safe_una, id);
             deny(&std_una, id);
         }
-        // desktop: screenshot/active-window are ReadOnly but denied by prefix.
+        // desktop: screenshot/active-window/list-windows/clipboard-read are ReadOnly but denied by prefix.
         for id in [
             "desktop_screenshot",
             "desktop_active_window",
+            "desktop_list_windows",
+            "desktop_window",
+            "desktop_launch_app",
+            "desktop_clipboard_read",
+            "desktop_clipboard_write",
+            "desktop_ui_tree",
             "desktop_ui_action",
             "desktop_click",
+            "desktop_drag",
             "desktop_type_text",
             "desktop_press_keys",
             "desktop_move_mouse",
             "desktop_scroll",
         ] {
             deny(&safe_att, id);
+            deny(&safe_una, id);
             deny(&std_una, id);
         }
         // windows_device: World controls denied; device-state read allowed.
@@ -2039,6 +2103,11 @@ mod tests {
         let mut full_sub = scope(SafetyPreset::FullAccess, true);
         full_sub.depth = 1;
         assert!(enforce_tool(&full_sub, "desktop_click", ToolEffect::World).is_err());
+        assert!(enforce_tool(&full_sub, "desktop_list_windows", ToolEffect::ReadOnly).is_err());
+        assert!(enforce_tool(&full_sub, "desktop_window", ToolEffect::World).is_err());
+        assert!(enforce_tool(&full_sub, "desktop_launch_app", ToolEffect::World).is_err());
+        assert!(enforce_tool(&full_sub, "desktop_clipboard_read", ToolEffect::ReadOnly).is_err());
+        assert!(enforce_tool(&full_sub, "desktop_clipboard_write", ToolEffect::World).is_err());
         assert!(enforce_tool(&full_sub, "send_email", ToolEffect::World).is_err());
         assert!(enforce_tool(&full_sub, "update_soul", ToolEffect::World).is_err());
         assert!(enforce_tool(&sc, "subagent_spawn", ToolEffect::World).is_err());

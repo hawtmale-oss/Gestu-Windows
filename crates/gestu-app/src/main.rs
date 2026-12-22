@@ -312,6 +312,14 @@ fn main() {
         }
     };
 
+    let repaired_shortcuts = gestu_win::chrome::repair_stale_msi_shortcut_icons();
+    if repaired_shortcuts > 0 {
+        info!(
+            repaired_shortcuts,
+            "Repaired stale MSI shortcut icon(s) pointing to removed installer cache"
+        );
+    }
+
     use gestu_win::host::WindowGeometry;
     let geom = ctrl.load_geometry();
     crate::live_widget::set_controller(Arc::clone(&ctrl));
@@ -361,6 +369,11 @@ fn main() {
 
             let c_win = Arc::clone(&ctrl_run);
             if let Err(e) = gpui_kit::open_window(opts, cx, |window, cx| {
+                if let Ok(wh) = raw_window_handle::HasWindowHandle::window_handle(window)
+                    && let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw()
+                {
+                    gestu_win::chrome::apply_window_icon(h.hwnd.get());
+                }
                 if !c_win.start_minimized {
                     window.activate_window();
                 }

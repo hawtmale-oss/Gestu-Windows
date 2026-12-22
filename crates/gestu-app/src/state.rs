@@ -7112,6 +7112,12 @@ Fix these in your next widget, and do not repeat them.",
         }
     }
 
+    /// Releases the single-instance lock early so an elevated replacement process can cleanly
+    /// assume ownership during "Restart as Administrator" handover.
+    pub fn release_single_instance_for_handover(&self) {
+        self._single_instance.release_for_handover();
+    }
+
     pub fn shutdown(&self) {
         if let Some(tray) = &self._tray {
             tray.shutdown();
@@ -7128,6 +7134,7 @@ Fix these in your next widget, and do not repeat them.",
         if let Some(srv) = &self.debug_server {
             srv.shutdown();
         }
+        self._single_instance.release_for_handover();
     }
 }
 

@@ -172,6 +172,16 @@ pub fn resolve_entry(gates: &ConsentGates, row: &Row, approved: bool, is_forget:
     }
 }
 
+/// Resolve an action-gate entry with session-wide consent (matching the Chat banner's
+/// "Allow for session" button) so repeated desktop-control or file-write actions do not prompt
+/// one by one.
+pub fn resolve_entry_allow_session(gates: &ConsentGates, row: &Row) -> bool {
+    if row.kind != "action" {
+        return false;
+    }
+    gates.action.respond_allow_session(row.id)
+}
+
 /// S54: shared plan-edit editor state (shell-owned text entities).
 /// One instance serves both the Approve Center and the Chat banner;
 /// at most one plan is being edited at a time.
@@ -361,6 +371,15 @@ pub fn render_approve_center(
         .iter()
         .map(|r| (r.id, r.is_forget))
         .collect();
+    // Action entries: look up whether each queued request supports "Allow for session"
+    // (e.g. DesktopControl, ShellCommand, HostFileWrite), matching the Chat banner.
+    let session_consent_by_id: HashMap<u64, bool> = ctrl
+        .gates
+        .action
+        .pending_requests()
+        .iter()
+        .map(|r| (r.id, r.action_type.allows_session_consent()))
+        .collect();
 
     let mut stack = div()
         .w_full()
@@ -400,7 +419,16 @@ pub fn render_approve_center(
 
     for row in rows {
         let is_forget = forget_by_id.get(&row.id).copied().unwrap_or(false);
-        stack = stack.child(approve_card(ctrl, palette, editor, &row, is_forget));
+        let allows_session_consent =
+            row.kind == "action" && session_consent_by_id.get(&row.id).copied().unwrap_or(false);
+        stack = stack.child(approve_card(
+            ctrl,
+            palette,
+            editor,
+            &row,
+            is_forget,
+            allows_session_consent,
+        ));
     }
 
     Some(
@@ -433,10 +461,13 @@ fn approve_card(
     editor: &PlanEditorInputs,
     row: &Row,
     is_forget: bool,
+    allows_session_consent: bool,
 ) -> AnyElement {
     let gates_allow = ctrl.gates.clone();
+    let gates_session = ctrl.gates.clone();
     let gates_deny = ctrl.gates.clone();
     let row_allow = row.clone();
+    let row_session = row.clone();
     let row_deny = row.clone();
     let id_prefix = format!("approve-center-{}-{}", row.kind, row.id);
     // S54: plan edit state for this row (editor fields replace steps/buttons).
@@ -578,6 +609,25 @@ fn approve_card(
                             })
                             .child("Deny"),
                     )
+                    .when(row.kind == "action" && allows_session_consent, |btns| {
+                        btns.child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-allow-session")))
+                                .cursor_pointer()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(GestuRadius::SMALL))
+                                .bg(argb_to_hsla(palette.surface_container_high))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(argb_to_hsla(palette.primary))
+                                .on_click(move |_, _, app| {
+                                    resolve_entry_allow_session(&gates_session, &row_session);
+                                    app.refresh_windows();
+                                })
+                                .child("Allow for session"),
+                        )
+                    })
                     .when(row.kind == "plan" && plan_req.is_some(), |btns| {
                         btns.child(
                             div()
@@ -764,5 +814,67 @@ mod tests {
 
         assert_eq!(plan_decision(true), PlanApprovalDecision::ApproveOnce);
         assert_eq!(plan_decision(false), PlanApprovalDecision::Cancel);
+    }
+
+    #[tokio::test]
+    async fn allow_for_session_resolves_desktop_control_and_grants_session_allowance() {
+        use gestu_crypto::InMemorySettings;
+        use gestu_storage::settings::AppSettings;
+        use gestu_tools::gates::DestructiveActionType;
+
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let gates = Arc::new(ConsentGates::new(settings, None));
+
+        assert!(DestructiveActionType::DesktopControl.allows_session_consent());
+        assert!(!DestructiveActionType::HostFileDelete.allows_session_consent());
+
+        let gates_bg = Arc::clone(&gates);
+        let waiter = tokio::spawn(async move {
+            gates_bg
+                .action
+                .confirm_action(
+                    DestructiveActionType::DesktopControl,
+                    "Desktop click",
+                    "Click (100, 100)",
+                    vec![],
+                    "desktop",
+                    None,
+                )
+                .await
+        });
+
+        let mut rows = Vec::new();
+        for _ in 0..40 {
+            rows = rows_for_gates(&gates);
+            if !rows.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "action");
+
+        let reqs = gates.action.pending_requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].action_type.allows_session_consent());
+
+        assert!(resolve_entry_allow_session(&gates, &rows[0]));
+        assert!(waiter.await.expect("gate task must complete"));
+        assert!(
+            gates
+                .action
+                .is_session_allowed(DestructiveActionType::DesktopControl, None),
+            "DesktopControl must remain allowed for the remainder of the session"
+        );
+
+        let non_action = Row {
+            id: 99,
+            kind: "root",
+            label: "Elevated permission",
+            summary: "cmd".into(),
+            title: String::new(),
+            steps: Vec::new(),
+        };
+        assert!(!resolve_entry_allow_session(&gates, &non_action));
     }
 }

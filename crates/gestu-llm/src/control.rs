@@ -149,11 +149,53 @@ pub fn is_control(name: &str) -> bool {
     name.starts_with("desktop_") || name.starts_with("browser_")
 }
 
+/// Read-only desktop/browser observation calls that gather live screen, window,
+/// UIA, or tab/page state without mutating OS or browser state.
+pub fn is_control_observation_call(name: &str, arguments: &str) -> bool {
+    match name {
+        "desktop_screenshot"
+        | "desktop_ui_tree"
+        | "desktop_active_window"
+        | "desktop_list_windows"
+        | "browser_screenshot"
+        | "browser_snapshot"
+        | "browser_read" => true,
+        "browser_tabs" => {
+            let trimmed = arguments.trim();
+            if trimmed.is_empty() {
+                return true;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                return false;
+            };
+            match v.get("action").and_then(|a| a.as_str()) {
+                None => true,
+                Some(action) => matches!(
+                    action.trim().to_ascii_lowercase().as_str(),
+                    "" | "list" | "list_profiles"
+                ),
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Mutating desktop/browser control calls (including `desktop_window`,
+/// `desktop_launch_app`, mouse/keyboard input, UIA actions, and mutating
+/// browser actions) as opposed to read-only observations.
+pub fn is_mutating_control_call(name: &str, arguments: &str) -> bool {
+    is_control(name) && !is_control_observation_call(name, arguments)
+}
+
+#[cfg(test)]
+static TEST_GEN_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[tokio::test]
     async fn images_are_consumed_once_and_watches_expire() {
+        let _gen_write = TEST_GEN_LOCK.write().await;
         let (stop, rx) = watch::channel(false);
         let s = Session::new(Some(rx), None);
         let lease = s.lease();
@@ -433,6 +475,59 @@ pub(crate) async fn execute_ordered(
     calls: &[ToolCallRecord],
     exec_indices: &[usize],
 ) -> Vec<ToolExecutionOutput> {
+    let all_read_only = exec_indices.iter().all(|&idx| {
+        let call = &calls[idx];
+        if is_control(&call.name) {
+            is_control_observation_call(&call.name, &call.arguments)
+        } else {
+            !exec.is_write_tool(&call.name)
+        }
+    });
+    let screenshot_calls = exec_indices
+        .iter()
+        .filter(|&&idx| {
+            matches!(
+                calls[idx].name.as_str(),
+                "desktop_screenshot" | "browser_screenshot"
+            )
+        })
+        .count();
+    if exec_indices.len() > 1 && all_read_only && screenshot_calls <= 1 {
+        if !control_session.lease().valid() {
+            let interrupted_by_user = control_session.generation != generation();
+            let err = if interrupted_by_user {
+                "Control was interrupted by the user. Pause and wait for the user's next instruction before controlling the browser or desktop again."
+            } else {
+                "Sequence stopped. Reobserve before continuing."
+            };
+            return exec_indices
+                .iter()
+                .map(|&idx| {
+                    let call = &calls[idx];
+                    ToolExecutionOutput {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        succeeded: false,
+                        duration_ms: 0,
+                        content: json!({"success": false, "error": err}).to_string(),
+                    }
+                })
+                .collect();
+        }
+        return futures::future::join_all(exec_indices.iter().map(|&idx| {
+            let call = &calls[idx];
+            let session = control_session.clone();
+            async move {
+                if is_control(&call.name) {
+                    TURN.scope(session, exec.execute_tool(call)).await
+                } else {
+                    exec.execute_tool(call).await
+                }
+            }
+        }))
+        .await;
+    }
+
     // Drop the input lock around non-control tools. They can themselves run agents.
     let mut owner = None;
     let mut results = Vec::with_capacity(exec_indices.len());
@@ -440,7 +535,8 @@ pub(crate) async fn execute_ordered(
     for &idx in exec_indices {
         let call = &calls[idx];
         let lease_valid = control_session.lease().valid();
-        if blocked || !lease_valid {
+        let is_observation = is_control_observation_call(&call.name, &call.arguments);
+        if !lease_valid || (blocked && !is_observation) {
             let interrupted_by_user =
                 !lease_valid && control_session.generation != generation();
             let err = if interrupted_by_user {
@@ -477,7 +573,9 @@ pub(crate) async fn execute_ordered(
             exec.execute_tool(call).await
         };
         control_session.record_click(call, &out);
-        blocked = !out.succeeded || receipt_text(&call.name, &call.arguments, &out).is_some();
+        if !out.succeeded || receipt_text(&call.name, &call.arguments, &out).is_some() {
+            blocked = true;
+        }
         results.push(out);
     }
     results
@@ -515,6 +613,7 @@ mod ordering {
     }
     #[tokio::test]
     async fn orders_input_through_observation_and_blocks_after_failure() {
+        let _gen_read = TEST_GEN_LOCK.read().await;
         let recorder = Recorder(Mutex::new(Vec::new()));
         let calls = |prefix: &str| {
             [
@@ -551,5 +650,206 @@ mod ordering {
             log == ["a0", "a1", "a2", "b0", "b1", "b2"]
                 || log == ["b0", "b1", "b2", "a0", "a1", "a2"]
         );
+    }
+
+    #[tokio::test]
+    async fn failed_mutation_blocks_subsequent_mutations_but_runs_trailing_observations() {
+        let _gen_read = TEST_GEN_LOCK.read().await;
+        struct FailFirstRecorder(Mutex<Vec<String>>);
+        impl ToolExecutor for FailFirstRecorder {
+            fn tool_schemas(&self) -> Vec<crate::stream::ToolSchema> {
+                Vec::new()
+            }
+            fn is_write_tool(&self, name: &str) -> bool {
+                !is_control_observation_call(name, "{}")
+            }
+            fn execute_tool<'a>(
+                &'a self,
+                c: &'a ToolCallRecord,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecutionOutput> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    assert!(TURN.try_with(|_| ()).is_ok());
+                    self.0.lock().unwrap().push(c.id.clone());
+                    ToolExecutionOutput {
+                        tool_call_id: c.id.clone(),
+                        tool_name: c.name.clone(),
+                        succeeded: c.id != "c0",
+                        duration_ms: 0,
+                        content: if c.id == "c0" {
+                            r#"{"success":false,"error":"Window target covered"}"#.into()
+                        } else {
+                            r#"{"success":true}"#.into()
+                        },
+                    }
+                })
+            }
+        }
+
+        let mk = |id: &str, name: &str, args: &str| ToolCallRecord {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.into(),
+            thought_signature: None,
+            responses_reasoning_items: None,
+        };
+        let calls = vec![
+            mk("c0", "desktop_click", r#"{"x":10,"y":10}"#),
+            mk("c1", "desktop_type_text", r#"{"text":"hello"}"#),
+            mk("c2", "desktop_screenshot", "{}"),
+            mk("c3", "desktop_list_windows", "{}"),
+            mk("c4", "browser_tabs", r#"{"action":"list"}"#),
+            mk("c5", "browser_tabs", r#"{"action":"close","index":1}"#),
+            mk("c6", "desktop_window", r#"{"action":"focus","window_title":"Notepad"}"#),
+            mk("c7", "desktop_launch_app", r#"{"app":"notepad"}"#),
+        ];
+        let exec = FailFirstRecorder(Mutex::new(Vec::new()));
+        let session = Session::new(None, None);
+        let indices: Vec<usize> = (0..calls.len()).collect();
+        let results = execute_ordered(&session, &exec, &calls, &indices).await;
+
+        // c0 ran & failed; c1 blocked; c2, c3, c4 observations ran & succeeded;
+        // c5 (mutating browser_tabs), c6 (desktop_window), c7 (desktop_launch_app) remained blocked.
+        assert_eq!(
+            results.iter().map(|r| r.succeeded).collect::<Vec<_>>(),
+            vec![false, false, true, true, true, false, false, false]
+        );
+        assert!(results[1].content.contains("Sequence stopped"));
+        assert!(results[5].content.contains("Sequence stopped"));
+        assert!(results[6].content.contains("Sequence stopped"));
+        assert!(results[7].content.contains("Sequence stopped"));
+        assert_eq!(
+            exec.0.into_inner().unwrap(),
+            vec!["c0", "c2", "c3", "c4"]
+        );
+    }
+
+    #[tokio::test]
+    async fn user_interrupt_and_cancel_still_block_trailing_observations() {
+        let _gen_read = TEST_GEN_LOCK.read().await;
+        let recorder = Recorder(Mutex::new(Vec::new()));
+        let calls = vec![
+            ToolCallRecord {
+                id: "obs0".into(),
+                name: "desktop_screenshot".into(),
+                arguments: "{}".into(),
+                thought_signature: None,
+                responses_reasoning_items: None,
+            },
+            ToolCallRecord {
+                id: "obs1".into(),
+                name: "desktop_list_windows".into(),
+                arguments: "{}".into(),
+                thought_signature: None,
+                responses_reasoning_items: None,
+            },
+        ];
+
+        // 1. User cancel watch channel stops even pure read-only observations.
+        let (stop, rx) = watch::channel(true);
+        let cancelled = Session::new(Some(rx), None);
+        let out_cancel = execute_ordered(&cancelled, &recorder, &calls, &[0, 1]).await;
+        assert!(out_cancel.iter().all(|r| !r.succeeded));
+        drop(stop);
+
+        // 2. Generation mismatch (simulating user interrupt hotkey/stop) produces user-interrupt error.
+        let mut interrupted = Session::new(None, None);
+        interrupted.generation = interrupted.generation.saturating_sub(1);
+        let out_int = execute_ordered(&interrupted, &recorder, &calls, &[0, 1]).await;
+        assert!(out_int.iter().all(|r| !r.succeeded));
+        assert!(out_int[0].content.contains("interrupted by the user"));
+        assert!(out_int[1].content.contains("interrupted by the user"));
+        assert!(recorder.0.into_inner().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn observation_classification_and_pure_readonly_batch_execution() {
+        let _gen_read = TEST_GEN_LOCK.read().await;
+        assert!(is_control("desktop_list_windows"));
+        assert!(is_control("desktop_window"));
+        assert!(is_control("desktop_launch_app"));
+        assert!(is_control_observation_call("desktop_list_windows", "{}"));
+        assert!(is_control_observation_call("desktop_screenshot", "{}"));
+        assert!(is_control_observation_call("desktop_ui_tree", "{}"));
+        assert!(is_control_observation_call("desktop_active_window", "{}"));
+        assert!(is_control_observation_call("browser_screenshot", "{}"));
+        assert!(is_control_observation_call("browser_snapshot", "{}"));
+        assert!(is_control_observation_call("browser_tabs", "{}"));
+        assert!(is_control_observation_call(
+            "browser_tabs",
+            r#"{"action":"list"}"#
+        ));
+        assert!(is_control_observation_call(
+            "browser_tabs",
+            r#"{"action":"list_profiles"}"#
+        ));
+        assert!(!is_control_observation_call(
+            "browser_tabs",
+            r#"{"action":"close","index":1}"#
+        ));
+        assert!(!is_control_observation_call("desktop_window", "{}"));
+        assert!(!is_control_observation_call("desktop_launch_app", "{}"));
+        assert!(is_mutating_control_call("desktop_window", "{}"));
+        assert!(is_mutating_control_call("desktop_launch_app", "{}"));
+        assert!(!is_mutating_control_call("desktop_list_windows", "{}"));
+
+        struct ReadOnlyExec;
+        impl ToolExecutor for ReadOnlyExec {
+            fn tool_schemas(&self) -> Vec<crate::stream::ToolSchema> {
+                Vec::new()
+            }
+            fn is_write_tool(&self, _: &str) -> bool {
+                false
+            }
+            fn execute_tool<'a>(
+                &'a self,
+                c: &'a ToolCallRecord,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecutionOutput> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    if is_control(&c.name) {
+                        assert!(TURN.try_with(|_| ()).is_ok());
+                    }
+                    ToolExecutionOutput {
+                        tool_call_id: c.id.clone(),
+                        tool_name: c.name.clone(),
+                        succeeded: true,
+                        duration_ms: 1,
+                        content: json!({"success": true, "id": c.id}).to_string(),
+                    }
+                })
+            }
+        }
+
+        let calls = vec![
+            ToolCallRecord {
+                id: "r0".into(),
+                name: "desktop_list_windows".into(),
+                arguments: "{}".into(),
+                thought_signature: None,
+                responses_reasoning_items: None,
+            },
+            ToolCallRecord {
+                id: "r1".into(),
+                name: "desktop_ui_tree".into(),
+                arguments: "{}".into(),
+                thought_signature: None,
+                responses_reasoning_items: None,
+            },
+            ToolCallRecord {
+                id: "r2".into(),
+                name: "fs_read".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+                thought_signature: None,
+                responses_reasoning_items: None,
+            },
+        ];
+        let s = Session::new(None, None);
+        let out = execute_ordered(&s, &ReadOnlyExec, &calls, &[0, 1, 2]).await;
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|r| r.succeeded));
+        assert_eq!(out[0].tool_call_id, "r0");
+        assert_eq!(out[1].tool_call_id, "r1");
+        assert_eq!(out[2].tool_call_id, "r2");
     }
 }

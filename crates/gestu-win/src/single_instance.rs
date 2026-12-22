@@ -2,12 +2,23 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rand::Rng;
 use tokio::sync::mpsc;
+
+/// CLI flag passed by [`crate::elevation::relaunch_elevated`] so the elevated replacement
+/// process waits briefly for the exiting non-elevated primary to release its single-instance lock.
+pub const ELEVATED_HANDOVER_ARG: &str = "--elevated-handover";
+pub const HANDOVER_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+pub const HANDOVER_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Returns `true` if the current process was launched with [`ELEVATED_HANDOVER_ARG`].
+pub fn is_elevated_handover_launch() -> bool {
+    std::env::args().any(|a| a == ELEVATED_HANDOVER_ARG)
+}
 
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
@@ -43,26 +54,46 @@ impl Drop for WinMutexHandle {
     }
 }
 
-pub struct SingleInstanceGuard {
+struct GuardResources {
     #[cfg(windows)]
     mutex_handle: Option<WinMutexHandle>,
     lock_file: Option<File>,
+    released: bool,
+}
+
+pub struct SingleInstanceGuard {
+    resources: Mutex<GuardResources>,
     lock_path: PathBuf,
     port_path: PathBuf,
     shutdown_flag: Arc<AtomicBool>,
 }
 
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
+impl SingleInstanceGuard {
+    /// Releases the named mutex, exclusive lock file, port file, and activation listener early
+    /// (idempotent) so a replacement process (e.g. elevated relaunch) can acquire the primary
+    /// lock cleanly before this process finishes tearing down. Once released, a later `Drop` is
+    /// a no-op so it can never delete files created by the replacement instance.
+    pub fn release_for_handover(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
+        let mut res = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+        if res.released {
+            return;
+        }
+        res.released = true;
         let _ = fs::remove_file(&self.port_path);
         // Release the exclusive lock file handle before attempting to remove the file on Windows.
-        drop(self.lock_file.take());
+        drop(res.lock_file.take());
         let _ = fs::remove_file(&self.lock_path);
         #[cfg(windows)]
         {
-            drop(self.mutex_handle.take());
+            drop(res.mutex_handle.take());
         }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        self.release_for_handover();
     }
 }
 
@@ -126,45 +157,150 @@ fn is_sharing_violation(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(32 | 33))
 }
 
+enum PrimaryLockAttempt {
+    Acquired {
+        #[cfg(windows)]
+        mutex_handle: Option<WinMutexHandle>,
+        lock_file: Option<File>,
+    },
+    Busy,
+    #[cfg(windows)]
+    MutexUnavailable,
+}
+
+fn try_acquire_primary_locks(
+    data_dir: &Path,
+    lock_path: &Path,
+    port_path: &Path,
+) -> PrimaryLockAttempt {
+    #[cfg(windows)]
+    let mutex_handle = match acquire_named_mutex(data_dir) {
+        MutexAcquire::Primary(handle) => Some(handle),
+        MutexAcquire::AlreadyExists => return PrimaryLockAttempt::Busy,
+        MutexAcquire::Unavailable => return PrimaryLockAttempt::MutexUnavailable,
+    };
+
+    #[cfg(not(windows))]
+    {
+        let _ = data_dir;
+        if try_activate_existing(port_path) {
+            return PrimaryLockAttempt::Busy;
+        }
+    }
+    #[cfg(windows)]
+    let _ = port_path;
+
+    match open_exclusive_lock_file(lock_path) {
+        Ok(file) => PrimaryLockAttempt::Acquired {
+            #[cfg(windows)]
+            mutex_handle,
+            lock_file: Some(file),
+        },
+        Err(err) if is_sharing_violation(&err) => {
+            #[cfg(windows)]
+            drop(mutex_handle);
+            PrimaryLockAttempt::Busy
+        }
+        Err(_) => PrimaryLockAttempt::Acquired {
+            #[cfg(windows)]
+            mutex_handle,
+            lock_file: None,
+        },
+    }
+}
+
 /// Acquires a per-`data_dir` Windows named mutex (`CreateMutexW`) and exclusive `instance.lock`
-/// (`share_mode(0)`) + `instance.port`. If an existing primary instance is already running, sends
-/// `<token> ACTIVATE\n` to wake it and returns `ActivatedExisting`. Never panics if lock files
-/// cannot be created.
+/// (`share_mode(0)`) + `instance.port`. When launched with [`ELEVATED_HANDOVER_ARG`], retries
+/// with short backoff up to [`HANDOVER_RETRY_TIMEOUT`] for the exiting instance to release its
+/// lock before falling back to activating an existing primary. Never panics if lock files cannot
+/// be created.
 pub fn acquire_or_activate(
     data_dir: &Path,
+) -> (SingleInstanceOutcome, mpsc::UnboundedReceiver<()>) {
+    if is_elevated_handover_launch() {
+        acquire_or_activate_with_handover(data_dir, HANDOVER_RETRY_TIMEOUT, HANDOVER_RETRY_INTERVAL)
+    } else {
+        acquire_or_activate_with_handover(data_dir, Duration::ZERO, Duration::ZERO)
+    }
+}
+
+/// Like [`acquire_or_activate`], retrying primary lock acquisition up to `max_wait` in
+/// `retry_interval` steps when handing over from an exiting instance.
+pub fn acquire_or_activate_with_handover(
+    data_dir: &Path,
+    max_wait: Duration,
+    retry_interval: Duration,
 ) -> (SingleInstanceOutcome, mpsc::UnboundedReceiver<()>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let _ = fs::create_dir_all(data_dir);
     let lock_path = data_dir.join("instance.lock");
     let port_path = data_dir.join("instance.port");
 
+    let deadline = (!max_wait.is_zero()).then(|| Instant::now() + max_wait);
+    let step = retry_interval.max(Duration::from_millis(10));
+
     #[cfg(windows)]
-    let mutex_handle = match acquire_named_mutex(data_dir) {
-        MutexAcquire::Primary(handle) => Some(handle),
-        MutexAcquire::AlreadyExists => {
-            let _ = try_activate_existing_with_retry(&port_path, 20, Duration::from_millis(25));
-            return (SingleInstanceOutcome::ActivatedExisting, rx);
-        }
-        MutexAcquire::Unavailable => {
-            if try_activate_existing(&port_path) {
+    let (mutex_handle, lock_file) = loop {
+        match try_acquire_primary_locks(data_dir, &lock_path, &port_path) {
+            PrimaryLockAttempt::Acquired {
+                mutex_handle,
+                lock_file,
+            } => break (mutex_handle, lock_file),
+            PrimaryLockAttempt::Busy => {
+                if let Some(end) = deadline {
+                    let remaining = end.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        std::thread::sleep(remaining.min(step));
+                        continue;
+                    }
+                }
+                let _ = try_activate_existing_with_retry(&port_path, 20, Duration::from_millis(25));
                 return (SingleInstanceOutcome::ActivatedExisting, rx);
             }
-            None
+            PrimaryLockAttempt::MutexUnavailable => {
+                if let Some(end) = deadline {
+                    let remaining = end.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() && (port_path.exists() || lock_path.exists()) {
+                        std::thread::sleep(remaining.min(step));
+                        continue;
+                    }
+                }
+                if try_activate_existing(&port_path) {
+                    return (SingleInstanceOutcome::ActivatedExisting, rx);
+                }
+                let lock_file = match open_exclusive_lock_file(&lock_path) {
+                    Ok(file) => Some(file),
+                    Err(err) if is_sharing_violation(&err) => {
+                        let _ = try_activate_existing_with_retry(
+                            &port_path,
+                            20,
+                            Duration::from_millis(25),
+                        );
+                        return (SingleInstanceOutcome::ActivatedExisting, rx);
+                    }
+                    Err(_) => None,
+                };
+                break (None, lock_file);
+            }
         }
     };
 
     #[cfg(not(windows))]
-    if try_activate_existing(&port_path) {
-        return (SingleInstanceOutcome::ActivatedExisting, rx);
-    }
-
-    let lock_file = match open_exclusive_lock_file(&lock_path) {
-        Ok(file) => Some(file),
-        Err(err) if is_sharing_violation(&err) => {
-            let _ = try_activate_existing_with_retry(&port_path, 20, Duration::from_millis(25));
-            return (SingleInstanceOutcome::ActivatedExisting, rx);
+    let lock_file = loop {
+        match try_acquire_primary_locks(data_dir, &lock_path, &port_path) {
+            PrimaryLockAttempt::Acquired { lock_file } => break lock_file,
+            PrimaryLockAttempt::Busy => {
+                if let Some(end) = deadline {
+                    let remaining = end.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        std::thread::sleep(remaining.min(step));
+                        continue;
+                    }
+                }
+                let _ = try_activate_existing_with_retry(&port_path, 20, Duration::from_millis(25));
+                return (SingleInstanceOutcome::ActivatedExisting, rx);
+            }
         }
-        Err(_) => None,
     };
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -208,9 +344,12 @@ pub fn acquire_or_activate(
 
     (
         SingleInstanceOutcome::Primary(SingleInstanceGuard {
-            #[cfg(windows)]
-            mutex_handle,
-            lock_file,
+            resources: Mutex::new(GuardResources {
+                #[cfg(windows)]
+                mutex_handle,
+                lock_file,
+                released: false,
+            }),
             lock_path,
             port_path,
             shutdown_flag: shutdown,
@@ -259,4 +398,90 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_handover_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn handover_releases_mutex_and_allows_retry_acquisition_without_clobbering_new_primary() {
+        let dir = temp_handover_dir("single_handover");
+        let (first, _rx1) = acquire_or_activate(&dir);
+        let SingleInstanceOutcome::Primary(old_guard) = first else {
+            panic!("first launch must acquire primary");
+        };
+
+        let child_dir = dir.clone();
+        let child = std::thread::spawn(move || {
+            acquire_or_activate_with_handover(
+                &child_dir,
+                Duration::from_secs(3),
+                Duration::from_millis(25),
+            )
+        });
+
+        // Simulate elevated child spinning briefly while old instance finishes shutdown and
+        // releases the lock prior to exit.
+        std::thread::sleep(Duration::from_millis(120));
+        old_guard.release_for_handover();
+
+        let (child_outcome, _rx2) = child.join().expect("handover thread must not panic");
+        let SingleInstanceOutcome::Primary(new_guard) = child_outcome else {
+            panic!("handover child must acquire primary after old guard releases");
+        };
+
+        let new_port_before = fs::read_to_string(dir.join("instance.port"))
+            .expect("new primary must write instance.port");
+        assert!(dir.join("instance.lock").is_file());
+
+        // Calling release again and dropping the old guard must be idempotent and must NOT
+        // delete the replacement primary's instance.lock or instance.port.
+        old_guard.release_for_handover();
+        drop(old_guard);
+
+        let new_port_after = fs::read_to_string(dir.join("instance.port"))
+            .expect("dropping released old guard must preserve new primary's instance.port");
+        assert_eq!(new_port_before, new_port_after);
+        assert!(dir.join("instance.lock").is_file());
+
+        drop(new_guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handover_falls_back_to_activating_existing_when_primary_never_exits() {
+        let dir = temp_handover_dir("single_handover_timeout");
+        let (first, mut rx1) = acquire_or_activate(&dir);
+        let SingleInstanceOutcome::Primary(guard) = first else {
+            panic!("first launch must acquire primary");
+        };
+
+        let start = Instant::now();
+        let (second, _rx2) = acquire_or_activate_with_handover(
+            &dir,
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+        );
+        assert!(
+            matches!(second, SingleInstanceOutcome::ActivatedExisting),
+            "timed-out handover must fall back to activating the existing primary"
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(100),
+            "handover should retry until deadline before falling back"
+        );
+
+        let woke = tokio::time::timeout(Duration::from_secs(2), rx1.recv()).await;
+        assert!(woke.is_ok(), "existing primary should receive activation");
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

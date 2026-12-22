@@ -307,7 +307,7 @@ pub fn render_tools(
                 card.child(card_header(
                     IconName::Shield,
                     "Windows Administrator & Safety Gates",
-                    Some("Elevation, confirmations & shell gates"),
+                    Some("Elevation, confirmations & shell gates · Emergency stop: Ctrl+Alt+Backspace / Ctrl+Alt+Pause"),
                     palette,
                 ))
                 .child(
@@ -368,16 +368,25 @@ pub fn render_tools(
                                 true,
                                 palette,
                                 move |_, cx| {
-                                    let msg = match std::env::current_exe()
+                                    match std::env::current_exe()
                                         .map_err(|e| e.to_string())
                                         .and_then(|exe| {
                                             gestu_win::elevation::relaunch_elevated(&exe)
                                         }) {
-                                        Ok(()) => "Requested Windows Administrator relaunch.".into(),
-                                        Err(e) => format!("Elevation failed: {e}"),
-                                    };
-                                    let _ = c_elev.ui_tx.send(UiNotification::StatusMessage(msg));
-                                    cx.refresh_windows();
+                                        Ok(()) => {
+                                            c_elev.shutdown();
+                                            c_elev.release_single_instance_for_handover();
+                                            cx.quit();
+                                        }
+                                        Err(e) => {
+                                            let _ = c_elev.ui_tx.send(
+                                                UiNotification::StatusMessage(format!(
+                                                    "Elevation failed: {e}"
+                                                )),
+                                            );
+                                            cx.refresh_windows();
+                                        }
+                                    }
                                 },
                             ))
                         }),
@@ -694,7 +703,10 @@ fn render_browser_automation_card(
                 "live-observation",
                 Some(IconName::AppWindow),
                 "Live desktop and browser observation",
-                "After a screenshot, monitor that display or tab locally during this turn for up to 15 seconds per request. Only requested views go to the model. Ctrl+Alt+Pause stops control.",
+                format!(
+                    "After a screenshot, monitor that display or tab locally during this turn for up to 15 seconds per request. Only requested views go to the model. {} stops control.",
+                    gestu_win::hotkey::EMERGENCY_STOP_HOTKEY_LABEL,
+                ),
                 live,
                 palette,
                 move |_, cx| {
@@ -2625,7 +2637,7 @@ mod update_actions {
             "notesUrl":"https://gestu.ca/changelog/#v3.2.3-win"
         });
         let info = |v| gestu_win::updater::parse_windows_manifest(&json.to_string(), v).unwrap();
-        for current in ["3.2.3", "3.2.4", "3.2.5", "3.2.6", "3.2.7", "3.2.8", "3.2.9", "3.2.10", "3.2.11"] {
+        for current in ["3.2.3", "3.2.4", "3.2.5", "3.2.6", "3.2.7", "3.2.8", "3.2.9", "3.2.10", "3.2.11", "3.2.12"] {
             assert!(UpdateUiState::Checked(info(current)).action().is_none());
         }
         let newer = info("3.2.2");

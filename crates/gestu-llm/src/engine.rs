@@ -44,21 +44,42 @@ pub const MAX_REPEATED_INTERACTIVE_BATCHES: usize = 12;
 /// prompt prefix and busts DeepSeek / OpenAI / Anthropic / local KV caching every call), we let
 /// up to `TRIGGER` frames accumulate at 100% prefix-cache hit rate, then prune all older frames
 /// down to `KEEP` in a single batch.
-pub const INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE: usize = 5;
+pub const INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE: usize = 4;
 pub const INLINE_SCREENSHOT_KEEP_REMOTE: usize = 2;
 pub const INLINE_SCREENSHOT_BATCH_TRIGGER_LOCAL: usize = 3;
 pub const INLINE_SCREENSHOT_KEEP_LOCAL: usize = 1;
 
+/// Maps a control/screenshot tool name to its visual surface (`"desktop"` vs `"browser"`)
+/// so pixel-identical frames emitted by different tools on the same surface (e.g.
+/// `desktop_screenshot` followed by `desktop_click(observe=true)`) deduplicate properly.
+pub fn screenshot_surface_key(tool_name: &str) -> &'static str {
+    if tool_name.starts_with("browser_") {
+        "browser"
+    } else if tool_name.starts_with("desktop_") {
+        "desktop"
+    } else {
+        "other"
+    }
+}
+
+fn attached_screenshot_surface(msg: &ChatMessage) -> Option<&'static str> {
+    if msg.role != ChatRole::User || !msg.status_note || msg.attachments.is_empty() {
+        return None;
+    }
+    let mut surface = None;
+    for a in &msg.attachments {
+        let s = match a.file_name.as_deref() {
+            Some("browser_screenshot.jpg") => "browser",
+            Some("desktop_screenshot.jpg") => "desktop",
+            _ => return None,
+        };
+        surface = Some(s);
+    }
+    surface
+}
+
 fn is_inline_tool_screenshot_msg(msg: &ChatMessage) -> bool {
-    msg.role == ChatRole::User
-        && msg.status_note
-        && !msg.attachments.is_empty()
-        && msg.attachments.iter().all(|a| {
-            matches!(
-                a.file_name.as_deref(),
-                Some("browser_screenshot.jpg") | Some("desktop_screenshot.jpg")
-            )
-        })
+    attached_screenshot_surface(msg).is_some()
 }
 
 /// Strips older inline tool screenshot attachments in a single cache-friendly batch once the
@@ -340,6 +361,19 @@ pub fn should_dedupe_write_across_turn(tool_name: &str) -> bool {
         return false;
     }
     true
+}
+
+/// Returns `true` when an identical duplicate tool call inside the SAME planned batch should
+/// reuse the first call's result instead of executing twice.
+///
+/// Stateful interactive/control tools (`desktop_*`, `browser_*`, etc.) are NEVER deduplicated
+/// intra-batch so intentional repeated `desktop_scroll`, `desktop_press_keys`, or `desktop_click`
+/// calls in one planned batch all execute.
+pub fn should_dedupe_within_batch(tool_name: &str, ordered: bool, is_write_tool: bool) -> bool {
+    if crate::control::is_control(tool_name) || is_stateful_interactive_tool(tool_name) {
+        return false;
+    }
+    !ordered || is_write_tool
 }
 
 fn strip_volatile_search_fields(val: &mut Value) {
@@ -816,7 +850,7 @@ impl ChatTurnEngine {
         let mut consecutive_research_batches = 0usize;
         let mut research_nudge_injected = false;
         let mut force_final_answer = false;
-        let mut last_attached_screenshot_sig: HashMap<String, u64> = HashMap::new();
+        let mut last_attached_screenshot_sig: HashMap<&'static str, u64> = HashMap::new();
 
         let mut active_candidate_idx = 0usize;
 
@@ -1747,7 +1781,7 @@ impl ChatTurnEngine {
                     });
                     continue;
                 }
-                if (!ordered || exec.is_write_tool(&call.name))
+                if should_dedupe_within_batch(&call.name, ordered, exec.is_write_tool(&call.name))
                     && let Some(&orig_idx) = batch_seen.get(&key)
                 {
                     reuse_from_batch[idx] = Some(orig_idx);
@@ -2112,8 +2146,9 @@ impl ChatTurnEngine {
                             out_tool_name.as_str(),
                             "browser_screenshot" | "desktop_screenshot"
                         );
+                    let surface_key = screenshot_surface_key(&out_tool_name);
                     let is_duplicate_frame = is_ephemeral_screen_shot
-                        && last_attached_screenshot_sig.get(&out_tool_name) == Some(&img_hash);
+                        && last_attached_screenshot_sig.get(surface_key) == Some(&img_hash);
 
                     if is_duplicate_frame {
                         deferred_inline_user_msgs.push((
@@ -2137,7 +2172,7 @@ impl ChatTurnEngine {
                         ));
                     } else {
                         if is_ephemeral_screen_shot {
-                            last_attached_screenshot_sig.insert(out_tool_name.clone(), img_hash);
+                            last_attached_screenshot_sig.insert(surface_key, img_hash);
                         }
                         use base64::Engine as _;
                         let (img_name, img_note) = match out_tool_name.as_str() {
@@ -2228,6 +2263,11 @@ impl ChatTurnEngine {
                     let pruned =
                         prune_inline_screenshots_batch(&mut request_history, trigger, keep);
                     if pruned > 0 {
+                        last_attached_screenshot_sig.retain(|surface, _| {
+                            request_history
+                                .iter()
+                                .any(|m| attached_screenshot_surface(m) == Some(*surface))
+                        });
                         debug!(
                             pruned_screenshots = pruned,
                             keep_recent = keep,
@@ -3351,14 +3391,13 @@ mod tests {
             created_files: vec![],
         };
 
-        // 1 user upload + 4 inline browser screenshots (below remote trigger=5): NO pruning yet so
+        // 1 user upload + 3 inline browser screenshots (below remote trigger=4): NO pruning yet so
         // prompt prefix cache stays 100% warm!
         let mut hist = vec![
             mk_shot("user-photo", "user_upload.jpg", false),
             mk_shot("s1", "browser_screenshot.jpg", true),
             mk_shot("s2", "browser_screenshot.jpg", true),
             mk_shot("s3", "browser_screenshot.jpg", true),
-            mk_shot("s4", "browser_screenshot.jpg", true),
         ];
         assert_eq!(
             prune_inline_screenshots_batch(
@@ -3370,15 +3409,15 @@ mod tests {
         );
         assert_eq!(hist[1].attachments.len(), 1);
 
-        // 5th inline screenshot hits trigger -> prunes oldest 3 in ONE batch, keeping newest 2 AND
+        // 4th inline screenshot hits trigger -> prunes oldest 2 in ONE batch, keeping newest 2 AND
         // never touching the user's own uploaded image.
-        hist.push(mk_shot("s5", "browser_screenshot.jpg", true));
+        hist.push(mk_shot("s4", "browser_screenshot.jpg", true));
         let pruned = prune_inline_screenshots_batch(
             &mut hist,
             INLINE_SCREENSHOT_BATCH_TRIGGER_REMOTE,
             INLINE_SCREENSHOT_KEEP_REMOTE,
         );
-        assert_eq!(pruned, 3);
+        assert_eq!(pruned, 2);
         assert_eq!(
             hist[0].attachments.len(),
             1,
@@ -3386,10 +3425,219 @@ mod tests {
         );
         assert!(hist[1].attachments.is_empty());
         assert!(hist[2].attachments.is_empty());
-        assert!(hist[3].attachments.is_empty());
+        assert_eq!(hist[3].attachments.len(), 1);
         assert_eq!(hist[4].attachments.len(), 1);
-        assert_eq!(hist[5].attachments.len(), 1);
         assert!(hist[1].responses_id.is_none());
+    }
+
+    #[test]
+    fn intra_batch_dedup_exempts_control_tools_and_surface_key_groups_desktop_vs_browser() {
+        // Repeated desktop/browser interactive actions in one batch must NEVER be coalesced.
+        for tool in [
+            "desktop_scroll",
+            "desktop_press_keys",
+            "desktop_click",
+            "desktop_window",
+            "desktop_launch_app",
+            "desktop_screenshot",
+            "browser_scroll",
+            "browser_click",
+            "browser_screenshot",
+        ] {
+            assert!(!should_dedupe_within_batch(tool, true, true), "{tool}");
+            assert!(!should_dedupe_within_batch(tool, true, false), "{tool}");
+        }
+        // Ordinary write tools and unordered reads still deduplicate inside a batch.
+        assert!(should_dedupe_within_batch("send_email", true, true));
+        assert!(should_dedupe_within_batch("fs_write", false, true));
+        assert!(should_dedupe_within_batch("fs_read", false, false));
+        assert!(!should_dedupe_within_batch("fs_read", true, false));
+
+        // Surface keys group all desktop_* tools together and all browser_* tools together.
+        assert_eq!(screenshot_surface_key("desktop_screenshot"), "desktop");
+        assert_eq!(screenshot_surface_key("desktop_click"), "desktop");
+        assert_eq!(screenshot_surface_key("desktop_press_keys"), "desktop");
+        assert_eq!(screenshot_surface_key("browser_screenshot"), "browser");
+        assert_eq!(screenshot_surface_key("browser_click"), "browser");
+    }
+
+    #[tokio::test]
+    async fn repeated_desktop_actions_in_one_batch_all_execute_and_cross_tool_frames_dedup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct BatchDesktopExec {
+            dir: std::path::PathBuf,
+            scroll_calls: AtomicUsize,
+            shot_calls: AtomicUsize,
+            click_calls: AtomicUsize,
+        }
+
+        impl ToolExecutor for BatchDesktopExec {
+            fn tool_schemas(&self) -> Vec<ToolSchema> {
+                ["desktop_scroll", "desktop_screenshot", "desktop_click"]
+                    .into_iter()
+                    .map(|n| ToolSchema {
+                        name: n.into(),
+                        description: n.into(),
+                        parameters: json!({"type":"object","properties":{}}),
+                    })
+                    .collect()
+            }
+            fn is_write_tool(&self, name: &str) -> bool {
+                name != "desktop_screenshot"
+            }
+            fn execute_tool<'a>(
+                &'a self,
+                call: &'a ToolCallRecord,
+            ) -> Pin<Box<dyn Future<Output = ToolExecutionOutput> + Send + 'a>> {
+                let id = call.id.clone();
+                let name = call.name.clone();
+                let content = match name.as_str() {
+                    "desktop_scroll" => {
+                        let n = self.scroll_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        json!({"success": true, "step": n}).to_string()
+                    }
+                    "desktop_screenshot" => {
+                        let n = self.shot_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let p = self.dir.join(format!("desktop_shot_{n}.jpg"));
+                        std::fs::write(&p, b"IDENTICAL_DESKTOP_FRAME").unwrap();
+                        json!({"success": true, "_inline_image_path": p.display().to_string()})
+                            .to_string()
+                    }
+                    "desktop_click" => {
+                        let n = self.click_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let p = self.dir.join(format!("desktop_click_{n}.jpg"));
+                        std::fs::write(&p, b"IDENTICAL_DESKTOP_FRAME").unwrap();
+                        json!({"success": true, "_inline_image_path": p.display().to_string()})
+                            .to_string()
+                    }
+                    _ => json!({"success": true}).to_string(),
+                };
+                Box::pin(async move {
+                    ToolExecutionOutput {
+                        tool_call_id: id,
+                        tool_name: name,
+                        content,
+                        succeeded: true,
+                        duration_ms: 1,
+                    }
+                })
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("gestu-batch-desktop-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_requests = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let reqs_srv = Arc::clone(&captured_requests);
+
+        tokio::spawn(async move {
+            let responses = [
+                // Step 0: two identical desktop_scroll calls + one desktop_screenshot in one batch.
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                    "{\"index\":0,\"id\":\"s0\",\"type\":\"function\",\"function\":{\"name\":\"desktop_scroll\",\"arguments\":\"{\\\"amount\\\":-3}\"}},",
+                    "{\"index\":1,\"id\":\"s1\",\"type\":\"function\",\"function\":{\"name\":\"desktop_scroll\",\"arguments\":\"{\\\"amount\\\":-3}\"}},",
+                    "{\"index\":2,\"id\":\"s2\",\"type\":\"function\",\"function\":{\"name\":\"desktop_screenshot\",\"arguments\":\"{}\"}}",
+                    "]}}]}\n\n",
+                    "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                ),
+                // Step 1: desktop_click(observe=true) returns the exact same desktop frame bytes.
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                    "{\"index\":0,\"id\":\"c0\",\"type\":\"function\",\"function\":{\"name\":\"desktop_click\",\"arguments\":\"{\\\"x\\\":5,\\\"y\\\":5,\\\"observe\\\":true}\"}}",
+                    "]}}]}\n\n",
+                    "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                ),
+                // Step 2: finish.
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Scrolled twice and verified.\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ];
+            for body in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                reqs_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let exec = BatchDesktopExec {
+            dir: tmp_dir.clone(),
+            scroll_calls: AtomicUsize::new(0),
+            shot_calls: AtomicUsize::new(0),
+            click_calls: AtomicUsize::new(0),
+        };
+        let engine = ChatTurnEngine::new(reqwest::Client::new(), None);
+        let res = engine
+            .run_turn(
+                TurnParams {
+                    candidates: vec![ProviderCandidate {
+                        instance_id: "test-inst".into(),
+                        service: service_by_id("openai-compatible"),
+                        credentials: ServiceCredentials {
+                            api_key: "sk-test".into(),
+                            base_url: format!("http://{addr}"),
+                            model_id: "test-vision".into(),
+                            ..Default::default()
+                        },
+                        fallback_display_name: None,
+                    }],
+                    history: vec![ChatMessage {
+                        id: "u1".into(),
+                        role: ChatRole::User,
+                        parts: vec![MessagePart::Text("Scroll down twice".into())],
+                        attachments: vec![],
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: false,
+                        responses_id: None,
+                        timestamp_epoch_ms: 1,
+                        stat: None,
+                        created_files: vec![],
+                    }],
+                    system_prompt: Some("You are Gestu.".into()),
+                    request_timeout: None,
+                    allow_tools: true,
+                },
+                Some(&exec),
+                None,
+                None,
+            )
+            .await
+            .expect("batch desktop turn should succeed");
+
+        assert_eq!(
+            exec.scroll_calls.load(Ordering::SeqCst),
+            2,
+            "both identical desktop_scroll calls in one batch must execute"
+        );
+        assert_eq!(exec.shot_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.click_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(res.last().unwrap().text(), "Scrolled twice and verified.");
+
+        // On request #2 (after desktop_click emitted identical frame bytes to desktop_screenshot),
+        // cross-tool surface dedup must omit the duplicate image and note it.
+        let reqs = captured_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            reqs[2].contains("desktop_click frame is pixel-identical"),
+            "expected surface-keyed dedup across desktop_screenshot -> desktop_click, got: {}",
+            reqs[2]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

@@ -141,6 +141,35 @@ impl Layer {
     unsafe fn hide(&self) {
         let _ = ShowWindow(self.0, SW_HIDE);
     }
+    unsafe fn set_click_through(&self, click_through: bool) -> bool {
+        let current = GetWindowLongPtrW(self.0, GWL_EXSTYLE);
+        let flag = WS_EX_TRANSPARENT.0 as isize;
+        let desired = if click_through {
+            current | flag
+        } else {
+            current & !flag
+        };
+        if desired != current {
+            let _ = SetWindowLongPtrW(self.0, GWL_EXSTYLE, desired);
+            let _ = SetWindowPos(
+                self.0,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED
+                    | SWP_NOREDRAW,
+            );
+            true
+        } else {
+            false
+        }
+    }
     unsafe fn present(&self, canvas: &Canvas, x: i32, y: i32, opacity: u8) {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -685,6 +714,17 @@ fn approach(at: f32, to: f32, step: f32) -> f32 {
     }
 }
 
+fn should_click_through(activity: Option<Activity>, active_desktop_tool: bool) -> bool {
+    matches!(activity, Some(Activity::Input)) || active_desktop_tool
+}
+
+fn has_active_desktop_tool(c: &AppController) -> bool {
+    let rt = c.active_runtime();
+    read_recover(&rt.active_tools)
+        .iter()
+        .any(|t| t.name.starts_with("desktop_"))
+}
+
 pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Receiver<bool>) {
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -706,6 +746,7 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
         let start = Instant::now();
         let mut painted = start;
         let mut shown = false;
+        let mut click_through = false;
         let mut aura = Aura::new();
         let mut awake = false;
         let mut next = Instant::now();
@@ -725,6 +766,16 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
                 break;
             };
             let activity = activity::current();
+            let is_streaming = c.is_streaming.load(Ordering::Relaxed);
+            let active_desktop_tool = has_active_desktop_tool(&c);
+            let desired_click_through = should_click_through(activity, active_desktop_tool);
+            if desired_click_through != click_through {
+                if desired_click_through && DRAG.take().is_some() {
+                    let _ = ReleaseCapture();
+                }
+                let _ = ticker.set_click_through(desired_click_through);
+                click_through = desired_click_through;
+            }
             let changing = aura.tick(if show_glow && !LOCKED.get() {
                 activity
             } else {
@@ -737,8 +788,7 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
             } else {
                 c.voice_phase()
             };
-            let signal = if matches!(phase, VoicePhase::Off | VoicePhase::Thinking)
-                && c.is_streaming.load(Ordering::Relaxed)
+            let signal = if matches!(phase, VoicePhase::Off | VoicePhase::Thinking) && is_streaming
             {
                 let rt = c.active_runtime();
                 if !rt.has_active_tools() && !read_recover(&rt.stream_text).is_empty() {
@@ -752,6 +802,7 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
             let mut dirty = false;
             let mut cursor = POINT::default();
             let inside = shown
+                && !click_through
                 && !LOCKED.get()
                 && GetCursorPos(&mut cursor).is_ok()
                 && WindowFromPoint(cursor) == ticker.0;
@@ -920,12 +971,12 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
             drop(c);
             let _ = MsgWaitForMultipleObjectsEx(
                 None,
-                if changing {
+                if changing || click_through || is_streaming || activity.is_some() {
                     16
                 } else if animated {
-                    32
+                    24
                 } else {
-                    75
+                    32
                 },
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
@@ -1047,6 +1098,41 @@ mod tests {
                 last = a;
             }
             assert_eq!(last, 0);
+        }
+    }
+
+    #[test]
+    fn click_through_activates_for_desktop_input_and_clears_when_idle() {
+        assert!(!should_click_through(None, false));
+        assert!(!should_click_through(Some(Activity::Reading), false));
+        assert!(should_click_through(Some(Activity::Input), false));
+        assert!(should_click_through(None, true));
+        assert!(should_click_through(Some(Activity::Reading), true));
+        assert!(should_click_through(Some(Activity::Input), true));
+    }
+
+    #[test]
+    fn ticker_layer_toggles_ws_ex_transparent_cleanly() {
+        unsafe {
+            let class = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(procedure),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: w!("GestuVoiceSurface"),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+            let layer = Layer::new(false).expect("ticker layer should create cleanly");
+            let flag = WS_EX_TRANSPARENT.0 as isize;
+
+            assert_eq!(GetWindowLongPtrW(layer.0, GWL_EXSTYLE) & flag, 0);
+            assert!(layer.set_click_through(true));
+            assert_ne!(GetWindowLongPtrW(layer.0, GWL_EXSTYLE) & flag, 0);
+            assert!(!layer.set_click_through(true));
+
+            assert!(layer.set_click_through(false));
+            assert_eq!(GetWindowLongPtrW(layer.0, GWL_EXSTYLE) & flag, 0);
+            assert!(!layer.set_click_through(false));
         }
     }
 }

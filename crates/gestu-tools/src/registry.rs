@@ -844,11 +844,11 @@ impl ToolRegistry {
                 "desktop_screenshot"
                     | "desktop_ui_tree"
                     | "desktop_active_window"
+                    | "desktop_list_windows"
+                    | "desktop_clipboard_read"
                     | "browser_snapshot"
                     | "browser_screenshot"
                     | "browser_read"
-                    | "desktop_find"
-                    | "desktop_observe"
             )
             .then(crate::activity::reading);
             let mut out_val = if resolved_name == "read_result" {
@@ -1072,6 +1072,21 @@ pub const LOCAL_CORE_BUILTIN_TOOLS: &[&str] = &[
     "browser_type",
     "browser_scroll",
     "browser_tabs",
+    "desktop_list_windows",
+    "desktop_window",
+    "desktop_launch_app",
+    "desktop_active_window",
+    "desktop_ui_tree",
+    "desktop_ui_action",
+    "desktop_click",
+    "desktop_move_mouse",
+    "desktop_drag",
+    "desktop_scroll",
+    "desktop_press_keys",
+    "desktop_type_text",
+    "desktop_screenshot",
+    "desktop_clipboard_read",
+    "desktop_clipboard_write",
     "todo_write",
     "read_result",
 ];
@@ -3016,6 +3031,28 @@ mod tests {
             assert!(
                 local_schemas.iter().any(|s| s.name == core_browser),
                 "core interactive browser tool `{core_browser}` must be preloaded for local models"
+            );
+        }
+        for core_desktop in [
+            "desktop_list_windows",
+            "desktop_window",
+            "desktop_launch_app",
+            "desktop_active_window",
+            "desktop_ui_tree",
+            "desktop_ui_action",
+            "desktop_click",
+            "desktop_move_mouse",
+            "desktop_drag",
+            "desktop_scroll",
+            "desktop_press_keys",
+            "desktop_type_text",
+            "desktop_screenshot",
+            "desktop_clipboard_read",
+            "desktop_clipboard_write",
+        ] {
+            assert!(
+                local_schemas.iter().any(|s| s.name == core_desktop),
+                "core desktop OS tool `{core_desktop}` must be preloaded for local models"
             );
         }
         assert!(!local_schemas.iter().any(|s| s.name == "fs_write"));

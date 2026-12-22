@@ -209,6 +209,12 @@ fn map_menu_id(
 }
 
 fn decode_tray_icon(png_bytes: &[u8]) -> Option<Icon> {
+    // Prefer the native multi-resolution PE icon (#1, compiled from gestu.ico)
+    // sized to SM_CXSMICON x SM_CYSMICON so the notification area renders the
+    // crisp DPI-matched frame rather than downscaling a 256x256 RGBA bitmap.
+    if let Ok(icon) = Icon::from_resource(1, None) {
+        return Some(icon);
+    }
     let img = image::load_from_memory(png_bytes).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
     Icon::from_rgba(img.into_raw(), w, h).ok()
@@ -300,5 +306,14 @@ mod tests {
         // In the test harness the foreground window is never ours;
         // the contract is simply: callable, returns a bool.
         let _ = own_window_is_foreground();
+    }
+
+    #[test]
+    fn tray_icon_decodes_bundled_png_cleanly() {
+        let icon = decode_tray_icon(include_bytes!("../../../assets/icons/gestu-icon.png"));
+        assert!(
+            icon.is_some(),
+            "tray icon decoder must produce a valid Icon"
+        );
     }
 }

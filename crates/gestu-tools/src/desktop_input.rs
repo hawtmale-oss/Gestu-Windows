@@ -1,7 +1,7 @@
 //! One checked dispatch path for physical mouse, keyboard and text events.
 use super::*;
 use crate::control::{self, Frame};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::POINT,
     UI::{Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS, WindowsAndMessaging::GetCursorPos},
@@ -12,15 +12,29 @@ fn cursor() -> Result<(i32, i32), String> {
     unsafe { GetCursorPos(&mut p) }.map_err(|e| e.to_string())?;
     Ok((p.x, p.y))
 }
-fn place(p: (i32, i32)) -> Result<(), String> {
+
+fn target_hwnd_at(p: (i32, i32)) -> HWND {
+    target::top_window_at_ignoring_own_overlays(p)
+}
+
+fn place(p: (i32, i32), target_hwnd_raw: usize) -> Result<(), String> {
+    let target_hwnd = HWND(target_hwnd_raw as *mut _);
     control::check()?;
     capture::display(p.0, p.1)?;
-    unsafe { SetCursorPos(p.0, p.1) }.map_err(|e| e.to_string())?;
+    unsafe { SetCursorPos(p.0, p.1) }
+        .map_err(|e| target::diagnose_input_error(target_hwnd, e.to_string()))?;
     if cursor()? != p {
+        let under = target_hwnd_at(p);
+        if !target::current_process_elevated()
+            && (target::is_window_elevated(target_hwnd) || target::is_window_elevated(under))
+        {
+            return Err(target::uipi_blocked_error());
+        }
         return Err("Windows constrained or moved the pointer. No click sent.".into());
     }
     Ok(())
 }
+
 fn mouse(flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
@@ -33,29 +47,41 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
         },
     }
 }
-fn insert(events: &[INPUT]) -> Result<(), String> {
+
+fn insert(events: &[INPUT], target_hwnd_raw: usize) -> Result<(), String> {
+    let target_hwnd = HWND(target_hwnd_raw as *mut _);
     let n = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) } as usize;
     if n != events.len() {
-        return Err(format!(
+        let base = format!(
             "Windows accepted {n}/{} events. Outcome unknown. Inspect before retrying.",
             events.len()
-        ));
+        );
+        return Err(target::diagnose_input_error(target_hwnd, base));
     }
     Ok(())
 }
-#[derive(Default)]
-struct Held(Vec<INPUT>);
+
+struct Held {
+    events: Vec<INPUT>,
+    target_hwnd_raw: usize,
+}
 impl Held {
+    fn new(target_hwnd_raw: usize) -> Self {
+        Self {
+            events: Vec::new(),
+            target_hwnd_raw,
+        }
+    }
     fn down(&mut self, event: INPUT, release: INPUT) -> Result<(), String> {
         control::check()?;
-        insert(&[event])?;
-        self.0.push(release);
+        insert(&[event], self.target_hwnd_raw)?;
+        self.events.push(release);
         Ok(())
     }
     fn release(&mut self) -> Result<(), String> {
-        while let Some(up) = self.0.last() {
-            insert(&[*up])?;
-            self.0.pop();
+        while let Some(up) = self.events.last() {
+            insert(&[*up], self.target_hwnd_raw)?;
+            self.events.pop();
         }
         Ok(())
     }
@@ -85,6 +111,7 @@ pub(super) fn point(
     }
     Ok((x, y))
 }
+
 fn guard(sig: &str) -> Result<(), String> {
     control::check()?;
     if unsafe { GetForegroundWindow() }.0.is_null() || capture::focus() != sig {
@@ -92,18 +119,143 @@ fn guard(sig: &str) -> Result<(), String> {
     }
     Ok(())
 }
-async fn hold(ms: u64, sig: &str) -> Result<(), String> {
+
+async fn hold(ms: u64, sig: &str, check_focus: bool) -> Result<(), String> {
     let mut left = ms;
     while left > 0 {
         let step = left.min(16);
         tokio::time::sleep(Duration::from_millis(step)).await;
-        guard(sig)?;
+        if check_focus {
+            guard(sig)?;
+        } else {
+            control::check()?;
+        }
         left -= step;
     }
     Ok(())
 }
 
+pub(super) fn is_keyboard_tool(id: &str) -> bool {
+    matches!(id, "desktop_type_text" | "desktop_press_keys")
+}
+
+pub(super) fn is_instant_approval(
+    elapsed: Duration,
+    fg_was_self: bool,
+    fg_is_self_now: bool,
+) -> bool {
+    let fg_shifted_to_self = !fg_was_self && fg_is_self_now;
+    elapsed < Duration::from_millis(50) && !fg_shifted_to_self
+}
+
+pub(super) fn should_check_pointer_stationary(
+    did_reveal: bool,
+    restored_after_approval: bool,
+    instant_approval: bool,
+) -> bool {
+    !did_reveal && !restored_after_approval && instant_approval
+}
+
+pub(super) fn should_check_before_pixels(
+    named: bool,
+    tracked: bool,
+    did_reveal: bool,
+    restored_after_approval: bool,
+    instant_approval: bool,
+) -> bool {
+    !named && !tracked && !did_reveal && !restored_after_approval && instant_approval
+}
+
+pub(super) fn resolve_scroll_event(
+    amount: i64,
+    direction: Option<&str>,
+) -> Result<(MOUSE_EVENT_FLAGS, i32), String> {
+    let amt = i32::try_from(amount).map_err(|_| "Invalid scroll amount".to_string())?;
+    let Some(dir) = direction.map(str::trim).filter(|s| !s.is_empty()) else {
+        let delta = amt.checked_mul(120).ok_or("Invalid scroll amount")?;
+        return Ok((MOUSEEVENTF_WHEEL, delta));
+    };
+    let mag = amt.checked_abs().ok_or("Invalid scroll amount")?;
+    match dir.to_ascii_lowercase().as_str() {
+        "up" => Ok((
+            MOUSEEVENTF_WHEEL,
+            mag.checked_mul(120).ok_or("Invalid scroll amount")?,
+        )),
+        "down" => Ok((
+            MOUSEEVENTF_WHEEL,
+            mag.checked_mul(-120).ok_or("Invalid scroll amount")?,
+        )),
+        "right" => Ok((
+            MOUSEEVENTF_HWHEEL,
+            mag.checked_mul(120).ok_or("Invalid scroll amount")?,
+        )),
+        "left" => Ok((
+            MOUSEEVENTF_HWHEEL,
+            mag.checked_mul(-120).ok_or("Invalid scroll amount")?,
+        )),
+        other => Err(format!(
+            "Unknown scroll direction '{other}'. Expected up, down, left, or right."
+        )),
+    }
+}
+
+pub(super) fn build_type_text_inputs(text: &str) -> Vec<INPUT> {
+    let mut out = Vec::with_capacity(text.len() * 2);
+    let mut chars = text.chars().peekable();
+    let mut utf16_buf = [0u16; 2];
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(vk_input(VK_RETURN, false));
+                out.push(vk_input(VK_RETURN, true));
+            }
+            '\n' => {
+                out.push(vk_input(VK_RETURN, false));
+                out.push(vk_input(VK_RETURN, true));
+            }
+            '\t' => {
+                out.push(vk_input(VK_TAB, false));
+                out.push(vk_input(VK_TAB, true));
+            }
+            other => {
+                for unit in other.encode_utf16(&mut utf16_buf).iter().copied() {
+                    for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                        out.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wScan: unit,
+                                    dwFlags: flags,
+                                    ..Default::default()
+                                },
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub async fn run(id: &str, a: Value, ctx: &ToolContext) -> Result<Value, String> {
+    let has_window_selector = a.get("window_id").is_some()
+        || a.get("window_title").is_some()
+        || a.get("process_name").is_some();
+    if has_window_selector {
+        let reveal = a["reveal"].as_bool().unwrap_or(true);
+        let win = if reveal {
+            target::select_any(&a, ctx)?
+        } else {
+            target::select(&a, ctx)?
+        };
+        let mut out = run_bound(id, a, ctx, Some(&win)).await?;
+        out["window_id"] = json!(win.id);
+        return Ok(out);
+    }
     run_bound(id, a, ctx, None).await
 }
 
@@ -113,36 +265,63 @@ pub(super) async fn run_bound(
     ctx: &ToolContext,
     bound: Option<&target::Window>,
 ) -> Result<Value, String> {
-    let sig = capture::focus();
+    let mut sig = capture::focus();
     let original = capture::stamp();
     let observe = a["observe"] == true;
     if observe && !ctx.settings.is_tool_enabled("desktop_screenshot", true) {
         return Err("Desktop screenshots disabled".into());
     }
-    if !matches!(
-        a.get("coord_space").and_then(Value::as_str),
-        None | Some("screen" | "screenshot")
-    ) {
+
+    let keyboard = is_keyboard_tool(id);
+    if !keyboard
+        && !matches!(
+            a.get("coord_space").and_then(Value::as_str),
+            None | Some("screen" | "screenshot")
+        )
+    {
         return Err("Unknown coordinate space".into());
     }
-    let frame = if a["coord_space"] == "screenshot" || control::explicit().is_some() {
+
+    let explicit_window = bound.is_some()
+        || a.get("window_id").is_some()
+        || a.get("window_title").is_some()
+        || a.get("process_name").is_some();
+    let reveal = a["reveal"].as_bool().unwrap_or(explicit_window);
+
+    // Keyboard tools NEVER require coord_space or fail because frame_id was passed.
+    let uses_coords = match id {
+        "desktop_drag" | "desktop_move_mouse" => true,
+        "desktop_click" | "desktop_scroll" => a.get("x").is_some() || a.get("y").is_some(),
+        _ => false,
+    };
+    let frame = if !keyboard
+        && (a["coord_space"] == "screenshot" || (uses_coords && control::explicit().is_some()))
+    {
         Some(Frame::latest("desktop", &original)?)
     } else {
         None
     };
     let window_frame = frame.as_ref().and_then(|f| f.window.as_ref());
     if let Some((w, _)) = window_frame
-        && (bound.is_some_and(|win| win != w) || a["coord_space"] != "screenshot")
+        && (bound.is_some_and(|win| win != w) || (uses_coords && a["coord_space"] != "screenshot"))
     {
         return Err("Use the matching window and screenshot coordinates".into());
     }
     let bound = bound.or_else(|| window_frame.map(|(w, _)| w));
+
     let here = cursor()?;
-    let (mut start, end) = match id {
+    let deferred_named = id == "desktop_click"
+        && a["target"].is_string()
+        && bound.is_some()
+        && a.get("x").is_none()
+        && a.get("y").is_none();
+
+    let (mut start, mut end) = match id {
         "desktop_drag" => (
             Some(point(&a, "from_x", "from_y", frame.as_ref())?),
             Some(point(&a, "to_x", "to_y", frame.as_ref())?),
         ),
+        "desktop_click" if deferred_named => (None, None),
         "desktop_scroll" | "desktop_click" if a.get("x").is_none() && a.get("y").is_none() => {
             if id == "desktop_click" && a["current_position"] != true {
                 return Err("Supply both x and y or explicitly request current_position".into());
@@ -157,14 +336,24 @@ pub(super) async fn run_bound(
     for p in [start, end].into_iter().flatten() {
         capture::display(p.0, p.1)?;
     }
+
+    // Validate window existence/occlusion. When reveal == true, allow covered/minimized/hidden
+    // windows through to approval and restore/focus them cleanly after approval.
     if let Some(w) = bound {
-        w.check()?;
-        if start.is_none_or(|p| !w.contains(p)) || end.is_some_and(|p| !w.contains(p)) {
-            return Err(
-                "Window target covered. Use desktop_ui_action or reveal the window.".into(),
-            );
+        if reveal {
+            w.check_exists()?;
+        } else {
+            w.check()?;
+            if !keyboard
+                && (start.is_some_and(|p| !w.contains(p)) || end.is_some_and(|p| !w.contains(p)))
+            {
+                return Err(
+                    "Window target covered. Use desktop_ui_action or pass reveal=true.".into(),
+                );
+            }
         }
     }
+
     let button = match a["button"].as_str().unwrap_or("left") {
         "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -193,15 +382,31 @@ pub(super) async fn run_bound(
     if id == "desktop_type_text" && (text.is_empty() || text.chars().count() > MAX_TYPED_CHARS) {
         return Err("Expected 1 to 4000 characters".into());
     }
-    let delta = if id == "desktop_scroll" {
-        a["amount"]
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
-            .and_then(|n| n.checked_mul(120))
-            .ok_or("Invalid scroll amount")?
+    let (scroll_flag, delta) = if id == "desktop_scroll" {
+        let amount = a["amount"].as_i64().ok_or("Invalid scroll amount")?;
+        resolve_scroll_event(amount, a["direction"].as_str())?
     } else {
-        0
+        (MOUSEEVENTF_WHEEL, 0)
     };
+
+    // Proactive UIPI check: if target window is running elevated while Gestu is not,
+    // fail immediately with a crystal-clear diagnostic instead of sending silently blocked input.
+    {
+        let pre_target_hwnd = if let Some(w) = bound {
+            w.handle()
+        } else if let Some(p) = start {
+            target_hwnd_at(p)
+        } else {
+            unsafe { GetForegroundWindow() }
+        };
+        if !target::current_process_elevated()
+            && !pre_target_hwnd.0.is_null()
+            && target::is_window_elevated(pre_target_hwnd)
+        {
+            return Err(target::uipi_blocked_error());
+        }
+    }
+
     let mut p = start.unwrap_or(here);
     let named = id == "desktop_click" && a["target"].is_string() && bound.is_some();
     let tracked = id == "desktop_click" && control::tracking() && !named;
@@ -221,15 +426,24 @@ pub(super) async fn run_bound(
     } else {
         None
     };
-    let original_target = if named || tracked {
-        Some(capture::ClickTarget::at(p).ok_or("Target unavailable")?)
+
+    let needs_reveal_now = reveal
+        && bound.is_some_and(|w| {
+            !w.is_visible_and_restored()
+                || unsafe { GetForegroundWindow() } != w.handle()
+                || (!keyboard && start.is_some_and(|pt| !w.contains(pt)))
+        });
+
+    let original_target = if (named && !deferred_named && !needs_reveal_now) || tracked {
+        capture::ClickTarget::at(p)
     } else {
         None
     };
-    // For bare screen clicks, revalidate the actual target through approval
-    // and again after pointer movement. Keyboard and frame input stay focus-bound.
-    let target = if id == "desktop_click"
+
+    // For bare screen clicks on visible unoccluded windows, revalidate the target through approval.
+    let mut target = if id == "desktop_click"
         && start.is_some()
+        && !needs_reveal_now
         && (frame.is_none() || window_frame.is_some())
         && mods.is_empty()
     {
@@ -237,40 +451,218 @@ pub(super) async fn run_bound(
     } else {
         None
     };
-    let mut before = if observe || frame.is_some() || target.is_some() {
+
+    let mut before = if !needs_reveal_now && (observe || frame.is_some() || target.is_some()) {
         capture::sample(p.0, p.1)
     } else {
         None
     };
+
     let detail = if id == "desktop_type_text" {
+        if let Some(w) = bound {
+            format!(
+                "{} characters into '{}' ({})",
+                text.chars().count(),
+                target::window_title(w.handle()),
+                w.id
+            )
+        } else {
+            format!(
+                "{} characters into {}",
+                text.chars().count(),
+                read_active_window()["title"]
+            )
+        }
+    } else if let Some(w) = bound {
         format!(
-            "{} characters into {}",
-            text.chars().count(),
-            read_active_window()["title"]
+            "{} in window '{}' ({})",
+            a,
+            target::window_title(w.handle()),
+            w.id
         )
     } else {
-        if let Some(w) = bound {
-            format!("{} in selected window {}", a, w.id)
-        } else {
-            format!("{} in {}", a, read_active_window()["title"])
-        }
+        format!("{} in {}", a, read_active_window()["title"])
     };
-    let label = if id == "desktop_click" && bound.is_some() {
+
+    let label = if id == "desktop_click" && bound.is_some() && start.is_some() {
         format!("{id} at ({}, {})", p.0, p.1)
     } else {
         id.to_owned()
     };
+
+    let fg_before_raw = unsafe { GetForegroundWindow().0 as usize };
+    let fg_was_self = target::is_own_process_window(HWND(fg_before_raw as *mut _));
+    let pre_approval_hwnd = if fg_before_raw != 0 && !fg_was_self {
+        Some(fg_before_raw)
+    } else {
+        None
+    };
+    let pre_point_hwnd = if bound.is_none() {
+        start.and_then(|pt| {
+            let h = target_hwnd_at(pt);
+            if !h.0.is_null() && !target::is_own_process_window(h) {
+                Some(h.0 as usize)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let approve_started = Instant::now();
     if !confirm_desktop(ctx, &label, &detail).await {
         return Err("Desktop action declined".into());
     }
-    let mut target = target;
-    if let Some(original_target) = original_target {
-        if let Some(w) = bound.filter(|_| named) {
-            p = target::refresh_point(w, &a).await?;
-        } else if let Some(lock) = lock {
-            p = capture::locate(&lock)?;
+    let approval_elapsed = approve_started.elapsed();
+    let fg_is_self_now = target::is_own_process_window(unsafe { GetForegroundWindow() });
+    let instant_approval = is_instant_approval(approval_elapsed, fg_was_self, fg_is_self_now);
+
+    // After approval:
+    // - If a bound window is present and reveal == true, activate it whenever it is hidden/minimized,
+    //   occluded, not foreground (so side-by-side desktop_click / double-click / menus run on an
+    //   active window), or approval involved user interaction (!instant_approval).
+    // - If approval involved user interaction (!instant_approval), restore focus to bound (if valid
+    //   & visible) or pre_approval_hwnd / pre_point_hwnd, let focus settle, and re-snapshot `sig`.
+    let mut did_reveal = false;
+    let mut restored_after_approval = false;
+    let mut restored_from_hidden = false;
+    if let Some(w) = bound {
+        let not_visible = !w.is_visible_and_restored();
+        let not_foreground = unsafe { GetForegroundWindow() } != w.handle();
+        let start_covered = !keyboard && start.is_some_and(|pt| !w.contains(pt));
+        let should_activate = if reveal {
+            not_visible || not_foreground || start_covered || !instant_approval
+        } else {
+            !instant_approval && !not_visible && not_foreground
+        };
+        if should_activate {
+            restored_from_hidden = not_visible;
+            let hwnd_raw = w.handle().0 as usize;
+            tokio::task::spawn_blocking(move || target::activate_window(HWND(hwnd_raw as *mut _)))
+                .await
+                .map_err(|e| e.to_string())??;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            if reveal {
+                did_reveal = true;
+            }
+            restored_after_approval = true;
+            sig = capture::focus();
+            if restored_from_hidden && !deferred_named && window_frame.is_some() {
+                // Re-project window screenshot coordinates after restoring in case window moved.
+                let fresh_frame = Frame::latest("desktop", &w.id)?;
+                if id == "desktop_drag" {
+                    start = Some(point(&a, "from_x", "from_y", Some(&fresh_frame))?);
+                    end = Some(point(&a, "to_x", "to_y", Some(&fresh_frame))?);
+                } else if uses_coords {
+                    start = Some(point(&a, "x", "y", Some(&fresh_frame))?);
+                }
+                p = start.unwrap_or(here);
+            }
+            if !keyboard && !deferred_named && start.is_some() {
+                // If clicking a restored/revealed window at explicit coordinates, re-sample target now.
+                if !w.contains(p) {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                if !w.contains(p) {
+                    return Err(
+                        "Target point remained covered after revealing the window. Inspect again."
+                            .into(),
+                    );
+                }
+                target = capture::ClickTarget::at(p);
+                before = if observe {
+                    capture::sample(p.0, p.1)
+                } else {
+                    None
+                };
+            }
         }
-        if !original_target.same_root(p) || bound.is_some_and(|w| !w.contains(p)) {
+    } else if !instant_approval {
+        let restore_hwnd_raw = pre_point_hwnd
+            .filter(|&raw| target::is_valid_visible_window(HWND(raw as *mut _)))
+            .or_else(|| {
+                pre_approval_hwnd
+                    .filter(|&raw| target::is_valid_visible_window(HWND(raw as *mut _)))
+            });
+        if let Some(hwnd_raw) = restore_hwnd_raw {
+            let act_res = tokio::task::spawn_blocking(move || {
+                target::activate_window(HWND(hwnd_raw as *mut _))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if let Err(e) = act_res
+                && !target::current_process_elevated()
+                && target::is_window_elevated(HWND(hwnd_raw as *mut _))
+            {
+                return Err(e);
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        sig = capture::focus();
+        restored_after_approval = true;
+        if !keyboard
+            && id == "desktop_click"
+            && start.is_some()
+            && let Some(orig_root) = pre_point_hwnd
+        {
+            if target_hwnd_at(p).0 as usize != orig_root {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            if target_hwnd_at(p).0 as usize != orig_root {
+                return Err(
+                    "Click target remained covered after approval. Inspect before continuing."
+                        .into(),
+                );
+            }
+            target = capture::ClickTarget::at(p);
+        }
+        if observe {
+            before = capture::sample(p.0, p.1);
+        }
+    }
+
+    // Reacquire named / tracked targets ONLY when needed:
+    // - Skip the redundant 2nd UIA walk on named clicks when approval was instant (< 50ms)
+    //   and the window wasn't just restored from hidden/minimized!
+    if deferred_named || (named && (!instant_approval || restored_from_hidden)) {
+        if let Some(w) = bound {
+            p = target::refresh_point(w, &a).await?;
+            if let Some(orig) = &original_target
+                && !orig.same_root(p)
+            {
+                return Err("Reacquired target left its window".into());
+            }
+            if !w.contains(p) {
+                if reveal {
+                    let hwnd_raw = w.handle().0 as usize;
+                    tokio::task::spawn_blocking(move || {
+                        target::activate_window(HWND(hwnd_raw as *mut _))
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??;
+                    did_reveal = true;
+                    sig = capture::focus();
+                }
+                if !w.contains(p) {
+                    return Err("Reacquired target is covered".into());
+                }
+            }
+            start = Some(p);
+            target = Some(capture::ClickTarget::at(p).ok_or("Target disappeared")?);
+            before = if observe {
+                capture::sample(p.0, p.1)
+            } else {
+                None
+            };
+        }
+    } else if let Some(lock) = lock {
+        p = capture::locate(&lock)?;
+        if original_target
+            .as_ref()
+            .is_some_and(|orig| !orig.same_root(p))
+            || bound.is_some_and(|w| !w.contains(p))
+        {
             return Err("Reacquired target left its window".into());
         }
         start = Some(p);
@@ -281,14 +673,20 @@ pub(super) async fn run_bound(
             None
         };
     }
+
     let check_target = || match &target {
         Some(t) => t.guard(p, &sig),
         None => guard(&sig),
     };
-    check_target()?;
+    if !did_reveal && !restored_after_approval {
+        check_target()?;
+    } else {
+        control::check()?;
+    }
+
     if let Some(f) = &frame {
         if let Some((win, b)) = window_frame {
-            if win.bounds()? != *b {
+            if !restored_from_hidden && win.bounds()? != *b {
                 return Err("Window geometry changed during approval".into());
             }
             f.validate("desktop", &win.id)?;
@@ -296,42 +694,84 @@ pub(super) async fn run_bound(
             f.validate("desktop", &capture::stamp())?;
         }
     }
-    let now = cursor()?;
-    let jitter = if id == "desktop_click" && start.is_some() {
-        4
-    } else {
-        0
-    };
-    if now.0.abs_diff(here.0).max(now.1.abs_diff(here.1)) > jitter {
-        return Err("Pointer moved during approval. Observe again.".into());
+
+    // Skip pointer-stationary and pre-approval pixel-diff checks when approval involved user
+    // interaction (!instant_approval) or window reveal/focus restore, since clicking Approve
+    // moves the mouse and temporarily deactivates/dims the target window.
+    if should_check_pointer_stationary(did_reveal, restored_after_approval, instant_approval) {
+        let now = cursor()?;
+        let jitter = if id == "desktop_click" && start.is_some() {
+            4
+        } else {
+            0
+        };
+        if now.0.abs_diff(here.0).max(now.1.abs_diff(here.1)) > jitter {
+            return Err("Pointer moved during approval. Observe again.".into());
+        }
     }
-    if !named
-        && !tracked
-        && before.as_ref().is_some_and(|pixels| {
-            capture::sample(p.0, p.1).is_none_or(|new| crate::tracking::changed(pixels, &new, 4))
-        })
-    {
+
+    if should_check_before_pixels(
+        named,
+        tracked,
+        did_reveal,
+        restored_after_approval,
+        instant_approval,
+    ) && before.as_ref().is_some_and(|pixels| {
+        capture::sample(p.0, p.1).is_none_or(|new| crate::tracking::changed(pixels, &new, 4))
+    }) {
         return Err("Target appearance changed during approval. Observe again.".into());
     }
+
     control::claim(
         "desktop",
         frame.as_ref(),
-        &format!("{id}:{start:?}:{end:?}:{button:?}:{delta}:{}", a["keys"]),
+        &format!(
+            "{id}:{start:?}:{end:?}:{button:?}:{}:{delta}:{}",
+            scroll_flag.0, a["keys"]
+        ),
     )?;
     control::reset_pixels();
     capture::invalidate();
+
+    let target_hwnd_raw = {
+        let target_hwnd = if let Some(w) = bound {
+            w.handle()
+        } else if let Some(pt) = start {
+            target_hwnd_at(pt)
+        } else {
+            unsafe { GetForegroundWindow() }
+        };
+        if !target::current_process_elevated()
+            && !target_hwnd.0.is_null()
+            && target::is_window_elevated(target_hwnd)
+        {
+            return Err(target::uipi_blocked_error());
+        }
+        target_hwnd.0 as usize
+    };
+
     let input_activity = crate::activity::input();
-    if let Some(p) = start {
-        place(p)?;
+    if let Some(pt) = start {
+        place(pt, target_hwnd_raw)?;
+    } else if !instant_approval
+        && (id == "desktop_click" || (id == "desktop_scroll" && bound.is_none()))
+    {
+        // User moved the mouse to click Approve; restore cursor to the pre-approval position.
+        place(here, target_hwnd_raw)?;
     }
-    let mut held = Held::default();
+    let mut held = Held::new(target_hwnd_raw);
     for m in mods {
         held.down(vk_input(m, false), vk_input(m, true))?;
     }
-    check_target()?;
+    if !did_reveal && !restored_after_approval {
+        check_target()?;
+    } else {
+        control::check()?;
+    }
+
     match id {
         "desktop_click" | "desktop_drag" => {
-            if cursor()? != p {
+            if start.is_some() && cursor()? != p {
                 return Err("Pointer moved".into());
             }
             if let Some(dest) = end {
@@ -339,7 +779,9 @@ pub(super) async fn run_bound(
                 let steps = (((p.0 - dest.0).abs() + (p.1 - dest.1).abs()) / 45).clamp(3, 18);
                 let mut last = p;
                 for i in 1..=steps {
-                    hold(6, &sig).await?;
+                    // Dragging titlebars, resize borders, or across windows intentionally changes
+                    // foreground rect/window; keep control::check() + pointer-takeover check active.
+                    hold(6, &sig, false).await?;
                     if cursor()? != last {
                         return Err("Pointer taken over. Drag interrupted.".into());
                     }
@@ -347,7 +789,7 @@ pub(super) async fn run_bound(
                         p.0 + (dest.0 - p.0) * i / steps,
                         p.1 + (dest.1 - p.1) * i / steps,
                     );
-                    place(last)?;
+                    place(last, target_hwnd_raw)?;
                 }
             } else {
                 let pair = [mouse(button.0, 0), mouse(button.1, 0)];
@@ -356,46 +798,32 @@ pub(super) async fn run_bound(
                 } else {
                     pair.to_vec()
                 };
-                if let Err(e) = insert(&events) {
-                    let _ = insert(&[pair[1]]);
+                if let Err(e) = insert(&events, target_hwnd_raw) {
+                    let _ = insert(&[pair[1]], target_hwnd_raw);
                     return Err(e);
                 }
             }
         }
-        "desktop_scroll" => insert(&[mouse(MOUSEEVENTF_WHEEL, delta as u32)])?,
+        "desktop_scroll" => insert(&[mouse(scroll_flag, delta as u32)], target_hwnd_raw)?,
         "desktop_type_text" => {
-            for chunk in text.encode_utf16().collect::<Vec<_>>().chunks(64) {
+            let all_inputs = build_type_text_inputs(text);
+            for chunk in all_inputs.chunks(128) {
                 guard(&sig)?;
-                let inputs = chunk
-                    .iter()
-                    .flat_map(|&unit| {
-                        [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| {
-                            INPUT {
-                                r#type: INPUT_KEYBOARD,
-                                Anonymous: INPUT_0 {
-                                    ki: KEYBDINPUT {
-                                        wScan: unit,
-                                        dwFlags: flags,
-                                        ..Default::default()
-                                    },
-                                },
-                            }
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                insert(&inputs)?;
+                insert(chunk, target_hwnd_raw)?;
             }
         }
         "desktop_press_keys" => {
             for (i, (mods, key)) in strokes.into_iter().enumerate() {
                 if i != 0 {
-                    hold(16, &sig).await?
+                    // Allow focus-changing multi-chord hotkeys (e.g. Alt+Tab, Win) unless
+                    // the user interrupted control (checked via control::check()).
+                    hold(16, &sig, false).await?;
                 }
                 for m in mods {
                     held.down(vk_input(m, false), vk_input(m, true))?;
                 }
                 held.down(vk_input(key, false), vk_input(key, true))?;
-                hold(a["hold_ms"].as_u64().unwrap_or(0).min(2000), &sig).await?;
+                hold(a["hold_ms"].as_u64().unwrap_or(0).min(2000), &sig, false).await?;
                 held.release()?;
             }
         }
@@ -404,6 +832,7 @@ pub(super) async fn run_bound(
     }
     held.release()?;
     drop(input_activity);
+
     let mut verification = if id == "desktop_move_mouse" {
         "position_verified"
     } else {
@@ -445,7 +874,16 @@ pub(super) async fn run_bound(
             }
         }
     }
-    let mut out = json!({"success":true,"delivery":"inserted","verification":verification,"active_window":read_active_window()});
+
+    let mut out = json!({
+        "success": true,
+        "delivery": "inserted",
+        "verification": verification,
+        "active_window": read_active_window_for(ctx),
+    });
+    if did_reveal {
+        out["revealed"] = json!(true);
+    }
     if tracked {
         out["tracked"] = json!(true);
     }
@@ -455,7 +893,7 @@ pub(super) async fn run_bound(
         out["y"] = json!(y);
     }
     if observe {
-        let mut view = json!({"fresh":true});
+        let mut view = json!({"fresh": true});
         if let Some(w) = bound {
             view["window_id"] = json!(w.id);
         }
@@ -474,15 +912,179 @@ pub(super) async fn run_bound(
     }
     Ok(out)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn pairs_and_f() {
         assert!(point(&json!({"x":0}), "x", "y", None).is_err());
-        for k in ["ctrl+f", "ctrl+shift+F", "f1", "F12", "ctrl+s"] {
-            assert!(parse_combo(k).is_some())
+        for k in [
+            "ctrl+f",
+            "ctrl+shift+F",
+            "f1",
+            "F12",
+            "F13",
+            "F24",
+            "ctrl+s",
+            "apps",
+            "contextmenu",
+            "capslock",
+            "numlock",
+            "scrolllock",
+            "num0",
+            "num9",
+            "numpad_add",
+            "numpad_subtract",
+            "numpad_multiply",
+            "numpad_divide",
+            "numpad_decimal",
+            "volume_up",
+            "volume_down",
+            "volume_mute",
+            "media_play_pause",
+            "media_next",
+            "media_prev",
+            "media_stop",
+        ] {
+            assert!(parse_combo(k).is_some(), "expected '{k}' to parse");
         }
-        assert!(parse_combo("F13").is_none());
+        assert!(parse_combo("F25").is_none());
+    }
+
+    #[test]
+    fn type_text_maps_newlines_and_tabs_to_virtual_keys() {
+        let inputs = build_type_text_inputs("a\r\nb\nc\td");
+        // Characters: 'a', '\r\n' (single Enter), 'b', '\n' (Enter), 'c', '\t' (Tab), 'd' => 7 * 2 = 14 events.
+        assert_eq!(inputs.len(), 14);
+        unsafe {
+            // 'a' -> KEYEVENTF_UNICODE
+            assert_eq!(inputs[0].Anonymous.ki.wScan, 'a' as u16);
+            assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYEVENTF_UNICODE);
+            assert_eq!(
+                inputs[1].Anonymous.ki.dwFlags,
+                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+            );
+            // '\r\n' -> single VK_RETURN down/up (no KEYEVENTF_UNICODE)
+            assert_eq!(inputs[2].Anonymous.ki.wVk, VK_RETURN);
+            assert_eq!(inputs[2].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[3].Anonymous.ki.wVk, VK_RETURN);
+            assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            // '\n' -> VK_RETURN down/up
+            assert_eq!(inputs[6].Anonymous.ki.wVk, VK_RETURN);
+            assert_eq!(inputs[7].Anonymous.ki.wVk, VK_RETURN);
+            // '\t' -> VK_TAB down/up
+            assert_eq!(inputs[10].Anonymous.ki.wVk, VK_TAB);
+            assert_eq!(inputs[10].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[11].Anonymous.ki.wVk, VK_TAB);
+            assert_eq!(inputs[11].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        }
+    }
+
+    #[test]
+    fn resolve_scroll_event_supports_vertical_and_horizontal_directions() {
+        assert_eq!(
+            resolve_scroll_event(3, None).unwrap(),
+            (MOUSEEVENTF_WHEEL, 360)
+        );
+        assert_eq!(
+            resolve_scroll_event(-2, None).unwrap(),
+            (MOUSEEVENTF_WHEEL, -240)
+        );
+        assert_eq!(
+            resolve_scroll_event(3, Some("up")).unwrap(),
+            (MOUSEEVENTF_WHEEL, 360)
+        );
+        assert_eq!(
+            resolve_scroll_event(3, Some("down")).unwrap(),
+            (MOUSEEVENTF_WHEEL, -360)
+        );
+        assert_eq!(
+            resolve_scroll_event(-3, Some("down")).unwrap(),
+            (MOUSEEVENTF_WHEEL, -360)
+        );
+        assert_eq!(
+            resolve_scroll_event(4, Some("right")).unwrap(),
+            (MOUSEEVENTF_HWHEEL, 480)
+        );
+        assert_eq!(
+            resolve_scroll_event(4, Some("left")).unwrap(),
+            (MOUSEEVENTF_HWHEEL, -480)
+        );
+        assert_eq!(
+            resolve_scroll_event(-4, Some("left")).unwrap(),
+            (MOUSEEVENTF_HWHEEL, -480)
+        );
+        assert!(resolve_scroll_event(2, Some("diagonal")).is_err());
+    }
+
+    #[test]
+    fn interactive_approval_skips_pointer_and_pixel_checks() {
+        assert!(is_instant_approval(Duration::from_millis(5), false, false));
+        assert!(is_instant_approval(Duration::from_millis(5), true, true));
+        // Foreground shifted from external app to Gestu -> interactive approval even if fast!
+        assert!(!is_instant_approval(Duration::from_millis(10), false, true));
+        // User spent >= 50ms -> interactive approval!
+        assert!(!is_instant_approval(
+            Duration::from_millis(50),
+            false,
+            false
+        ));
+
+        assert!(should_check_pointer_stationary(false, false, true));
+        assert!(!should_check_pointer_stationary(false, false, false));
+        assert!(!should_check_pointer_stationary(true, false, true));
+        assert!(!should_check_pointer_stationary(false, true, true));
+
+        assert!(should_check_before_pixels(false, false, false, false, true));
+        assert!(!should_check_before_pixels(
+            false, false, false, false, false
+        ));
+        assert!(!should_check_before_pixels(false, false, true, false, true));
+        assert!(!should_check_before_pixels(false, false, false, true, true));
+    }
+
+    #[test]
+    fn keyboard_tools_are_identified_and_never_require_coord_space() {
+        assert!(is_keyboard_tool("desktop_type_text"));
+        assert!(is_keyboard_tool("desktop_press_keys"));
+        assert!(!is_keyboard_tool("desktop_click"));
+        assert!(!is_keyboard_tool("desktop_scroll"));
+    }
+
+    #[tokio::test]
+    async fn keyboard_tools_do_not_fail_coord_space_trap_when_frame_id_passed() {
+        let ctx = crate::tests::test_context(
+            gestu_storage::settings::AppSettings::new(Arc::new(
+                gestu_crypto::InMemorySettings::new(),
+            )),
+            std::env::temp_dir(),
+        );
+        // Pass a frame_id with invalid empty text -> should hit text validation, NOT
+        // "No current frame" or "Use the matching window and screenshot coordinates"!
+        let args = json!({"frame_id": "stale-or-window-frame-id", "text": ""});
+        let res = crate::control::scope(&ctx, &args, async {
+            match run("desktop_type_text", args.clone(), &ctx).await {
+                Ok(v) => v,
+                Err(e) => json!({"success": false, "error": e}),
+            }
+        })
+        .await;
+        assert_eq!(res["error"], "Expected 1 to 4000 characters");
+
+        // Same for desktop_press_keys with a frame_id and invalid key -> hits key parser, NOT frame/coord_space error!
+        let key_args = json!({"frame_id": "stale-or-window-frame-id", "keys": "F25"});
+        let res2 = crate::control::scope(&ctx, &key_args, async {
+            match run("desktop_press_keys", key_args.clone(), &ctx).await {
+                Ok(v) => v,
+                Err(e) => json!({"success": false, "error": e}),
+            }
+        })
+        .await;
+        assert!(
+            res2["error"].as_str().unwrap_or("").contains("Unknown key"),
+            "unexpected error: {res2}"
+        );
     }
 }

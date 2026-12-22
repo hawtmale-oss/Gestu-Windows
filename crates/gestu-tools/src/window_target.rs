@@ -1,16 +1,63 @@
-//! Opaque, conversation-scoped window references. Never accept raw handles from a model.
+//! Opaque, conversation-scoped window references and native Windows OS/window/app helpers.
+//! Never accept raw handles from a model.
 use super::*;
 use crate::control;
 use std::{
-    collections::VecDeque,
-    sync::Mutex,
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
-use windows::Win32::{
-    Foundation::POINT,
-    Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, POINT, RECT, WPARAM},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Gdi::{
+                EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MonitorFromWindow,
+            },
+        },
+        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+        System::{
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize,
+            },
+            Registry::{
+                HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+                REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+            },
+            Threading::{
+                AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
+                OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
+            },
+        },
+        UI::{
+            Accessibility::{
+                CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+                TreeScope_Element, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+                UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
+                UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
+            },
+            HiDpi::GetDpiForWindow,
+            Shell::{
+                BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
+                SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+                ShellExecuteW,
+            },
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{BOOL, PCWSTR, PWSTR, w},
 };
+
+const WINDOW_CACHE_LIMIT: usize = 256;
+const UIPI_ERROR_MSG: &str = "Target window is running elevated (Administrator) while Gestu is not. Windows UIPI blocks mouse/keyboard input to elevated windows; ask the user or run Gestu as Administrator.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Window {
@@ -25,11 +72,19 @@ pub(crate) struct Bounds {
     pub rect: [i32; 4],
     pub dpi: u32,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MonitorRect {
+    pub index: usize,
+    pub primary: bool,
+    pub rect: [i32; 4],
+    pub work_rect: [i32; 4],
+}
 struct Snapshot {
     id: String,
     controls: Vec<Value>,
     depth: usize,
     limit: usize,
+    filter_sig: String,
     truncated: bool,
 }
 struct Entry {
@@ -51,25 +106,552 @@ fn token() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..16].to_string()
 }
 
+pub(crate) fn uipi_blocked_error() -> String {
+    UIPI_ERROR_MSG.to_string()
+}
+
+pub(crate) fn current_process_elevated() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(tok);
+        ok && elev.TokenIsElevated != 0
+    })
+}
+
+pub(crate) fn is_pid_elevated(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return current_process_elevated();
+    }
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Err(e) => {
+                // ERROR_ACCESS_DENIED (0x80070005) on OpenProcess indicates an elevated or
+                // protected process that our non-elevated token cannot inspect.
+                e.code().0 as u32 == 0x80070005 || GetLastError() == ERROR_ACCESS_DENIED
+            }
+            Ok(proc_handle) => {
+                let mut tok = HANDLE::default();
+                let elevated = match OpenProcessToken(proc_handle, TOKEN_QUERY, &mut tok) {
+                    Err(e) => {
+                        e.code().0 as u32 == 0x80070005 || GetLastError() == ERROR_ACCESS_DENIED
+                    }
+                    Ok(()) => {
+                        let mut elev = TOKEN_ELEVATION::default();
+                        let mut ret_len = 0u32;
+                        let ok = GetTokenInformation(
+                            tok,
+                            TokenElevation,
+                            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+                            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                            &mut ret_len,
+                        )
+                        .is_ok();
+                        let _ = CloseHandle(tok);
+                        ok && elev.TokenIsElevated != 0
+                    }
+                };
+                let _ = CloseHandle(proc_handle);
+                elevated
+            }
+        }
+    }
+}
+
+pub(crate) fn is_window_elevated(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    is_pid_elevated(pid)
+}
+
+pub(crate) fn diagnose_input_error(hwnd: HWND, err: String) -> String {
+    if !current_process_elevated() {
+        if !hwnd.0.is_null() && is_window_elevated(hwnd) {
+            return uipi_blocked_error();
+        }
+        let lower = err.to_ascii_lowercase();
+        if lower.contains("0x80070003")
+            || lower.contains("0x80070005")
+            || lower.contains("access is denied")
+            || lower.contains("access_denied")
+        {
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.0.is_null() && is_window_elevated(fg) {
+                return uipi_blocked_error();
+            }
+        }
+    }
+    err
+}
+
+pub(crate) fn process_path_for_pid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if ok && len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn process_name_for_pid(pid: u32) -> Option<String> {
+    let full = process_path_for_pid(pid)?;
+    Path::new(&full)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+}
+
+pub(crate) fn window_title(hwnd: HWND) -> String {
+    if hwnd.0.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+}
+
+pub(crate) fn is_window_cloaked(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cloaked: u32 = 0;
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+pub(crate) fn window_rect(hwnd: HWND) -> [i32; 4] {
+    unsafe {
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut r as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            let _ = GetWindowRect(hwnd, &mut r);
+        }
+        [r.left, r.top, r.right - r.left, r.bottom - r.top]
+    }
+}
+
+pub(crate) fn window_state(hwnd: HWND) -> &'static str {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            "hidden_tray"
+        } else if is_window_cloaked(hwnd) {
+            "cloaked"
+        } else if IsIconic(hwnd).as_bool() {
+            "minimized"
+        } else if IsZoomed(hwnd).as_bool() {
+            "maximized"
+        } else {
+            "visible"
+        }
+    }
+}
+
+pub(crate) fn list_monitors() -> Vec<MonitorRect> {
+    unsafe extern "system" fn mon_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        unsafe {
+            let list = &mut *(lparam.0 as *mut Vec<MonitorRect>);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                let r = info.rcMonitor;
+                let w = info.rcWork;
+                list.push(MonitorRect {
+                    index: 0,
+                    primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                    rect: [r.left, r.top, r.right - r.left, r.bottom - r.top],
+                    work_rect: [w.left, w.top, w.right - w.left, w.bottom - w.top],
+                });
+            }
+            BOOL(1)
+        }
+    }
+    let mut monitors: Vec<MonitorRect> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(mon_proc),
+            LPARAM((&mut monitors as *mut Vec<MonitorRect>) as isize),
+        );
+    }
+    monitors.sort_by_key(|m| (!m.primary, m.rect[0], m.rect[1]));
+    for (i, m) in monitors.iter_mut().enumerate() {
+        m.index = i;
+    }
+    monitors
+}
+
+pub(crate) fn monitor_index_for_rect(monitors: &[MonitorRect], rect: [i32; 4]) -> usize {
+    if monitors.is_empty() {
+        return 0;
+    }
+    let [x, y, w, h] = rect;
+    if w <= 0 || h <= 0 {
+        return 0;
+    }
+    let r = x + w;
+    let b = y + h;
+    let mut best_idx = 0usize;
+    let mut best_area = -1i64;
+    for m in monitors {
+        let [mx, my, mw, mh] = m.rect;
+        let ix = (r.min(mx + mw) - x.max(mx)).max(0) as i64;
+        let iy = (b.min(my + mh) - y.max(my)).max(0) as i64;
+        let area = ix * iy;
+        if area > best_area {
+            best_area = area;
+            best_idx = m.index;
+        }
+    }
+    if best_area > 0 {
+        return best_idx;
+    }
+    let cx = x as i64 + w as i64 / 2;
+    let cy = y as i64 + h as i64 / 2;
+    monitors
+        .iter()
+        .min_by_key(|m| {
+            let mcx = m.rect[0] as i64 + m.rect[2] as i64 / 2;
+            let mcy = m.rect[1] as i64 + m.rect[3] as i64 / 2;
+            (cx - mcx).abs() + (cy - mcy).abs()
+        })
+        .map(|m| m.index)
+        .unwrap_or(0)
+}
+
+pub(crate) fn monitor_work_area(hwnd: HWND, monitor_index: Option<usize>) -> [i32; 4] {
+    if let Some(idx) = monitor_index {
+        let monitors = list_monitors();
+        if let Some(m) = monitors.get(idx) {
+            return m.work_rect;
+        }
+    }
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.0.is_null() && GetMonitorInfoW(hmon, &mut info).as_bool() {
+            let w = info.rcWork;
+            return [w.left, w.top, w.right - w.left, w.bottom - w.top];
+        }
+        [
+            0,
+            0,
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_CYSCREEN),
+        ]
+    }
+}
+
+pub(crate) fn compute_snap_rect(
+    work: [i32; 4],
+    current: [i32; 4],
+    snap: &str,
+) -> Result<[i32; 4], String> {
+    let [wx, wy, ww, wh] = work;
+    if ww <= 0 || wh <= 0 {
+        return Err("Invalid monitor work area".into());
+    }
+    let half_w = ww / 2;
+    let half_h = wh / 2;
+    let right_w = ww - half_w;
+    let bottom_h = wh - half_h;
+    match snap.trim().to_ascii_lowercase().as_str() {
+        "left" => Ok([wx, wy, half_w, wh]),
+        "right" => Ok([wx + half_w, wy, right_w, wh]),
+        "top_left" => Ok([wx, wy, half_w, half_h]),
+        "top_right" => Ok([wx + half_w, wy, right_w, half_h]),
+        "bottom_left" => Ok([wx, wy + half_h, half_w, bottom_h]),
+        "bottom_right" => Ok([wx + half_w, wy + half_h, right_w, bottom_h]),
+        "center" => {
+            let max_w = ((ww as f64 * 0.85).round() as i32).max(1).min(ww);
+            let max_h = ((wh as f64 * 0.85).round() as i32).max(1).min(wh);
+            let min_w = 320.min(max_w);
+            let min_h = 240.min(max_h);
+            let cw = if current[2] > 0 {
+                current[2].clamp(min_w, max_w)
+            } else {
+                (ww * 3 / 4).clamp(min_w, max_w)
+            };
+            let ch = if current[3] > 0 {
+                current[3].clamp(min_h, max_h)
+            } else {
+                (wh * 3 / 4).clamp(min_h, max_h)
+            };
+            Ok([wx + (ww - cw) / 2, wy + (wh - ch) / 2, cw, ch])
+        }
+        other => Err(format!(
+            "Unknown snap position '{other}'. Expected left, right, top_left, top_right, bottom_left, bottom_right, or center."
+        )),
+    }
+}
+
+pub(crate) fn is_own_process_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid != 0 && pid == std::process::id()
+}
+
+pub(crate) fn is_noactivate_overlay_style(ex_style: u32) -> bool {
+    (ex_style & WS_EX_NOACTIVATE.0) != 0
+}
+
+pub(crate) fn is_own_noactivate_overlay(hwnd: HWND) -> bool {
+    if !is_own_process_window(hwnd) {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+    is_noactivate_overlay_style(ex_style)
+}
+
+pub(crate) fn is_valid_visible_window(hwnd: HWND) -> bool {
+    unsafe {
+        !hwnd.0.is_null()
+            && IsWindow(Some(hwnd)).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && !is_window_cloaked(hwnd)
+    }
+}
+
+/// Returns the root top-level window covering `(x, y)`, transparently looking past any
+/// Gestu own-process `WS_EX_NOACTIVATE` overlay windows (such as the voice ticker or edge glow).
+pub(crate) fn top_window_at_ignoring_own_overlays((x, y): (i32, i32)) -> HWND {
+    unsafe {
+        let hit = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+        if hit.0.is_null() || !is_own_noactivate_overlay(hit) {
+            return hit;
+        }
+        let mut cur = GetWindow(hit, GW_HWNDNEXT).unwrap_or_default();
+        let mut steps = 0usize;
+        while !cur.0.is_null() && steps < 512 {
+            steps += 1;
+            if IsWindowVisible(cur).as_bool()
+                && !IsIconic(cur).as_bool()
+                && !is_window_cloaked(cur)
+                && !is_own_noactivate_overlay(cur)
+            {
+                let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+                let click_through = (ex & WS_EX_TRANSPARENT.0) != 0 && (ex & WS_EX_LAYERED.0) != 0;
+                if !click_through {
+                    let mut r = RECT::default();
+                    let has_rect = DwmGetWindowAttribute(
+                        cur,
+                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                        (&mut r as *mut RECT).cast(),
+                        std::mem::size_of::<RECT>() as u32,
+                    )
+                    .is_ok()
+                        || GetWindowRect(cur, &mut r).is_ok();
+                    if has_rect && x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+                        return cur;
+                    }
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+        }
+        hit
+    }
+}
+
+/// Computes non-negative invisible DWM border insets `[left, top, right, bottom]`
+/// between `GetWindowRect` (`win_rect`) and `DWMWA_EXTENDED_FRAME_BOUNDS` (`ext_rect`).
+pub(crate) fn dwm_frame_insets_from_rects(win_rect: [i32; 4], ext_rect: [i32; 4]) -> [i32; 4] {
+    let [wl, wt, ww, wh] = win_rect;
+    let [el, et, ew, eh] = ext_rect;
+    if ww <= 0 || wh <= 0 || ew <= 0 || eh <= 0 {
+        return [0, 0, 0, 0];
+    }
+    let wr = wl + ww;
+    let wb = wt + wh;
+    let er = el + ew;
+    let eb = et + eh;
+    let left = el - wl;
+    let top = et - wt;
+    let right = wr - er;
+    let bottom = wb - eb;
+    const MAX_BORDER: i32 = 32;
+    if !(0..=MAX_BORDER).contains(&left)
+        || !(0..=MAX_BORDER).contains(&top)
+        || !(0..=MAX_BORDER).contains(&right)
+        || !(0..=MAX_BORDER).contains(&bottom)
+    {
+        return [0, 0, 0, 0];
+    }
+    [left, top, right, bottom]
+}
+
+/// Expands a desired visible target rect by the window's invisible DWM frame insets so that
+/// `SetWindowPos` lands the visible frame flush against monitor work areas and adjacent windows.
+pub(crate) fn compensate_dwm_rect(target_visible: [i32; 4], insets: [i32; 4]) -> [i32; 4] {
+    let [tx, ty, tw, th] = target_visible;
+    let [left, top, right, bottom] = insets;
+    [
+        tx - left,
+        ty - top,
+        (tw + left + right).max(1),
+        (th + top + bottom).max(1),
+    ]
+}
+
+fn dwm_frame_insets(hwnd: HWND) -> [i32; 4] {
+    unsafe {
+        let mut wr = RECT::default();
+        let mut er = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return [0, 0, 0, 0];
+        }
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut er as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            return [0, 0, 0, 0];
+        }
+        dwm_frame_insets_from_rects(
+            [wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top],
+            [er.left, er.top, er.right - er.left, er.bottom - er.top],
+        )
+    }
+}
+
+pub(crate) fn has_meaningful_window_rect(rect: [i32; 4]) -> bool {
+    rect[2] >= 64 && rect[3] >= 40
+}
+
+fn rect_intersects_any_monitor(rect: [i32; 4], monitors: &[MonitorRect]) -> bool {
+    let [x, y, w, h] = rect;
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    if monitors.is_empty() {
+        return true;
+    }
+    let r = x + w;
+    let b = y + h;
+    monitors.iter().any(|m| {
+        let [mx, my, mw, mh] = m.rect;
+        x < mx + mw && r > mx && y < my + mh && b > my
+    })
+}
+
+fn verify_revealed_hidden_window(hwnd: HWND) -> Result<(), String> {
+    unsafe {
+        if hwnd.0.is_null()
+            || !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
+        {
+            return Err(
+                "Hidden tray window did not become visible after restore. Call desktop_list_windows(include_hidden_tray=true) to inspect tray_icons and click its system-tray icon."
+                    .into(),
+            );
+        }
+        let rect = window_rect(hwnd);
+        let monitors = list_monitors();
+        let mut client = RECT::default();
+        let client_ok = GetClientRect(hwnd, &mut client).is_ok()
+            && (client.right - client.left) > 0
+            && (client.bottom - client.top) > 0;
+        if !has_meaningful_window_rect(rect)
+            || !rect_intersects_any_monitor(rect, &monitors)
+            || !client_ok
+        {
+            return Err(
+                "Raw ShowWindow only exposed an empty or off-screen frame for this tray app. Call desktop_list_windows(include_hidden_tray=true) to inspect tray_icons and click its system-tray icon directly."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Window {
     pub fn handle(&self) -> HWND {
         HWND(self.raw as *mut _)
     }
-    fn identify(hwnd: HWND, id: String) -> Result<Self, String> {
+    pub(crate) fn identify_any(hwnd: HWND, id: String) -> Result<Self, String> {
         unsafe {
+            if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+                return Err("Window no longer exists. List windows again.".into());
+            }
             let mut pid = 0;
             let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let mut buf = [0u16; 256];
             let len = GetClassNameW(hwnd, &mut buf);
-            if thread == 0
-                || pid == 0
-                || len <= 0
-                || !IsWindowVisible(hwnd).as_bool()
-                || IsIconic(hwnd).as_bool()
-            {
-                return Err(
-                    "Window unavailable or minimized. Restore it and inspect again.".into(),
-                );
+            if thread == 0 || pid == 0 || len <= 0 {
+                return Err("Window unavailable. List windows again.".into());
             }
             Ok(Self {
                 id,
@@ -80,14 +662,41 @@ impl Window {
             })
         }
     }
+    fn identify(hwnd: HWND, id: String) -> Result<Self, String> {
+        let win = Self::identify_any(hwnd, id)?;
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return Err(
+                    "Window unavailable or minimized. Restore it with desktop_window(action='restore') and inspect again."
+                        .into(),
+                );
+            }
+        }
+        Ok(win)
+    }
+    pub(crate) fn check_exists(&self) -> Result<(), String> {
+        if Self::identify_any(self.handle(), self.id.clone())? != *self {
+            return Err("Window closed or replaced. List windows again.".into());
+        }
+        Ok(())
+    }
     pub fn check(&self) -> Result<(), String> {
         if Self::identify(self.handle(), self.id.clone())? != *self {
             return Err("Window replaced. Inspect again.".into());
         }
         Ok(())
     }
+    pub(crate) fn is_visible_and_restored(&self) -> bool {
+        unsafe {
+            let h = self.handle();
+            !h.0.is_null()
+                && IsWindow(Some(h)).as_bool()
+                && IsWindowVisible(h).as_bool()
+                && !IsIconic(h).as_bool()
+        }
+    }
     pub fn contains(&self, (x, y): (i32, i32)) -> bool {
-        unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == self.handle() }
+        top_window_at_ignoring_own_overlays((x, y)) == self.handle()
     }
     pub fn bounds(&self) -> Result<Bounds, String> {
         self.check()?;
@@ -113,7 +722,876 @@ impl Window {
         }
     }
 }
-pub fn select(a: &Value, ctx: &ToolContext) -> Result<Window, String> {
+
+pub(crate) fn register_hwnd(hwnd: HWND, ctx: &ToolContext) -> Result<Window, String> {
+    let owner = owner(ctx);
+    let identified = Window::identify_any(hwnd, token())?;
+    let mut entries = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    entries.retain(|e| e.seen.elapsed() < Duration::from_secs(1200));
+    if let Some(i) = entries.iter().position(|e| {
+        e.owner == owner
+            && e.window.raw == identified.raw
+            && e.window.pid == identified.pid
+            && e.window.thread == identified.thread
+            && e.window.class == identified.class
+    }) {
+        let mut e = entries.remove(i).unwrap();
+        e.seen = Instant::now();
+        let win = e.window.clone();
+        entries.push_back(e);
+        return Ok(win);
+    }
+    if entries.len() >= WINDOW_CACHE_LIMIT {
+        entries.pop_front();
+    }
+    entries.push_back(Entry {
+        owner,
+        window: identified.clone(),
+        seen: Instant::now(),
+        snapshot: None,
+    });
+    Ok(identified)
+}
+
+fn is_ignored_system_process(proc_lower: &str) -> bool {
+    matches!(
+        proc_lower,
+        "" | "svchost.exe"
+            | "dwm.exe"
+            | "csrss.exe"
+            | "winlogon.exe"
+            | "wininit.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "smss.exe"
+            | "fontdrvhost.exe"
+            | "sihost.exe"
+            | "ctfmon.exe"
+            | "runtimebroker.exe"
+            | "dllhost.exe"
+            | "conhost.exe"
+            | "taskhostw.exe"
+            | "searchhost.exe"
+            | "searchindexer.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+            | "textinputhost.exe"
+            | "lockapp.exe"
+            | "applicationframehost.exe"
+            | "systemsettingsbroker.exe"
+            | "securityhealthsystray.exe"
+            | "widgets.exe"
+            | "widgetservice.exe"
+            | "phoneexperiencehost.exe"
+            | "explorer.exe"
+            | "audiodg.exe"
+            | "spoolsv.exe"
+            | "wmiprvse.exe"
+            | "backgroundtaskhost.exe"
+            | "smartscreen.exe"
+            | "msedgewebview2.exe"
+            | "wudfhost.exe"
+            | "dashost.exe"
+            | "sihost64.exe"
+    )
+}
+
+fn is_ignored_hidden_class(class_name: &str) -> bool {
+    let lower = class_name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "ime"
+            | "msctfime ui"
+            | "gdi+ hook window class"
+            | "olemainthreadwndclass"
+            | "cicmarshalwndclass"
+            | "cicloaderwndclass"
+            | "workerw"
+            | "progman"
+            | "shell_traywnd"
+            | "shell_secondarytraywnd"
+            | "edgeuiinputtopwndclass"
+            | "dummydwmlistenerwindow"
+            | "tooltip"
+            | "tooltips_class32"
+            | "auto-suggest dropdown"
+            | "combolbox"
+            | "#32768"
+            | "foregroundstaging"
+            | "applicationmanager_desktopshellwindow"
+            | "xaml_windowedpopupclass"
+            | "static"
+            | "edit"
+            | "button"
+            | "combobox"
+            | "listbox"
+            | "scrollbar"
+            | "ms_webcheckmonitor"
+            | "dde server window"
+            | "mediacontextnotificationwindow"
+            | "systemresourcenotifywindow"
+            | "hiddenfaxwindow"
+            | "broadcastlistenerwindow"
+            | "diemwin"
+            | "taskhostwindow"
+            | "nativehwndhost"
+            | "vguipopupwindow"
+    ) || lower.starts_with("ole")
+        || lower.starts_with("cic")
+        || lower.contains("message")
+        || lower.contains("tooltip")
+}
+
+#[derive(Clone, Debug)]
+struct EnumeratedWindow {
+    hwnd_raw: usize,
+    title: String,
+    process_name: String,
+    pid: u32,
+    state: &'static str,
+    covered: bool,
+    elevated: bool,
+    rect: [i32; 4],
+    monitor_index: usize,
+    z_rank: usize,
+}
+impl EnumeratedWindow {
+    fn hwnd(&self) -> HWND {
+        HWND(self.hwnd_raw as *mut _)
+    }
+}
+
+fn enumerate_windows_raw(
+    query: Option<&str>,
+    include_minimized: bool,
+    include_hidden_tray: bool,
+) -> (Vec<EnumeratedWindow>, Vec<MonitorRect>) {
+    let monitors = list_monitors();
+    let fg = unsafe { GetForegroundWindow() };
+    let self_pid = std::process::id();
+
+    struct RawHwnd {
+        hwnd: HWND,
+        z_rank: usize,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let list = &mut *(lparam.0 as *mut Vec<RawHwnd>);
+            let z_rank = list.len();
+            list.push(RawHwnd { hwnd, z_rank });
+            BOOL(1)
+        }
+    }
+    let mut raw: Vec<RawHwnd> = Vec::with_capacity(256);
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut raw as *mut Vec<RawHwnd>) as isize),
+        );
+    }
+
+    let mut proc_cache: HashMap<u32, String> = HashMap::new();
+    let mut elev_cache: HashMap<u32, bool> = HashMap::new();
+    let mut normal: Vec<EnumeratedWindow> = Vec::new();
+    let mut normal_pids: HashSet<u32> = HashSet::new();
+    let mut hidden_by_pid: HashMap<u32, (i64, EnumeratedWindow)> = HashMap::new();
+    let query_lower = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    for item in raw {
+        let hwnd = item.hwnd;
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                continue;
+            }
+            let mut pid = 0u32;
+            let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if tid == 0 || pid == 0 {
+                continue;
+            }
+            let visible = IsWindowVisible(hwnd).as_bool();
+            if !visible && !include_hidden_tray {
+                continue;
+            }
+
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_CHILD.0) != 0 {
+                continue;
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let owner_hwnd = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+
+            let mut class_buf = [0u16; 256];
+            let class_len = GetClassNameW(hwnd, &mut class_buf).max(0) as usize;
+            if class_len == 0 {
+                continue;
+            }
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
+            let title = window_title(hwnd);
+            let title_trimmed = title.trim();
+
+            let process_name = proc_cache
+                .entry(pid)
+                .or_insert_with(|| process_name_for_pid(pid).unwrap_or_default())
+                .clone();
+
+            if visible {
+                if title_trimmed.is_empty() {
+                    continue;
+                }
+                if matches!(
+                    class_name.as_str(),
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "Windows.UI.Core.CoreWindow"
+                ) {
+                    continue;
+                }
+                if pid == self_pid && is_noactivate_overlay_style(ex_style) {
+                    continue;
+                }
+                if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && !owner_hwnd.0.is_null() {
+                    continue;
+                }
+                let cloaked = is_window_cloaked(hwnd);
+                let iconic = IsIconic(hwnd).as_bool();
+                let zoomed = IsZoomed(hwnd).as_bool();
+                if iconic && !include_minimized {
+                    continue;
+                }
+                if cloaked && !include_minimized {
+                    continue;
+                }
+                let state = if cloaked {
+                    "cloaked"
+                } else if iconic {
+                    "minimized"
+                } else if zoomed {
+                    "maximized"
+                } else {
+                    "visible"
+                };
+                let rect = window_rect(hwnd);
+                if !iconic && (rect[2] <= 0 || rect[3] <= 0) {
+                    continue;
+                }
+                normal_pids.insert(pid);
+                if let Some(q) = query_lower.as_deref() {
+                    let proc_lower = process_name.to_ascii_lowercase();
+                    let stem = proc_lower.strip_suffix(".exe").unwrap_or(&proc_lower);
+                    if !title.to_ascii_lowercase().contains(q)
+                        && !proc_lower.contains(q)
+                        && !stem.contains(q)
+                    {
+                        continue;
+                    }
+                }
+                let covered = if state == "minimized" || state == "cloaked" {
+                    true
+                } else if hwnd == fg {
+                    false
+                } else {
+                    let cx = rect[0] + rect[2] / 2;
+                    let cy = rect[1] + rect[3] / 2;
+                    top_window_at_ignoring_own_overlays((cx, cy)) != hwnd
+                };
+                let elevated = *elev_cache
+                    .entry(pid)
+                    .or_insert_with(|| is_pid_elevated(pid));
+                let monitor_index = monitor_index_for_rect(&monitors, rect);
+                normal.push(EnumeratedWindow {
+                    hwnd_raw: hwnd.0 as usize,
+                    title,
+                    process_name,
+                    pid,
+                    state,
+                    covered,
+                    elevated,
+                    rect,
+                    monitor_index,
+                    z_rank: item.z_rank,
+                });
+            } else {
+                // Hidden tray app candidate
+                if pid == self_pid || !owner_hwnd.0.is_null() {
+                    continue;
+                }
+                let proc_lower = process_name.to_ascii_lowercase();
+                if is_ignored_system_process(&proc_lower) || is_ignored_hidden_class(&class_name) {
+                    continue;
+                }
+                let rect = window_rect(hwnd);
+                let has_window_chrome =
+                    (style & (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0)) != 0;
+                let area = i64::from(rect[2].max(0)) * i64::from(rect[3].max(0));
+                let looks_like_app_window = if !title_trimmed.is_empty() {
+                    has_window_chrome || (rect[2] >= 100 && rect[3] >= 60)
+                } else {
+                    has_window_chrome && rect[2] >= 150 && rect[3] >= 100
+                };
+                if !looks_like_app_window {
+                    continue;
+                }
+                if let Some(q) = query_lower.as_deref() {
+                    let stem = proc_lower.strip_suffix(".exe").unwrap_or(&proc_lower);
+                    if !title.to_ascii_lowercase().contains(q)
+                        && !proc_lower.contains(q)
+                        && !stem.contains(q)
+                    {
+                        continue;
+                    }
+                }
+                let elevated = *elev_cache
+                    .entry(pid)
+                    .or_insert_with(|| is_pid_elevated(pid));
+                let monitor_index = monitor_index_for_rect(&monitors, rect);
+                let score = (if !title_trimmed.is_empty() {
+                    1_000_000_000
+                } else {
+                    0
+                }) + (if has_window_chrome { 100_000_000 } else { 0 })
+                    + area.min(50_000_000);
+                let candidate = EnumeratedWindow {
+                    hwnd_raw: hwnd.0 as usize,
+                    title: if title_trimmed.is_empty() {
+                        process_name
+                            .strip_suffix(".exe")
+                            .or_else(|| process_name.strip_suffix(".EXE"))
+                            .unwrap_or(&process_name)
+                            .to_string()
+                    } else {
+                        title
+                    },
+                    process_name,
+                    pid,
+                    state: "hidden_tray",
+                    covered: true,
+                    elevated,
+                    rect,
+                    monitor_index,
+                    z_rank: item.z_rank,
+                };
+                match hidden_by_pid.get(&pid) {
+                    Some((best_score, _)) if *best_score >= score => {}
+                    _ => {
+                        hidden_by_pid.insert(pid, (score, candidate));
+                    }
+                }
+            }
+        }
+    }
+
+    for (pid, (_, hidden)) in hidden_by_pid {
+        if !normal_pids.contains(&pid) {
+            normal.push(hidden);
+        }
+    }
+
+    normal.sort_by_key(|w| {
+        let bucket = match w.state {
+            "visible" | "maximized" => 0,
+            "minimized" => 1,
+            "cloaked" => 2,
+            _ => 3,
+        };
+        (bucket, w.z_rank)
+    });
+
+    (normal, monitors)
+}
+
+pub(crate) fn classify_tray_control(
+    name: &str,
+    auto_id: &str,
+    class_name: &str,
+    control_type: &str,
+    in_tray_container: bool,
+    from_overflow: bool,
+) -> Option<&'static str> {
+    if !matches!(control_type, "Button" | "MenuItem" | "ListItem") {
+        return None;
+    }
+    let name_trimmed = name.trim();
+    let name_lower = name_trimmed.to_ascii_lowercase();
+    let id_lower = auto_id.trim().to_ascii_lowercase();
+    let class_lower = class_name.trim().to_ascii_lowercase();
+
+    if from_overflow {
+        return (!name_trimmed.is_empty()).then_some("overflow");
+    }
+
+    // Exclude standard taskbar app launcher/switcher buttons on Shell_TrayWnd.
+    if id_lower.starts_with("appid:")
+        || matches!(
+            id_lower.as_str(),
+            "startbutton"
+                | "searchbutton"
+                | "taskviewbutton"
+                | "widgetsbutton"
+                | "chatbutton"
+                | "copilotbutton"
+                | "showdesktopbutton"
+        )
+    {
+        return None;
+    }
+
+    if name_lower.contains("show hidden icons")
+        || name_lower.contains("notification chevron")
+        || id_lower.contains("chevron")
+        || id_lower.contains("showhiddenicons")
+        || (in_tray_container && id_lower == "1502")
+    {
+        return Some("overflow_chevron");
+    }
+
+    if name_trimmed.is_empty() {
+        return None;
+    }
+
+    if in_tray_container
+        || id_lower.starts_with("notifyitemicon")
+        || id_lower == "systemtrayicon"
+        || id_lower.starts_with("systemtray")
+        || class_lower.contains("systemtray")
+    {
+        return Some("taskbar");
+    }
+
+    None
+}
+
+fn is_tray_container_element(name: &str, auto_id: &str, class_name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let i = auto_id.to_ascii_lowercase();
+    let c = class_name.to_ascii_lowercase();
+    n.contains("notification area")
+        || n.contains("system tray")
+        || n.contains("overflow")
+        || i.contains("systemtray")
+        || i.contains("notify")
+        || c.contains("traynotify")
+        || c.contains("systemtray")
+}
+
+fn build_tray_cache_request(
+    automation: &IUIAutomation,
+) -> Result<IUIAutomationCacheRequest, String> {
+    unsafe {
+        let req = automation
+            .CreateCacheRequest()
+            .map_err(|e| format!("CreateCacheRequest failed: {e}"))?;
+        for prop in [
+            UIA_NamePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_ClassNamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
+        ] {
+            let _ = req.AddProperty(prop);
+        }
+        let _ = req.SetTreeScope(TreeScope_Element);
+        Ok(req)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn collect_tray_icons_from_hwnd(
+    automation: &IUIAutomation,
+    cache_req: &IUIAutomationCacheRequest,
+    hwnd: HWND,
+    from_overflow: bool,
+    start_in_tray: bool,
+    max_depth: usize,
+    max_visited: usize,
+    out: &mut Vec<Value>,
+    seen: &mut HashSet<(String, i32, i32)>,
+) {
+    let Ok(root) = (unsafe { automation.ElementFromHandleBuildCache(hwnd, cache_req) }) else {
+        return;
+    };
+    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+        return;
+    };
+    let mut queue: VecDeque<(IUIAutomationElement, usize, bool)> = VecDeque::new();
+    queue.push_back((root, 0, start_in_tray));
+    let mut visited = 0usize;
+
+    while let Some((el, depth, in_tray)) = queue.pop_front() {
+        visited += 1;
+        if visited > max_visited || out.len() >= 64 {
+            break;
+        }
+        let name = unsafe { el.CachedName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let auto_id = unsafe { el.CachedAutomationId() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let class_name = unsafe { el.CachedClassName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let ct = unsafe { el.CachedControlType() }
+            .map(control_type_name)
+            .unwrap_or("Control");
+        let enabled = unsafe { el.CachedIsEnabled() }.map_or(true, |b| b.as_bool());
+        let offscreen = unsafe { el.CachedIsOffscreen() }.is_ok_and(|b| b.as_bool());
+        let rect = unsafe { el.CachedBoundingRectangle() }.unwrap_or_default();
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+
+        let next_in_tray = in_tray || is_tray_container_element(&name, &auto_id, &class_name);
+
+        if depth > 0
+            && enabled
+            && !offscreen
+            && w > 0
+            && h > 0
+            && let Some(location) =
+                classify_tray_control(&name, &auto_id, &class_name, ct, in_tray, from_overflow)
+        {
+            let click_x = rect.left + w / 2;
+            let click_y = rect.top + h / 2;
+            let display_name = if name.trim().is_empty() && location == "overflow_chevron" {
+                "Show Hidden Icons".to_string()
+            } else {
+                name.trim().chars().take(120).collect::<String>()
+            };
+            let dedup_key = (display_name.to_ascii_lowercase(), click_x / 4, click_y / 4);
+            if seen.insert(dedup_key) {
+                let mut item = json!({
+                    "name": display_name,
+                    "location": location,
+                    "click_x": click_x,
+                    "click_y": click_y,
+                    "rect": [rect.left, rect.top, w, h],
+                });
+                if !auto_id.is_empty() {
+                    item["automation_id"] = json!(auto_id);
+                }
+                if location == "overflow_chevron" {
+                    item["is_overflow_button"] = json!(true);
+                }
+                out.push(item);
+            }
+        }
+
+        if depth >= max_depth {
+            continue;
+        }
+        if let Ok(mut child) = unsafe { walker.GetFirstChildElementBuildCache(&el, cache_req) } {
+            loop {
+                queue.push_back((child.clone(), depth + 1, next_in_tray));
+                match unsafe { walker.GetNextSiblingElementBuildCache(&child, cache_req) } {
+                    Ok(next) => child = next,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+fn discover_tray_icons(query: Option<&str>) -> Vec<Value> {
+    unsafe {
+        let did_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let icons = (|| -> Vec<Value> {
+            let Ok(automation) =
+                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            else {
+                return Vec::new();
+            };
+            let Ok(cache_req) = build_tray_cache_request(&automation) else {
+                return Vec::new();
+            };
+
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+
+            if let Ok(tray_hwnd) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+                && !tray_hwnd.0.is_null()
+                && IsWindowVisible(tray_hwnd).as_bool()
+            {
+                if let Ok(notify_hwnd) =
+                    FindWindowExW(Some(tray_hwnd), None, w!("TrayNotifyWnd"), PCWSTR::null())
+                    && !notify_hwnd.0.is_null()
+                {
+                    collect_tray_icons_from_hwnd(
+                        &automation,
+                        &cache_req,
+                        notify_hwnd,
+                        false,
+                        true,
+                        8,
+                        250,
+                        &mut out,
+                        &mut seen,
+                    );
+                }
+                collect_tray_icons_from_hwnd(
+                    &automation,
+                    &cache_req,
+                    tray_hwnd,
+                    false,
+                    false,
+                    12,
+                    600,
+                    &mut out,
+                    &mut seen,
+                );
+
+                // Win10 / ExplorerPatcher fallback: if UIA didn't emit the overflow chevron
+                // (e.g. localized label or stripped provider), locate TrayNotifyWnd's child Button HWND.
+                let has_chevron = out.iter().any(|item| item["is_overflow_button"] == true);
+                if !has_chevron
+                    && let Ok(notify_hwnd) =
+                        FindWindowExW(Some(tray_hwnd), None, w!("TrayNotifyWnd"), PCWSTR::null())
+                    && !notify_hwnd.0.is_null()
+                    && let Ok(btn_hwnd) =
+                        FindWindowExW(Some(notify_hwnd), None, w!("Button"), PCWSTR::null())
+                    && !btn_hwnd.0.is_null()
+                    && IsWindowVisible(btn_hwnd).as_bool()
+                {
+                    let mut r = RECT::default();
+                    if GetWindowRect(btn_hwnd, &mut r).is_ok() {
+                        let w = r.right - r.left;
+                        let h = r.bottom - r.top;
+                        if w > 0 && h > 0 {
+                            let label = window_title(btn_hwnd);
+                            let name = if label.trim().is_empty() {
+                                "Show Hidden Icons".to_string()
+                            } else {
+                                label
+                            };
+                            out.push(json!({
+                                "name": name,
+                                "location": "overflow_chevron",
+                                "is_overflow_button": true,
+                                "click_x": r.left + w / 2,
+                                "click_y": r.top + h / 2,
+                                "rect": [r.left, r.top, w, h],
+                            }));
+                        }
+                    }
+                }
+            }
+
+            // Inspect open tray overflow flyout on both Windows 10 (NotifyIconOverflowWindow)
+            // and Windows 11 (TopLevelWindowForOverflowXamlIsland).
+            for overflow_class in [
+                w!("NotifyIconOverflowWindow"),
+                w!("TopLevelWindowForOverflowXamlIsland"),
+            ] {
+                if let Ok(overflow_hwnd) = FindWindowW(overflow_class, PCWSTR::null())
+                    && !overflow_hwnd.0.is_null()
+                    && IsWindowVisible(overflow_hwnd).as_bool()
+                {
+                    collect_tray_icons_from_hwnd(
+                        &automation,
+                        &cache_req,
+                        overflow_hwnd,
+                        true,
+                        true,
+                        8,
+                        250,
+                        &mut out,
+                        &mut seen,
+                    );
+                }
+            }
+
+            if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                let q_lower = q.to_ascii_lowercase();
+                out.retain(|item| {
+                    item["is_overflow_button"] == true
+                        || item["name"]
+                            .as_str()
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(&q_lower))
+                });
+            }
+            out
+        })();
+        if did_init {
+            CoUninitialize();
+        }
+        icons
+    }
+}
+
+pub(crate) async fn list_windows(a: &Value, ctx: &ToolContext) -> Result<Value, String> {
+    control::check()?;
+    let query = a["query"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let include_minimized = a["include_minimized"].as_bool().unwrap_or(true);
+    let include_hidden_tray = a["include_hidden_tray"].as_bool().unwrap_or(false);
+    let limit = a["limit"].as_u64().unwrap_or(40).clamp(1, 200) as usize;
+
+    let (items, monitors) = enumerate_windows_raw(query, include_minimized, include_hidden_tray);
+    let total_matched = items.len();
+    let truncated = total_matched > limit;
+
+    let mut windows_out = Vec::with_capacity(items.len().min(limit));
+    for item in items.into_iter().take(limit) {
+        let Ok(reg) = register_hwnd(item.hwnd(), ctx) else {
+            continue;
+        };
+        windows_out.push(json!({
+            "window_id": reg.id,
+            "title": item.title,
+            "process_name": item.process_name,
+            "pid": item.pid,
+            "state": item.state,
+            "covered": item.covered,
+            "elevated": item.elevated,
+            "rect": item.rect,
+            "monitor_index": item.monitor_index,
+        }));
+    }
+
+    let monitors_out: Vec<Value> = monitors
+        .into_iter()
+        .map(|m| {
+            json!({
+                "index": m.index,
+                "primary": m.primary,
+                "rect": m.rect,
+                "work_rect": m.work_rect,
+            })
+        })
+        .collect();
+
+    let mut out = json!({
+        "success": true,
+        "count": windows_out.len(),
+        "total_matched": total_matched,
+        "truncated": truncated,
+        "gestu_elevated": current_process_elevated(),
+        "windows": windows_out,
+        "monitors": monitors_out,
+    });
+
+    if include_hidden_tray {
+        let query_owned = query.map(str::to_string);
+        let tray_icons = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || discover_tray_icons(query_owned.as_deref())),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        out["tray_icons"] = json!(tray_icons);
+    }
+
+    Ok(out)
+}
+
+fn find_window_by_selector(
+    title: Option<&str>,
+    process_name: Option<&str>,
+    include_non_visible: bool,
+) -> Result<HWND, String> {
+    if let Some(t) = title {
+        if !include_non_visible {
+            return find_window_by_title(t).ok_or_else(|| {
+                "Expected one visible window matching the title. Specify a more precise title or use desktop_list_windows.".into()
+            });
+        }
+        let needle = t.to_ascii_lowercase();
+        let (list, _) = enumerate_windows_raw(None, true, true);
+        let matches: Vec<_> = list
+            .into_iter()
+            .filter(|w| w.title.to_ascii_lowercase().contains(&needle))
+            .collect();
+        if matches.len() == 1 {
+            return Ok(matches[0].hwnd());
+        }
+        let exact: Vec<_> = matches
+            .iter()
+            .filter(|w| w.title.to_ascii_lowercase() == needle)
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0].hwnd());
+        }
+        if matches.is_empty() {
+            return Err(format!(
+                "No window matched title '{t}'. Use desktop_list_windows(include_hidden_tray=true) to inspect available windows."
+            ));
+        }
+        let sample: Vec<String> = matches
+            .iter()
+            .take(5)
+            .map(|w| format!("'{}' ({}, {})", w.title, w.process_name, w.state))
+            .collect();
+        return Err(format!(
+            "Multiple windows matched title '{t}': {}. Pass window_id from desktop_list_windows.",
+            sample.join(", ")
+        ));
+    }
+
+    if let Some(proc_q) = process_name {
+        let needle = proc_q.trim().to_ascii_lowercase();
+        let needle_stem = needle.strip_suffix(".exe").unwrap_or(&needle);
+        let (list, _) = enumerate_windows_raw(None, include_non_visible, include_non_visible);
+        let matches: Vec<_> = list
+            .into_iter()
+            .filter(|w| {
+                let p = w.process_name.to_ascii_lowercase();
+                let stem = p.strip_suffix(".exe").unwrap_or(&p);
+                p == needle || stem == needle_stem || p.contains(&needle)
+            })
+            .collect();
+        if matches.is_empty() {
+            return Err(format!(
+                "No window matched process_name '{proc_q}'. Use desktop_list_windows(include_hidden_tray=true) or desktop_launch_app."
+            ));
+        }
+        // Prefer exact stem/process match and prefer visible/minimized over hidden_tray.
+        let exact: Vec<_> = matches
+            .iter()
+            .filter(|w| {
+                let p = w.process_name.to_ascii_lowercase();
+                let stem = p.strip_suffix(".exe").unwrap_or(&p);
+                p == needle || stem == needle_stem
+            })
+            .collect();
+        let pool = if !exact.is_empty() {
+            exact
+        } else {
+            matches.iter().collect()
+        };
+        if pool.len() == 1 {
+            return Ok(pool[0].hwnd());
+        }
+        // If multiple windows belong to the same process (e.g. multiple browser windows), pick
+        // the topmost Z-order visible/minimized window only if all belong to the same process name;
+        // otherwise report ambiguity clearly.
+        let distinct_procs: HashSet<String> = pool
+            .iter()
+            .map(|w| w.process_name.to_ascii_lowercase())
+            .collect();
+        if distinct_procs.len() == 1 {
+            return Ok(pool[0].hwnd());
+        }
+        let sample: Vec<String> = pool
+            .iter()
+            .take(5)
+            .map(|w| format!("'{}' ({}, {})", w.title, w.process_name, w.state))
+            .collect();
+        return Err(format!(
+            "Multiple processes matched '{proc_q}': {}. Pass window_id from desktop_list_windows.",
+            sample.join(", ")
+        ));
+    }
+
+    Ok(unsafe { GetForegroundWindow() })
+}
+
+fn select_impl(a: &Value, ctx: &ToolContext, allow_non_visible: bool) -> Result<Window, String> {
     control::check()?;
     let owner = owner(ctx);
     let title = a["window_title"]
@@ -123,25 +1601,44 @@ pub fn select(a: &Value, ctx: &ToolContext) -> Result<Window, String> {
     if a.get("window_title").is_some() && title.is_none() {
         return Err("Invalid window title".into());
     }
-    let hwnd = if a.get("window_id").is_some() {
-        if title.is_some() {
-            return Err("Use window_id or window_title".into());
-        }
+    let process_name = a["process_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if a.get("process_name").is_some() && process_name.is_none() {
+        return Err("Invalid process_name".into());
+    }
+    let has_id = a.get("window_id").is_some();
+    let selector_count =
+        usize::from(has_id) + usize::from(title.is_some()) + usize::from(process_name.is_some());
+    if selector_count > 1 {
+        return Err("Use only one of window_id, window_title, or process_name".into());
+    }
+
+    let hwnd = if has_id {
         None
-    } else if let Some(t) = title {
-        Some(find_window_by_title(t).ok_or(
-            "Expected one visible window matching the title. Specify a more precise title.",
+    } else if title.is_some() || process_name.is_some() {
+        Some(find_window_by_selector(
+            title,
+            process_name,
+            allow_non_visible,
         )?)
     } else {
         Some(unsafe { GetForegroundWindow() })
     };
+
     let mut entries = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
     entries.retain(|e| e.seen.elapsed() < Duration::from_secs(1200));
     let w = if let Some(h) = hwnd {
-        Some(Window::identify(h, token())?)
+        Some(if allow_non_visible {
+            Window::identify_any(h, token())?
+        } else {
+            Window::identify(h, token())?
+        })
     } else {
         None
     };
+
     if let Some(i) = entries.iter().position(|e| {
         e.owner == owner
             && match &w {
@@ -155,14 +1652,27 @@ pub fn select(a: &Value, ctx: &ToolContext) -> Result<Window, String> {
             }
     }) {
         let mut e = entries.remove(i).unwrap();
-        e.window.check()?;
+        let check_res = if allow_non_visible {
+            e.window.check_exists()
+        } else {
+            e.window.check()
+        };
+        if let Err(err) = check_res {
+            // Keep still-existing minimized/hidden entry in the table so desktop_window can restore it.
+            if e.window.check_exists().is_ok() {
+                entries.push_back(e);
+            }
+            return Err(err);
+        }
         e.seen = Instant::now();
         let win = e.window.clone();
         entries.push_back(e);
         return Ok(win);
     }
-    let window = w.ok_or("Window reference expired. Inspect by title again.")?;
-    if entries.len() >= 32 {
+
+    let window =
+        w.ok_or("Window reference expired. Inspect by title or desktop_list_windows again.")?;
+    if entries.len() >= WINDOW_CACHE_LIMIT {
         entries.pop_front();
     }
     entries.push_back(Entry {
@@ -174,8 +1684,1468 @@ pub fn select(a: &Value, ctx: &ToolContext) -> Result<Window, String> {
     Ok(window)
 }
 
+pub fn select(a: &Value, ctx: &ToolContext) -> Result<Window, String> {
+    select_impl(a, ctx, false)
+}
+
+pub(crate) fn select_any(a: &Value, ctx: &ToolContext) -> Result<Window, String> {
+    select_impl(a, ctx, true)
+}
+
+pub(crate) fn activate_window(hwnd: HWND) -> Result<(), String> {
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+            return Err("Target window no longer exists.".into());
+        }
+        let elevated_blocked = !current_process_elevated() && is_window_elevated(hwnd);
+
+        let was_visible = IsWindowVisible(hwnd).as_bool();
+        let was_iconic = IsIconic(hwnd).as_bool();
+        if !was_visible {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        } else if was_iconic {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        if GetForegroundWindow() != hwnd {
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+            let attached_fg = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            } else if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(hwnd);
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, false);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+
+        // If foreground lock still prevented activation, pulse TOPMOST -> NOTOPMOST to uncover
+        // the window in Z-order (fails cleanly under UIPI for elevated windows).
+        if GetForegroundWindow() != hwnd {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
+
+        // Brief settle window for DWM / app message pump.
+        for _ in 0..4 {
+            if IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && GetForegroundWindow() == hwnd
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        if elevated_blocked
+            && (!IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || GetForegroundWindow() != hwnd)
+        {
+            return Err(
+                "Target window is running elevated (Administrator) while Gestu is not. Windows UIPI blocks focusing/activating elevated windows; ask the user or run Gestu as Administrator."
+                    .into(),
+            );
+        }
+
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return Err(
+                "Window remained hidden or minimized after restore attempt (e.g. tray-locked app)."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Attempts a safe single-instance executable relaunch for a `hidden_tray` process so apps like
+/// MSI Afterburner, Discord, Steam, or OBS restore their real UI cleanly rather than exposing a
+/// blank MFC/Afx frame via raw `ShowWindow(SW_SHOW)`.
+///
+/// Returns:
+/// - `Ok(Some((exe_path, Some(window))))` if relaunch succeeded and a real visible window surfaced.
+/// - `Ok(Some((exe_path, None)))` if `ShellExecuteW` ran but no matching visible window surfaced within `wait_ms`.
+/// - `Ok(None)` if the process exe could not be resolved, failed validation, or `ShellExecuteW` errored.
+async fn try_relaunch_hidden_tray_app(
+    pid: u32,
+    proc_name: &str,
+    before_visible_hwnds: &HashSet<usize>,
+    wait_ms: u64,
+) -> Result<Option<(String, Option<EnumeratedWindow>)>, String> {
+    let Some(exe_path) = process_path_for_pid(pid) else {
+        return Ok(None);
+    };
+    if !Path::new(&exe_path).is_file() {
+        return Ok(None);
+    }
+    if validate_resolved_launch_target(&exe_path, None).is_err() {
+        return Ok(None);
+    }
+    let exe_for_launch = exe_path.clone();
+    let launch_res = tokio::task::spawn_blocking(move || shell_execute_open(&exe_for_launch, None))
+        .await
+        .map_err(|e| e.to_string())?;
+    if launch_res.is_err() {
+        return Ok(None);
+    }
+
+    let proc_lower = proc_name.trim().to_ascii_lowercase();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        control::check()?;
+        let (now_windows, monitors) = enumerate_windows_raw(None, true, false);
+        let is_good_visible = |w: &EnumeratedWindow| {
+            matches!(w.state, "visible" | "maximized")
+                && has_meaningful_window_rect(w.rect)
+                && rect_intersects_any_monitor(w.rect, &monitors)
+        };
+        if let Some(found) = now_windows
+            .iter()
+            .find(|w| w.pid == pid && is_good_visible(w))
+        {
+            return Ok(Some((exe_path, Some(found.clone()))));
+        }
+        if !proc_lower.is_empty()
+            && let Some(found) = now_windows.iter().find(|w| {
+                !before_visible_hwnds.contains(&w.hwnd_raw)
+                    && w.process_name.eq_ignore_ascii_case(&proc_lower)
+                    && is_good_visible(w)
+            })
+        {
+            return Ok(Some((exe_path, Some(found.clone()))));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+
+    Ok(Some((exe_path, None)))
+}
+
+pub(crate) async fn manage_window(a: Value, ctx: &ToolContext) -> Result<Value, String> {
+    let action = a["action"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing action")?
+        .to_ascii_lowercase();
+    if !matches!(
+        action.as_str(),
+        "focus" | "restore" | "minimize" | "maximize" | "move_resize" | "snap" | "close"
+    ) {
+        return Err(format!(
+            "Unknown desktop_window action '{action}'. Expected focus, restore, minimize, maximize, move_resize, snap, or close."
+        ));
+    }
+
+    let win = select_any(&a, ctx)?;
+    let snap_arg = a["snap"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    if action == "snap" {
+        let s = snap_arg.ok_or("action='snap' requires snap position (left, right, top_left, top_right, bottom_left, bottom_right, center)")?;
+        // Pre-validate snap value before asking confirmation.
+        let _ = compute_snap_rect([0, 0, 1920, 1080], [0, 0, 800, 600], s)?;
+    }
+    if action == "move_resize" {
+        let any_geom = ["x", "y", "width", "height"]
+            .iter()
+            .any(|k| a.get(*k).is_some());
+        if !any_geom {
+            return Err("action='move_resize' requires at least one of x, y, width, height".into());
+        }
+        if let Some(w) = a.get("width")
+            && w.as_i64().is_none_or(|n| n <= 0)
+        {
+            return Err("Invalid width".into());
+        }
+        if let Some(h) = a.get("height")
+            && h.as_i64().is_none_or(|n| n <= 0)
+        {
+            return Err("Invalid height".into());
+        }
+    }
+
+    let title = window_title(win.handle());
+    let proc_name = process_name_for_pid(win.pid).unwrap_or_default();
+    let detail = format!("{action} window '{}' ({proc_name}, id={})", title, win.id);
+    if !confirm_desktop(ctx, &format!("desktop_window:{action}"), &detail).await {
+        return Err("Desktop action declined".into());
+    }
+    control::claim(
+        "desktop",
+        None,
+        &format!("desktop_window:{action}:{}", win.id),
+    )?;
+    let _activity = crate::activity::input();
+
+    // For hidden_tray apps on focus/restore, prefer safe single-instance exe relaunch BEFORE
+    // falling back to raw ShowWindow(SW_SHOW) (which can expose a blank MFC/Afx frame).
+    let was_hidden_tray = window_state(win.handle()) == "hidden_tray";
+    if was_hidden_tray && matches!(action.as_str(), "focus" | "restore") {
+        let (before_windows, _) = enumerate_windows_raw(None, true, false);
+        let before_visible: HashSet<usize> = before_windows.iter().map(|w| w.hwnd_raw).collect();
+        if let Some((exe, Some(revealed))) =
+            try_relaunch_hidden_tray_app(win.pid, &proc_name, &before_visible, 1500).await?
+        {
+            let revealed_raw = revealed.hwnd_raw;
+            let _ =
+                tokio::task::spawn_blocking(move || activate_window(HWND(revealed_raw as *mut _)))
+                    .await;
+            capture::invalidate();
+            let reg = register_hwnd(revealed.hwnd(), ctx)?;
+            return Ok(json!({
+                "success": true,
+                "action": action,
+                "restored_via": "single_instance_relaunch",
+                "target": exe,
+                "window_id": reg.id,
+                "title": window_title(reg.handle()),
+                "process_name": revealed.process_name,
+                "pid": revealed.pid,
+                "elevated": is_pid_elevated(revealed.pid),
+                "state": window_state(reg.handle()),
+                "rect": window_rect(reg.handle()),
+                "active_window": read_active_window_for(ctx),
+            }));
+        }
+    }
+
+    let hwnd_raw = win.handle().0 as usize;
+    let action_clone = action.clone();
+    let args_clone = a.clone();
+    tokio::task::spawn_blocking(move || unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return Err("Target window closed before action ran.".into());
+        }
+        let elevated_blocked = !current_process_elevated() && is_window_elevated(hwnd);
+
+        match action_clone.as_str() {
+            "focus" => {
+                activate_window(hwnd)?;
+                if was_hidden_tray {
+                    verify_revealed_hidden_window(hwnd)?;
+                }
+            }
+            "restore" => {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                activate_window(hwnd)?;
+                if was_hidden_tray {
+                    verify_revealed_hidden_window(hwnd)?;
+                }
+            }
+            "minimize" => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                std::thread::sleep(Duration::from_millis(25));
+                if !IsIconic(hwnd).as_bool() && elevated_blocked {
+                    return Err(uipi_blocked_error());
+                }
+            }
+            "maximize" => {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = activate_window(hwnd);
+                std::thread::sleep(Duration::from_millis(25));
+                if !IsZoomed(hwnd).as_bool() && elevated_blocked {
+                    return Err(uipi_blocked_error());
+                }
+            }
+            "move_resize" => {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                }
+                let cur = window_rect(hwnd);
+                let x = args_clone["x"].as_i64().map(|n| n as i32).unwrap_or(cur[0]);
+                let y = args_clone["y"].as_i64().map(|n| n as i32).unwrap_or(cur[1]);
+                let w = args_clone["width"]
+                    .as_i64()
+                    .map(|n| n as i32)
+                    .unwrap_or(cur[2].max(100));
+                let h = args_clone["height"]
+                    .as_i64()
+                    .map(|n| n as i32)
+                    .unwrap_or(cur[3].max(100));
+                let insets = dwm_frame_insets(hwnd);
+                let [ax, ay, aw, ah] = compensate_dwm_rect([x, y, w, h], insets);
+                if let Err(e) = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    ax,
+                    ay,
+                    aw,
+                    ah,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                ) {
+                    return Err(diagnose_input_error(
+                        hwnd,
+                        format!("SetWindowPos failed: {e}"),
+                    ));
+                }
+            }
+            "snap" => {
+                let snap = args_clone["snap"].as_str().unwrap_or("");
+                let mon_idx = args_clone["monitor_index"].as_u64().map(|n| n as usize);
+                let work = monitor_work_area(hwnd, mon_idx);
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                }
+                let cur = window_rect(hwnd);
+                let desired = compute_snap_rect(work, cur, snap)?;
+                let insets = dwm_frame_insets(hwnd);
+                let [ax, ay, aw, ah] = compensate_dwm_rect(desired, insets);
+                if let Err(e) = SetWindowPos(hwnd, Some(HWND_TOP), ax, ay, aw, ah, SWP_SHOWWINDOW) {
+                    return Err(diagnose_input_error(
+                        hwnd,
+                        format!("SetWindowPos failed: {e}"),
+                    ));
+                }
+                // If snapping across monitors with different DPI changed DWM border insets,
+                // apply one quick refinement pass so edges sit pixel-flush.
+                let new_insets = dwm_frame_insets(hwnd);
+                if new_insets != insets {
+                    let [bx, by, bw, bh] = compensate_dwm_rect(desired, new_insets);
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOP), bx, by, bw, bh, SWP_SHOWWINDOW);
+                }
+                let _ = activate_window(hwnd);
+            }
+            "close" => {
+                if let Err(e) = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) {
+                    return Err(diagnose_input_error(hwnd, format!("WM_CLOSE failed: {e}")));
+                }
+            }
+            _ => return Err("Unknown action".into()),
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    capture::invalidate();
+    let still_exists = unsafe { IsWindow(Some(win.handle())).as_bool() };
+    let rect = if still_exists {
+        window_rect(win.handle())
+    } else {
+        [0, 0, 0, 0]
+    };
+    let state = if still_exists {
+        window_state(win.handle())
+    } else {
+        "closed"
+    };
+    Ok(json!({
+        "success": true,
+        "action": action,
+        "window_id": win.id,
+        "title": if still_exists { window_title(win.handle()) } else { title },
+        "process_name": proc_name,
+        "pid": win.pid,
+        "elevated": is_pid_elevated(win.pid),
+        "state": state,
+        "rect": rect,
+        "active_window": read_active_window_for(ctx),
+    }))
+}
+
+// --- desktop_launch_app helpers ---------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchRequest {
+    MsSettingsUri(String),
+    BuiltinAppUri(String),
+    App { name: String, args: Option<String> },
+}
+
+const SAFE_BUILTIN_APP_URIS: &[(&str, &str, &[&str])] = &[
+    (
+        "calculator:",
+        "calculator",
+        &["calculatorapp.exe", "calc.exe"],
+    ),
+    (
+        "ms-photos:",
+        "photos",
+        &["photos.exe", "microsoft.photos.exe"],
+    ),
+    ("ms-windows-store:", "store", &["winstore.app.exe"]),
+    ("ms-clock:", "clock", &["time.exe"]),
+    ("ms-screenclip:", "snipping tool", &["snippingtool.exe"]),
+    ("ms-paint:", "paint", &["mspaint.exe"]),
+];
+
+const SHELL_METACHARS: &[char] = &[
+    ';', '&', '|', '`', '$', '<', '>', '^', '%', '\n', '\r', '\0',
+];
+
+const DISALLOWED_SCRIPT_EXTS: &[&str] = &[
+    "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "hta", "wsf", "wsh",
+];
+
+fn is_disallowed_script_extension(path_str: &str) -> bool {
+    Path::new(path_str.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            DISALLOWED_SCRIPT_EXTS
+                .iter()
+                .any(|bad| ext.eq_ignore_ascii_case(bad))
+        })
+}
+
+fn is_restricted_shell_host(app_lower: &str) -> bool {
+    let trimmed = app_lower.trim();
+    let stem = Path::new(trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .trim();
+    let matches_exact = |s: &str| {
+        matches!(
+            s,
+            "cmd"
+                | "command prompt"
+                | "powershell"
+                | "windows powershell"
+                | "pwsh"
+                | "windows terminal"
+                | "terminal"
+                | "wt"
+                | "windowsterminal"
+                | "wsl"
+                | "bash"
+                | "sh"
+                | "conhost"
+                | "wscript"
+                | "cscript"
+                | "mshta"
+                | "rundll32"
+                | "regsvr32"
+                | "certutil"
+                | "bitsadmin"
+        )
+    };
+    matches_exact(trimmed)
+        || matches_exact(stem)
+        || stem.contains("powershell")
+        || stem.contains("command prompt")
+}
+
+pub(crate) fn validate_resolved_launch_target(
+    target: &str,
+    args: Option<&str>,
+) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("UNC / network paths are not allowed in desktop_launch_app.".into());
+    }
+    if is_disallowed_script_extension(trimmed) {
+        return Err(
+            "Direct execution of script/batch files via desktop_launch_app is blocked. Use execute_shell_command instead."
+                .into(),
+        );
+    }
+    if args.is_some_and(|a| !a.trim().is_empty())
+        && is_restricted_shell_host(&trimmed.to_ascii_lowercase())
+    {
+        return Err(
+            "Passing arguments to shell/script interpreters via desktop_launch_app is blocked. Use execute_shell_command instead."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_launch_request(
+    app: &str,
+    args: Option<&str>,
+) -> Result<LaunchRequest, String> {
+    let app_trimmed = app.trim();
+    if app_trimmed.is_empty() || app_trimmed.len() > 512 {
+        return Err("Invalid app name or path (expected 1..512 characters).".into());
+    }
+    if app_trimmed
+        .chars()
+        .any(|c| c.is_control() || SHELL_METACHARS.contains(&c) || c == '"' || c == '\'')
+    {
+        return Err("App name/path contains disallowed shell metacharacters or quotes.".into());
+    }
+    if app_trimmed.starts_with(r"\\") || app_trimmed.starts_with("//") {
+        return Err("UNC / network paths are not allowed in desktop_launch_app.".into());
+    }
+    let clean_args = match args {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                None
+            } else {
+                if t.len() > 1024
+                    || t.chars()
+                        .any(|c| c.is_control() || SHELL_METACHARS.contains(&c))
+                {
+                    return Err("Launch args contain disallowed shell metacharacters.".into());
+                }
+                Some(t.to_string())
+            }
+        }
+        None => None,
+    };
+
+    let lower = app_trimmed.to_ascii_lowercase();
+    if lower.starts_with("ms-settings:") {
+        if clean_args.is_some() {
+            return Err("ms-settings: URIs do not accept extra args.".into());
+        }
+        let suffix = &app_trimmed["ms-settings:".len()..];
+        if suffix.contains("..")
+            || !suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | ':'))
+        {
+            return Err("Invalid ms-settings: URI.".into());
+        }
+        return Ok(LaunchRequest::MsSettingsUri(app_trimmed.to_string()));
+    }
+
+    if let Some(&(prefix, _, _)) = SAFE_BUILTIN_APP_URIS
+        .iter()
+        .find(|(prefix, _, _)| lower.starts_with(prefix))
+    {
+        if clean_args.is_some() {
+            return Err(format!("{prefix} URIs do not accept extra args."));
+        }
+        let suffix = &app_trimmed[prefix.len()..];
+        if suffix.contains("..")
+            || !suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | ':'))
+        {
+            return Err(format!("Invalid {prefix} URI."));
+        }
+        return Ok(LaunchRequest::BuiltinAppUri(app_trimmed.to_string()));
+    }
+
+    // Reject non-drive URI schemes (e.g. http:, file:, javascript:, cmd:, shell:)
+    // and NTFS alternate data streams / extra colons after the drive prefix.
+    let is_windows_drive_path = app_trimmed.len() >= 3
+        && app_trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && app_trimmed.as_bytes()[1] == b':'
+        && matches!(app_trimmed.as_bytes()[2], b'\\' | b'/')
+        && !app_trimmed[2..].contains(':');
+    if app_trimmed.contains(':') && !is_windows_drive_path {
+        return Err(
+            "Only safe built-in Windows URIs (ms-settings:, calculator:, ms-photos:, ms-windows-store:, ms-clock:, ms-screenclip:, ms-paint:), application names, or local file paths (without alternate data streams) are allowed in desktop_launch_app."
+                .into(),
+        );
+    }
+
+    if is_disallowed_script_extension(app_trimmed) {
+        return Err(
+            "Direct execution of script/batch files via desktop_launch_app is blocked. Use execute_shell_command instead."
+                .into(),
+        );
+    }
+
+    if clean_args.is_some() && is_restricted_shell_host(&lower) {
+        return Err(
+            "Passing arguments to shell/script interpreters via desktop_launch_app is blocked. Use execute_shell_command instead."
+                .into(),
+        );
+    }
+
+    Ok(LaunchRequest::App {
+        name: app_trimmed.to_string(),
+        args: clean_args,
+    })
+}
+
+fn known_app_aliases(name_lower: &str) -> (&'static [&'static str], Option<&'static str>) {
+    match name_lower {
+        "task manager" | "taskmgr" | "taskmgr.exe" => (&["taskmgr.exe"], None),
+        "msi afterburner" | "afterburner" | "msiafterburner" => (&["msiafterburner.exe"], None),
+        "rtss" | "rivatuner" | "rivatuner statistics server" => (&["rtss.exe"], None),
+        "notepad" | "notepad.exe" => (&["notepad.exe"], None),
+        "calculator" | "calc" | "calc.exe" => {
+            (&["calculatorapp.exe", "calc.exe"], Some("calculator:"))
+        }
+        "settings" | "windows settings" | "system settings" => {
+            (&["systemsettings.exe"], Some("ms-settings:"))
+        }
+        "paint" | "mspaint" | "mspaint.exe" => (&["mspaint.exe"], Some("ms-paint:")),
+        "file explorer" | "explorer" | "explorer.exe" => (&["explorer.exe"], None),
+        "windows terminal" | "terminal" | "wt" => (&["windowsterminal.exe", "wt.exe"], None),
+        "snipping tool" | "snip" => (&["snippingtool.exe"], Some("ms-screenclip:")),
+        "edge" | "microsoft edge" | "msedge" => (&["msedge.exe"], None),
+        "chrome" | "google chrome" => (&["chrome.exe"], None),
+        "firefox" | "mozilla firefox" => (&["firefox.exe"], None),
+        "vscode" | "vs code" | "visual studio code" => (&["code.exe"], None),
+        "discord" => (&["discord.exe"], None),
+        "spotify" => (&["spotify.exe"], None),
+        "steam" => (&["steam.exe"], None),
+        "obs" | "obs studio" => (&["obs64.exe", "obs32.exe"], None),
+        "control panel" => (&["control.exe"], None),
+        "device manager" => (&["mmc.exe"], None),
+        "store" | "microsoft store" => (&["winstore.app.exe"], Some("ms-windows-store:")),
+        "photos" => (&["photos.exe", "microsoft.photos.exe"], Some("ms-photos:")),
+        "clock" => (&["time.exe"], Some("ms-clock:")),
+        _ => (&[], None),
+    }
+}
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn shell_execute_open(target: &str, args: Option<&str>) -> Result<(), String> {
+    unsafe {
+        let verb = wide_null("open");
+        let file = wide_null(target);
+        let params_buf = args.map(wide_null);
+        let params = params_buf
+            .as_ref()
+            .map(|b| PCWSTR(b.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+        let hinst = ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            params,
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        let code = hinst.0 as isize;
+        if code <= 32 {
+            return Err(format!(
+                "ShellExecuteW failed for '{target}' (Win32 error code {code})"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn score_name_match(candidate: &str, query_lower: &str) -> i32 {
+    let cand_lower = candidate.trim().to_ascii_lowercase();
+    if cand_lower.is_empty() {
+        return 0;
+    }
+    if cand_lower == query_lower {
+        return 100;
+    }
+    let cand_no_exe = cand_lower.strip_suffix(".exe").unwrap_or(&cand_lower);
+    let q_no_exe = query_lower.strip_suffix(".exe").unwrap_or(query_lower);
+    if cand_no_exe == q_no_exe {
+        return 95;
+    }
+    if cand_lower.starts_with(query_lower) {
+        return 80;
+    }
+    if cand_lower.split_whitespace().any(|w| w == query_lower) {
+        return 70;
+    }
+    if cand_lower.contains(query_lower) {
+        return 60;
+    }
+    // Match multi-word query where every token appears in candidate.
+    let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+    if tokens.len() > 1 && tokens.iter().all(|t| cand_lower.contains(t)) {
+        return 55;
+    }
+    0
+}
+
+fn collect_lnk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 || out.len() >= 1024 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 1024 {
+            break;
+        }
+        let path = entry.path();
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() {
+                collect_lnk_files(&path, depth + 1, out);
+            } else if ft.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+            {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn scan_start_menu_lnk(query_lower: &str) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        dirs.push(
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Ok(progdata) = std::env::var("PROGRAMDATA") {
+        dirs.push(
+            PathBuf::from(progdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    let mut lnks = Vec::new();
+    for dir in dirs {
+        collect_lnk_files(&dir, 0, &mut lnks);
+    }
+    let mut best: Option<(i32, usize, PathBuf)> = None;
+    for path in lnks {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let score = score_name_match(stem, query_lower);
+        if score <= 0 {
+            continue;
+        }
+        // Prefer shorter stem names on equal score (e.g. "MSI Afterburner" over "Uninstall MSI Afterburner").
+        let penalty = if stem.to_ascii_lowercase().contains("uninstall") {
+            -40
+        } else {
+            0
+        };
+        let final_score = score + penalty;
+        if final_score <= 0 {
+            continue;
+        }
+        let len = stem.len();
+        match &best {
+            Some((bs, bl, _)) if *bs > final_score || (*bs == final_score && *bl <= len) => {}
+            _ => best = Some((final_score, len, path)),
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
+fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty()
+                && let Ok(val) = std::env::var(var_name)
+            {
+                out.push_str(&val);
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn read_registry_default_path(root: HKEY, subkey: &str) -> Option<PathBuf> {
+    unsafe {
+        let subkey_w = wide_null(subkey);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut ty = REG_VALUE_TYPE::default();
+        let mut bytes = 0u32;
+        let query_res = RegQueryValueExW(
+            hkey,
+            PCWSTR::null(),
+            None,
+            Some(&mut ty),
+            None,
+            Some(&mut bytes),
+        );
+        if query_res.is_err() || bytes == 0 || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; bytes as usize];
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR::null(),
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr()),
+            Some(&mut bytes),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok {
+            return None;
+        }
+        let wide: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        let raw = String::from_utf16_lossy(&wide);
+        let unquoted = raw.trim().trim_matches('"');
+        let expanded = if ty == REG_EXPAND_SZ || unquoted.contains('%') {
+            expand_env_vars(unquoted)
+        } else {
+            unquoted.to_string()
+        };
+        let path = PathBuf::from(expanded);
+        path.is_file().then_some(path)
+    }
+}
+
+fn lookup_app_paths_registry(query: &str, aliases: &[&str]) -> Option<PathBuf> {
+    let base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
+    let mut candidates = Vec::new();
+    for a in aliases {
+        candidates.push((*a).to_string());
+    }
+    let q = query.trim();
+    candidates.push(q.to_string());
+    if !q.to_ascii_lowercase().ends_with(".exe") {
+        candidates.push(format!("{q}.exe"));
+    }
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for c in &candidates {
+            if let Some(p) = read_registry_default_path(root, &format!(r"{base}\{c}")) {
+                return Some(p);
+            }
+        }
+    }
+    // Quick subkey enumeration fallback (~30-80 keys, <1ms).
+    let q_lower = q.to_ascii_lowercase();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        unsafe {
+            let base_w = wide_null(base);
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(root, PCWSTR(base_w.as_ptr()), Some(0), KEY_READ, &mut hkey).is_err() {
+                continue;
+            }
+            let mut idx = 0u32;
+            let mut best: Option<(i32, PathBuf)> = None;
+            loop {
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                if RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    Some(PWSTR(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                idx += 1;
+                let sub = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let score = score_name_match(&sub, &q_lower);
+                if score >= 60
+                    && let Some(p) = read_registry_default_path(root, &format!(r"{base}\{sub}"))
+                    && best.as_ref().is_none_or(|(bs, _)| score > *bs)
+                {
+                    best = Some((score, p));
+                }
+            }
+            let _ = RegCloseKey(hkey);
+            if let Some((_, p)) = best {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn lookup_on_path(query: &str, aliases: &[&str]) -> Option<PathBuf> {
+    let mut names: Vec<String> = aliases.iter().map(|s| (*s).to_string()).collect();
+    let q = query.trim();
+    if !q.contains(' ') && !q.contains('\\') && !q.contains('/') {
+        names.push(q.to_string());
+        if !q.to_ascii_lowercase().ends_with(".exe") {
+            names.push(format!("{q}.exe"));
+        }
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        dirs.push(PathBuf::from(&sys_root).join("System32"));
+        dirs.push(PathBuf::from(&sys_root));
+    }
+    for name in &names {
+        for dir in &dirs {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn pwstr_to_string_and_free(pwstr: PWSTR) -> String {
+    if pwstr.0.is_null() {
+        return String::new();
+    }
+    let s = unsafe { pwstr.to_string().unwrap_or_default() };
+    unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+    s
+}
+
+fn lookup_uwp_apps_folder(query_lower: &str) -> Option<(String, String)> {
+    unsafe {
+        let did_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let found = (|| -> Option<(String, String)> {
+            let folder: IShellItem =
+                SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None).ok()?;
+            let enumerator: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems).ok()?;
+            let mut best: Option<(i32, usize, String, String)> = None;
+            let mut items: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            let mut scanned = 0usize;
+            while scanned < 1024
+                && enumerator.Next(&mut items, Some(&mut fetched)).is_ok()
+                && fetched == 1
+            {
+                scanned += 1;
+                let Some(item) = items[0].take() else {
+                    break;
+                };
+                let Ok(disp_raw) = item.GetDisplayName(SIGDN_NORMALDISPLAY) else {
+                    continue;
+                };
+                let display = pwstr_to_string_and_free(disp_raw);
+                let mut score = score_name_match(&display, query_lower);
+                let Ok(parse_raw) = item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) else {
+                    continue;
+                };
+                let parsing = pwstr_to_string_and_free(parse_raw);
+                if parsing.is_empty() {
+                    continue;
+                }
+                if score < 60 {
+                    score = score.max(score_name_match(&parsing, query_lower));
+                }
+                if score < 60 {
+                    continue;
+                }
+                let len = display.len();
+                match &best {
+                    Some((bs, bl, _, _)) if *bs > score || (*bs == score && *bl <= len) => {}
+                    _ => best = Some((score, len, display, parsing)),
+                }
+                if score == 100 {
+                    break;
+                }
+            }
+            best.map(|(_, _, display, aumid)| (display, format!(r"shell:AppsFolder\{aumid}")))
+        })();
+        if did_init {
+            CoUninitialize();
+        }
+        found
+    }
+}
+
+fn match_running_window(
+    windows: &[EnumeratedWindow],
+    query_lower: &str,
+    aliases: &[&str],
+) -> Option<EnumeratedWindow> {
+    let mut best: Option<(i32, EnumeratedWindow)> = None;
+    for w in windows {
+        let proc_lower = w.process_name.to_ascii_lowercase();
+        let proc_stem = proc_lower.strip_suffix(".exe").unwrap_or(&proc_lower);
+        let mut score = 0;
+        if aliases.iter().any(|a| proc_lower == *a) {
+            score = score.max(100);
+        }
+        score = score.max(score_name_match(&w.title, query_lower));
+        score = score.max(score_name_match(proc_stem, query_lower));
+        score = score.max(score_name_match(&proc_lower, query_lower));
+        if score < 60 {
+            continue;
+        }
+        // Prefer visible/minimized over hidden_tray when scores tie.
+        let state_bonus = match w.state {
+            "visible" | "maximized" => 10,
+            "minimized" => 6,
+            "cloaked" => 4,
+            _ => 0,
+        };
+        let total = score + state_bonus;
+        if best.as_ref().is_none_or(|(bs, _)| total > *bs) {
+            best = Some((total, w.clone()));
+        }
+    }
+    best.map(|(_, w)| w)
+}
+
+pub(crate) async fn launch_app(a: Value, ctx: &ToolContext) -> Result<Value, String> {
+    let app_raw = a["app"]
+        .as_str()
+        .ok_or("Missing required 'app' parameter")?;
+    let args_raw = a["args"].as_str();
+    let req = validate_launch_request(app_raw, args_raw)?;
+    let focus_if_running = a["focus_if_running"].as_bool().unwrap_or(true);
+    let wait_ms = a["wait_ms"].as_u64().unwrap_or(2500).min(8000);
+
+    let detail = match &req {
+        LaunchRequest::MsSettingsUri(uri) => format!("Launch Settings URI '{uri}'"),
+        LaunchRequest::BuiltinAppUri(uri) => format!("Launch Windows app URI '{uri}'"),
+        LaunchRequest::App { name, args } => match args {
+            Some(ar) => format!("Launch app '{name}' with args '{ar}'"),
+            None => format!("Launch or reveal app '{name}'"),
+        },
+    };
+    if !confirm_desktop(ctx, "desktop_launch_app", &detail).await {
+        return Err("Desktop action declined".into());
+    }
+    control::claim("desktop", None, &format!("desktop_launch_app:{app_raw}"))?;
+    let _activity = crate::activity::input();
+
+    let (query_lower, aliases, uwp_uri_hint, direct_uri, direct_uri_via, launch_args) = match &req {
+        LaunchRequest::MsSettingsUri(uri) => (
+            "settings".to_string(),
+            &["systemsettings.exe"][..],
+            None,
+            Some(uri.clone()),
+            "ms_settings_uri",
+            None,
+        ),
+        LaunchRequest::BuiltinAppUri(uri) => {
+            let uri_lower = uri.to_ascii_lowercase();
+            let (q, al) = SAFE_BUILTIN_APP_URIS
+                .iter()
+                .find(|(prefix, _, _)| uri_lower.starts_with(prefix))
+                .map(|(_, q, al)| ((*q).to_string(), *al))
+                .unwrap_or_else(|| (uri_lower, &[][..]));
+            (q, al, None, Some(uri.clone()), "builtin_app_uri", None)
+        }
+        LaunchRequest::App { name, args } => {
+            let lower = name.to_ascii_lowercase();
+            let (aliases, uri_hint) = known_app_aliases(&lower);
+            (
+                lower,
+                aliases,
+                uri_hint,
+                None,
+                "ms_settings_uri",
+                args.clone(),
+            )
+        }
+    };
+
+    // Snapshot windows before any launch so we can detect newly opened windows.
+    let (before_windows, _) = enumerate_windows_raw(None, true, true);
+    let before_visible_hwnds: HashSet<usize> = before_windows
+        .iter()
+        .filter(|w| w.state != "hidden_tray")
+        .map(|w| w.hwnd_raw)
+        .collect();
+
+    // (a) Check running windows (including minimized & hidden_tray) when focus_if_running == true.
+    let mut fallback_running_exe: Option<PathBuf> = None;
+    if focus_if_running && direct_uri.is_none() {
+        if let Some(running) = match_running_window(&before_windows, &query_lower, aliases) {
+            if running.state == "hidden_tray" {
+                // Prefer safe single-instance exe relaunch BEFORE raw ShowWindow(SW_SHOW) so
+                // tray-minimized MFC/Qt/Electron apps open their real window instead of a blank frame.
+                let relaunch_wait = wait_ms.min(2500).max(800);
+                let relaunch = try_relaunch_hidden_tray_app(
+                    running.pid,
+                    &running.process_name,
+                    &before_visible_hwnds,
+                    relaunch_wait,
+                )
+                .await?;
+                if let Some((exe, Some(found))) = relaunch {
+                    let found_raw = found.hwnd_raw;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        activate_window(HWND(found_raw as *mut _))
+                    })
+                    .await;
+                    capture::invalidate();
+                    let win = register_hwnd(found.hwnd(), ctx)?;
+                    return Ok(json!({
+                        "success": true,
+                        "app": app_raw,
+                        "already_running": true,
+                        "window_found": true,
+                        "launched_via": "single_instance_relaunch",
+                        "target": exe,
+                        "window_id": win.id,
+                        "title": window_title(win.handle()),
+                        "process_name": found.process_name,
+                        "pid": found.pid,
+                        "state": window_state(win.handle()),
+                        "elevated": found.elevated,
+                        "rect": window_rect(win.handle()),
+                    }));
+                }
+
+                // Fallback: try raw ShowWindow + activate_window ONLY if it yields a verified
+                // non-empty visible window rect (rejecting blank/0x0 MFC/Afx frames).
+                let hwnd_raw = running.hwnd_raw;
+                let reveal_ok = tokio::task::spawn_blocking(move || {
+                    let h = HWND(hwnd_raw as *mut _);
+                    activate_window(h)?;
+                    verify_revealed_hidden_window(h)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .is_ok();
+                if reveal_ok {
+                    capture::invalidate();
+                    let win = register_hwnd(running.hwnd(), ctx)?;
+                    return Ok(json!({
+                        "success": true,
+                        "app": app_raw,
+                        "already_running": true,
+                        "window_found": true,
+                        "launched_via": "revealed_tray_window",
+                        "window_id": win.id,
+                        "title": window_title(win.handle()),
+                        "process_name": running.process_name,
+                        "pid": running.pid,
+                        "state": window_state(win.handle()),
+                        "elevated": running.elevated,
+                        "rect": window_rect(win.handle()),
+                    }));
+                }
+
+                if let Some((exe, None)) = relaunch {
+                    capture::invalidate();
+                    let mut out = json!({
+                        "success": true,
+                        "app": app_raw,
+                        "already_running": true,
+                        "window_found": false,
+                        "launched_via": "single_instance_relaunch",
+                        "target": exe,
+                        "process_name": running.process_name,
+                        "pid": running.pid,
+                        "elevated": running.elevated,
+                        "note": "App is running hidden in the system tray and did not open a visible window after relaunch. Call desktop_list_windows(include_hidden_tray=true) to inspect tray_icons and click its tray icon directly.",
+                    });
+                    if running.elevated && !current_process_elevated() {
+                        out["note"] = json!(
+                            "App is running elevated (Administrator) in the system tray while Gestu is not. Call desktop_list_windows(include_hidden_tray=true) to inspect tray_icons or run Gestu as Administrator."
+                        );
+                    }
+                    return Ok(out);
+                }
+
+                if running.elevated && !current_process_elevated() {
+                    let win = register_hwnd(running.hwnd(), ctx)?;
+                    return Ok(json!({
+                        "success": true,
+                        "app": app_raw,
+                        "already_running": true,
+                        "window_found": false,
+                        "launched_via": "running_elevated_tray",
+                        "window_id": win.id,
+                        "title": running.title,
+                        "process_name": running.process_name,
+                        "pid": running.pid,
+                        "state": running.state,
+                        "elevated": true,
+                        "rect": running.rect,
+                        "note": "App is already running elevated (Administrator) in the system tray while Gestu is not. Call desktop_list_windows(include_hidden_tray=true) to inspect tray_icons or run Gestu as Administrator.",
+                    }));
+                }
+
+                if let Some(p) = process_path_for_pid(running.pid) {
+                    let pb = PathBuf::from(p);
+                    if pb.is_file() {
+                        fallback_running_exe = Some(pb);
+                    }
+                }
+            } else {
+                let hwnd_raw = running.hwnd_raw;
+                let act_res =
+                    tokio::task::spawn_blocking(move || activate_window(HWND(hwnd_raw as *mut _)))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                if act_res.is_ok() {
+                    capture::invalidate();
+                    let win = register_hwnd(running.hwnd(), ctx)?;
+                    return Ok(json!({
+                        "success": true,
+                        "app": app_raw,
+                        "already_running": true,
+                        "window_found": true,
+                        "launched_via": "focused_running_window",
+                        "window_id": win.id,
+                        "title": window_title(win.handle()),
+                        "process_name": running.process_name,
+                        "pid": running.pid,
+                        "state": window_state(win.handle()),
+                        "elevated": running.elevated,
+                        "rect": window_rect(win.handle()),
+                    }));
+                }
+                if running.elevated && !current_process_elevated() {
+                    let win = register_hwnd(running.hwnd(), ctx)?;
+                    return Ok(json!({
+                        "success": true,
+                        "app": app_raw,
+                        "already_running": true,
+                        "launched_via": "running_elevated_window",
+                        "window_id": win.id,
+                        "title": running.title,
+                        "process_name": running.process_name,
+                        "pid": running.pid,
+                        "state": running.state,
+                        "elevated": true,
+                        "rect": running.rect,
+                        "note": "App is already running elevated (Administrator) while Gestu is not. Windows UIPI blocks focusing elevated windows automatically; ask the user or run Gestu as Administrator.",
+                    }));
+                }
+            }
+        }
+    }
+
+    // Resolve and launch via fast deterministic order: (b) -> (c) -> (d) -> (e) -> (f).
+    let app_name_owned = match &req {
+        LaunchRequest::MsSettingsUri(u) | LaunchRequest::BuiltinAppUri(u) => u.clone(),
+        LaunchRequest::App { name, .. } => name.clone(),
+    };
+    let query_for_launch = query_lower.clone();
+    let args_for_launch = launch_args.clone();
+    let aliases_vec: Vec<&'static str> = aliases.to_vec();
+
+    let (launched_via, launched_target) = tokio::task::spawn_blocking(move || -> Result<(&'static str, String), String> {
+        // (b) ms-settings:/builtin app URI or direct existing file path
+        if let Some(uri) = direct_uri {
+            shell_execute_open(&uri, None)?;
+            return Ok((direct_uri_via, uri));
+        }
+        let direct_path = Path::new(&app_name_owned);
+        if direct_path.is_file() {
+            validate_resolved_launch_target(&app_name_owned, args_for_launch.as_deref())?;
+            shell_execute_open(&app_name_owned, args_for_launch.as_deref())?;
+            return Ok(("direct_path", app_name_owned));
+        }
+        // Single-instance tray app relaunch fallback from step (a)
+        if let Some(exe) = fallback_running_exe {
+            let s = exe.display().to_string();
+            validate_resolved_launch_target(&s, args_for_launch.as_deref())?;
+            shell_execute_open(&s, args_for_launch.as_deref())?;
+            return Ok(("single_instance_relaunch", s));
+        }
+        // (c) Start Menu .lnk scan (ONLY the two Start Menu Programs dirs)
+        if let Some(lnk) = scan_start_menu_lnk(&query_for_launch) {
+            let s = lnk.display().to_string();
+            validate_resolved_launch_target(&s, args_for_launch.as_deref())?;
+            shell_execute_open(&s, args_for_launch.as_deref())?;
+            return Ok(("start_menu_shortcut", s));
+        }
+        // (d) Registry App Paths
+        if let Some(reg_path) = lookup_app_paths_registry(&app_name_owned, &aliases_vec) {
+            let s = reg_path.display().to_string();
+            validate_resolved_launch_target(&s, args_for_launch.as_deref())?;
+            shell_execute_open(&s, args_for_launch.as_deref())?;
+            return Ok(("app_paths_registry", s));
+        }
+        // (e) PATH / System32 lookup
+        if let Some(path_exe) = lookup_on_path(&app_name_owned, &aliases_vec) {
+            let s = path_exe.display().to_string();
+            validate_resolved_launch_target(&s, args_for_launch.as_deref())?;
+            shell_execute_open(&s, args_for_launch.as_deref())?;
+            return Ok(("path_lookup", s));
+        }
+        // (f) Built-in UWP URI hint or shell:AppsFolder lookup
+        if let Some(uri) = uwp_uri_hint {
+            shell_execute_open(uri, None)?;
+            return Ok(("uwp_uri", uri.to_string()));
+        }
+        if let Some((_display, apps_target)) = lookup_uwp_apps_folder(&query_for_launch) {
+            shell_execute_open(&apps_target, None)?;
+            return Ok(("uwp_apps_folder", apps_target));
+        }
+        Err(format!(
+            "Could not find application '{app_name_owned}' in running windows, Start Menu, App Paths, PATH, or AppsFolder."
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // Poll up to wait_ms for the new or revealed window to appear.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    let mut appeared: Option<EnumeratedWindow> = None;
+    loop {
+        control::check()?;
+        let (now_windows, _) = enumerate_windows_raw(None, true, false);
+        // Priority 1: a newly visible window matching the app name/aliases
+        if let Some(matched) = now_windows.iter().find(|w| {
+            !before_visible_hwnds.contains(&w.hwnd_raw)
+                && match_running_window(std::slice::from_ref(w), &query_lower, aliases).is_some()
+        }) {
+            appeared = Some(matched.clone());
+            break;
+        }
+        // Priority 2: any newly appeared top-level non-Gestu visible window
+        let self_pid = std::process::id();
+        if let Some(new_win) = now_windows.iter().find(|w| {
+            w.pid != self_pid
+                && !before_visible_hwnds.contains(&w.hwnd_raw)
+                && w.state != "minimized"
+                && w.state != "cloaked"
+        }) {
+            appeared = Some(new_win.clone());
+            break;
+        }
+        // Priority 3: an existing matching window that became foreground
+        let fg_raw = unsafe { GetForegroundWindow().0 as usize };
+        if let Some(fg_match) = now_windows.iter().find(|w| {
+            w.hwnd_raw == fg_raw
+                && match_running_window(std::slice::from_ref(w), &query_lower, aliases).is_some()
+        }) {
+            appeared = Some(fg_match.clone());
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+
+    capture::invalidate();
+    if let Some(found) = appeared {
+        let win = register_hwnd(found.hwnd(), ctx)?;
+        Ok(json!({
+            "success": true,
+            "app": app_raw,
+            "already_running": false,
+            "window_found": true,
+            "launched_via": launched_via,
+            "target": launched_target,
+            "window_id": win.id,
+            "title": found.title,
+            "process_name": found.process_name,
+            "pid": found.pid,
+            "state": found.state,
+            "elevated": found.elevated,
+            "rect": found.rect,
+        }))
+    } else {
+        Ok(json!({
+            "success": true,
+            "app": app_raw,
+            "already_running": false,
+            "window_found": false,
+            "launched_via": launched_via,
+            "target": launched_target,
+            "note": "Launch succeeded, but no matching top-level window appeared within wait_ms. Call desktop_list_windows(include_hidden_tray=true) shortly.",
+        }))
+    }
+}
+
+// --- Cached BFS UI Automation & Target Clicking -----------------------------
+
 fn delta(prev: &Snapshot, next: &Snapshot) -> Option<Value> {
-    if prev.truncated || next.truncated || prev.depth != next.depth || prev.limit != next.limit {
+    if prev.truncated
+        || next.truncated
+        || prev.depth != next.depth
+        || prev.limit != next.limit
+        || prev.filter_sig != next.filter_sig
+    {
         return None;
     }
     let updates: Vec<_> = next
@@ -191,30 +3161,76 @@ fn delta(prev: &Snapshot, next: &Snapshot) -> Option<Value> {
     Some(json!({"since":prev.id,"replace":updates,"length":next.controls.len()}))
 }
 
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 pub async fn read(win: &Window, a: &Value, remember: bool) -> Result<Value, String> {
-    let depth = a["max_depth"].as_u64().unwrap_or(5).clamp(1, 8) as usize;
-    let limit = a["max_elements"].as_u64().unwrap_or(100).clamp(10, 250) as usize;
+    let opts = UiTreeOptions::from_args(a);
+    let filter_sig = opts.filter_signature();
+    let depth = opts.max_depth;
+    let limit = opts.max_elements;
     let w = win.clone();
-    let job = tokio::task::spawn_blocking(move || inspect_ui_tree(w.handle(), depth, limit));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _guard = CancelOnDrop(cancel.clone());
+    let cancel_worker = cancel.clone();
+    let opts_worker = opts.clone();
+    let job = tokio::task::spawn_blocking(move || {
+        inspect_ui_tree(w.handle(), &opts_worker, &cancel_worker)
+    });
     let mut result = tokio::time::timeout(Duration::from_secs(4), job)
         .await
-        .map_err(|_| "UI Automation provider timed out")?
+        .map_err(|_| {
+            cancel.store(true, Ordering::Release);
+            "UI Automation provider timed out".to_string()
+        })?
         .map_err(|e| e.to_string())?;
     control::check()?;
-    win.check()?;
+    win.check_exists()?;
+    let state = window_state(win.handle());
     if result["success"] != true {
-        return Err(result["error"]
+        let base = result["error"]
             .as_str()
             .unwrap_or("Tree unavailable")
-            .into());
+            .to_string();
+        if matches!(state, "minimized" | "hidden_tray" | "cloaked") {
+            return Err(format!(
+                "Window (window_id='{}') is currently {state} ({base}). Call desktop_window(window_id='{}', action='restore') first, then inspect desktop_ui_tree again.",
+                win.id, win.id
+            ));
+        }
+        return Err(base);
     }
     result["window_id"] = json!(win.id);
+    result["window_state"] = json!(state);
+    if matches!(state, "minimized" | "hidden_tray" | "cloaked") {
+        result["note"] = json!(format!(
+            "Window is currently {state} (window_id='{}'), so UI Automation controls may be incomplete or offscreen. Call desktop_window(window_id='{}', action='restore') first to interact with its UI.",
+            win.id, win.id
+        ));
+    }
+    let elevated = is_pid_elevated(win.pid);
+    if elevated {
+        result["elevated"] = json!(true);
+        if !current_process_elevated()
+            && result["controls"].as_array().is_some_and(|c| c.len() <= 3)
+            && result.get("note").is_none()
+        {
+            result["note"] = json!(
+                "Target window is running elevated (Administrator) while Gestu is not. Windows UIPI restricts UI Automation access to elevated windows."
+            );
+        }
+    }
     if remember {
         let next = Snapshot {
             id: token(),
             controls: result["controls"].as_array().unwrap().clone(),
             depth,
             limit,
+            filter_sig,
             truncated: result["truncated"] == true,
         };
         let mut entries = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -243,16 +3259,13 @@ fn matches_label(name: &str, query: &str) -> bool {
                 && !name[i + q.len()..].starts_with(char::is_alphanumeric)
         })
 }
+
 fn unique(tree: &Value, target: &str, role: Option<&str>) -> Result<Value, String> {
-    if tree["truncated"] == true {
-        return Err("Large control tree. Inspect it and use a specific control.".into());
-    }
-    let mut found = tree["controls"]
-        .as_array()
-        .ok_or("No controls")?
+    let controls = tree["controls"].as_array().ok_or("No controls")?;
+    let matches: Vec<&Value> = controls
         .iter()
         .filter(|c| {
-            c["enabled"] == true
+            c["enabled"] != false
                 && c["type"] != "Window"
                 && c["type"] != "Pane"
                 && role.is_none_or(|r| {
@@ -261,8 +3274,9 @@ fn unique(tree: &Value, target: &str, role: Option<&str>) -> Result<Value, Strin
                         .is_some_and(|s| s.eq_ignore_ascii_case(r))
                 })
                 && c["name"].as_str().is_some_and(|s| matches_label(s, target))
-        });
-    let Some(one) = found.next() else {
+        })
+        .collect();
+    if matches.is_empty() {
         // Spoken labels often include a role. Prefer the literal phrase and
         // only relax it on a miss, restricting the new search to real buttons.
         if role.is_none() {
@@ -272,20 +3286,70 @@ fn unique(tree: &Value, target: &str, role: Option<&str>) -> Result<Value, Strin
                 }
             }
         }
-        return Err("No matching enabled control. Inspect desktop_ui_tree.".into());
-    };
-    if found.next().is_some() {
-        return Err("Ambiguous control. Specify its full label or role.".into());
+        return Err("No matching enabled control. Inspect desktop_ui_tree with query.".into());
     }
-    Ok(one.clone())
+    if matches.len() > 1 {
+        // If exactly one match is an exact case-insensitive match, prefer it cleanly.
+        let target_trimmed = target.trim();
+        let exact: Vec<&Value> = matches
+            .iter()
+            .copied()
+            .filter(|c| {
+                c["name"]
+                    .as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(target_trimmed))
+            })
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0].clone());
+        }
+        let sample: Vec<String> = matches
+            .iter()
+            .take(5)
+            .map(|c| {
+                format!(
+                    "'{}' ({})",
+                    c["name"].as_str().unwrap_or(""),
+                    c["type"].as_str().unwrap_or("Control")
+                )
+            })
+            .collect();
+        return Err(format!(
+            "Ambiguous control ({} matches: {}). Specify its full label or role.",
+            matches.len(),
+            sample.join(", ")
+        ));
+    }
+    Ok(matches[0].clone())
 }
+
 pub(super) async fn refresh_point(win: &Window, a: &Value) -> Result<(i32, i32), String> {
-    let tree = read(win, &json!({"max_depth":8,"max_elements":250}), false).await?;
-    let c = unique(
-        &tree,
-        a["target"].as_str().ok_or("Expected target label")?,
-        a["role"].as_str(),
-    )?;
+    let target_label = a["target"].as_str().ok_or("Expected target label")?;
+    let role = a["role"].as_str();
+    // Use filtered BFS search so large control trees (Task Manager, Electron, browsers)
+    // find the requested control cleanly without failing on unrelated rows.
+    let search_query = if role.is_none() {
+        target_label
+            .trim()
+            .rsplit_once(' ')
+            .filter(|(name, kind)| kind.eq_ignore_ascii_case("button") && !name.trim().is_empty())
+            .map(|(name, _)| name.trim())
+            .unwrap_or(target_label.trim())
+    } else {
+        target_label.trim()
+    };
+    let mut query_args = json!({
+        "max_depth": 14,
+        "max_elements": 200,
+        "query": search_query,
+        "interactive_only": false,
+        "include_offscreen": false,
+    });
+    if let Some(r) = role {
+        query_args["control_types"] = json!([r]);
+    }
+    let tree = read(win, &query_args, false).await?;
+    let c = unique(&tree, target_label, role)?;
     let coord = |k: &str| {
         c[k].as_i64()
             .and_then(|n| i32::try_from(n).ok())
@@ -293,13 +3357,22 @@ pub(super) async fn refresh_point(win: &Window, a: &Value) -> Result<(i32, i32),
     };
     Ok((coord("click_x")?, coord("click_y")?))
 }
+
 pub async fn click(mut a: Value, ctx: &ToolContext) -> Result<Value, String> {
     if (a.get("target").is_some() || a.get("expect_text").is_some())
         && !ctx.settings.is_tool_enabled("desktop_ui_tree", true)
     {
         return Err("UI inspection disabled".into());
     }
-    let win = select(&a, ctx)?;
+    let explicit_window = a.get("window_id").is_some()
+        || a.get("window_title").is_some()
+        || a.get("process_name").is_some();
+    let reveal = a["reveal"].as_bool().unwrap_or(explicit_window);
+    let win = if reveal {
+        select_any(&a, ctx)?
+    } else {
+        select(&a, ctx)?
+    };
     if a.get("target").is_some() {
         if a.get("frame_id").is_some()
             || a.get("x").is_some()
@@ -309,9 +3382,14 @@ pub async fn click(mut a: Value, ctx: &ToolContext) -> Result<Value, String> {
         {
             return Err("Use a target label or coordinates separately".into());
         }
-        let (x, y) = refresh_point(&win, &a).await?;
-        a["x"] = json!(x);
-        a["y"] = json!(y);
+        // Only resolve UIA coordinates pre-approval when the window is currently visible & restored;
+        // if it's minimized/hidden and reveal==true, input::run_bound restores it after approval
+        // and resolves the target point then.
+        if win.is_visible_and_restored() {
+            let (x, y) = refresh_point(&win, &a).await?;
+            a["x"] = json!(x);
+            a["y"] = json!(y);
+        }
     }
     let expect = if a.get("expect_text").is_some() {
         Some(
@@ -332,11 +3410,20 @@ pub async fn click(mut a: Value, ctx: &ToolContext) -> Result<Value, String> {
     }
     Ok(out)
 }
+
 pub async fn verify(out: &mut Value, w: &Window, text: &str, ms: u64) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms.max(100));
+    let query_args = json!({
+        "max_depth": 14,
+        "max_elements": 80,
+        "query": text,
+        "interactive_only": false,
+        "include_offscreen": true,
+    });
+    let text_lower = text.to_lowercase();
     let verified = tokio::time::timeout_at(deadline, async {
         loop {
-            let Ok(tree) = read(w, &Value::Null, false).await else {
+            let Ok(tree) = read(w, &query_args, false).await else {
                 return false;
             };
             if tree["controls"].as_array().is_some_and(|list| {
@@ -344,7 +3431,7 @@ pub async fn verify(out: &mut Value, w: &Window, text: &str, ms: u64) {
                     ["name", "value"].iter().any(|k| {
                         c[*k]
                             .as_str()
-                            .is_some_and(|s| s.to_lowercase().contains(&text.to_lowercase()))
+                            .is_some_and(|s| s.to_lowercase().contains(&text_lower))
                     })
                 })
             }) {
@@ -364,6 +3451,7 @@ pub async fn verify(out: &mut Value, w: &Window, text: &str, ms: u64) {
             json!("Action sent. Expected window text unconfirmed. Inspect before repeating.");
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,8 +3460,9 @@ mod tests {
         Snapshot {
             id: "base".into(),
             controls: rows,
-            depth: 5,
-            limit: 100,
+            depth: 6,
+            limit: 80,
+            filter_sig: "default".into(),
             truncated: false,
         }
     }
@@ -391,6 +3480,9 @@ mod tests {
         assert!(delta(&a, &b).is_none());
         b.truncated = false;
         b.limit = 20;
+        assert!(delta(&a, &b).is_none());
+        b.limit = 80;
+        b.filter_sig = "query=foo".into();
         assert!(delta(&a, &b).is_none());
         assert!(delta(&a, &snapshot(vec![json!(4), json!(5)])).is_none());
     }
@@ -415,7 +3507,7 @@ mod tests {
     }
 
     #[test]
-    fn local_resolution_needs_an_unambiguous_complete_word() {
+    fn local_resolution_needs_unambiguous_complete_word_and_allows_large_trees() {
         let mut t = json!({"controls":[
             {"type":"Button","name":"Go 174","enabled":true},
             {"type":"Button","name":"Go 1742","enabled":true},
@@ -426,9 +3518,306 @@ mod tests {
         for label in ["Go", "17", "174", ""] {
             assert!(unique(&t, label, None).is_err());
         }
+        // Filtered BFS search no longer hard-fails solely because truncated == true.
         t["truncated"] = json!(true);
-        assert!(unique(&t, "1742", None).is_err());
+        assert_eq!(unique(&t, "1742", None).unwrap()["name"], "Go 1742");
         assert!(matches_label("Grün • 591", "GRÜN"));
+    }
+
+    #[test]
+    fn snap_rect_computes_exact_work_area_quadrants_and_center() {
+        let work = [100, 40, 1800, 1000];
+        let cur = [200, 100, 900, 600];
+        assert_eq!(
+            compute_snap_rect(work, cur, "left").unwrap(),
+            [100, 40, 900, 1000]
+        );
+        assert_eq!(
+            compute_snap_rect(work, cur, "right").unwrap(),
+            [1000, 40, 900, 1000]
+        );
+        assert_eq!(
+            compute_snap_rect(work, cur, "top_left").unwrap(),
+            [100, 40, 900, 500]
+        );
+        assert_eq!(
+            compute_snap_rect(work, cur, "top_right").unwrap(),
+            [1000, 40, 900, 500]
+        );
+        assert_eq!(
+            compute_snap_rect(work, cur, "bottom_left").unwrap(),
+            [100, 540, 900, 500]
+        );
+        assert_eq!(
+            compute_snap_rect(work, cur, "bottom_right").unwrap(),
+            [1000, 540, 900, 500]
+        );
+        assert_eq!(
+            compute_snap_rect(work, cur, "center").unwrap(),
+            [550, 240, 900, 600]
+        );
+        // Negative secondary monitor origin works cleanly too.
+        assert_eq!(
+            compute_snap_rect([-1920, 0, 1920, 1040], [0, 0, 800, 600], "right").unwrap(),
+            [-960, 0, 960, 1040]
+        );
+        assert!(compute_snap_rect(work, cur, "diagonal").is_err());
+    }
+
+    #[test]
+    fn monitor_index_picks_greatest_overlap() {
+        let mons = vec![
+            MonitorRect {
+                index: 0,
+                primary: true,
+                rect: [0, 0, 1920, 1080],
+                work_rect: [0, 0, 1920, 1040],
+            },
+            MonitorRect {
+                index: 1,
+                primary: false,
+                rect: [1920, 0, 1920, 1080],
+                work_rect: [1920, 0, 1920, 1040],
+            },
+        ];
+        assert_eq!(monitor_index_for_rect(&mons, [100, 100, 800, 600]), 0);
+        assert_eq!(monitor_index_for_rect(&mons, [1800, 100, 800, 600]), 1);
+        assert_eq!(monitor_index_for_rect(&mons, [2000, 200, 500, 400]), 1);
+    }
+
+    #[test]
+    fn launch_request_validation_blocks_injection_and_allows_safe_apps_and_settings() {
+        assert_eq!(
+            validate_launch_request("ms-settings:display", None).unwrap(),
+            LaunchRequest::MsSettingsUri("ms-settings:display".into())
+        );
+        assert_eq!(
+            validate_launch_request("MSI Afterburner", None).unwrap(),
+            LaunchRequest::App {
+                name: "MSI Afterburner".into(),
+                args: None
+            }
+        );
+        assert_eq!(
+            validate_launch_request(r"C:\Windows\System32\notepad.exe", Some("notes.txt")).unwrap(),
+            LaunchRequest::App {
+                name: r"C:\Windows\System32\notepad.exe".into(),
+                args: Some("notes.txt".into())
+            }
+        );
+        // Shell metacharacters & injection attempts must be rejected.
+        for bad in [
+            "",
+            "notepad.exe & calc.exe",
+            "notepad.exe; whoami",
+            "notepad.exe | more",
+            "$(whoami)",
+            "`calc`",
+            "http://example.com",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "ms-settings:display/../../evil",
+            "ms-settings:display;whoami",
+        ] {
+            assert!(
+                validate_launch_request(bad, None).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+        assert!(validate_launch_request("ms-settings:sound", Some("extra")).is_err());
+        assert!(validate_launch_request("notepad", Some("foo & calc")).is_err());
+        assert!(validate_launch_request("cmd.exe", Some("/c whoami")).is_err());
+        assert!(validate_launch_request("powershell", Some("-Command ls")).is_err());
+
+        // UNC paths, NTFS ADS extra colons, script/batch files, and friendly shell names with args.
+        for bad_path in [
+            r"\\server\share\evil.exe",
+            "//server/share/evil.exe",
+            r"\\?\C:\Windows\System32\notepad.exe",
+            r"C:\Windows\System32\notepad.exe:evil",
+            r"C:\Tools:ads\app.exe",
+            r"C:\Temp\run.bat",
+            r"C:\Temp\run.CMD",
+            r"C:\Temp\script.ps1",
+            r"C:\Temp\payload.vbs",
+            r"C:\Temp\payload.vbe",
+            r"C:\Temp\payload.js",
+            r"C:\Temp\payload.jse",
+            r"C:\Temp\payload.hta",
+            r"C:\Temp\payload.wsf",
+            r"C:\Temp\payload.wsh",
+        ] {
+            assert!(
+                validate_launch_request(bad_path, None).is_err(),
+                "expected '{bad_path}' to be rejected"
+            );
+        }
+
+        for shell_name in [
+            "Command Prompt",
+            "Windows PowerShell",
+            "Windows PowerShell (x86)",
+            "Windows Terminal",
+            "terminal",
+            "wt",
+            "wsl",
+            "bash",
+        ] {
+            assert!(
+                validate_launch_request(shell_name, Some("/c whoami")).is_err(),
+                "expected shell host '{shell_name}' with args to be rejected"
+            );
+            assert!(
+                validate_launch_request(shell_name, None).is_ok(),
+                "expected opening '{shell_name}' without args to remain allowed"
+            );
+        }
+
+        // Re-validation on resolved Start Menu / App Paths / PATH targets catches shell hosts & scripts.
+        assert!(
+            validate_resolved_launch_target(
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\System Tools\Command Prompt.lnk",
+                Some("/c whoami")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_resolved_launch_target(
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Windows PowerShell\Windows PowerShell.lnk",
+                Some("-Command whoami")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_resolved_launch_target(r"C:\Windows\System32\cmd.exe", Some("/k dir"))
+                .is_err()
+        );
+        assert!(validate_resolved_launch_target(r"C:\Temp\helper.ps1", None).is_err());
+        assert!(validate_resolved_launch_target(r"\\evil\share\tool.exe", None).is_err());
+        assert!(
+            validate_resolved_launch_target(r"C:\Windows\System32\notepad.exe", Some("readme.txt"))
+                .is_ok()
+        );
+
+        // Built-in Windows app URI schemes are allowed without extra args and validated cleanly.
+        for uri in [
+            "calculator:",
+            "ms-photos:",
+            "ms-windows-store:",
+            "ms-windows-store://home",
+            "ms-clock:",
+            "ms-screenclip:",
+            "ms-paint:",
+        ] {
+            assert_eq!(
+                validate_launch_request(uri, None).unwrap(),
+                LaunchRequest::BuiltinAppUri(uri.into()),
+                "expected '{uri}' to be accepted"
+            );
+            assert!(
+                validate_launch_request(uri, Some("extra")).is_err(),
+                "expected '{uri}' with args to be rejected"
+            );
+        }
+        assert!(validate_launch_request("ms-photos:../evil", None).is_err());
+        assert!(validate_launch_request("ms-clock:foo?bar=1", None).is_err());
+    }
+
+    #[test]
+    fn dwm_border_compensation_aligns_side_by_side_windows_flush() {
+        // Typical Windows 10/11 7px left/right/bottom invisible border around a 960x1040 visible window.
+        let win_rect = [93, 40, 974, 1047];
+        let ext_rect = [100, 40, 960, 1040];
+        let insets = dwm_frame_insets_from_rects(win_rect, ext_rect);
+        assert_eq!(insets, [7, 0, 7, 7]);
+
+        let left_snap = compensate_dwm_rect([0, 0, 960, 1040], insets);
+        assert_eq!(left_snap, [-7, 0, 974, 1047]);
+        let right_snap = compensate_dwm_rect([960, 0, 960, 1040], insets);
+        assert_eq!(right_snap, [953, 0, 974, 1047]);
+
+        // Visible right edge of left window == visible left edge of right window (0px gap!).
+        let left_visible_right = left_snap[0] + left_snap[2] - insets[2];
+        let right_visible_left = right_snap[0] + insets[0];
+        assert_eq!(left_visible_right, 960);
+        assert_eq!(right_visible_left, 960);
+
+        // Bogus / negative / excessive insets safely fall back to zero.
+        assert_eq!(
+            dwm_frame_insets_from_rects([0, 0, 500, 500], [-5, 0, 510, 500]),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            dwm_frame_insets_from_rects([0, 0, 500, 500], [50, 0, 400, 500]),
+            [0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn overlay_style_and_tray_control_classification_and_rect_guards_work() {
+        assert!(is_noactivate_overlay_style(
+            WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0
+        ));
+        assert!(!is_noactivate_overlay_style(WS_EX_APPWINDOW.0));
+
+        assert!(!has_meaningful_window_rect([0, 0, 0, 0]));
+        assert!(!has_meaningful_window_rect([100, 100, 32, 20]));
+        assert!(has_meaningful_window_rect([100, 100, 400, 300]));
+
+        // Taskbar app icons must NOT pollute tray_icons.
+        assert_eq!(
+            classify_tray_control("Google Chrome", "Appid: Chrome", "", "Button", false, false),
+            None
+        );
+        assert_eq!(
+            classify_tray_control("Start", "StartButton", "", "Button", false, false),
+            None
+        );
+        // Overflow chevron is surfaced cleanly.
+        assert_eq!(
+            classify_tray_control(
+                "Show Hidden Icons",
+                "SystemTrayIcon",
+                "SystemTray.NormalButton",
+                "Button",
+                false,
+                false
+            ),
+            Some("overflow_chevron")
+        );
+        // Localized Win10/ExplorerPatcher chevron (control ID 1502 inside TrayNotifyWnd) works too.
+        assert_eq!(
+            classify_tray_control(
+                "Infobereich-Chevron",
+                "1502",
+                "Button",
+                "Button",
+                true,
+                false
+            ),
+            Some("overflow_chevron")
+        );
+        // Win11 XAML notification item and Win10 TrayNotifyWnd button are surfaced.
+        assert_eq!(
+            classify_tray_control(
+                "MSI Afterburner",
+                "NotifyItemIcon",
+                "",
+                "Button",
+                false,
+                false
+            ),
+            Some("taskbar")
+        );
+        assert_eq!(
+            classify_tray_control("Discord", "", "", "Button", true, false),
+            Some("taskbar")
+        );
+        // Open overflow popup buttons are surfaced with location="overflow".
+        assert_eq!(
+            classify_tray_control("Steam", "", "", "Button", true, true),
+            Some("overflow")
+        );
     }
 
     #[tokio::test]
@@ -441,6 +3830,14 @@ mod tests {
         );
         assert!(select(&json!({"window_id":"unknown"}), &ctx).is_err());
         assert!(select(&json!({"window_title":"","window_id":"unknown"}), &ctx).is_err());
+        assert!(select(&json!({"process_name":""}), &ctx).is_err());
+        assert!(
+            select_any(
+                &json!({"window_id":"unknown","process_name":"notepad"}),
+                &ctx
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

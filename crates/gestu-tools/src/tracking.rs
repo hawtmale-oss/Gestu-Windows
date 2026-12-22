@@ -3,12 +3,9 @@
 use image::RgbImage;
 use std::sync::Arc;
 
+#[inline]
 fn distance(a: [u8; 3], b: [u8; 3]) -> u32 {
-    a.into_iter()
-        .zip(b)
-        .map(|(a, b)| a.abs_diff(b) as u32)
-        .sum::<u32>()
-        / 3
+    (a[0].abs_diff(b[0]) as u32 + a[1].abs_diff(b[1]) as u32 + a[2].abs_diff(b[2]) as u32) / 3
 }
 
 /// Ignore compression noise. A small changed label or an edge still counts.
@@ -31,10 +28,17 @@ pub fn delta(a: &RgbImage, b: &RgbImage) -> Option<[u32; 4]> {
     if a.dimensions() != b.dimensions() {
         return Some([0, 0, b.width(), b.height()]);
     }
+    let a_raw = a.as_raw();
+    let b_raw = b.as_raw();
+    let row_stride = w as usize * 3;
     let (mut l, mut t, mut r, mut d) = (w, h, 0, 0);
     for y in (0..h).step_by(2) {
+        let row_off = y as usize * row_stride;
         for x in (0..w).step_by(2) {
-            if distance(a.get_pixel(x, y).0, b.get_pixel(x, y).0) > 22 {
+            let i = row_off + x as usize * 3;
+            let pa = [a_raw[i], a_raw[i + 1], a_raw[i + 2]];
+            let pb = [b_raw[i], b_raw[i + 1], b_raw[i + 2]];
+            if distance(pa, pb) > 22 {
                 l = l.min(x);
                 t = t.min(y);
                 r = r.max(x + 1);
@@ -43,6 +47,132 @@ pub fn delta(a: &RgbImage, b: &RgbImage) -> Option<[u32; 4]> {
         }
     }
     (r > l && d > t).then(|| [l, t, r - l, d - t])
+}
+
+/// Compact RGB thumbnail for fast raw-pixel change detection before JPEG encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Thumbnail {
+    pub width: u32,
+    pub height: u32,
+    pub src_width: u32,
+    pub src_height: u32,
+    rgb: Vec<u8>,
+}
+
+impl Thumbnail {
+    const MAX_DIM: u32 = 240;
+
+    fn dims(src_width: u32, src_height: u32) -> Option<(u32, u32)> {
+        if src_width == 0 || src_height == 0 {
+            return None;
+        }
+        let max_side = src_width.max(src_height);
+        if max_side <= Self::MAX_DIM {
+            Some((src_width, src_height))
+        } else {
+            let scale = Self::MAX_DIM as f64 / max_side as f64;
+            let tw = ((src_width as f64 * scale).round() as u32).clamp(1, Self::MAX_DIM);
+            let th = ((src_height as f64 * scale).round() as u32).clamp(1, Self::MAX_DIM);
+            Some((tw, th))
+        }
+    }
+
+    pub fn from_bgra(bgra: &[u8], src_width: u32, src_height: u32) -> Option<Self> {
+        let expected = (src_width as usize)
+            .checked_mul(src_height as usize)?
+            .checked_mul(4)?;
+        if bgra.len() < expected {
+            return None;
+        }
+        let (tw, th) = Self::dims(src_width, src_height)?;
+        let x_offs: Vec<usize> = (0..tw)
+            .map(|x| ((u64::from(x) * u64::from(src_width)) / u64::from(tw)) as usize * 4)
+            .collect();
+        let row_bytes = src_width as usize * 4;
+        let mut rgb = Vec::with_capacity(tw as usize * th as usize * 3);
+        for y in 0..th {
+            let sy = ((u64::from(y) * u64::from(src_height)) / u64::from(th)) as usize;
+            let row = &bgra[sy * row_bytes..(sy + 1) * row_bytes];
+            for &xo in &x_offs {
+                rgb.push(row[xo + 2]);
+                rgb.push(row[xo + 1]);
+                rgb.push(row[xo]);
+            }
+        }
+        Some(Self {
+            width: tw,
+            height: th,
+            src_width,
+            src_height,
+            rgb,
+        })
+    }
+
+    pub fn from_rgb(img: &RgbImage) -> Option<Self> {
+        let (src_width, src_height) = img.dimensions();
+        let (tw, th) = Self::dims(src_width, src_height)?;
+        let raw = img.as_raw();
+        let x_offs: Vec<usize> = (0..tw)
+            .map(|x| ((u64::from(x) * u64::from(src_width)) / u64::from(tw)) as usize * 3)
+            .collect();
+        let row_bytes = src_width as usize * 3;
+        let mut rgb = Vec::with_capacity(tw as usize * th as usize * 3);
+        for y in 0..th {
+            let sy = ((u64::from(y) * u64::from(src_height)) / u64::from(th)) as usize;
+            let row = &raw[sy * row_bytes..(sy + 1) * row_bytes];
+            for &xo in &x_offs {
+                rgb.push(row[xo]);
+                rgb.push(row[xo + 1]);
+                rgb.push(row[xo + 2]);
+            }
+        }
+        Some(Self {
+            width: tw,
+            height: th,
+            src_width,
+            src_height,
+            rgb,
+        })
+    }
+
+    /// Compare two thumbnails, ignoring isolated single-pixel jitter/caret flicker,
+    /// and returning the changed bounding box mapped back into `other`'s source pixel space.
+    pub fn delta(&self, other: &Thumbnail) -> Option<[u32; 4]> {
+        if (self.width, self.height) != (other.width, other.height)
+            || (self.src_width, self.src_height) != (other.src_width, other.src_height)
+        {
+            return Some([0, 0, other.src_width, other.src_height]);
+        }
+        let total = (self.width as usize) * (self.height as usize);
+        let min_changed = (total / 10_000).clamp(2, 4);
+        let (mut l, mut t, mut r, mut d) = (self.width, self.height, 0u32, 0u32);
+        let mut count = 0usize;
+        for y in 0..self.height {
+            let row_off = y as usize * self.width as usize * 3;
+            for x in 0..self.width {
+                let i = row_off + x as usize * 3;
+                let pa = [self.rgb[i], self.rgb[i + 1], self.rgb[i + 2]];
+                let pb = [other.rgb[i], other.rgb[i + 1], other.rgb[i + 2]];
+                if distance(pa, pb) > 22 {
+                    count += 1;
+                    l = l.min(x);
+                    t = t.min(y);
+                    r = r.max(x + 1);
+                    d = d.max(y + 1);
+                }
+            }
+        }
+        if count < min_changed || r <= l || d <= t {
+            return None;
+        }
+        let sx = other.src_width as f64 / self.width as f64;
+        let sy = other.src_height as f64 / self.height as f64;
+        let sl = ((l as f64 * sx).floor() as u32).min(other.src_width.saturating_sub(1));
+        let st = ((t as f64 * sy).floor() as u32).min(other.src_height.saturating_sub(1));
+        let sr = ((r as f64 * sx).ceil() as u32).clamp(sl + 1, other.src_width);
+        let sd = ((d as f64 * sy).ceil() as u32).clamp(st + 1, other.src_height);
+        Some([sl, st, sr - sl, sd - st])
+    }
 }
 
 pub struct Lock {
@@ -218,5 +348,54 @@ mod tests {
         b[..200].fill(104);
         assert!(changed(&a, &b, 4));
         assert!(changed(&a, &b[18..], 4));
+    }
+    #[test]
+    fn thumbnail_matches_bgra_and_rgb_and_filters_caret_flicker() {
+        let (w, h) = (1280u32, 800u32);
+        let rgb = RgbImage::from_fn(w, h, |x, y| {
+            Rgb([(x % 251) as u8, (y % 239) as u8, ((x + y) % 199) as u8])
+        });
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for px in rgb.pixels() {
+            bgra.push(px[2]);
+            bgra.push(px[1]);
+            bgra.push(px[0]);
+            bgra.push(255);
+        }
+        let t_rgb = Thumbnail::from_rgb(&rgb).unwrap();
+        let t_bgra = Thumbnail::from_bgra(&bgra, w, h).unwrap();
+        assert_eq!(t_rgb, t_bgra);
+        assert!(t_rgb.delta(&t_bgra).is_none());
+
+        // Single-pixel flicker / tiny 1px caret stays below threshold.
+        let mut caret = bgra.clone();
+        for dy in 0..10 {
+            let off = ((100 + dy) * w as usize + 100) * 4;
+            caret[off] = 255;
+            caret[off + 1] = 255;
+            caret[off + 2] = 255;
+        }
+        let t_caret = Thumbnail::from_bgra(&caret, w, h).unwrap();
+        assert!(t_bgra.delta(&t_caret).is_none());
+
+        // A real button/label update (60x24 box) triggers delta with mapped source bounds.
+        let mut updated = bgra.clone();
+        for y in 200..224 {
+            for x in 400..460 {
+                let off = (y * w as usize + x) * 4;
+                updated[off] = 10;
+                updated[off + 1] = 240;
+                updated[off + 2] = 250;
+            }
+        }
+        let t_updated = Thumbnail::from_bgra(&updated, w, h).unwrap();
+        let region = t_bgra.delta(&t_updated).expect("real UI change detected");
+        assert!(region[0] <= 410 && region[0] + region[2] >= 450);
+        assert!(region[1] <= 206 && region[1] + region[3] >= 218);
+
+        // Resized surface always reports a change covering the new dimensions.
+        let smaller = vec![80u8; 640 * 480 * 4];
+        let t_small = Thumbnail::from_bgra(&smaller, 640, 480).unwrap();
+        assert_eq!(t_bgra.delta(&t_small), Some([0, 0, 640, 480]));
     }
 }

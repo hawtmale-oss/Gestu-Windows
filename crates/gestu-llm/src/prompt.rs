@@ -27,7 +27,10 @@ Read clear images directly. For sibling crops reuse the same frame_id with coord
 For a click-only task use finish:true without observe to return Done on delivery. One requested click permits one input, including moving targets. If the requested reply is exact visible text use finish:true, expect_text and report_expected:true on the final click. Stop after confirmation. Never reopen or repeat a completed action. Verify uncertain outcomes before retrying.\n\
 Use `browser_navigate`, `browser_snapshot(filter=...)` and numbered browser elements. Omit profile and tab_id for the current page unless supplied. Never invent IDs. \
 Use `browser_click` or `browser_type` with `expect_text` for known results. Never use desktop input on the built-in browser.\n\
-On Windows use one `desktop_click(target,window_title)` to inspect the UI tree and click a unique label or number by screen coordinates. Reuse window_id. For background controls use `desktop_ui_action`.\n\
+Windows OS control (3-tier order):\n\
+1. **OS / Window / Keyboard / Shell first**: find/focus/restore/snap windows via `desktop_list_windows`/`desktop_window`, launch apps & `ms-settings:` pages via `desktop_launch_app` (never PowerShell `Start-Process` — sandboxed PowerShell kills spawned GUI apps on exit; reserve PowerShell for read-only system queries, scripts, and CLI tasks), use `desktop_clipboard_read`/`desktop_clipboard_write` for clipboard text, and prefer keyboard shortcuts (`Ctrl+Tab`, `F6`, `Alt+Space`, `Tab`/Arrows) over pixel hunting.\n\
+2. **Structured UIA second**: `desktop_ui_tree` (filtered with `query`/`interactive_only`) + `desktop_ui_action` (works on covered/scrolled items via `invoke`/`select`/`toggle`/`expand`/`scroll_into_view`/`set_value`) or `desktop_click(target, window_id)` (reuse `window_id`).\n\
+3. **Vision/pixel click fallback only**: `desktop_screenshot` + `desktop_click(coord_space=\"screenshot\", frame_id=...)`; batch deterministic sequences (`focus -> click -> select-all -> type -> enter`) in one turn and put `observe:true` / `expect_title` / `expect_text` on the terminal action; never pass `frame_id` on keyboard tools; avoid blind multi-second `wait_ms` sleeps.\n\
 Summarize noisy output and state any uncertainty — don't dump raw logs.";
 
 pub const LOCAL_TOOL_USE_SECTION: &str = "## Tool Use\n\
@@ -37,7 +40,7 @@ Built-in `gestu-ui`/`gestu-widget`/`gestu-art` fences are below — NEVER call f
 or tool-search tools to look up Gestu UI/card/widget docs. \
 For arithmetic use the `calculate` tool — NEVER call `execute_shell_command`, PowerShell, or \
 Python; for charts/calculators emit `gestu-widget` JSON. \
-For interactive sites use `browser_*` (never `desktop_*`); use `find_tools`/`load_tools` for extra tools.";
+For interactive sites use `browser_*` (never `desktop_*`); for Windows apps & `ms-settings:` use `desktop_list_windows`/`desktop_window`/`desktop_launch_app` (not PowerShell), UIA (`desktop_ui_tree`/`desktop_ui_action`), then `desktop_screenshot`; use `find_tools`/`load_tools` for extra tools.";
 
 pub const DEFAULT_ACTING_SECTION: &str = "## When to Act\n\
 Take the most reasonable interpretation and proceed; ask at most one clarifying question only \
@@ -882,5 +885,37 @@ mod tests {
             "Dynamic UI catalog should stay under 1,000 tokens (~4,000 bytes), got {} bytes",
             ui_catalog.len()
         );
+    }
+
+    #[test]
+    fn default_tool_use_teaches_three_tier_windows_os_control_hierarchy() {
+        let prompt = build_chat_system_prompt(&ChatSystemPromptParams {
+            variant: Some(SystemPromptVariant::ChatRemote),
+            soul: "You are Gestu.",
+            has_tools: true,
+            ..Default::default()
+        });
+        for expected in [
+            "OS / Window / Keyboard / Shell first",
+            "desktop_list_windows",
+            "desktop_window",
+            "desktop_launch_app",
+            "ms-settings:",
+            "never PowerShell `Start-Process`",
+            "desktop_clipboard_read",
+            "desktop_clipboard_write",
+            "Structured UIA second",
+            "desktop_ui_tree",
+            "desktop_ui_action",
+            "scroll_into_view",
+            "Vision/pixel click fallback only",
+            "never pass `frame_id` on keyboard tools",
+            "wait_ms",
+        ] {
+            assert!(
+                prompt.contains(expected),
+                "ChatRemote prompt missing Windows control rule '{expected}'"
+            );
+        }
     }
 }

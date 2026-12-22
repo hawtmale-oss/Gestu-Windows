@@ -29,6 +29,14 @@ pub fn humanize_tool_name(name: &str) -> String {
         "browser_eval" => "inspecting the page",
         "desktop_screenshot" => "checking the screen",
         "desktop_ui_tree" => "inspecting the window",
+        "desktop_ui_action" => "interacting with a control",
+        "desktop_list_windows" => "checking open windows",
+        "desktop_active_window" => "checking the active window",
+        "desktop_window" => "managing a window",
+        "desktop_launch_app" => "opening an app",
+        "desktop_clipboard_read" => "reading the clipboard",
+        "desktop_clipboard_write" => "copying to the clipboard",
+        "desktop_scroll" => "scrolling the window",
         "desktop_click" | "desktop_drag" | "desktop_move_mouse" => "interacting with the window",
         "desktop_type_text" | "desktop_press_keys" => "entering keyboard input",
         "web_search" => "searching the web",
@@ -1426,5 +1434,32 @@ mod tests {
         mic.reset();
         assert!(!mic.take_resume_needed());
         assert!(!mic.listen_during_turn());
+    }
+
+    #[test]
+    fn humanize_tool_name_covers_desktop_and_clipboard_tools() {
+        assert_eq!(
+            humanize_tool_name("desktop_list_windows"),
+            "checking open windows"
+        );
+        assert_eq!(humanize_tool_name("desktop_window"), "managing a window");
+        assert_eq!(humanize_tool_name("desktop_launch_app"), "opening an app");
+        assert_eq!(
+            humanize_tool_name("desktop_clipboard_read"),
+            "reading the clipboard"
+        );
+        assert_eq!(
+            humanize_tool_name("desktop_clipboard_write"),
+            "copying to the clipboard"
+        );
+        assert_eq!(humanize_tool_name("desktop_scroll"), "scrolling the window");
+        assert_eq!(
+            humanize_tool_name("desktop_ui_action"),
+            "interacting with a control"
+        );
+        assert_eq!(
+            humanize_tool_name("desktop_active_window"),
+            "checking the active window"
+        );
     }
 }

@@ -114,13 +114,20 @@
 
     <DirectoryRef Id="ApplicationProgramsFolder">
       <Component Id="StartMenuShortcutComponent" Guid="8B3C51A4-2F9E-46D1-A7C8-19E4F2B6D380">
+        <!--
+          Do not set Icon="GestuIcon.ico" on app shortcuts targeting Gestu.exe:
+          WiX binds MSI <Icon> entries to %APPDATA%\Microsoft\Installer\{ProductCode}\
+          which is removed on every MajorUpgrade because Product Id="*" generates a
+          new ProductCode. Pinned taskbar shortcuts retain that stale IconLocation
+          and turn into blank white icons after upgrading. Omitting Icon lets Windows
+          resolve resource #1 directly from [INSTALLFOLDER]Gestu.exe across upgrades.
+        -->
         <Shortcut
           Id="ApplicationStartMenuShortcut"
           Name="Gestu"
           Description="Gestu - AI Assistant for Windows 11"
           Target="[INSTALLFOLDER]Gestu.exe"
-          WorkingDirectory="INSTALLFOLDER"
-          Icon="GestuIcon.ico" />
+          WorkingDirectory="INSTALLFOLDER" />
         <Shortcut
           Id="UninstallProductShortcut"
           Name="Uninstall Gestu"
@@ -146,8 +153,7 @@
           Name="Gestu"
           Description="Gestu - AI Assistant for Windows 11"
           Target="[INSTALLFOLDER]Gestu.exe"
-          WorkingDirectory="INSTALLFOLDER"
-          Icon="GestuIcon.ico" />
+          WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue
           Root="HKCU"
           Key="Software\Gestu\NativeInstall"

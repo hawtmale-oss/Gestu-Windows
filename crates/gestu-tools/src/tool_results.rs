@@ -95,6 +95,13 @@ fn status(value: &Value, succeeded: bool) -> Value {
         "stderr_capture_capped",
         "stdout_id",
         "stderr_id",
+        "window_id",
+        "snapshot_id",
+        "window_title",
+        "control_count",
+        "window_count",
+        "frame_id",
+        "_inline_image_path",
     ] {
         if let Some(v) = value.get(key) {
             let v = match v {
@@ -561,6 +568,60 @@ mod tests {
         assert_eq!(
             fs::read_dir(&store.dir).unwrap().count(),
             MAX_STORED_RESULTS + 1
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn spilled_desktop_ui_tree_and_window_results_preserve_control_metadata() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = ToolResultStore::new(&dir, Some("desktop-spill"));
+        let big_controls: Vec<Value> = (0..250)
+            .map(|i| json!({"name": format!("Item {i} {}", "x".repeat(60)), "role": "ListItem"}))
+            .collect();
+        let value = json!({
+            "success": true,
+            "window_id": "win_abc123",
+            "snapshot_id": "snap_999",
+            "window_title": "Task Manager",
+            "control_count": 250,
+            "frame_id": "frame_777",
+            "_inline_image_path": "gestu-frame:01234567-89ab-cdef-0123-456789abcdef.jpg",
+            "controls": big_controls,
+        });
+        let raw = value.to_string();
+        assert!(raw.chars().count() > TOOL_RESULT_SPILL_THRESHOLD_CHARS);
+        let spilled = store.for_model(
+            Origin::Builtin("desktop_ui_tree".into()),
+            &value,
+            &raw,
+            true,
+            true,
+        );
+        let out: Value = serde_json::from_str(&spilled).unwrap();
+        assert_eq!(out["truncated"], true);
+        assert_eq!(out["window_id"], "win_abc123");
+        assert_eq!(out["snapshot_id"], "snap_999");
+        assert_eq!(out["window_title"], "Task Manager");
+        assert_eq!(out["control_count"], 250);
+        assert_eq!(out["frame_id"], "frame_777");
+        assert_eq!(
+            out["_inline_image_path"],
+            "gestu-frame:01234567-89ab-cdef-0123-456789abcdef.jpg"
+        );
+        let id = out["result_id"].as_str().unwrap();
+        let page = READABLE_ORIGINS.sync_scope(
+            [Origin::Builtin("desktop_ui_tree".into())].into(),
+            || store.read(&json!({"id": id, "offset": 0, "length": 120})),
+        );
+        assert_eq!(page["source"]["window_id"], "win_abc123");
+        assert_eq!(page["source"]["snapshot_id"], "snap_999");
+        assert_eq!(page["source"]["window_title"], "Task Manager");
+        assert_eq!(page["source"]["control_count"], 250);
+        assert_eq!(page["source"]["frame_id"], "frame_777");
+        assert_eq!(
+            page["source"]["_inline_image_path"],
+            "gestu-frame:01234567-89ab-cdef-0123-456789abcdef.jpg"
         );
         fs::remove_dir_all(dir).unwrap();
     }
