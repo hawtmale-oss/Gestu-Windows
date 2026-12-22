@@ -3,11 +3,6 @@
 use super::*;
 
 impl LocalLlamaEngine {
-    pub fn mark_voice(&self) {
-        self.inner.dedicated_voice.store(true, Ordering::Release);
-        self.inner.base_start_port.store(8189, Ordering::Release);
-    }
-
     pub fn permit_only(&self, path: &str) {
         *write_recover(&self.inner.permitted_model) = Some(path.to_owned());
     }

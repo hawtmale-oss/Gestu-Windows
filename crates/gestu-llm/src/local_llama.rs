@@ -39,7 +39,7 @@ use crate::stream::{
 };
 use crate::{lock_recover, read_recover, write_recover};
 
-mod voice_device;
+mod selection;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1904,7 +1904,6 @@ struct LocalLlamaInner {
     /// so single-slot (`-np 1`) local servers never thrash KV cache or race restarts.
     inference_lock: AsyncMutex<()>,
     permitted_model: std::sync::RwLock<Option<String>>,
-    dedicated_voice: AtomicBool,
     active_requests: AtomicUsize,
     last_activity_epoch_ms: AtomicI64,
     status: StdRwLock<LocalEngineStatusSnapshot>,
@@ -1980,7 +1979,6 @@ impl LocalLlamaEngine {
                 lifecycle: AsyncMutex::new(ManagedServerState::default()),
                 inference_lock: AsyncMutex::new(()),
                 permitted_model: Default::default(),
-                dedicated_voice: AtomicBool::new(false),
                 active_requests: AtomicUsize::new(0),
                 last_activity_epoch_ms: AtomicI64::new(Utc::now().timestamp_millis()),
                 status: StdRwLock::new(LocalEngineStatusSnapshot::default()),
@@ -2116,8 +2114,7 @@ impl LocalLlamaEngine {
         }
     }
 
-    /// Returns `true` while an inference or warmup request is actively running on this local
-    /// engine (used by the conversational voice narrator to avoid contending with slot 0).
+    /// Returns `true` while an inference or warmup request is actively running on this local engine.
     pub fn is_busy(&self) -> bool {
         self.inner.active_requests.load(Ordering::SeqCst) > 0
     }
@@ -3161,7 +3158,6 @@ impl LocalLlamaEngine {
                 api_key.as_deref(),
                 &cfg,
                 Some(active_model_hint.as_str()),
-                self.inner.dedicated_voice.load(Ordering::Acquire),
                 vision_enabled,
                 context_window_tokens,
                 req.messages,
@@ -3929,7 +3925,6 @@ where
         api_key,
         config,
         None,
-        false,
         vision_enabled,
         context_window_tokens,
         messages,
@@ -3950,7 +3945,6 @@ async fn stream_llama_chat_completions_with_model_hint<F>(
     api_key: Option<&str>,
     config: &LlamaLaunchConfig,
     model_hint: Option<&str>,
-    dedicated_voice: bool,
     vision_enabled: bool,
     context_window_tokens: u32,
     messages: &[ChatMessage],
@@ -3969,13 +3963,7 @@ where
     }
 
     let wire_messages = build_local_openai_messages(messages, system_prompt, vision_enabled);
-    let (temperature, top_p, top_k, min_p) = if dedicated_voice {
-        // Small conversational models must copy corrections and file paths
-        // faithfully. Chat and agent sampling remain model-specific.
-        (0.2, 0.9, 20, 0.0)
-    } else {
-        sampling_for_local_model(model_hint, thinking)
-    };
+    let (temperature, top_p, top_k, min_p) = sampling_for_local_model(model_hint, thinking);
     let mut body = json!({
         "messages": wire_messages,
         "stream": true,

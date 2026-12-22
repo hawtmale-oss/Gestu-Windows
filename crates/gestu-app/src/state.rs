@@ -751,9 +751,7 @@ pub struct AppController {
     pub pro_manager: Arc<ProManager>,
     pub free_cloud: Arc<FreeManagedCloudManager>,
     pub local_llama: Arc<LocalLlamaEngine>,
-    pub voice_llama: Arc<LocalLlamaEngine>,
-    pub(crate) local_slot: Arc<crate::voice::local::LocalSlot>,
-    pub(crate) local_voice_engine: Arc<ChatTurnEngine>,
+    pub(crate) local_slot: Arc<crate::local_slot::LocalSlot>,
     pub engine: Arc<ChatTurnEngine>,
     pub tts: Arc<WindowsTts>,
     pub stt: Arc<WindowsStt>,
@@ -809,7 +807,6 @@ pub struct AppController {
     /// Hands-free voice conversation in progress (see `voice.rs`).
     pub voice_mode: AtomicBool,
     pub speech_pack: crate::voice::SpeechPack,
-    pub dialogue: crate::voice::Dialogue,
     pub capture: crate::voice::VoiceCapture,
     pub dictation_generation: AtomicUsize,
     /// Consecutive silent STT restarts in hands-free voice mode (capped at 3).
@@ -1544,14 +1541,6 @@ impl AppController {
         local_llama_engine.set_basalt_exe_path(settings.basalt_exe_path());
         local_llama_engine.set_safetensors_runtime_cmd(settings.safetensors_runtime_cmd());
         let local_llama = Arc::new(local_llama_engine);
-        // No cloud providers, tools, external server, wire tap or LAN sharing on this engine.
-        let voice_cfg = crate::voice::local::config(local_llama.config());
-        let voice_llama = LocalLlamaEngine::new(http_client.clone(), voice_cfg);
-        voice_llama.set_child_pid_callback(attach_job.clone());
-        let voice_llama = Arc::new(voice_llama);
-        let local_voice_engine = Arc::new(
-            ChatTurnEngine::new(http_client.clone(), None).with_local_llama(voice_llama.clone()),
-        );
         let engine = Arc::new(
             ChatTurnEngine::new(http_client, Some(pro_manager.clone()))
                 .with_free_cloud(free_cloud.clone())
@@ -1674,9 +1663,7 @@ impl AppController {
             pro_manager: pro_manager.clone(),
             free_cloud,
             local_llama: local_llama.clone(),
-            voice_llama,
             local_slot: Default::default(),
-            local_voice_engine,
             engine: engine.clone(),
             tts,
             stt,
@@ -1712,7 +1699,6 @@ impl AppController {
             quota_lockout: RwLock::new(None),
             is_dictating: AtomicBool::new(false),
             voice_mode: AtomicBool::new(false),
-            dialogue: Default::default(),
             capture: crate::voice::VoiceCapture::default(),
             speech_pack: Default::default(),
             dictation_generation: AtomicUsize::new(0),
@@ -1794,10 +1780,8 @@ impl AppController {
             ctrl: Arc::downgrade(&arc_ctrl),
         }));
 
-        // Install the pairing before any scheduled task or warm-up can start.
-        arc_ctrl.voice_llama.mark_voice();
+        // Install the selection gate before any scheduled task or warm-up can start.
         arc_ctrl.local_llama.permit_only("");
-        arc_ctrl.voice_llama.permit_only("");
         arc_ctrl.restore_local_slot(
             !arc_ctrl.start_minimized && std::env::var("GESTU_NO_WARMUP").as_deref() != Ok("1"),
         );
@@ -2461,8 +2445,6 @@ impl AppController {
             &self.data_dir,
         );
         self.local_llama.update_config(cfg);
-        self.voice_llama
-            .update_config(crate::voice::local::config(self.local_llama.config()));
         self.local_llama
             .set_basalt_exe_path(self.settings.basalt_exe_path());
         self.local_llama
@@ -2471,18 +2453,13 @@ impl AppController {
     }
 
     pub fn speak_message(self: &Arc<Self>, msg_id: String, text: String) {
-        let progress = msg_id.starts_with(crate::voice::LIVE_PROGRESS_SPEECH_PREFIX);
         if self.capture.waiting.load(Ordering::SeqCst)
             || (self.voice_mode() && self.capture.user_has_floor())
-            || (progress
-                && (!self.is_streaming.load(Ordering::SeqCst)
-                    || self.capture.barge_in.load(Ordering::SeqCst)))
         {
             return;
         }
         // A manually replayed message outside an active turn must not become a dictated prompt.
         if self.capture.hands_free.load(Ordering::SeqCst)
-            && !self.dialogue_enabled()
             && !self.capture.turn_dispatched.load(Ordering::SeqCst)
             && !self.capture.processing.load(Ordering::SeqCst)
             && !self.is_streaming.load(Ordering::SeqCst)
@@ -2490,26 +2467,22 @@ impl AppController {
             self.end_voice_session();
         }
         let owner = write_recover(&self.is_speaking_msg_id);
-        if self.capture.waiting.load(Ordering::SeqCst) || (progress && owner.is_some()) {
+        if self.capture.waiting.load(Ordering::SeqCst) {
             return;
         }
         self.speak_with_slot(owner, msg_id, text);
     }
 
-    // A pending report is claimed under this same lock. A concurrent READY or
-    // playback completion must not claim a second report or replace the first.
     pub(crate) fn speak_with_slot(
         self: &Arc<Self>,
         mut owner: std::sync::RwLockWriteGuard<'_, Option<String>>,
         msg_id: String,
         text: String,
     ) {
-        let progress = msg_id.starts_with(crate::voice::LIVE_PROGRESS_SPEECH_PREFIX);
         let preview_clean = gestu_win::tts::prepare_conversational_speech(&text);
         if preview_clean.trim().is_empty() {
             return;
         }
-        // Reserve the slot before spawning. Progress cannot replace a final reply.
         self.speech_epoch.send_modify(|v| *v = v.wrapping_add(1));
         let mut cancel_rx = self.speech_epoch.subscribe();
         let my_epoch = *cancel_rx.borrow();
@@ -2550,20 +2523,11 @@ impl AppController {
 
         let this = Arc::clone(self);
         self.runtime.spawn(async move {
-            // Progress uses public tool status or the latest completed commentary.
-            // The main model already writes voice replies in the user's chosen persona.
-            let spoken = if progress || msg_id.starts_with("dialogue-") || (conversational && !this.dialogue_enabled()) {
-                preview_clean
-            } else {
-                tokio::select! {
-                    s = this.prepare_spoken_narration(&text) => s,
-                    _ = cancel_rx.changed() => return,
-                }
-            };
+            let spoken = preview_clean;
             let owns_audio = || *this.speech_epoch.borrow() == my_epoch
                 && read_recover(&this.is_speaking_msg_id).as_deref() == Some(msg_id.as_str());
             if !owns_audio() { return; }
-            if spoken.trim().is_empty() || (progress && !this.is_streaming.load(Ordering::SeqCst)) {
+            if spoken.trim().is_empty() {
                 this.finish_playback(&msg_id, my_epoch);
                 return;
             }
@@ -2594,8 +2558,6 @@ impl AppController {
                     if this.tts.take_failure() {
                         let _ = this.ui_tx.send(UiNotification::StatusMessage(
                             "Speech playback failed. Check the output device or switch voices in Settings.".into()));
-                    } else if conversational && this.dialogue_enabled() && owns_audio() {
-                        this.dialogue.heard(&spoken);
                     }
                     this.finish_playback(&msg_id, my_epoch);
                     return;
@@ -2613,15 +2575,12 @@ impl AppController {
             *owner = None;
             write_recover(&self.voice_live_status).clear();
         }
-        if !self.play_waiting_result() {
-            self.hand_back_voice();
-        }
+        self.hand_back_voice();
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
     /// Stop only the speech. Keep an active conversation ready for a follow-up.
     pub fn stop_speaking(self: &Arc<Self>) {
-        self.dialogue.interrupt();
         self.cancel_playback();
         self.hand_back_voice();
     }
@@ -2710,7 +2669,6 @@ impl AppController {
                                 "Listening...".into()
                             };
                         // A noise burst can produce PROCESSING followed by READY with no FINAL.
-                        this.play_waiting_result();
                         let _ = this.ui_tx.send(UiNotification::Refresh);
                     }
                     SttEvent::Processing => {
@@ -2733,10 +2691,8 @@ impl AppController {
                         }
                         write_recover(&this.dictation_partial).clear();
                         if explicit {
-                            this.dialogue.interrupt();
                             this.cancel_playback();
                         } else {
-                            this.play_waiting_result();
                             let _ = this.ui_tx.send(UiNotification::Refresh);
                         }
                     }
@@ -3115,7 +3071,6 @@ impl AppController {
     /// Cancel the ACTIVE conversation's turn. (Legacy global-chat
     /// behaviour: the UI stop button only ever targets what it shows.)
     pub fn stop_streaming(&self) {
-        self.dialogue.interrupt();
         gestu_llm::control::interrupt();
         let conv_id = crate::turn_runtime::read_recover(&self.current_conversation_id).clone();
         self.active_runtime().cancel();
@@ -3662,7 +3617,7 @@ impl AppController {
         }
 
         if let Some(issue) = self.chat_setup_issue() {
-            if self.voice_mode() && self.voice_setup_issue().is_some() {
+            if self.voice_mode() {
                 self.end_voice_session();
             }
             let _ = self.ui_tx.send(UiNotification::StatusMessage(issue));
@@ -4018,9 +3973,6 @@ impl AppController {
             }
             let sys_prompt = candidates.first().map(|c| {
                 let mut prompt = this.resolve_pinned_system_prompt(&conv_id, c, first_user_text.as_deref());
-                if this.voice_mode() && this.settings.voice_conversational_agent() {
-                    prompt.push_str("\nThe user will hear this response. Lead with the requested result in plain spoken language. Preserve dates and times as provided without guessing missing details. For a short draft, return the draft itself in the requested format. Use interactive cards only if requested or necessary. When the user has supplied everything needed, avoid unrelated lookups and extra questions. Voice approval refers to the current step only. Never infer authorization to publish or send a draft.\n");
-                }
                 if !brief_turn && this.registry.is_tool_enabled("subagent_spawn")
                     && this.registry.is_tool_enabled("subagent_status") {
                     let auto = turn_rt.coordinate_agents.load(Ordering::Relaxed);
@@ -4054,10 +4006,8 @@ impl AppController {
             let fwd = tokio::spawn(async move {
                 let mut throttler = StreamRefreshThrottler::new(STREAM_REFRESH_INTERVAL);
                 let mut flush_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
-                let mut voice_narrate_tick = tokio::time::interval(Duration::from_millis(250));
-                let mut last_tool_refresh=Instant::now();
-                voice_narrate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut live_acc = crate::voice::LiveProgress::new(Instant::now());
+                let mut tool_refresh_tick = tokio::time::interval(Duration::from_secs(1));
+                tool_refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut pending_created_files: Vec<CreatedFile> = Vec::new();
                 let mut last_assistant_entry: Option<(usize, ChatMessage)> = None;
                 // Count of messages this turn has appended to its
@@ -4100,7 +4050,6 @@ impl AppController {
                                         name,
                                         arguments,
                                     } => {
-                                        live_acc.push_tool(&name);
                                         if !coalesced_text.is_empty() {
                                             rt_ev.append_text(&coalesced_text);
                                             coalesced_text.clear();
@@ -4214,17 +4163,6 @@ impl AppController {
                                         let is_final_assistant = msg.role == ChatRole::Assistant
                                             && !msg.status_note
                                             && msg.tool_calls().is_empty();
-                                        if msg.role == ChatRole::Assistant && !msg.status_note {
-                                            if is_final_assistant {
-                                                live_acc.clear_pending();
-                                            } else {
-                                                // Speak only completed public commentary.
-                                                let body = msg.text();
-                                                if !body.trim().is_empty() {
-                                                    live_acc.push_intermediate_commentary(&body);
-                                                }
-                                            }
-                                        }
                                         if is_final_assistant {
                                             let body = msg.text();
                                             for ui_code in extract_fenced_blocks(&body, "gestu-ui") {
@@ -4319,7 +4257,13 @@ impl AppController {
                                             this_ev.report_db_error("save streamed message", &e);
                                         }
                                         if let Some((mid, mtxt)) = speak_payload {
-                                            this_ev.speak_worker_result(mid, mtxt, report_session);
+                                            if this_ev.voice_mode()
+                                                && report_session.is_some()
+                                                && this_ev.capture.can_report(report_session)
+                                            {
+                                                this_ev.capture.waiting.store(false, Ordering::SeqCst);
+                                            }
+                                            this_ev.speak_message(mid, mtxt);
                                         }
                                         immediate_refresh = true;
                                     }
@@ -4454,42 +4398,12 @@ impl AppController {
                                 }
                             }
                         }
-                        _ = voice_narrate_tick.tick() => {
+                        _ = tool_refresh_tick.tick() => {
                             let origin_is_active = *read_recover(&this_ev.current_conversation_id) == conv_id;
                             // A busy tool can be quiet for minutes. Refresh elapsed time
-                            // and local counters even with voice narration switched off.
-                            if origin_is_active && rt_ev.has_active_tools()
-                                && last_tool_refresh.elapsed()>=Duration::from_secs(1) {
-                                last_tool_refresh=Instant::now();
-                                let _=this_ev.ui_tx.send(UiNotification::Refresh);
-                            }
-                            let voice_enabled = this_ev.voice_mode() || this_ev.settings.read_replies_aloud();
-                            let dialogue = this_ev.dialogue_enabled();
-                            if !origin_is_active || brief_turn || !voice_enabled
-                                || this_ev.capture.waiting.load(Ordering::SeqCst)
-                                || this_ev.capture.barge_in.load(Ordering::SeqCst)
-                                || this_ev.capture.user_has_floor()
-                                || (dialogue && (!this_ev.settings.voice_spoken_progress()
-                                    || this_ev.dialogue.busy()))
-                            {
-                                live_acc.skip_dialogue_update();
-                                continue;
-                            }
-                            if read_recover(&this_ev.is_speaking_msg_id).is_some() { continue; }
-                            let now = Instant::now();
-                            let update = if dialogue {
-                                if this_ev.dialogue.progress_blocked() { continue; }
-                                let tools = read_recover(&rt_ev.active_tools);
-                                let running = tools.iter()
-                                    .find(|t| t.started_at.elapsed() >= Duration::from_secs(10))
-                                    .map(|t| t.name.as_str());
-                                live_acc.conversational_line(now, running)
-                            } else {
-                                live_acc.take_line(now)
-                            };
-                            if let Some(line) = update {
-                                let id = format!("{}{}", crate::voice::LIVE_PROGRESS_SPEECH_PREFIX, uuid::Uuid::new_v4());
-                                this_ev.speak_message(id, line);
+                            // and local counters.
+                            if origin_is_active && rt_ev.has_active_tools() {
+                                let _ = this_ev.ui_tx.send(UiNotification::Refresh);
                             }
                         }
                         _ = async {
@@ -4655,7 +4569,7 @@ impl AppController {
             this.refresh_saved_conversation(&conv_id_done);
             let _ = this.ui_tx.send(UiNotification::Refresh);
             // A turn that ended with nothing to read aloud still hands the floor back.
-            if !this.play_waiting_result() { this.resume_voice_listening(); }
+            this.resume_voice_listening();
         });
     }
 
@@ -4877,9 +4791,6 @@ impl AppController {
         let mut soul_hasher = std::collections::hash_map::DefaultHasher::new();
         self.settings.soul_text().hash(&mut soul_hasher);
         self.settings.memory_instructions().hash(&mut soul_hasher);
-        if voice_mode {
-            self.settings.voice_agent_persona().hash(&mut soul_hasher);
-        }
 
         let mut folder_hasher = std::collections::hash_map::DefaultHasher::new();
         for f in self.settings.shared_folders() {
@@ -5103,19 +5014,11 @@ Fix these in your next widget, and do not repeat them.",
             workspace_hint: workspace_hint.as_deref(),
         });
 
-        if chat_ui && self.dialogue_enabled() && self.settings.voice_spoken_progress() {
-            prompt.push_str("\n\nThe user is in a live voice conversation. For meaningful discoveries or changes of plan during multi-step work, put one short, natural spoken sentence in your public update before the next tool call. Explain what changed or why it matters. Skip routine steps, repeated plans and technical syntax. No extra tool calls for updates. Honor requests for silence or exact output.");
-        }
-        if chat_ui && self.voice_mode() && !self.dialogue_enabled() {
-            let persona = self.settings.voice_agent_persona();
+        if chat_ui && self.voice_mode() {
             prompt.push_str("\n\n## Active Voice Conversation\n");
-            if !persona.trim().is_empty() {
-                prompt.push_str(persona.trim());
-                prompt.push('\n');
-            }
             prompt.push_str(
                 "The user is speaking with you live in voice chat mode and will hear your reply spoken aloud by an on-device voice synthesizer. \
-                 Lead with the answer. Speak naturally. Honor a requested short reply exactly. For a simple click and acknowledgment, use finish:true. Give updates only for meaningful progress. \
+                 Lead with the answer. Speak naturally. Honor a requested short reply exactly. For a simple click and acknowledgment, use finish:true. \
                  Avoid bullet lists, markdown tables, em dashes, tildes, or raw code/file paths unless the user specifically asks to display them on screen (and if you show code or a table on screen, open with a brief spoken summary in plain English).",
             );
         }
@@ -7218,12 +7121,8 @@ Fix these in your next widget, and do not repeat them.",
         self.tts.stop();
         self.stt.stop();
         let llama = self.local_llama.clone();
-        let voice = self.voice_llama.clone();
         self.block_on_runtime(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(3), async {
-                tokio::join!(llama.shutdown(), voice.shutdown());
-            })
-            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), llama.shutdown()).await;
         });
         let _ = self.shutdown_tx.send(true);
         if let Some(srv) = &self.debug_server {

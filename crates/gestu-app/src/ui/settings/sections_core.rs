@@ -1950,44 +1950,6 @@ pub fn render_voice(
                             cx.refresh_windows();
                         },
                     ))
-                    .child({
-                        let conv_agent = ctrl.settings.voice_conversational_agent();
-                        let c_conv = ctrl.clone();
-                        toggle_row(
-                            "voice-conversational-agent",
-                            Some(IconName::Sparkles),
-                            "Conversational Voice Agent",
-                            "Talk while Gestu works. A separate voice conversation answers questions and passes actions to the main agent. Voice replies may use extra model calls.",
-                            conv_agent,
-                            palette,
-                            move |_, cx| {
-                                c_conv.settings.set_voice_conversational_agent(!conv_agent);
-                                if conv_agent {
-                                    c_conv.pause_local_voice();
-                                } else {
-                                    c_conv.resume_local_voice();
-                                }
-                                cx.refresh_windows();
-                            },
-                        )
-                    })
-                    .child({
-                        let enabled = ctrl.settings.voice_spoken_progress();
-                        let controller = ctrl.clone();
-                        toggle_row(
-                            "voice-spoken-progress",
-                            Some(IconName::Sparkles),
-                            "Spoken progress",
-                            "During voice conversations, share brief updates as work progresses. Turn off to hear only replies and results.",
-                            enabled,
-                            palette,
-                            move |_, cx| {
-                                controller.settings.set_voice_spoken_progress(!enabled);
-                                cx.refresh_windows();
-                            },
-                        )
-                    })
-                    .child(voice_persona_editor(ctrl, palette, inputs))
                     .child(
                         div()
                             .flex()
@@ -3023,69 +2985,4 @@ pub fn render_voice(
                 )
             },
         ))
-}
-
-pub(super) fn voice_persona_editor(
-    ctrl: &Arc<AppController>,
-    palette: &GestuPalette,
-    inputs: &SettingsInputs,
-) -> Div {
-    div().w_full().min_w_0().flex().flex_col().gap(px(8.0))
-        .child(field_label("Voice persona prompt", palette))
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(argb_to_hsla(palette.on_surface_variant))
-                .child("Describe how the voice agent should speak, handle corrections and ask questions. Changes apply to the next voice reply and spoken summaries. Chat instructions stay separate."),
-        )
-        .child(themed_textarea_box(
-            palette,
-            Textarea::new(&inputs.voice_agent_persona),
-        ))
-        .child({
-            let persona_in = inputs.voice_agent_persona.clone();
-            let persona_reset_in = inputs.voice_agent_persona.clone();
-            let c_save_p = ctrl.clone();
-            let c_reset_p = ctrl.clone();
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(action_pill_icon(
-                    "voice-persona-save",
-                    Some(IconName::Save),
-                    "Save persona",
-                    true,
-                    false,
-                    palette,
-                    move |window, cx| {
-                        let val = persona_in.read(cx).value().to_string();
-                        c_save_p.settings.set_voice_agent_persona(&val);
-                        let saved = c_save_p.settings.voice_agent_persona();
-                        persona_in.update(cx, |s, c| s.set_value(saved, window, c));
-                        let _ = c_save_p.ui_tx.send(UiNotification::StatusMessage(
-                            "Voice agent persona saved.".into(),
-                        ));
-                        cx.refresh_windows();
-                    },
-                ))
-                .child(action_pill_icon(
-                    "voice-persona-reset",
-                    Some(IconName::RotateCcw),
-                    "Restore default",
-                    false,
-                    false,
-                    palette,
-                    move |window, cx| {
-                        let def = gestu_storage::settings::DEFAULT_VOICE_AGENT_PERSONA;
-                        c_reset_p.settings.set_voice_agent_persona(def);
-                        persona_reset_in.update(cx, |s, c| s.set_value(def, window, c));
-                        let _ = c_reset_p.ui_tx.send(UiNotification::StatusMessage(
-                            "Voice agent persona reset to friendly default.".into(),
-                        ));
-                        cx.refresh_windows();
-                    },
-                ))
-        })
 }

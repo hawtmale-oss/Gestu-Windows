@@ -3016,10 +3016,6 @@ fn render_voice_card(
     let c_end = ctrl.clone();
     let c_stop_speak = ctrl.clone();
     let c_interrupt = ctrl.clone();
-    let speaking_id = read_recover(&ctrl.is_speaking_msg_id).clone();
-    let is_live_narrating = speaking_id
-        .as_deref()
-        .is_some_and(|id| id.starts_with(crate::voice::LIVE_PROGRESS_SPEECH_PREFIX));
     let live_voice_status = read_recover(&ctrl.voice_live_status).clone();
     let is_barge_in = ctrl.capture.barge_in.load(Ordering::SeqCst);
     let persistent_mic = ctrl.capture.persistent_mic.load(Ordering::SeqCst);
@@ -3028,9 +3024,7 @@ fn render_voice_card(
         crate::voice::VoicePhase::Waiting => ("Wake word", IconName::Mic, true),
         crate::voice::VoicePhase::Processing => ("Transcribing", IconName::AudioLines, false),
         crate::voice::VoicePhase::Listening => (
-            if ctrl.dialogue_enabled() && ctrl.active_runtime().is_active() {
-                "Listening · Working"
-            } else if is_barge_in {
+            if is_barge_in {
                 "Listening (Next)"
             } else {
                 "Listening"
@@ -3039,15 +3033,7 @@ fn render_voice_card(
             true,
         ),
         crate::voice::VoicePhase::Thinking => ("Thinking", IconName::Brain, false),
-        crate::voice::VoicePhase::Speaking => (
-            if is_live_narrating {
-                "Narrating"
-            } else {
-                "Speaking"
-            },
-            IconName::Volume2,
-            true,
-        ),
+        crate::voice::VoicePhase::Speaking => ("Speaking", IconName::Volume2, true),
         crate::voice::VoicePhase::Off => ("Idle", IconName::Mic, false),
     };
     let hands_free = ctrl.capture.hands_free.load(Ordering::SeqCst);
@@ -3060,11 +3046,7 @@ fn render_voice_card(
     } else if is_dictating && dictation_partial != "Listening..." && !dictation_partial.is_empty() {
         dictation_partial.to_string()
     } else if voice_phase == crate::voice::VoicePhase::Listening {
-        if ctrl.dialogue_enabled()
-            && let Some(caption) = ctrl.dialogue.caption()
-        {
-            caption
-        } else if is_barge_in {
+        if is_barge_in {
             "Listening for your next command — pause to send or say “Chill out” to stop".to_string()
         } else if hands_free {
             "Pause to send · “Go to sleep” waits · “Chill out” stops".to_string()

@@ -901,8 +901,7 @@ impl ChatTurnEngine {
                 events_tx,
             );
             if steered > 0 {
-                control_session.lifetime = std::sync::Arc::new(());
-                control_session.id = Uuid::new_v4().to_string();
+                control_session.renew();
                 if let Some(user) = working_history
                     .iter()
                     .rev()
@@ -1233,6 +1232,18 @@ impl ChatTurnEngine {
             let Some((mut resp, iter_decode_elapsed)) = completed_stream else {
                 continue;
             };
+            if resp.tool_calls.is_empty()
+                && !schemas.is_empty()
+                && let Some((cleaned, recovered)) =
+                    crate::dsml::recover_text_tool_calls(&resp.text, &schemas)
+            {
+                info!(
+                    recovered_count = recovered.len(),
+                    "recovered text-encoded tool calls from assistant content"
+                );
+                resp.text = cleaned;
+                resp.tool_calls = recovered;
+            }
             // The stream records the interval from its first non-empty text, reasoning
             // or tool delta until completion. Keep provider wait and generation separate.
             let response_elapsed = iter_start.elapsed();
@@ -2243,8 +2254,7 @@ impl ChatTurnEngine {
                     total_cache_miss_tokens += exchange.miss;
                     total_decode_ms += exchange.decode_ms;
                 }
-                control_session.lifetime = Arc::new(());
-                control_session.id = Uuid::new_v4().to_string();
+                control_session.renew();
                 if let Some(user) = working_history
                     .iter()
                     .rev()
@@ -2267,7 +2277,7 @@ impl ChatTurnEngine {
                     events_tx,
                 ) > 0
                 {
-                    control_session.lifetime = std::sync::Arc::new(());
+                    control_session.renew();
                     continue;
                 }
                 let ack = direct
@@ -2624,6 +2634,8 @@ impl ChatTurnEngine {
                 attempt += 1;
                 let mut emitted_visible_token = false;
                 let mut first_decode_token_at: Option<Instant> = None;
+                let mut dsml_filter =
+                    (!tools.is_empty()).then(crate::dsml::TextToolCallStreamFilter::new);
                 let req = StreamRequest {
                     service: &cand.service,
                     credentials: &cand.credentials,
@@ -2649,7 +2661,13 @@ impl ChatTurnEngine {
                                 emitted_visible_token = true;
                                 first_decode_token_at.get_or_insert_with(Instant::now);
                             }
-                            emit(events_tx, TurnEvent::TextDelta(t.clone()));
+                            if let Some(filter) = dsml_filter.as_mut() {
+                                if let Some(clean) = filter.push(t) {
+                                    emit(events_tx, TurnEvent::TextDelta(clean));
+                                }
+                            } else {
+                                emit(events_tx, TurnEvent::TextDelta(t.clone()));
+                            }
                         }
                         StreamEvent::Reasoning(r) => {
                             if !r.is_empty() {
@@ -2678,6 +2696,11 @@ impl ChatTurnEngine {
 
                 match res {
                     Ok(ok) => {
+                        if let Some(filter) = dsml_filter.as_mut()
+                            && let Some(tail) = filter.finish()
+                        {
+                            emit(events_tx, TurnEvent::TextDelta(tail));
+                        }
                         let decode_elapsed = first_decode_token_at
                             .map(|t| t.elapsed())
                             .unwrap_or(Duration::ZERO);

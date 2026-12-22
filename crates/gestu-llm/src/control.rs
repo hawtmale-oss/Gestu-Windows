@@ -67,6 +67,14 @@ impl Session {
             steering: self.steering.clone(),
         }
     }
+    /// Refresh the control session lease after the user sends a new steering
+    /// instruction or follow-up command so observation and control tools can
+    /// resume cleanly after an earlier interruption.
+    pub fn renew(&mut self) {
+        self.lifetime = Arc::new(());
+        self.id = uuid::Uuid::new_v4().to_string();
+        self.generation = generation();
+    }
     pub fn keep_pixels(&self, key: &str, rgb: image::RgbImage) {
         const MAX: usize = 48 * 1024 * 1024;
         if rgb.len() > MAX {
@@ -161,6 +169,12 @@ mod tests {
         let lease = owner.lease();
         drop(owner);
         assert!(!lease.valid());
+        let mut s2 = Session::new(None, None);
+        assert!(s2.lease().valid());
+        interrupt();
+        assert!(!s2.lease().valid());
+        s2.renew();
+        assert!(s2.lease().valid());
     }
 }
 
@@ -425,11 +439,22 @@ pub(crate) async fn execute_ordered(
     let mut blocked = false;
     for &idx in exec_indices {
         let call = &calls[idx];
-        if blocked || !control_session.lease().valid() {
+        let lease_valid = control_session.lease().valid();
+        if blocked || !lease_valid {
+            let interrupted_by_user =
+                !lease_valid && control_session.generation != generation();
+            let err = if interrupted_by_user {
+                "Control was interrupted by the user. Pause and wait for the user's next instruction before controlling the browser or desktop again."
+            } else {
+                "Sequence stopped. Reobserve before continuing."
+            };
             results.push(ToolExecutionOutput {
-                            tool_call_id:call.id.clone(), tool_name:call.name.clone(), succeeded:false, duration_ms:0,
-                            content:json!({"success":false,"error":"Sequence stopped. Reobserve before continuing."}).to_string()
-                        });
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                succeeded: false,
+                duration_ms: 0,
+                content: json!({"success": false, "error": err}).to_string(),
+            });
             continue;
         }
         if control_session.block_click(call) {

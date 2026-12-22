@@ -34,7 +34,6 @@ pub mod card_ids {
 
     pub const SERVICES_PROVIDERS: &str = "services.providers";
     pub const SERVICES_LOCAL_MODELS: &str = "services.local_models";
-    pub const LOCAL_VOICE: &str = "services.local_voice";
     pub const LOCAL_HUB: &str = "services.local_hub";
     pub const SERVICES_LOCAL_ENGINES: &str = "services.local_engines";
     pub const SERVICES_PRO: &str = "services.free_pro";
@@ -209,16 +208,8 @@ pub fn static_search_entries() -> Vec<SettingsSearchEntry> {
             card_ids::LOCAL_HUB,
             SettingsSection::LocalAi,
             "Download from Hugging Face",
-            "Download verified GGUF models for voice or chat",
-            "huggingface hf gguf voice qwen download import model local ai",
-        ),
-        (
-            "svc-local-voice",
-            card_ids::LOCAL_VOICE,
-            SettingsSection::LocalAi,
-            "Voice agent model",
-            "Choose a local GGUF for spoken conversations and summaries",
-            "local voice agent language model gguf bonsai hands free context dialogue speech persona system prompt instructions",
+            "Download verified GGUF models for local chat",
+            "huggingface hf gguf qwen download import model local ai",
         ),
         (
             "svc-local-models",
@@ -644,17 +635,14 @@ mod destination_tests {
 }
 
 pub(super) fn focus_control(card: &str) -> bool {
-    matches!(
-        card,
-        card_ids::LOCAL_VOICE | card_ids::SERVICES_LOCAL_MODELS | card_ids::VOICE_STT
-    )
+    matches!(card, card_ids::SERVICES_LOCAL_MODELS | card_ids::VOICE_STT)
 }
 
 pub(super) fn expansion(card: &str) -> Option<&str> {
     use card_ids::*;
     matches!(
         card,
-        LOCAL_VOICE | SERVICES_LOCAL_MODELS | SERVICES_LOCAL_ENGINES | SERVICES_PROVIDERS
+        SERVICES_LOCAL_MODELS | SERVICES_LOCAL_ENGINES | SERVICES_PROVIDERS
     )
     .then_some(card)
 }
@@ -672,17 +660,12 @@ mod navigation_tests {
     }
 
     #[test]
-    fn generic_voice_search_opens_voice_input_and_keeps_local_model_available() {
+    fn generic_voice_search_opens_voice_input() {
         let hits = search_settings(&static_search_entries(), " Voice ");
         assert_eq!(hits[0].section, SettingsSection::Voice);
         assert_eq!(hits[0].hits[0].card_id, card_ids::VOICE_STT);
         assert_eq!(destination_id(&hits[0].hits[0]), "voice-input-mic-toggle");
         assert!(focus_control(&hits[0].hits[0].card_id));
-        assert!(
-            hits.iter()
-                .flat_map(|group| &group.hits)
-                .any(|hit| hit.card_id == card_ids::LOCAL_VOICE)
-        );
     }
 
     #[test]
@@ -717,39 +700,26 @@ mod navigation_tests {
     }
 
     #[test]
-    fn enter_on_voice_agent_model_opens_the_chooser_without_installed_models() {
-        let hits = search_settings(&static_search_entries(), "Voice agent model");
-        let first = &hits[0].hits[0];
-        let expand = expansion(&first.card_id);
-        assert_eq!(expand, Some(card_ids::LOCAL_VOICE));
-        assert!(focus_control(&first.card_id));
+    fn voice_navigation_retains_the_exact_destination_and_return_query() {
+        let hits = search_settings(&static_search_entries(), "Voice");
+        let target = hits[0].hits[0].clone();
+        let mut session = SearchSession::default();
+        session.select("Voice".into(), target.clone());
+        assert_eq!(
+            session.pending.as_ref().map(|h| h.section),
+            Some(SettingsSection::Voice)
+        );
+        assert_eq!(
+            session.pending.take().unwrap().card_id,
+            card_ids::VOICE_STT
+        );
+        assert_eq!(session.resume().as_deref(), Some("Voice"));
+        assert!(session.resume().is_none());
         assert_eq!(
             expansion(card_ids::SERVICES_LOCAL_MODELS),
             Some(card_ids::SERVICES_LOCAL_MODELS)
         );
         assert_eq!(expansion(card_ids::VOICE_STT), None);
-    }
-
-    #[test]
-    fn voice_navigation_retains_the_exact_destination_and_return_query() {
-        let hits = search_settings(&static_search_entries(), "Voice");
-        let target = hits
-            .iter()
-            .flat_map(|g| &g.hits)
-            .find(|h| h.card_id == card_ids::LOCAL_VOICE)
-            .unwrap();
-        let mut session = SearchSession::default();
-        session.select("Voice".into(), target.clone());
-        assert_eq!(
-            session.pending.as_ref().map(|h| h.section),
-            Some(SettingsSection::LocalAi)
-        );
-        assert_eq!(
-            session.pending.take().unwrap().card_id,
-            card_ids::LOCAL_VOICE
-        );
-        assert_eq!(session.resume().as_deref(), Some("Voice"));
-        assert!(session.resume().is_none());
     }
 
     #[test]

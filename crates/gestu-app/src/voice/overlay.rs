@@ -117,35 +117,30 @@ fn snapshot(
     let now = Instant::now();
     let mut history = Vec::new();
     if allow && reveal.opacity(now, 0) != 0 && card.is_none() && c.voice_mode() {
-        let mut items = c.dialogue.ticker_items();
-        if !c.dialogue_enabled() {
-            let chat = read_recover(&c.chat_messages);
-            items.clear();
-            for m in chat
-                .iter()
-                .rev()
-                .filter(|m| {
-                    !m.status_note && matches!(m.role, ChatRole::User | ChatRole::Assistant)
-                })
-                .take(12)
-            {
-                if m.role == ChatRole::Assistant && m.tool_calls().is_empty() {
-                    items.push((String::new(), m.text()));
+        let chat = read_recover(&c.chat_messages);
+        let mut items = Vec::new();
+        for m in chat
+            .iter()
+            .rev()
+            .filter(|m| !m.status_note && matches!(m.role, ChatRole::User | ChatRole::Assistant))
+            .take(12)
+        {
+            if m.role == ChatRole::Assistant && m.tool_calls().is_empty() {
+                items.push((String::new(), m.text()));
+            }
+            if m.role == ChatRole::User {
+                if let Some(last) = items.last_mut().filter(|p| p.0.is_empty()) {
+                    last.0 = m.text();
+                } else {
+                    items.push((m.text(), String::new()));
                 }
-                if m.role == ChatRole::User {
-                    if let Some(last) = items.last_mut().filter(|p| p.0.is_empty()) {
-                        last.0 = m.text();
-                    } else {
-                        items.push((m.text(), String::new()));
-                    }
-                    if items.len() >= 2 {
-                        break;
-                    }
+                if items.len() >= 2 {
+                    break;
                 }
             }
-            items.reverse();
-            items.truncate(2);
         }
+        items.reverse();
+        items.truncate(2);
         if !reveal.over {
             for (i, (q, a)) in items.iter().rev().take(2).enumerate() {
                 let opacity = reveal.opacity(now, i);

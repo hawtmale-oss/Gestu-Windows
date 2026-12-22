@@ -4,6 +4,7 @@ pub mod compaction;
 pub mod control;
 pub mod direct;
 pub mod documents;
+pub mod dsml;
 pub mod engine;
 pub mod local_engines;
 pub mod local_llama;

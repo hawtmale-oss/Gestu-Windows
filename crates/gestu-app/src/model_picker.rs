@@ -392,23 +392,7 @@ impl AppController {
             }
             Some(i) => format!("{} · {}", self.text_route(&i), self.instance_titles(&i).0),
         };
-        let voice = if !self.dialogue_enabled() {
-            "Direct to chat".to_string()
-        } else if self.settings.local_voice_model().is_empty() {
-            "Automatic voice model (local or chat service)".into()
-        } else if self.local_voice_selected() {
-            let state = self.voice_llama.status_snapshot().state;
-            let status = match state {
-                LocalEngineState::Ready => "ready",
-                LocalEngineState::Initializing => "loading",
-                LocalEngineState::Error => "load failed",
-                LocalEngineState::Uninitialized => "idle",
-            };
-            format!("Local voice {status} · local chat paused")
-        } else {
-            "Local voice paused".into()
-        };
-        format!("Local speech recognition and playback · {voice} · Chat text → {chat}")
+        format!("Local speech recognition and playback · Direct to chat · Chat text → {chat}")
     }
 
     fn text_route(&self, i: &ServiceInstance) -> &'static str {
@@ -500,9 +484,7 @@ impl AppController {
                 let is_sel = selected_path
                     .as_deref()
                     .is_some_and(|p| same_file(p, &path));
-                let state = if self.local_voice_selected() {
-                    "Loading pauses local voice"
-                } else if local_active && is_sel && self.local_chat_selected() {
+                let state = if local_active && is_sel && self.local_chat_selected() {
                     self.chat_readiness()
                 } else {
                     "On disk"

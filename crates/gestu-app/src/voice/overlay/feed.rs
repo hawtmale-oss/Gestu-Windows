@@ -90,10 +90,10 @@ enum Source {
     Task,
 }
 
-fn source(signal: Signal, user_speaking: bool, pending: bool) -> Source {
+fn source(signal: Signal, user_speaking: bool) -> Source {
     if signal == Signal::Speaking {
         Source::VoiceReply
-    } else if matches!(signal, Signal::Hearing | Signal::Transcribing) || user_speaking || pending {
+    } else if matches!(signal, Signal::Hearing | Signal::Transcribing) || user_speaking {
         Source::VoiceInput
     } else {
         Source::Task
@@ -107,11 +107,7 @@ pub(super) fn current(
     hover: bool,
 ) -> Option<Card> {
     let voice = c.voice_mode();
-    match source(
-        signal,
-        voice && c.capture.user_has_floor(),
-        voice && c.dialogue.busy(),
-    ) {
+    match source(signal, voice && c.capture.user_has_floor()) {
         Source::VoiceReply => {
             let spoken = read_recover(&c.voice_live_status)
                 .chars()
@@ -127,13 +123,7 @@ pub(super) fn current(
             return None;
         }
         Source::VoiceInput => {
-            let text = if c.dialogue.busy() {
-                c.dialogue
-                    .ticker_items()
-                    .pop()
-                    .map(|(q, _)| q)
-                    .unwrap_or_default()
-            } else if c.capture.hearing_user.load(Ordering::Relaxed)
+            let text = if c.capture.hearing_user.load(Ordering::Relaxed)
                 && signal != Signal::Transcribing
             {
                 TurnRuntime::public_tail(&read_recover(&c.dictation_partial)).to_owned()
@@ -172,14 +162,13 @@ mod tests {
     #[test]
     fn a_conversation_takes_priority_then_yields_to_the_stream() {
         use Signal::*;
-        assert_eq!(source(Listening, false, false), Source::Task);
-        assert_eq!(source(Hearing, false, false), Source::VoiceInput);
-        assert_eq!(source(Listening, true, false), Source::VoiceInput);
-        assert_eq!(source(Thinking, false, true), Source::VoiceInput);
-        assert_eq!(source(Speaking, false, true), Source::VoiceReply);
-        assert_eq!(source(Listening, false, false), Source::Task);
-        assert_eq!(source(Thinking, false, false), Source::Task);
-        assert_eq!(source(Off, false, false), Source::Task);
+        assert_eq!(source(Listening, false), Source::Task);
+        assert_eq!(source(Hearing, false), Source::VoiceInput);
+        assert_eq!(source(Listening, true), Source::VoiceInput);
+        assert_eq!(source(Speaking, false), Source::VoiceReply);
+        assert_eq!(source(Listening, false), Source::Task);
+        assert_eq!(source(Thinking, false), Source::Task);
+        assert_eq!(source(Off, false), Source::Task);
     }
 
     #[test]

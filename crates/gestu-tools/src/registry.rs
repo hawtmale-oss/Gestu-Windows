@@ -2680,6 +2680,15 @@ mod tests {
         assert_eq!(page["matches"][0]["line"], 4);
         assert_eq!(page["truncated"], false);
         assert!(page.get("next_offset").is_none());
+        let regex_single = reg
+            .invoke_by_name(
+                "fs_search",
+                json!({"path":"one.txt","pattern":r"café\.\*","regex":true,"max_results":10}),
+            )
+            .await;
+        assert!(regex_single.succeeded, "{}", regex_single.content);
+        let regex_page: Value = serde_json::from_str(&regex_single.content).unwrap();
+        assert_eq!(regex_page["count"], 2);
         for (key, value) in [
             ("path", json!("../one.txt")),
             ("path", json!(".")),
@@ -2687,14 +2696,22 @@ mod tests {
             ("path", json!(false)),
             ("offset", json!(-1)),
             ("limit", json!(0)),
-            ("query", json!("x".repeat(129))),
+            ("query", json!("x".repeat(513))),
             ("query", json!("a\nb")),
-            ("regex", json!(true)),
+            ("regex", json!("yes")),
         ] {
             let mut invalid = args.clone();
             invalid[key] = value;
             assert!(!reg.invoke_by_name("fs_search", invalid).await.succeeded);
         }
+        assert!(
+            !reg.invoke_by_name(
+                "fs_search",
+                json!({"path":"one.txt","query":"[unclosed","regex":true}),
+            )
+            .await
+            .succeeded
+        );
         settings.set_shared_folders(&[]);
         assert!(!reg.invoke_by_name("fs_search", args).await.succeeded);
         std::fs::remove_dir_all(tmp).unwrap();

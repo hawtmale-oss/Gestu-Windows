@@ -2625,7 +2625,7 @@ mod update_actions {
             "notesUrl":"https://gestu.ca/changelog/#v3.2.3-win"
         });
         let info = |v| gestu_win::updater::parse_windows_manifest(&json.to_string(), v).unwrap();
-        for current in ["3.2.3", "3.2.4", "3.2.5", "3.2.6", "3.2.7"] {
+        for current in ["3.2.3", "3.2.4", "3.2.5", "3.2.6", "3.2.7", "3.2.8", "3.2.9"] {
             assert!(UpdateUiState::Checked(info(current)).action().is_none());
         }
         let newer = info("3.2.2");

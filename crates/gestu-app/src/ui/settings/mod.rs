@@ -69,7 +69,6 @@ pub struct SettingsInputs {
     pub pro_key: Entity<InputState>,
     pub soul_editor: Entity<TextareaState>,
     pub heartbeat_prompt: Entity<TextareaState>,
-    pub voice_agent_persona: Entity<TextareaState>,
     /// Shared inline editor for one active memory / daily-log entry at a time.
     pub memory_edit_input: Entity<TextareaState>,
     memory_panel: Arc<RwLock<memory_panel::MemoryPanel>>,
@@ -92,8 +91,6 @@ pub struct SettingsInputs {
     pub local_models_open: Arc<RwLock<bool>>,
     hub_query: Entity<InputState>,
     hub: Arc<hub::Downloads>,
-    pub voice_models_open: Arc<RwLock<bool>>,
-    pub voice_persona_open: Arc<RwLock<bool>>,
     pub local_engines_open: Arc<RwLock<bool>>,
     pub local_advanced_open: Arc<RwLock<bool>>,
     pub backup_sections: Arc<RwLock<BTreeSet<ImportSection>>>,
@@ -126,7 +123,6 @@ impl SettingsInputs {
         let safetensors_initial = ctrl.settings.safetensors_runtime_cmd();
         let soul_initial = ctrl.settings.soul_text();
         let hb_prompt_initial = ctrl.heartbeat_store.prompt();
-        let voice_persona_initial = ctrl.settings.voice_agent_persona();
 
         let soul_editor = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -141,13 +137,6 @@ impl SettingsInputs {
                 .placeholder("Optional custom Heartbeat check-in instructions...")
         });
         heartbeat_prompt.update(cx, |s, c| s.set_value(hb_prompt_initial, window, c));
-
-        let voice_agent_persona = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 6)
-                .placeholder("Voice style for conversation and spoken replies...")
-        });
-        voice_agent_persona.update(cx, |s, c| s.set_value(voice_persona_initial, window, c));
 
         let memory_edit_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -198,7 +187,6 @@ impl SettingsInputs {
             }),
             soul_editor,
             heartbeat_prompt,
-            voice_agent_persona,
             memory_edit_input,
             memory_panel: Arc::default(),
             sync_panel: Arc::default(),
@@ -234,8 +222,6 @@ impl SettingsInputs {
             local_models_open: Arc::new(RwLock::new(true)),
             hub_query: cx.new(|cx| InputState::new(window, cx).placeholder("owner/model or a Hugging Face GGUF link")),
             hub: Arc::default(),
-            voice_models_open: Arc::new(RwLock::new(false)),
-            voice_persona_open: Arc::new(RwLock::new(false)),
             local_engines_open: Arc::new(RwLock::new(true)),
             local_advanced_open: Arc::new(RwLock::new(false)),
             backup_sections: Arc::new(RwLock::new(all_backup)),
@@ -309,7 +295,6 @@ impl SettingsInputs {
         };
         use search::card_ids::*;
         match search::expansion(&hit.card_id) {
-            Some(LOCAL_VOICE) => *write_recover(&self.voice_models_open) = true,
             Some(SERVICES_LOCAL_MODELS) => *write_recover(&self.local_models_open) = true,
             Some(SERVICES_LOCAL_ENGINES) => {
                 *write_recover(&self.local_engines_open) = true;

@@ -29,7 +29,6 @@ pub(super) struct Downloads {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UseModel {
     Chat,
-    Voice,
     Library,
 }
 
@@ -102,7 +101,6 @@ impl Downloads {
         self.cancel.store(false, Ordering::Release);
         let ui = self.clone();
         let c = ctrl.clone();
-        let old_voice = c.settings.local_voice_model();
         let generation = c.selection_generation();
         ctrl.runtime.spawn(async move {
             let run = async {
@@ -131,22 +129,16 @@ impl Downloads {
                             })
                             .await?;
                         crate::model_picker::invalidate_model_scan();
-                        if selection != UseModel::Library
+                        if selection == UseModel::Chat
                             && generation == c.selection_generation()
-                            && c.settings.local_voice_model() == old_voice
                             && !ui.cancel.load(Ordering::Acquire)
                             && (cached || !c.settings.total_privacy_mode())
                         {
-                            if selection == UseModel::Chat {
-                                c.select_local_model(&path);
-                                Ok(format!("Verified {}. Loading it for chat…", m.file))
-                            } else {
-                                c.select_voice_model(Some(path));
-                                Ok(format!("Verified {} and selected it for voice.", m.file))
-                            }
+                            c.select_local_model(&path);
+                            Ok(format!("Verified {}. Loading it for chat…", m.file))
                         } else {
                             Ok(format!(
-                                "Verified {}. Choose it in Local Models or Voice agent model.",
+                                "Verified {}. Choose it in Local Models.",
                                 m.file
                             ))
                         }
@@ -178,7 +170,6 @@ pub(super) fn card(
     ctrl: &Arc<AppController>,
     palette: &GestuPalette,
     inputs: &SettingsInputs,
-    has_chat: bool,
 ) -> Div {
     let hub = &inputs.hub;
     let v = read_recover(&hub.view).clone();
@@ -187,8 +178,6 @@ pub(super) fn card(
         .path(&ctrl.local_llama.config().effective_models_dir())
         .is_file();
     let fit = hub.fit(ctrl, recommended.size);
-    let voice = ctrl.clone();
-    let for_voice = hub.clone();
     let c_import = ctrl.clone();
     let c = ctrl.clone();
     let start = hub.clone();
@@ -219,13 +208,7 @@ pub(super) fn card(
                             crate::dialogs::run(cx,
                                 || rfd::FileDialog::new().add_filter("GGUF models", &["gguf"]).pick_file(),
                                 move |path, _| c.select_local_model(&path));
-                        }))
-                    .when(has_chat, |el| el.child(action_pill_icon(
-                        "hf-quick-voice", Some(IconName::AudioLines),
-                        if ready { "Use for voice" } else { "Download for voice" }, false, false, palette, move |_, cx| {
-                            for_voice.begin(&voice, Action::Download(hf::recommended(), UseModel::Voice));
-                            cx.refresh_windows();
-                        }))))
+                        })))
                 .child(div().flex().flex_wrap().items_center().gap(px(8.0))
                   .child(div().flex_1().min_w(px(180.0)).child(themed_input_box(palette,Input::new(&inputs.hub_query))))
                   .child(action_pill_icon("hf-search",None,"Find GGUF files",false,false,palette,move |_,cx|{

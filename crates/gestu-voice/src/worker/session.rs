@@ -194,8 +194,6 @@ fn control(text: &str) -> Option<Control> {
         | "stop jenny"
         | "be quiet"
         | "shut up"
-        | "that s enough"
-        | "thats enough"
         | "never mind"
         | "nevermind"
         | "hold on"
@@ -210,13 +208,77 @@ fn control(text: &str) -> Option<Control> {
         | "hang on"
         | "let me interrupt" => Some(Control::Interrupt),
         "go to sleep" => Some(Control::Sleep),
-        "chill out" | "chill" | "chill out gestu" | "chill out jenny" | "stop recording"
-        | "mute mic" | "stop listening" | "stopped listening" | "soft listening"
-        | "end voice chat" | "end voice mode" | "goodbye gestu" | "stop voice chat"
+        "chill out"
+        | "chillout"
+        | "chill"
+        | "chill out gestu"
+        | "chill out jenny"
+        | "chill it"
+        | "she ll out"
+        | "shall out"
+        | "shell out"
+        | "enough"
+        | "that s enough"
+        | "thats enough"
+        | "stop recording"
+        | "mute mic"
+        | "stop listening"
+        | "stopped listening"
+        | "soft listening"
+        | "end voice chat"
+        | "end voice mode"
+        | "goodbye gestu"
+        | "stop voice chat"
         | "turn off voice" => Some(Control::End),
         other if is_standalone_interrupt(other) => Some(Control::Interrupt),
         _ => None,
     }
+}
+
+fn strip_end_fillers(norm: &str) -> String {
+    let mut words = norm.split_whitespace().collect::<Vec<_>>();
+    loop {
+        match words.as_slice() {
+            ["hey", "gestu", ..]
+            | ["hey", "jenny", ..]
+            | ["all", "right", ..] => {
+                words.drain(..2);
+            }
+            [first, ..]
+                if matches!(
+                    *first,
+                    "uh" | "um"
+                        | "oh"
+                        | "ah"
+                        | "eh"
+                        | "hm"
+                        | "hmm"
+                        | "well"
+                        | "so"
+                        | "yeah"
+                        | "ok"
+                        | "okay"
+                        | "alright"
+                        | "please"
+                        | "no"
+                        | "hey"
+                        | "gestu"
+                        | "jenny"
+                ) =>
+            {
+                words.remove(0);
+            }
+            _ => break,
+        }
+    }
+    while let Some(last) = words.last() {
+        if matches!(*last, "please" | "now" | "gestu" | "jenny") {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
 }
 
 /// Supports one-breath wake commands in standby mode (e.g. "Hey G, check my downloads",
@@ -364,7 +426,14 @@ impl Mode {
                 }
             })
         } else {
-            control(text)
+            let norm = normalize_phrase(text);
+            control(&norm).or_else(|| {
+                let stripped = strip_end_fillers(&norm);
+                (stripped != norm)
+                    .then(|| control(&stripped))
+                    .flatten()
+                    .filter(|c| *c == Control::End)
+            })
         };
         match command? {
             Control::End => Some("CONTROL:END"),
@@ -1176,7 +1245,19 @@ mod tests {
         for mut mode in [Mode::Waiting, Mode::Listening, Mode::Commands] {
             assert_eq!(mode.command("Stop listening!"), Some("CONTROL:END"));
             assert_eq!(mode.command("Chill out!"), Some("CONTROL:END"));
+            assert_eq!(mode.command("Enough!"), Some("CONTROL:END"));
+            assert_eq!(mode.command("That's enough."), Some("CONTROL:END"));
+            assert_eq!(mode.command("She'll out."), Some("CONTROL:END"));
         }
+        let mut listen = Mode::Listening;
+        assert_eq!(listen.command("Okay, chill out please."), Some("CONTROL:END"));
+        assert_eq!(listen.command("Alright, stop listening."), Some("CONTROL:END"));
+        assert_eq!(listen.command("Okay that's enough."), Some("CONTROL:END"));
+        assert_eq!(listen.command("Chillout"), Some("CONTROL:END"));
+        assert_eq!(listen.command("Soft listening."), Some("CONTROL:END"));
+        assert_eq!(listen.command("Is that enough detail?"), None);
+        assert_eq!(listen.command("I had enough coffee."), None);
+        assert_eq!(listen.command("Let's chill out after we finish this game."), None);
         assert_eq!(Mode::Once.command("go to sleep"), None);
 
         // One-breath wake prefix stripping (works at start of phrase, rejects ambient mid-sentence).

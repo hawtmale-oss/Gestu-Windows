@@ -81,57 +81,49 @@ struct Message {
     user: bool,
 }
 
-fn history(chat: &[ChatMessage], voice: &[ChatMessage]) -> Vec<Message> {
+fn excerpt(text: &str, limit: usize) -> String {
+    let text = text.trim();
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn history(chat: &[ChatMessage]) -> Vec<Message> {
     let mut all = Vec::new();
-    for (messages, spoken) in [(voice, true), (chat, false)] {
-        let mut count = 0;
-        for m in messages.iter().rev() {
-            if m.status_note
-                || m.pending
-                || m.ui_submission.is_some()
-                || !matches!(m.role, ChatRole::User | ChatRole::Assistant)
-            {
-                continue;
-            }
-            let text = m.text();
-            let user = m.role == ChatRole::User;
-            let task = if spoken && !user {
-                text.strip_prefix("Sent for work, completion unconfirmed: ")
+    for m in chat.iter().rev() {
+        if m.status_note
+            || m.pending
+            || m.ui_submission.is_some()
+            || !matches!(m.role, ChatRole::User | ChatRole::Assistant)
+        {
+            continue;
+        }
+        let text = m.text();
+        let body = text.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let user = m.role == ChatRole::User;
+        all.push(Message {
+            at: m.timestamp_epoch_ms,
+            label: if user {
+                "You  ·  Chat"
             } else {
-                None
-            };
-            let body = task.unwrap_or(&text).trim();
-            if body.is_empty() {
-                continue;
-            }
-            let label = match (spoken, user, task.is_some()) {
-                (_, _, true) => "Sent to agent",
-                (true, true, _) => "You  ·  Voice",
-                (true, false, _) => "Gestu  ·  Voice",
-                (false, true, _) => "You  ·  Chat",
-                _ => "Gestu  ·  Chat",
-            };
-            let text = crate::voice::dialogue::excerpt(body, 6000);
-            all.push(Message {
-                at: m.timestamp_epoch_ms,
-                label,
-                text,
-                user,
-            });
-            count += 1;
-            if count >= 120 {
-                break;
-            }
+                "Gestu  ·  Chat"
+            },
+            text: excerpt(body, 6000),
+            user,
+        });
+        if all.len() >= 120 {
+            break;
         }
     }
     all.reverse();
     all.sort_by_key(|m| m.at);
-    all.dedup_by(|next, prev| {
-        next.user
-            && prev.label == "Sent to agent"
-            && prev.text == next.text
-            && next.at.abs_diff(prev.at) < 5000
-    });
     all.drain(..all.len().saturating_sub(120));
     all
 }
@@ -140,8 +132,6 @@ fn history(chat: &[ChatMessage], voice: &[ChatMessage]) -> Vec<Message> {
 pub(super) struct Panel {
     id: String,
     chat: Weak<Vec<ChatMessage>>,
-    voice_id: String,
-    voice: Vec<ChatMessage>,
     messages: Vec<Message>,
     root: Folder,
     count: usize,
@@ -189,22 +179,15 @@ impl Panel {
     }
     pub(super) fn sync(&mut self, c: &AppController) -> bool {
         let chat = read_recover(&c.chat_messages).clone();
-        let new_chat = !self.chat.ptr_eq(&Arc::downgrade(&chat));
-        let voice = c.dialogue.ticker_log(&mut self.voice_id);
-        if !new_chat && voice.is_none() {
+        if self.chat.ptr_eq(&Arc::downgrade(&chat)) {
             return false;
         }
-        if let Some(v) = voice {
-            self.voice = v
-        }
-        if new_chat {
-            self.chat = Arc::downgrade(&chat);
-            self.update_files(
-                crate::ui::work::created_files(&chat),
-                &c.registry.context.workspace_dir,
-            );
-        }
-        self.messages = history(&chat, &self.voice);
+        self.chat = Arc::downgrade(&chat);
+        self.update_files(
+            crate::ui::work::created_files(&chat),
+            &c.registry.context.workspace_dir,
+        );
+        self.messages = history(&chat);
         self.metrics.clear();
         true
     }
@@ -352,7 +335,7 @@ impl Panel {
             } else {
                 (
                     "No history yet",
-                    "Your chat messages and current voice conversation will appear here.",
+                    "Your chat messages will appear here.",
                 )
             };
             buf.label(
@@ -653,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn history_never_includes_private_parts_or_doubled_handoffs() {
+    fn history_never_includes_private_parts() {
         let msg = |role, text: &str, at| ChatMessage {
             role,
             parts: vec![
@@ -673,25 +656,15 @@ mod tests {
         };
         let mut note = msg(ChatRole::Assistant, "private", 7);
         note.status_note = true;
-        let h = history(
-            &[
-                msg(ChatRole::User, "Send the draft", 3),
-                msg(ChatRole::Tool, "private", 4),
-                note,
-                msg(ChatRole::Assistant, "Done", 5),
-            ],
-            &[
-                msg(ChatRole::User, "Go ahead", 1),
-                msg(
-                    ChatRole::Assistant,
-                    "Sent for work, completion unconfirmed: Send the draft",
-                    2,
-                ),
-            ],
-        );
+        let h = history(&[
+            msg(ChatRole::User, "Send the draft", 3),
+            msg(ChatRole::Tool, "private", 4),
+            note,
+            msg(ChatRole::Assistant, "Done", 5),
+        ]);
         assert_eq!(
             h.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
-            ["Go ahead", "Send the draft", "Done"]
+            ["Send the draft", "Done"]
         );
     }
 }

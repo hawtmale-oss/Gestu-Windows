@@ -978,45 +978,67 @@ impl Tool for FsReadTool {
     }
 }
 
-/// Single-file search uses the same line cursor as the mobile sandbox search.
+/// Single-file search uses a line cursor and supports literal or regex queries.
 /// An explicit file is still resolved within this tool's own allowed roots.
 fn search_text_file(path: &Path, args: &Value) -> Value {
     if args.as_object().is_none_or(|fields| {
         fields.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "path" | "query" | "offset" | "limit" | "case_sensitive" | "regex"
+                "path"
+                    | "query"
+                    | "pattern"
+                    | "offset"
+                    | "limit"
+                    | "max_results"
+                    | "case_sensitive"
+                    | "regex"
             )
         })
-    }) || args
-        .get("regex")
-        .is_some_and(|value| value.as_bool() != Some(false))
+    }) || args.get("regex").is_some_and(|value| !value.is_boolean())
         || args
             .get("case_sensitive")
             .is_some_and(|value| !value.is_boolean())
     {
-        return json!({"success":false,"error":"Single-file search supports literal text, offset, limit and case_sensitive only."});
+        return json!({"success":false,"error":"Single-file search supports query/pattern, regex, offset, limit/max_results, and case_sensitive."});
     }
-    let query = args["query"].as_str().unwrap_or_default();
+    let query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            args.get("pattern")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
     if query.trim().is_empty()
-        || query.chars().count() > 128
+        || query.chars().count() > 512
         || query.contains(['\r', '\n', '\0', '\u{85}', '\u{2028}', '\u{2029}'])
     {
-        return json!({"success":false,"error":"Search requires one line of 1 to 128 characters."});
+        return json!({"success":false,"error":"Search requires one line of 1 to 512 characters."});
     }
+    let limit_arg = args.get("limit").or_else(|| args.get("max_results"));
     let (Some(offset), Some(limit)) = (
         args.get("offset").map_or(Some(0), Value::as_u64),
-        args.get("limit")
+        limit_arg
             .map_or(Some(20), Value::as_u64)
             .filter(|v| *v > 0),
     ) else {
         return json!({"success":false,"error":"Use a nonnegative line offset and positive limit."});
     };
-    let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query))
+    let use_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+    let expr = if use_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let Ok(pattern) = regex::RegexBuilder::new(&expr)
         .case_insensitive(args["case_sensitive"] != true)
+        .size_limit(1 << 20)
         .build()
     else {
-        return json!({"success":false,"error":"Invalid text query."});
+        return json!({"success":false,"error":"Invalid search pattern."});
     };
     let Ok(file) = fs::File::open(path) else {
         return json!({"success":false,"error":"Cannot open the requested file."});
@@ -1084,16 +1106,16 @@ impl Tool for FsSearchTool {
         ToolSchema {
             name: self.id().into(),
             description:
-                "Search a folder (literal or regex, glob and .gitignore) or page literal matches in one UTF-8 file up to 2 MB."
+                "Search a folder (literal or regex, glob and .gitignore) or one UTF-8 file up to 2 MB (literal or regex, paged by offset/limit)."
                     .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Text or folder regex. One file accepts 1-128 literal characters." },
+                    "query": { "type": "string", "description": "Literal text or regex to search for." },
                     "path": { "type": "string", "description": "File or folder (default: root)" },
                     "offset":{"type":"integer","minimum":0,"description":"Single file only. Lines to skip. Resume at next_offset."},
                     "limit":{"type":"integer","minimum":1,"description":"Single file only. Maximum hits, default 20, cap 60."},
-                    "pattern": { "type": "string", "description": "File glob (e.g. '*.{rs,toml}')" },
+                    "pattern": { "type": "string", "description": "File glob for folders (e.g. '*.{rs,toml}'), or fallback search query when query is omitted." },
                     "regex": { "type": "boolean", "description": "Treat query as regex (default false)" },
                     "case_sensitive": { "type": "boolean", "description": "Case-sensitive (default false)" },
                     "context_lines": { "type": "integer", "description": "Context lines (0..6, default 0)" },
@@ -1110,11 +1132,23 @@ impl Tool for FsSearchTool {
         ctx: &'a ToolContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
+            let used_pattern_as_query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none();
             let Some(query) = args
                 .get("query")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    args.get("pattern")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
             else {
                 return Value::String("Error: query is required.".into());
             };
@@ -1151,7 +1185,14 @@ impl Tool for FsSearchTool {
             let alive = std::sync::Arc::downgrade(&searching);
             let result = tokio::task::spawn_blocking(move || {
                 let query = query.as_str();
-                let pattern = args.get("pattern").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                let pattern = if used_pattern_as_query {
+                    None
+                } else {
+                    args.get("pattern")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
                 let compiled_glob = pattern.and_then(compile_glob);
                 let use_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
                 let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);

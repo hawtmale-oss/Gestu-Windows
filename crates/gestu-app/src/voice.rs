@@ -1,135 +1,21 @@
-//! Voice chat listens between updates. Only public commentary and local tool
-//! labels feed the progress channel. Final responses supersede progress.
+//! Voice chat listens between turns and speaks replies through local TTS.
 
-mod dialogue;
-pub(crate) mod local;
 pub(crate) mod overlay;
-mod readback;
-pub use dialogue::Dialogue;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use gestu_llm::catalog::service_by_id;
-use gestu_llm::engine::{ProviderCandidate, TurnOptions, TurnParams};
-use gestu_llm::local_llama::LocalEngineState;
-use gestu_llm::stream::ServiceCredentials;
-use gestu_storage::models::{ChatMessage, ChatRole, MessagePart};
+use gestu_storage::models::{ChatMessage, ChatRole};
+#[cfg(test)]
+use gestu_storage::models::MessagePart;
 use gestu_win::speech::{JENNY_LABEL, asr_catalog, audio, catalog, pack, store};
 
 use crate::state::{AppController, AppRoute, UiNotification};
 use crate::turn_runtime::{read_recover, write_recover};
 
-/// Prefix used in `is_speaking_msg_id` while speaking a mid-turn live thought/progress update
-/// (so final replies and barge-in can cleanly supersede it, and the Voice Card shows "Narrating").
-pub const LIVE_PROGRESS_SPEECH_PREFIX: &str = "live-progress-";
-
-/// Base speech formatting rules shared by the conversational voice narrator when rewriting final
-/// replies into smooth spoken English for Sherpa-ONNX / Windows TTS.
-pub const VOICE_NARRATOR_RULES: &str = "\
-You are speaking aloud to the user through their active Gestu chat window. \
-Rewrite the assistant's reply into smooth, friendly, natural spoken English meant to be heard, not read.\n\
-Rules:\n\
-- Speak in 2 to 5 concise, natural conversational sentences (or slightly more only when there are several distinct crucial facts).\n\
-- Use warm, natural phrasing and contractions; keep full awareness of the user's current task.\n\
-- Never use bullet points, numbered lists, markdown formatting, tables, em dashes, tildes, brackets, file paths, URLs, or raw code syntax.\n\
-- Summarize code, tables, and numbers naturally (for example, say 'about three cents' instead of '~$0.027', and explain what changed instead of reading symbols).\n\
-- Preserve every concrete result, caveat, or question the user needs to hear.\n\
-- Output ONLY the spoken prose, with no preamble like 'Here is the summary'.";
-
-/// Rules for mid-turn live narration while the main model is thinking or executing multi-step tools.
-pub const LIVE_THOUGHT_NARRATOR_RULES: &str = "\
-You are the live voice co-pilot narrating what the assistant is actively thinking and doing right now.\n\
-Rules:\n\
-- Give a crisp, friendly 1 to 2 sentence spoken status update (under 28 words).\n\
-- Stay grounded in the user's current task and advance the story — NEVER repeat what you already told the user.\n\
-- Translate tool actions into natural plain English (for example, say 'checking the screen', 'placing the bet', or 'scanning the files' instead of tool names like browser_screenshot or fs_read).\n\
-- No markdown, no bullets, no paths, no URLs, no symbols, and no preamble.\n\
-- Output ONLY the spoken sentence(s).";
-
-/// Builds the full narrator system prompt combining the user's friendly voice persona, live task
-/// context, recent spoken narration (to avoid repeating itself), and speech formatting rules.
-pub fn build_voice_narrator_system_prompt(
-    persona: &str,
-    task_context: Option<&str>,
-    prior_spoken: Option<&str>,
-    live_progress: bool,
-) -> String {
-    let mut prompt = String::new();
-    let trimmed_persona = persona.trim();
-    if !trimmed_persona.is_empty() {
-        prompt.push_str(trimmed_persona);
-        prompt.push_str("\n\n");
-    }
-    prompt.push_str(if live_progress {
-        LIVE_THOUGHT_NARRATOR_RULES
-    } else {
-        VOICE_NARRATOR_RULES
-    });
-    if let Some(goal) = task_context.map(str::trim).filter(|s| !s.is_empty()) {
-        let clipped: String = goal.chars().take(420).collect();
-        prompt.push_str("\n\nCurrent user task context:\n");
-        prompt.push_str(&clipped);
-    }
-    if let Some(prev) = prior_spoken.map(str::trim).filter(|s| !s.is_empty()) {
-        let clipped: String = prev.chars().take(240).collect();
-        prompt.push_str("\n\nWhat you already told the user (do not repeat this):\n");
-        prompt.push_str(&clipped);
-    }
-    prompt
-}
-
-/// Returns `true` when `raw_text` contains dense formatting (fenced code blocks, markdown tables,
-/// multi-item bullet/numbered lists, or heavy code/path/symbol markup) that benefits from a fast
-/// conversational voice rewrite before TTS synthesis. Short plain-English replies return `false`
-/// so they speak immediately with zero added LLM latency.
-pub fn needs_voice_agent_rewrite(raw_text: &str) -> bool {
-    let trimmed = raw_text.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.contains("```") || trimmed.contains("~~~") {
-        return true;
-    }
-    let mut bullet_lines = 0usize;
-    let mut heading_lines = 0usize;
-    let mut table_lines = 0usize;
-    for line in trimmed.lines() {
-        let t = line.trim();
-        if t.starts_with("- ")
-            || t.starts_with("* ")
-            || t.starts_with("+ ")
-            || t.starts_with("• ")
-            || (t.len() >= 3
-                && t.chars().next().is_some_and(|c| c.is_ascii_digit())
-                && (t[1..].starts_with(". ") || t[1..].starts_with(") ")))
-        {
-            bullet_lines += 1;
-        }
-        if t.starts_with('#') {
-            heading_lines += 1;
-        }
-        if t.starts_with('|') && t.ends_with('|') && t.matches('|').count() >= 2 {
-            table_lines += 1;
-        }
-    }
-    if table_lines >= 2 || bullet_lines >= 3 || (heading_lines >= 1 && bullet_lines >= 2) {
-        return true;
-    }
-    let backticks = trimmed.matches('`').count();
-    let choppy_symbols = trimmed.matches('—').count()
-        + trimmed.matches('~').count()
-        + trimmed.matches("->").count()
-        + trimmed.matches('→').count()
-        + trimmed.matches("::").count();
-    (trimmed.len() >= 300 && (backticks >= 4 || choppy_symbols >= 2 || bullet_lines >= 2))
-        || trimmed.len() >= 650
-}
-
-/// Converts internal tool identifiers into friendly, natural spoken verbs for fallback narration
-/// and live Voice Card status labels.
+/// Converts internal tool identifiers into friendly status labels for the Voice Card and ticker.
 pub fn humanize_tool_name(name: &str) -> String {
     let lower = name.trim().to_ascii_lowercase();
     let friendly = match lower.as_str() {
@@ -162,140 +48,6 @@ pub fn humanize_tool_name(name: &str) -> String {
         return friendly.to_string();
     }
     lower.replace(['_', '-'], " ")
-}
-
-/// Keep only the latest public update. A slow speaker must never build up a
-/// queue of old instructions or cause another model request per tool call.
-pub struct LiveProgress {
-    next_allowed: Instant,
-    latest: Option<String>,
-    last_spoken: String,
-    // Tool starts usually follow public commentary in the same event batch.
-    // Keep a separate slot so a generic tool label can't overwrite that detail.
-    public: Option<(Instant, String)>,
-    recent: std::collections::VecDeque<String>,
-    finished: bool,
-}
-
-impl LiveProgress {
-    pub fn new(now: Instant) -> Self {
-        Self {
-            next_allowed: now + Duration::from_millis(2200),
-            latest: None,
-            last_spoken: String::new(),
-            public: None,
-            recent: Default::default(),
-            finished: false,
-        }
-    }
-
-    pub fn push_intermediate_commentary(&mut self, text: &str) {
-        self.push_commentary_at(text, Instant::now());
-    }
-
-    fn push_commentary_at(&mut self, text: &str, now: Instant) {
-        let clean = gestu_win::tts::prepare_conversational_speech(text);
-        let line = clean.trim();
-        self.public = spoken_update(text, line).map(|s| (now, s));
-        self.finished = false;
-        if line.is_empty() {
-            return;
-        }
-        // Do not truncate an unfinished sentence into a misleading instruction.
-        let next = if line.chars().count() <= 160 {
-            Some(line)
-        } else {
-            line.split_inclusive(['.', '!', '?'])
-                .next()
-                .filter(|s| s.chars().count() <= 160)
-        };
-        self.latest = next.map(str::to_owned);
-    }
-
-    pub fn push_tool(&mut self, name: &str) {
-        if name.trim().is_empty() {
-            return;
-        }
-        let activity = humanize_tool_name(name);
-        // Unknown identifiers and arguments aren't suitable for speech.
-        if activity != name.to_ascii_lowercase().replace(['_', '-'], " ") {
-            self.latest = Some(format!("I'm {activity}."));
-        }
-    }
-
-    pub fn clear_pending(&mut self) {
-        self.latest = None;
-        self.public = None;
-        self.finished = true;
-    }
-
-    pub fn skip_dialogue_update(&mut self) {
-        self.public = None;
-    }
-
-    /// Deliver one fresh public sentence. Long-running operations get a
-    /// fallback only while still active. Never recite a backlog of tool calls.
-    pub fn conversational_line(&mut self, now: Instant, running: Option<&str>) -> Option<String> {
-        if self.finished || now < self.next_allowed {
-            return None;
-        }
-        let line = self
-            .public
-            .take()
-            .filter(|(when, _)| now.saturating_duration_since(*when) <= Duration::from_secs(6))
-            .map(|(_, line)| line)
-            .or_else(|| {
-                let name = running?;
-                let activity = humanize_tool_name(name);
-                (activity != name.to_ascii_lowercase().replace(['_', '-'], " "))
-                    .then(|| format!("I'm {activity}."))
-            })?;
-        let key = line.trim_end_matches(['.', '!', '?']).to_lowercase();
-        if self.recent.contains(&key) {
-            return None;
-        }
-        if self.recent.len() == 4 {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(key);
-        self.next_allowed = now + Duration::from_secs(7);
-        Some(line)
-    }
-
-    pub fn take_line(&mut self, now: Instant) -> Option<String> {
-        if now < self.next_allowed {
-            return None;
-        }
-        let line = self.latest.take()?;
-        if line == self.last_spoken {
-            return None;
-        }
-        self.last_spoken = line.clone();
-        self.next_allowed = now + Duration::from_secs(7);
-        Some(line)
-    }
-}
-
-fn spoken_update(text: &str, clean: &str) -> Option<String> {
-    let raw = text.trim();
-    if raw.is_empty()
-        || raw.starts_with(['|', '#', '{', '[', '>', '-'])
-        || raw.contains('`')
-        || raw.contains("\\")
-        || raw.contains("://")
-        || raw.contains("[WORK]")
-        || raw.contains("~~~")
-        || raw.contains("](")
-        || raw.contains('<')
-    {
-        return None;
-    }
-    let sentence = dialogue::first_sentence(clean).unwrap_or(clean);
-    (sentence.ends_with(['.', '!', '?'])
-        && !sentence.ends_with("...")
-        && sentence.split_whitespace().count() >= 3
-        && sentence.chars().count() <= 170)
-        .then(|| sentence.to_owned())
 }
 
 /// Maximum consecutive silent STT restarts before hands-free voice mode stops cleanly.
@@ -559,22 +311,77 @@ pub fn is_end_phrase(text: &str) -> bool {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    matches!(
-        norm.as_str(),
-        "chill out"
-            | "chill"
-            | "chill out gestu"
-            | "chill out jenny"
-            | "stop recording"
-            | "mute mic"
-            | "stop listening"
-            | "stopped listening"
-            | "end voice chat"
-            | "end voice mode"
-            | "goodbye gestu"
-            | "stop voice chat"
-            | "turn off voice"
-    )
+    let is_core = |s: &str| {
+        matches!(
+            s,
+            "chill out"
+                | "chillout"
+                | "chill"
+                | "chill out gestu"
+                | "chill out jenny"
+                | "chill it"
+                | "she ll out"
+                | "shall out"
+                | "shell out"
+                | "enough"
+                | "that s enough"
+                | "thats enough"
+                | "stop recording"
+                | "mute mic"
+                | "stop listening"
+                | "stopped listening"
+                | "soft listening"
+                | "end voice chat"
+                | "end voice mode"
+                | "goodbye gestu"
+                | "stop voice chat"
+                | "turn off voice"
+        )
+    };
+    if is_core(&norm) {
+        return true;
+    }
+    let mut words = norm.split_whitespace().collect::<Vec<_>>();
+    loop {
+        match words.as_slice() {
+            ["hey", "gestu", ..] | ["hey", "jenny", ..] | ["all", "right", ..] => {
+                words.drain(..2);
+            }
+            [first, ..]
+                if matches!(
+                    *first,
+                    "uh" | "um"
+                        | "oh"
+                        | "ah"
+                        | "eh"
+                        | "hm"
+                        | "hmm"
+                        | "well"
+                        | "so"
+                        | "yeah"
+                        | "ok"
+                        | "okay"
+                        | "alright"
+                        | "please"
+                        | "no"
+                        | "hey"
+                        | "gestu"
+                        | "jenny"
+                ) =>
+            {
+                words.remove(0);
+            }
+            _ => break,
+        }
+    }
+    while let Some(last) = words.last() {
+        if matches!(*last, "please" | "now" | "gestu" | "jenny") {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    is_core(&words.join(" "))
 }
 
 impl AppController {
@@ -964,171 +771,10 @@ impl AppController {
         });
     }
 
-    /// Compact snapshot of the active conversation's current task/goal so the conversational voice
-    /// narrator always speaks with awareness of what the user is working on.
-    pub fn active_voice_task_context(&self) -> Option<String> {
-        let msgs = read_recover(&self.chat_messages);
-        let latest_user = msgs
-            .iter()
-            .rev()
-            .find(|m| m.role == ChatRole::User && !m.text().trim().is_empty())
-            .map(|m| m.text());
-        latest_user.map(|u| u.trim().chars().take(420).collect())
-    }
-
-    /// Picks the fastest available, non-contending LLM candidate for voice narration:
-    /// 1. If `allow_local` is true and a local GPU/CPU model is ALREADY loaded (`Ready`) and idle
-    ///    (`!is_busy()`), reuse that warm local engine directly (0 MB extra VRAM, 0 reload,
-    ///    ~55–70 tok/s, zero cloud cost).
-    /// 2. Otherwise use the active cloud candidate with `thinking_effort = "off"` (never contends
-    ///    with a busy single-slot local `llama-server`).
-    pub fn voice_narrator_candidate(&self, allow_local: bool) -> Option<ProviderCandidate> {
-        if allow_local && !self.local_llama.is_busy() {
-            let snap = self.local_llama.status_snapshot();
-            if snap.state == LocalEngineState::Ready {
-                let model_id = snap
-                    .active_model_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .or(snap.active_model_id.clone())
-                    .unwrap_or_default();
-                if !model_id.is_empty() {
-                    return Some(ProviderCandidate {
-                        instance_id: "litert".to_string(),
-                        service: service_by_id("litert"),
-                        credentials: ServiceCredentials {
-                            api_key: String::new(),
-                            model_id,
-                            base_url: String::new(),
-                            thinking_effort: "off".to_string(),
-                            is_managed_route: false,
-                            is_free_managed_route: false,
-                        },
-                        fallback_display_name: Some("Local Voice Narrator".to_string()),
-                    });
-                }
-            }
-        }
-
-        let mut candidates = self.build_candidates();
-        if candidates.is_empty() {
-            return None;
-        }
-        let mut primary = candidates.remove(0);
-        if primary.service.is_on_device && (!allow_local || self.local_llama.is_busy()) {
-            return None;
-        }
-        primary.credentials.thinking_effort = "off".to_string();
-        Some(primary)
-    }
-
-    /// Produces smooth, friendly, task-aware spoken prose for a final chat reply (`raw_text`).
-    ///
-    /// For short plain conversational replies, runs our deterministic speech cleaner immediately
-    /// (zero LLM latency). For dense formatted reports (code blocks, markdown tables, multi-bullet
-    /// lists, or long technical replies) when **Conversational Voice Agent** is enabled, runs a
-    /// fast, tool-less, thinking-off narration pass preferring any already-loaded idle local model
-    /// (0 MB extra VRAM) with a 7-second timeout and automatic deterministic fallback.
-    pub async fn prepare_spoken_narration(&self, raw_text: &str) -> String {
-        // Preserve the visible answer before the generic code-fence cleaner
-        // drops the card or a small model paraphrases its button payload.
-        let visible = readback::visible_reply(raw_text);
-        let raw_text = visible.as_deref().unwrap_or(raw_text);
-        let fallback = gestu_win::tts::prepare_conversational_speech(raw_text);
-        if fallback.trim().is_empty() {
-            return String::new();
-        }
-        if readback::speak_directly(raw_text, visible.is_some())
-            || !self.settings.voice_conversational_agent()
-            || !needs_voice_agent_rewrite(raw_text)
-        {
-            return fallback;
-        }
-
-        let Some(route) = self.voice_route() else {
-            return fallback;
-        };
-        // A spoken result can use the built-in cleaner immediately while the
-        // dedicated model is answering a question or loading for the first time.
-        if route.local
-            && (self.voice_llama.is_busy()
-                || self.voice_llama.status_snapshot().state != LocalEngineState::Ready)
-        {
-            return fallback;
-        }
-
-        let persona = self.settings.voice_agent_persona();
-        let task_ctx = self.active_voice_task_context();
-        let prior = self.dialogue.recent_speech();
-        let sys_prompt = build_voice_narrator_system_prompt(
-            &persona,
-            task_ctx.as_deref(),
-            prior.as_deref(),
-            false,
-        );
-
-        let source_excerpt: String = raw_text.chars().take(4_500).collect();
-        let req_msg = ChatMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            role: ChatRole::User,
-            parts: vec![MessagePart::Text(format!(
-                "Rewrite this assistant reply into friendly, natural spoken English:\n\n{source_excerpt}"
-            ))],
-            attachments: Vec::new(),
-            ui_submission: None,
-            pending: false,
-            fallback_service_name: None,
-            status_note: false,
-            responses_id: None,
-            timestamp_epoch_ms: chrono::Utc::now().timestamp_millis(),
-            stat: None,
-            created_files: Vec::new(),
-        };
-
-        let rewrite_fut = route.engine.run_turn_with_options(
-            TurnParams {
-                candidates: vec![route.candidate],
-                history: vec![req_msg],
-                system_prompt: Some(sys_prompt),
-                request_timeout: Some(Duration::from_secs(7)),
-                allow_tools: false,
-            },
-            None,
-            None,
-            None,
-            TurnOptions {
-                total_privacy: Some(route.local || self.settings.total_privacy_mode()),
-                dry_run: Some(true),
-                wire_tap_agent: Some("main/voice-reply".to_string()),
-                ..Default::default()
-            },
-        );
-
-        match tokio::time::timeout(Duration::from_secs(7), rewrite_fut).await {
-            Ok(Ok(history)) => {
-                if let Some(reply) = history
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == ChatRole::Assistant && !m.status_note)
-                {
-                    let cleaned = gestu_win::tts::prepare_conversational_speech(&reply.text());
-                    if cleaned.len() >= 12 {
-                        return cleaned;
-                    }
-                }
-                fallback
-            }
-            _ => fallback,
-        }
-    }
-
     /// Cuts off Jenny immediately (mid-sentence if speaking) and re-opens the microphone right
     /// away so the user can give their next command or steer an active agent turn seamlessly.
     pub fn interrupt_and_listen(self: &Arc<Self>) {
-        self.dialogue.interrupt_speech();
-        if !self.settings.voice_conversational_agent() {
-            gestu_llm::control::interrupt();
-        }
+        gestu_llm::control::interrupt();
         self.cancel_playback();
         write_recover(&self.voice_live_status).clear();
         if !self.voice_mode() {
@@ -1200,8 +846,6 @@ impl AppController {
     }
 
     pub fn end_voice_session(&self) {
-        self.dialogue.reset();
-        gestu_llm::control::interrupt();
         self.voice_mode.store(false, Ordering::SeqCst);
         self.dictation_generation.fetch_add(1, Ordering::SeqCst);
         self.capture.reset();
@@ -1218,18 +862,15 @@ impl AppController {
     }
 
     fn can_listen_while_working(&self) -> bool {
-        self.capture.listen_during_turn() || self.dialogue_enabled()
+        self.capture.listen_during_turn()
     }
 
     pub fn voice_phase(&self) -> VoicePhase {
         let speaking = read_recover(&self.is_speaking_msg_id).is_some();
-        if self.voice_mode() && self.dialogue.busy() && !speaking {
-            return VoicePhase::Thinking;
-        }
         self.capture.phase(compute_voice_phase(
             self.voice_mode(),
             speaking,
-            self.is_streaming.load(Ordering::SeqCst) && !self.dialogue_enabled(),
+            self.is_streaming.load(Ordering::SeqCst),
             self.is_dictating.load(Ordering::SeqCst),
         ))
     }
@@ -1278,7 +919,7 @@ impl AppController {
         {
             return;
         }
-        if self.voice_setup_issue().is_some() {
+        if self.chat_setup_issue().is_some() {
             return;
         }
         self.end_voice_session();
@@ -1288,7 +929,6 @@ impl AppController {
         self.capture.waiting.store(true, Ordering::SeqCst);
         self.capture.barge_in.store(false, Ordering::SeqCst);
         self.voice_mode.store(true, Ordering::SeqCst);
-        self.warm_voice_model();
         self.toggle_dictation();
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
@@ -1307,11 +947,10 @@ impl AppController {
         self.capture.waiting.store(hands_free, Ordering::SeqCst);
         self.capture.barge_in.store(false, Ordering::SeqCst);
         self.voice_mode.store(true, Ordering::SeqCst);
-        self.warm_voice_model();
         // Even if an agent turn is ALREADY streaming when the user activates Voice Mode, arm the
         // persistent command mic so barge-in ("Hold on") and "Chill out" work immediately.
         if persistent && !self.is_dictating.load(Ordering::SeqCst) {
-            if let Some(issue) = self.voice_setup_issue() {
+            if let Some(issue) = self.chat_setup_issue() {
                 self.end_voice_session();
                 let _ = self.ui_tx.send(UiNotification::StatusMessage(issue));
                 return;
@@ -1339,9 +978,6 @@ impl AppController {
     }
 
     pub fn resume_voice_listening(self: &Arc<Self>) {
-        if self.dialogue.busy() {
-            return;
-        }
         if !self.voice_mode()
             || read_recover(&self.is_speaking_msg_id).is_some()
             || (self.is_streaming.load(Ordering::SeqCst) && !self.can_listen_while_working())
@@ -1364,7 +1000,7 @@ impl AppController {
             return;
         }
         if !self.is_dictating.load(Ordering::SeqCst) {
-            if let Some(issue) = self.voice_setup_issue() {
+            if let Some(issue) = self.chat_setup_issue() {
                 self.end_voice_session();
                 let _ = self.ui_tx.send(UiNotification::StatusMessage(issue));
                 return;
@@ -1379,10 +1015,7 @@ impl AppController {
         if !self.voice_mode() || self.capture.waiting.load(Ordering::SeqCst) {
             return;
         }
-        if !self.dialogue_enabled() {
-            gestu_llm::control::interrupt();
-        }
-        self.dialogue.interrupt_speech();
+        gestu_llm::control::interrupt();
         self.cancel_playback();
         self.capture.turn_dispatched.store(false, Ordering::SeqCst);
         self.voice_take_utterance(text);
@@ -1413,7 +1046,7 @@ impl AppController {
             self.end_voice_session();
             return true;
         }
-        if (read_recover(&self.is_speaking_msg_id).is_some() || self.dialogue.busy())
+        if read_recover(&self.is_speaking_msg_id).is_some()
             && let Some(rest) = gestu_win::speech::interruption_remainder(text)
         {
             if rest.is_empty() {
@@ -1430,9 +1063,6 @@ impl AppController {
             if !self.capture.try_claim_persistent_turn() {
                 return true;
             }
-            if self.start_dialogue(text) {
-                return true;
-            }
             self.send_composer_message(text.to_string());
             // If send_composer_message returned without starting a turn (e.g. a synchronous
             // local slash command or setup guard), hand the floor back immediately.
@@ -1447,9 +1077,7 @@ impl AppController {
         self.stt.stop();
         self.is_dictating.store(false, Ordering::SeqCst);
         *write_recover(&self.dictation_partial) = String::new();
-        if !self.start_dialogue(text) {
-            self.send_composer_message(text.to_string());
-        }
+        self.send_composer_message(text.to_string());
         true
     }
 
@@ -1612,9 +1240,17 @@ mod tests {
         assert!(is_end_phrase("END VOICE CHAT."));
         assert!(is_end_phrase("Chill out!"));
         assert!(is_end_phrase("chill out, Gestu."));
+        assert!(is_end_phrase("Okay, chill out please."));
+        assert!(is_end_phrase("Chillout"));
+        assert!(is_end_phrase("She'll out."));
+        assert!(is_end_phrase("Enough!"));
+        assert!(is_end_phrase("Okay, that's enough."));
         assert!(is_end_phrase("stop recording"));
+        assert!(is_end_phrase("soft listening"));
         assert!(!is_end_phrase("Tell me when to stop listening."));
         assert!(!is_end_phrase("Let's chill out after we finish this game."));
+        assert!(!is_end_phrase("Is that enough detail?"));
+        assert!(!is_end_phrase("I had enough coffee."));
     }
 
     fn make_msg(role: ChatRole, parts: Vec<MessagePart>, status_note: bool) -> ChatMessage {
@@ -1718,101 +1354,6 @@ mod tests {
     }
 
     #[test]
-    fn voice_agent_rewrite_detector_skips_short_chat_and_catches_dense_reports() {
-        assert!(!needs_voice_agent_rewrite(
-            "Sure, I can help you plan your afternoon. What would you like to tackle first?"
-        ));
-        assert!(needs_voice_agent_rewrite(
-            "### Summary\n- Fixed loop guard\n- Added wait_ms\n- Rebuilt release"
-        ));
-        assert!(needs_voice_agent_rewrite(
-            "Here is the snippet:\n```rust\nfn main() {}\n```"
-        ));
-        assert!(needs_voice_agent_rewrite(
-            "| Model | Speed |\n| :--- | :--- |\n| Qwen4 | 55 tok/s |"
-        ));
-    }
-
-    #[test]
-    fn dialogue_favors_new_public_updates_and_drops_stale_work() {
-        let start = Instant::now();
-        let mut acc = LiveProgress::new(start);
-        acc.push_intermediate_commentary("I found three invoices.");
-        acc.push_tool("execute_shell_command");
-        assert_eq!(
-            acc.conversational_line(start + Duration::from_secs(3), None)
-                .as_deref(),
-            Some("I found three invoices.")
-        );
-        acc.push_intermediate_commentary("An older discovery is waiting.");
-        assert!(
-            acc.conversational_line(start + Duration::from_secs(5), None)
-                .is_none()
-        );
-        assert!(
-            acc.conversational_line(start + Duration::from_secs(12), None)
-                .is_none()
-        );
-        assert!(
-            acc.conversational_line(start + Duration::from_secs(13), Some("unknown_api"))
-                .is_none()
-        );
-        assert_eq!(
-            acc.conversational_line(
-                start + Duration::from_secs(14),
-                Some("execute_shell_command")
-            )
-            .as_deref(),
-            Some("I'm running a command.")
-        );
-        acc.clear_pending();
-        assert!(
-            acc.conversational_line(start + Duration::from_secs(24), Some("web_search"))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn dialogue_progress_is_short_and_keeps_numbers_together() {
-        let check = |s: &str| spoken_update(s, &gestu_win::tts::prepare_conversational_speech(s));
-        assert_eq!(
-            check("The total is 3.25 dollars. I will compare that.").as_deref(),
-            Some("The total is 3.25 dollars.")
-        );
-        for text in [
-            "I'm still checking",
-            "[WORK]",
-            "See https://example.org.",
-            "Use `dir` here.",
-            "~~~",
-            "| data |",
-        ] {
-            assert!(check(text).is_none());
-        }
-    }
-
-    #[test]
-    fn voice_progress_keeps_latest_public_line_without_repetition() {
-        let start = Instant::now();
-        let mut acc = LiveProgress::new(start);
-        acc.push_tool("browser_screenshot");
-        acc.push_tool("desktop_ui_tree");
-        assert!(acc.take_line(start + Duration::from_secs(1)).is_none());
-        let first = acc.take_line(start + Duration::from_secs(3)).unwrap();
-        assert_eq!(first, "I'm inspecting the window.");
-        acc.push_tool("desktop_ui_tree");
-        assert!(acc.take_line(start + Duration::from_secs(11)).is_none());
-        acc.push_intermediate_commentary("I found the budget.");
-        assert_eq!(
-            acc.take_line(start + Duration::from_secs(11)).unwrap(),
-            "I found the budget."
-        );
-        acc.push_tool("desktop_click");
-        acc.clear_pending();
-        assert!(acc.take_line(start + Duration::from_secs(20)).is_none());
-    }
-
-    #[test]
     fn every_progress_update_hands_back_the_microphone_once() {
         let mic = VoiceCapture::default();
         mic.persistent_mic.store(true, Ordering::SeqCst);
@@ -1863,19 +1404,5 @@ mod tests {
         mic.reset();
         assert!(!mic.take_resume_needed());
         assert!(!mic.listen_during_turn());
-    }
-
-    #[test]
-    fn voice_narrator_prompt_includes_friendly_persona_and_task_context() {
-        let p = build_voice_narrator_system_prompt(
-            "You are Jenny, friendly co-pilot.",
-            Some("Play Power Pairs Blackjack using basic strategy"),
-            Some("Placing a fifty dollar bet now."),
-            true,
-        );
-        assert!(p.contains("You are Jenny, friendly co-pilot."));
-        assert!(p.contains("Play Power Pairs Blackjack"));
-        assert!(p.contains("Placing a fifty dollar bet now."));
-        assert!(p.contains("under 28 words"));
     }
 }

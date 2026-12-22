@@ -77,16 +77,11 @@ impl SurveyPromptState {
     }
 }
 pub const KEY_READ_REPLIES_ALOUD: &str = "read_replies_aloud";
-pub const KEY_VOICE_CONVERSATIONAL_AGENT: &str = "voice_conversational_agent";
-const KEY_LOCAL_VOICE_MODEL: &str = "windows_local_voice_gguf";
-pub const KEY_VOICE_SPOKEN_PROGRESS: &str = "voice_spoken_progress";
-pub const KEY_VOICE_AGENT_PERSONA: &str = "voice_agent_persona";
 pub const KEY_BROWSER_ENGINE: &str = "browser_engine";
 pub const KEY_CHROME_DEBUG_PORT: &str = "chrome_debug_port";
 pub const KEY_CHROME_EXE_PATH: &str = "chrome_exe_path";
 pub const KEY_CHROME_AUTO_LAUNCH: &str = "chrome_auto_launch";
 pub const KEY_VISION_SCREENSHOT_MODE: &str = "vision_screenshot_mode";
-pub const DEFAULT_VOICE_AGENT_PERSONA: &str = "You are Jenny, the user's warm, friendly, sharp voice co-pilot inside Gestu. Speak like a helpful friend sitting right beside them: upbeat, grounded, natural contractions, zero robotic stiffness, and always aware of what they're actively working on together. Discuss options with the user. When asked to act, pass a complete instruction to the larger model in main Chat. Include the goal, latest choices, format, length and restrictions. Resolve short approvals from the spoken plan. Read the actual result aloud before commenting.";
 pub const KEY_TTS_VOICE: &str = "tts_voice";
 pub const KEY_TTS_SPEED: &str = "tts_speed";
 pub const KEY_TTS_PITCH: &str = "tts_pitch";
@@ -1254,51 +1249,6 @@ impl AppSettings {
     }
     pub fn set_read_replies_aloud(&self, enabled: bool) {
         self.store.put_bool(KEY_READ_REPLIES_ALOUD, enabled);
-    }
-
-    pub fn voice_conversational_agent(&self) -> bool {
-        self.store
-            .get_bool(KEY_VOICE_CONVERSATIONAL_AGENT)
-            .unwrap_or(true)
-    }
-    pub fn set_voice_conversational_agent(&self, enabled: bool) {
-        self.store.put_bool(KEY_VOICE_CONVERSATIONAL_AGENT, enabled);
-    }
-
-    /// An empty path retains automatic model selection. This is independent
-    /// of the service and model used for chat and tool execution.
-    pub fn local_voice_model(&self) -> String {
-        self.store
-            .get_string(KEY_LOCAL_VOICE_MODEL)
-            .unwrap_or_default()
-    }
-
-    pub fn set_local_voice_model(&self, path: &str) {
-        if path.trim().is_empty() {
-            self.store.remove(KEY_LOCAL_VOICE_MODEL);
-        } else {
-            self.store.put_string(KEY_LOCAL_VOICE_MODEL, path.trim());
-        }
-    }
-
-    pub fn voice_spoken_progress(&self) -> bool {
-        self.store
-            .get_bool(KEY_VOICE_SPOKEN_PROGRESS)
-            .unwrap_or(true)
-    }
-    pub fn set_voice_spoken_progress(&self, enabled: bool) {
-        self.store.put_bool(KEY_VOICE_SPOKEN_PROGRESS, enabled);
-    }
-
-    pub fn voice_agent_persona(&self) -> String {
-        self.store
-            .get_string(KEY_VOICE_AGENT_PERSONA)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_VOICE_AGENT_PERSONA.to_string())
-    }
-    pub fn set_voice_agent_persona(&self, persona: &str) {
-        self.store
-            .put_string(KEY_VOICE_AGENT_PERSONA, persona.trim());
     }
 
     /// Active browser automation backend: `"webview2"` (built-in) or `"chrome_cdp"` (Google Chrome Debug Mode).

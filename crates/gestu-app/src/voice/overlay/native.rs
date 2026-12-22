@@ -245,6 +245,9 @@ impl Canvas {
         rgb: u32,
         wrap: Option<i32>,
     ) -> i32 {
+        if text.is_empty() || r.right <= r.left {
+            return 0;
+        }
         let font = CreateFontW(
             -size,
             0,
@@ -261,28 +264,35 @@ impl Canvas {
             0,
             w!("Segoe UI"),
         );
+        if font.is_invalid() {
+            return 0;
+        }
         let old = SelectObject(self.dc, font.into());
         SetBkMode(self.dc, TRANSPARENT);
         SetTextColor(self.dc, COLORREF(rgb.swap_bytes() >> 8));
+        // Keep trailing NUL slack after `len` so DrawTextW's DT_END_ELLIPSIS
+        // cannot read or write past the allocation boundary on short/truncated text.
         let mut s = text.encode_utf16().collect::<Vec<_>>();
+        let len = s.len();
+        s.extend_from_slice(&[0, 0, 0, 0]);
         let mut measured = 0;
         if let Some(offset) = wrap {
             let flags = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
             if r.bottom <= r.top {
-                measured = DrawTextW(self.dc, &mut s, r, flags | DT_CALCRECT);
+                measured = DrawTextW(self.dc, &mut s[..len], r, flags | DT_CALCRECT);
             } else {
                 let state = SaveDC(self.dc);
                 if state != 0 {
                     let _ = IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom);
                     r.top -= offset;
-                    DrawTextW(self.dc, &mut s, r, flags);
+                    DrawTextW(self.dc, &mut s[..len], r, flags);
                     let _ = RestoreDC(self.dc, state);
                 }
             }
-        } else {
+        } else if r.bottom > r.top {
             DrawTextW(
                 self.dc,
-                &mut s,
+                &mut s[..len],
                 r,
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
@@ -728,7 +738,6 @@ pub(super) fn run(ctrl: Weak<AppController>, shutdown: tokio::sync::watch::Recei
                 c.voice_phase()
             };
             let signal = if matches!(phase, VoicePhase::Off | VoicePhase::Thinking)
-                && !c.dialogue.busy()
                 && c.is_streaming.load(Ordering::Relaxed)
             {
                 let rt = c.active_runtime();
