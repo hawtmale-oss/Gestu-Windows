@@ -168,7 +168,7 @@ impl View {
         let [x, y, w, h] = source;
         let dpr = self.state["dpr"].as_f64().unwrap_or(1.).max(0.1);
         let scale = zoom
-            .unwrap_or_else(|| (2048. / (w.max(h) * dpr)).min(1.))
+            .unwrap_or_else(|| ((limit.max(2048) as f64) / (w.max(h) * dpr)).min(1.))
             .min(4096. / (w.max(h) * dpr));
         let params = json!({"format":"jpeg","quality":90,"fromSurface":true,
             "captureBeyondViewport":false,"clip":{"x":x+self.state["x"].as_f64().unwrap_or(0.),"y":y+self.state["y"].as_f64().unwrap_or(0.),"width":w,"height":h,"scale":scale}});
@@ -202,7 +202,7 @@ impl View {
             &rgb,
             ((w * scale).round() as u32).max(1),
             ((h * scale).round() as u32).max(1),
-            image::imageops::FilterType::Triangle,
+            image::imageops::FilterType::Lanczos3,
         );
         self.encode(plan, grid, dir, engine, img, Some(parent))
             .map(Some)
@@ -240,7 +240,7 @@ impl View {
                 .resize(
                     plan.limit,
                     plan.limit,
-                    image::imageops::FilterType::Triangle,
+                    image::imageops::FilterType::CatmullRom,
                 )
                 .into_rgb8()
         } else {
@@ -488,7 +488,7 @@ mod tests {
             coord_space: "screenshot".into(),
             zoom: 2.,
         };
-        let plan = v.plan(Some(&r), (896, 76)).unwrap();
+        let plan = v.plan(Some(&r), (1920, 86)).unwrap();
         assert_eq!(plan.source, [450., 270., 40., 30.]);
         assert_eq!(plan.params["clip"]["y"], 414.);
         for key in ["doc", "dpr", "x", "y", "w", "h"] {
@@ -508,5 +508,32 @@ mod tests {
         };
         assert_eq!(v.coords(&a).unwrap(), (450., 270., None));
         assert!(v.coords(&a).is_err());
+    }
+
+    #[test]
+    fn overview_1080p_preserves_full_resolution_and_exact_scale() {
+        let state = json!({"doc":9,"url":"https://example.test/","title":"Metrics","w":1920,"h":1080,"x":0,"y":0,"dpr":1.});
+        let view = View::new("test:1080p".into(), state).unwrap();
+        let plan = view.plan(None, (1920, 86)).unwrap();
+        let mut jpeg = Vec::new();
+        let img = image::RgbImage::from_pixel(1920, 1080, image::Rgb([24, 32, 48]));
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .encode_image(&img)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("gestu-vision-{}", uuid::Uuid::new_v4()));
+        let out = view
+            .finish(
+                plan,
+                false,
+                &dir,
+                "webview2",
+                json!({"data": base64::engine::general_purpose::STANDARD.encode(jpeg)}),
+            )
+            .unwrap();
+        assert_eq!(out["width"], 1920);
+        assert_eq!(out["height"], 1080);
+        assert_eq!(out["scale_x"], 1.0);
+        assert_eq!(out["scale_y"], 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

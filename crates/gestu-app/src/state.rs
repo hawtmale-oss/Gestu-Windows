@@ -2943,14 +2943,14 @@ impl AppController {
         file_name: Option<String>,
     ) -> Result<(), String> {
         let img = image::load_from_memory(bytes).map_err(|e| format!("Invalid image: {e}"))?;
-        let resized = if img.width() > 800 || img.height() > 800 {
-            img.resize(800, 800, image::imageops::FilterType::Triangle)
+        let resized = if img.width() > 1920 || img.height() > 1920 {
+            img.resize(1920, 1920, image::imageops::FilterType::CatmullRom)
         } else {
             img
         };
         let rgb = resized.to_rgb8();
         let mut out = Cursor::new(Vec::new());
-        JpegEncoder::new_with_quality(&mut out, 75)
+        JpegEncoder::new_with_quality(&mut out, 86)
             .encode_image(&rgb)
             .map_err(|e| format!("JPEG encode: {e}"))?;
         let final_bytes = out.into_inner();
@@ -3011,14 +3011,14 @@ impl AppController {
         let (mime, final_bytes) = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp")
         {
             let img = image::load_from_memory(&bytes).map_err(|e| format!("Invalid image: {e}"))?;
-            let resized = if img.width() > 800 || img.height() > 800 {
-                img.resize(800, 800, image::imageops::FilterType::Triangle)
+            let resized = if img.width() > 1920 || img.height() > 1920 {
+                img.resize(1920, 1920, image::imageops::FilterType::CatmullRom)
             } else {
                 img
             };
             let rgb = resized.to_rgb8();
             let mut out = Cursor::new(Vec::new());
-            JpegEncoder::new_with_quality(&mut out, 75)
+            JpegEncoder::new_with_quality(&mut out, 86)
                 .encode_image(&rgb)
                 .map_err(|e| format!("JPEG encode: {e}"))?;
             ("image/jpeg".to_string(), out.into_inner())

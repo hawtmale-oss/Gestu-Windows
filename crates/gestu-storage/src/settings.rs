@@ -1362,9 +1362,10 @@ impl AppSettings {
     }
 
     /// Vision screenshot sizing preset for full-viewport browser/desktop captures:
-    /// `"eco"` (720px, Q72 — lowest vision token cost),
-    /// `"compact"` (896px, Q76 — default balanced clarity & ~50% fewer tiles than 1280px),
-    /// `"hd"` (1280px, Q84 — maximum overview detail).
+    /// `"eco"` (1280px, Q82 — lower vision token cost while keeping UI readable),
+    /// `"compact"` (1920px, Q86 — default native 1080p first-pass clarity for small digits/UI,
+    /// while bounding 4K displays cleanly to 1920px),
+    /// `"hd"` (2560px, Q90 — native 1440p / high-detail 4K overview).
     /// Zoomed region crops always retain crisp Hi-DPI resolution.
     pub fn vision_screenshot_mode(&self) -> String {
         match self
@@ -1393,9 +1394,9 @@ impl AppSettings {
     /// Returns `(max_overview_dimension_px, jpeg_quality)` for the active vision screenshot preset.
     pub fn vision_overview_spec(&self) -> (u32, u8) {
         match self.vision_screenshot_mode().as_str() {
-            "eco" => (720, 72),
-            "hd" => (1280, 84),
-            _ => (896, 76),
+            "eco" => (1280, 82),
+            "hd" => (2560, 90),
+            _ => (1920, 86),
         }
     }
 
@@ -1980,5 +1981,22 @@ mod tests {
         // Unknown raw strings fall back to Pending.
         settings.put_string(KEY_SURVEY_PROMPT_STATE, "unexpected");
         assert_eq!(settings.survey_prompt_state(), SurveyPromptState::Pending);
+    }
+
+    #[test]
+    fn vision_overview_spec_preserves_full_hd_by_default_and_maps_all_modes() {
+        let settings = test_settings();
+        assert_eq!(settings.vision_screenshot_mode(), "compact");
+        assert_eq!(settings.vision_overview_spec(), (1920, 86));
+
+        settings.set_vision_screenshot_mode("eco");
+        assert_eq!(settings.vision_overview_spec(), (1280, 82));
+
+        settings.set_vision_screenshot_mode("hd");
+        assert_eq!(settings.vision_overview_spec(), (2560, 90));
+
+        settings.set_vision_screenshot_mode("unknown-mode");
+        assert_eq!(settings.vision_screenshot_mode(), "compact");
+        assert_eq!(settings.vision_overview_spec(), (1920, 86));
     }
 }

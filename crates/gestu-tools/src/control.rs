@@ -363,7 +363,7 @@ mod tests {
     use super::*;
     #[test]
     fn round_trip_and_reject_invalid_points() {
-        for w in [720, 896, 1280, 1920] {
+        for w in [720, 896, 1280, 1920, 2560] {
             for origin in [-1920., 0., 960.] {
                 for scale in [1., 1.25, 1.5, 2.] {
                     let frame = Frame::new(

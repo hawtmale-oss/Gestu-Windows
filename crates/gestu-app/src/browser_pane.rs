@@ -5460,15 +5460,19 @@ fn capture_hwnd_jpeg(
         let img = image::RgbImage::from_raw(w as u32, h as u32, rgb)
             .ok_or_else(|| "Failed to construct RGB image from browser capture.".to_string())?;
         let mut dyn_img = image::DynamicImage::ImageRgb8(img);
-        if w > 1280 || h > 1280 {
-            dyn_img = dyn_img.resize(1280, 1280, image::imageops::FilterType::Triangle);
+        if w > 1920 || h > 1920 {
+            dyn_img = dyn_img.resize(1920, 1920, image::imageops::FilterType::CatmullRom);
         }
-        let final_w = dyn_img.width();
-        let final_h = dyn_img.height();
+        let rgb_out = dyn_img.into_rgb8();
+        let final_w = rgb_out.width();
+        let final_h = rgb_out.height();
         let filename = format!("browser_{}.jpg", chrono::Utc::now().timestamp_millis());
         let out_path = out_dir.join(filename);
-        dyn_img
-            .save_with_format(&out_path, image::ImageFormat::Jpeg)
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 86)
+            .encode_image(&rgb_out)
+            .map_err(|e| format!("Failed to encode browser screenshot: {e}"))?;
+        std::fs::write(&out_path, jpeg)
             .map_err(|e| format!("Failed to save browser screenshot: {e}"))?;
         Ok((out_path, final_w, final_h))
     }

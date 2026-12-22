@@ -19,11 +19,87 @@ const MAX_OUTPUT_CHARS: usize = 9_400;
 const MAX_STDERR_CHARS: usize = 3_900;
 const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 1024 * 1024;
-const SHELL_TIMEOUT: Duration = Duration::from_secs(120);
+const SHELL_TIMEOUT: Duration = Duration::from_secs(45);
 const SHELL_MAX_TIMEOUT_SECS: u64 = 600;
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Per-command Win32 Job Object guard for unsandboxed host PowerShell execution.
+///
+/// Intentionally omits `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so normal commands that launch
+/// detached GUI/background apps (e.g. `Start-Process`) leave those apps alive after exit.
+/// Instead, calls `TerminateJobObject` explicitly on timeout, process error, or future
+/// drop/cancellation before `child.wait()` succeeds.
+#[cfg(windows)]
+struct UnsandboxedJobGuard {
+    handle: windows::Win32::Foundation::HANDLE,
+    kill_on_drop: bool,
+}
+
+#[cfg(windows)]
+unsafe impl Send for UnsandboxedJobGuard {}
+
+#[cfg(windows)]
+impl UnsandboxedJobGuard {
+    fn attach(pid: u32) -> Option<Self> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+
+        unsafe {
+            let job = CreateJobObjectW(None, None).ok()?;
+            let Ok(proc_handle) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
+            else {
+                let _ = CloseHandle(job);
+                return None;
+            };
+            let assigned = AssignProcessToJobObject(job, proc_handle).is_ok();
+            let _ = CloseHandle(proc_handle);
+            if !assigned {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self {
+                handle: job,
+                kill_on_drop: true,
+            })
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.kill_on_drop = false;
+    }
+
+    fn terminate(&mut self) {
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+            }
+            self.kill_on_drop = false;
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for UnsandboxedJobGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        if !self.handle.is_invalid() {
+            unsafe {
+                if self.kill_on_drop {
+                    let _ = TerminateJobObject(self.handle, 1);
+                }
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
 
 /// Reads at most `max_bytes` from `reader` into memory while safely draining any remaining bytes
 /// so a noisy child process cannot cause unbounded memory growth or stall on a full pipe.
@@ -55,92 +131,115 @@ pub(crate) async fn read_capped_stream<R: AsyncRead + Unpin>(
     (out, truncated)
 }
 
-/// Reads from `reader` preserving both the leading head (25%) and trailing tail (75%) up to
-/// `max_bytes` so compiler diagnostics and test-failure summaries at the end of noisy build logs
-/// are never discarded.
-pub(crate) async fn read_head_tail_stream<R: AsyncRead + Unpin>(
-    mut reader: R,
+struct HeadTailCollector {
     max_bytes: usize,
-) -> (Vec<u8>, bool, usize) {
-    if max_bytes == 0 {
-        let mut buf = [0u8; 4096];
-        let mut dropped = 0usize;
+    head_budget: usize,
+    tail_budget: usize,
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    total_bytes: usize,
+    truncated: bool,
+    count: crate::progress::Count,
+}
+
+impl HeadTailCollector {
+    fn new(max_bytes: usize, count: crate::progress::Count) -> Self {
+        let head_budget = if max_bytes == 0 {
+            0
+        } else {
+            (max_bytes / 4).max(1024).min(max_bytes)
+        };
+        let tail_budget = max_bytes.saturating_sub(head_budget);
+        Self {
+            max_bytes,
+            head_budget,
+            tail_budget,
+            head: Vec::with_capacity(head_budget.min(8192)),
+            tail: std::collections::VecDeque::with_capacity(tail_budget.min(8192)),
+            total_bytes: 0,
+            truncated: false,
+            count,
+        }
+    }
+
+    fn push(&mut self, mut slice: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(slice.len());
+        self.count.add(slice.len());
+        if self.max_bytes == 0 {
+            if !slice.is_empty() {
+                self.truncated = true;
+            }
+            return;
+        }
+        if self.head.len() < self.head_budget {
+            let take = (self.head_budget - self.head.len()).min(slice.len());
+            self.head.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+        }
+        if !slice.is_empty() && self.tail_budget > 0 {
+            if slice.len() > self.tail_budget {
+                self.tail.clear();
+                self.tail.extend(&slice[slice.len() - self.tail_budget..]);
+                self.truncated = true;
+            } else {
+                let overflow = (self.tail.len() + slice.len()).saturating_sub(self.tail_budget);
+                if overflow > 0 {
+                    self.tail.drain(..overflow);
+                    self.truncated = true;
+                }
+                self.tail.extend(slice);
+            }
+        } else if !slice.is_empty() {
+            self.truncated = true;
+        }
+    }
+
+    async fn drain_from<R: AsyncRead + Unpin>(&mut self, reader: Option<R>) {
+        let Some(mut reader) = reader else {
+            return;
+        };
+        let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => dropped = dropped.saturating_add(n),
+                Ok(n) => self.push(&buf[..n]),
             }
         }
-        return (Vec::new(), dropped > 0, dropped);
     }
 
-    let head_budget = (max_bytes / 4).max(1024).min(max_bytes);
-    let tail_budget = max_bytes.saturating_sub(head_budget);
-    let mut head = Vec::with_capacity(head_budget.min(8192));
-    let mut tail: std::collections::VecDeque<u8> =
-        std::collections::VecDeque::with_capacity(tail_budget.min(8192));
-    let mut buf = [0u8; 8192];
-    let mut total_bytes = 0usize;
-    let mut truncated = false;
-    let count = crate::progress::current();
-
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                total_bytes = total_bytes.saturating_add(n);
-                count.add(n);
-                let mut slice = &buf[..n];
-                if head.len() < head_budget {
-                    let take = (head_budget - head.len()).min(slice.len());
-                    head.extend_from_slice(&slice[..take]);
-                    slice = &slice[take..];
-                }
-                if !slice.is_empty() && tail_budget > 0 {
-                    if slice.len() > tail_budget {
-                        tail.clear();
-                        tail.extend(&slice[slice.len() - tail_budget..]);
-                        truncated = true;
-                    } else {
-                        let overflow = (tail.len() + slice.len()).saturating_sub(tail_budget);
-                        if overflow > 0 {
-                            tail.drain(..overflow);
-                            truncated = true;
-                        }
-                        tail.extend(slice);
-                    }
-                } else if !slice.is_empty() {
-                    truncated = true;
-                }
-            }
-            Err(_) => break,
+    fn finish(mut self) -> (Vec<u8>, bool, usize) {
+        if self.max_bytes == 0 {
+            return (Vec::new(), self.total_bytes > 0, self.total_bytes);
         }
+        if !self.truncated {
+            self.head.extend(self.tail);
+            return (self.head, false, self.total_bytes);
+        }
+        let omitted = self
+            .total_bytes
+            .saturating_sub(self.head.len() + self.tail.len());
+        let marker = format!(
+            "\n\n... [{omitted} bytes omitted from middle of output; tail preserved below] ...\n\n"
+        );
+        let mut combined = Vec::with_capacity(self.head.len() + marker.len() + self.tail.len());
+        combined.extend_from_slice(&self.head);
+        combined.extend_from_slice(marker.as_bytes());
+        combined.extend(self.tail);
+        (combined, true, self.total_bytes)
     }
-
-    if !truncated {
-        head.extend(tail.into_iter());
-        return (head, false, total_bytes);
-    }
-
-    let omitted = total_bytes.saturating_sub(head.len() + tail.len());
-    let marker = format!(
-        "\n\n... [{omitted} bytes omitted from middle of output; tail preserved below] ...\n\n"
-    );
-    let mut combined = Vec::with_capacity(head.len() + marker.len() + tail.len());
-    combined.extend_from_slice(&head);
-    combined.extend_from_slice(marker.as_bytes());
-    combined.extend(tail.into_iter());
-    (combined, true, total_bytes)
 }
 
-async fn read_head_tail_opt<R: AsyncRead + Unpin>(
-    reader: Option<R>,
+/// Reads from `reader` preserving both the leading head (25%) and trailing tail (75%) up to
+/// `max_bytes` so compiler diagnostics and test-failure summaries at the end of noisy build logs
+/// are never discarded.
+#[cfg(test)]
+pub(crate) async fn read_head_tail_stream<R: AsyncRead + Unpin>(
+    reader: R,
     max_bytes: usize,
 ) -> (Vec<u8>, bool, usize) {
-    match reader {
-        Some(r) => read_head_tail_stream(r, max_bytes).await,
-        None => (Vec::new(), false, 0),
-    }
+    let mut collector = HeadTailCollector::new(max_bytes, crate::progress::current());
+    collector.drain_from(Some(reader)).await;
+    collector.finish()
 }
 
 fn cap_head_tail_chars(text: &str, max_chars: usize) -> (String, bool) {
@@ -297,7 +396,7 @@ impl Tool for WindowsShellCommandTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Run a PowerShell command in the workspace (AppContainer sandbox by default; network blocked unless FullAccess or `allow_network`). Use `bg_start` for daemons, `calculate` for math, `gestu-widget` for charts.".into(),
+            description: "Run a PowerShell command in the workspace (AppContainer sandbox by default; network blocked unless FullAccess or `allow_network`). Avoid broad `Get-ChildItem -Recurse` scans across Desktop, AppData, Program Files, or drive roots; prefer Start Menu `.lnk`s, Registry `Uninstall`/`App Paths`, `Get-Command`/`where.exe`, and shorter `timeout_seconds` for quick lookups. Use `bg_start` for daemons, `calculate` for math, `gestu-widget` for charts.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -307,7 +406,7 @@ impl Tool for WindowsShellCommandTool {
                     "sandbox": { "type": "string", "enum": ["auto", "workspace-write", "read-only", "off"], "description": "Sandbox mode (default 'auto')" },
                     "allow_network": { "type": "boolean", "description": "Allow outbound network in sandbox (default false)" },
                     "as_root": { "type": "boolean", "description": "Run elevated/admin" },
-                    "timeout_seconds": { "type": "integer", "description": "Timeout 1..600s (default 120)" }
+                    "timeout_seconds": { "type": "integer", "description": "Timeout 1..600s (default 45)" }
                 },
                 "required": ["command"]
             }),
@@ -393,7 +492,7 @@ impl Tool for WindowsShellCommandTool {
             // Resolve relative paths in the validated workspace or fail closed.
             let location = run_cwd.to_string_lossy().replace('\'', "''");
             let utf8_script = format!(
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n\
+                "$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n\
                  try {{ Set-Location -LiteralPath '{location}' -ErrorAction Stop }} catch {{\n\
                     try {{ New-PSDrive -Name GestuWorkspace -PSProvider FileSystem -Root '{location}' -ErrorAction Stop | Out-Null; Set-Location -LiteralPath 'GestuWorkspace:\\' -ErrorAction Stop }}\n\
                     catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}\n\
@@ -534,29 +633,72 @@ impl Tool for WindowsShellCommandTool {
                 }
             };
 
-            if let Some(pid) = child.id()
-                && let Some(attach) = &ctx.attach_child_pid
-            {
-                attach(pid);
+            #[cfg(windows)]
+            let mut job_guard: Option<UnsandboxedJobGuard> = None;
+
+            if let Some(pid) = child.id() {
+                if let Some(attach) = &ctx.attach_child_pid {
+                    attach(pid);
+                }
+                #[cfg(windows)]
+                {
+                    job_guard = UnsandboxedJobGuard::attach(pid);
+                }
             }
 
             let stdout_pipe = child.stdout.take();
             let stderr_pipe = child.stderr.take();
+            let count = crate::progress::current();
+            let mut out_collector = HeadTailCollector::new(MAX_STDOUT_BYTES, count.clone());
+            let mut err_collector = HeadTailCollector::new(MAX_STDERR_BYTES, count);
 
-            let wait_res = tokio::time::timeout(timeout, async {
-                let wait_fut = child.wait();
-                let out_fut = read_head_tail_opt(stdout_pipe, MAX_STDOUT_BYTES);
-                let err_fut = read_head_tail_opt(stderr_pipe, MAX_STDERR_BYTES);
-                tokio::join!(wait_fut, out_fut, err_fut)
-            })
-            .await;
+            let wait_res = {
+                let mut out_done = false;
+                let mut err_done = false;
+                let out_fut = out_collector.drain_from(stdout_pipe);
+                let err_fut = err_collector.drain_from(stderr_pipe);
+                tokio::pin!(out_fut);
+                tokio::pin!(err_fut);
+
+                let res = tokio::time::timeout(timeout, async {
+                    let wait_fut = child.wait();
+                    tokio::pin!(wait_fut);
+                    loop {
+                        tokio::select! {
+                            status = &mut wait_fut => break status,
+                            _ = &mut out_fut, if !out_done => { out_done = true; }
+                            _ = &mut err_fut, if !err_done => { err_done = true; }
+                        }
+                    }
+                })
+                .await;
+
+                if let Ok(Ok(_)) = &res {
+                    #[cfg(windows)]
+                    if let Some(guard) = job_guard.as_mut() {
+                        guard.disarm();
+                    }
+
+                    if !out_done || !err_done {
+                        let _ = tokio::time::timeout(PIPE_DRAIN_GRACE, async {
+                            while !out_done || !err_done {
+                                tokio::select! {
+                                    _ = &mut out_fut, if !out_done => { out_done = true; }
+                                    _ = &mut err_fut, if !err_done => { err_done = true; }
+                                }
+                            }
+                        })
+                        .await;
+                    }
+                }
+
+                res
+            };
 
             match wait_res {
-                Ok((
-                    Ok(status),
-                    (out_bytes, out_byte_trunc, _),
-                    (err_bytes, err_byte_trunc, _),
-                )) => {
+                Ok(Ok(status)) => {
+                    let (out_bytes, out_byte_trunc, _) = out_collector.finish();
+                    let (err_bytes, err_byte_trunc, _) = err_collector.finish();
                     let stdout = String::from_utf8_lossy(&out_bytes);
                     let stderr = String::from_utf8_lossy(&err_bytes);
 
@@ -577,12 +719,20 @@ impl Tool for WindowsShellCommandTool {
                         }
                     })
                 }
-                Ok((Err(e), _, _)) => {
+                Ok(Err(e)) => {
+                    #[cfg(windows)]
+                    if let Some(guard) = job_guard.as_mut() {
+                        guard.terminate();
+                    }
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     json!({ "success": false, "error": format!("Process error: {e}") })
                 }
                 Err(_) => {
+                    #[cfg(windows)]
+                    if let Some(guard) = job_guard.as_mut() {
+                        guard.terminate();
+                    }
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     json!({ "success": false, "error": format!("Command timed out after {}s", timeout.as_secs()) })
@@ -642,5 +792,300 @@ mod tests {
         assert!(resolve_shell_cwd(&ws, Some("sub")).is_ok());
         assert!(resolve_shell_cwd(&ws, Some("..")).is_err());
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn schema_defaults_to_45s_and_warns_against_recursive_scans() {
+        assert_eq!(SHELL_TIMEOUT, Duration::from_secs(45));
+        assert_eq!(SHELL_MAX_TIMEOUT_SECS, 600);
+        let schema = WindowsShellCommandTool.schema();
+        let timeout_desc = schema.parameters["properties"]["timeout_seconds"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            timeout_desc.contains("default 45"),
+            "timeout_seconds description should state default 45: {timeout_desc}"
+        );
+        assert!(
+            timeout_desc.contains("600"),
+            "timeout_seconds description should keep 600s max: {timeout_desc}"
+        );
+        let desc = &schema.description;
+        assert!(
+            desc.contains("Get-ChildItem -Recurse"),
+            "schema description should warn against Get-ChildItem -Recurse: {desc}"
+        );
+        assert!(
+            desc.contains("Desktop")
+                && desc.contains("AppData")
+                && desc.contains("Program Files")
+                && desc.contains("drive roots"),
+            "schema description should name expensive scan roots: {desc}"
+        );
+        assert!(
+            desc.contains(".lnk")
+                && desc.contains("Uninstall")
+                && desc.contains("App Paths")
+                && desc.contains("Get-Command")
+                && desc.contains("where.exe")
+                && desc.contains("timeout_seconds"),
+            "schema description should recommend fast lookup alternatives: {desc}"
+        );
+    }
+
+    #[cfg(windows)]
+    fn make_unsandboxed_ctx(ws: PathBuf) -> ToolContext {
+        let settings = gestu_storage::settings::AppSettings::new(Arc::new(
+            gestu_crypto::InMemorySettings::new(),
+        ));
+        settings.set_full_access_mode(true);
+        settings.set_shell_sandbox_mode("off");
+        ToolContext {
+            settings: settings.clone(),
+            data_dir: ws.clone(),
+            workspace_dir: ws,
+            conversation_id: Some(format!("conv-{}", uuid::Uuid::new_v4())),
+            unattended: false,
+            pinned_notes: Arc::new(std::sync::Mutex::new(String::new())),
+            http_client: reqwest::Client::new(),
+            memory_store: Arc::new(gestu_storage::MemoryStore::new(settings.clone())),
+            task_store: Arc::new(gestu_storage::TaskStore::new(settings.clone())),
+            commitment_store: Arc::new(gestu_storage::CommitmentStore::new(settings.clone())),
+            trust_ledger: Arc::new(gestu_storage::TrustLedgerStore::new(settings)),
+            gates: None,
+            attach_child_pid: None,
+            subagent_mode: None,
+            browser_profile: None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn is_process_alive(pid: u32) -> bool {
+        use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+            let _ = CloseHandle(handle);
+            ok && code == STILL_ACTIVE.0 as u32
+        }
+    }
+
+    #[cfg(windows)]
+    fn terminate_pid(pid: u32) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(handle, 1);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn progress_preference_suppresses_clixml_stderr_noise() {
+        let ws =
+            std::env::temp_dir().join(format!("gestu-ps-progress-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = make_unsandboxed_ctx(ws.clone());
+
+        let res = WindowsShellCommandTool
+            .execute(
+                json!({
+                    "command": "Write-Progress -Activity 'Init' -Status 'Preparing modules for first use.' -PercentComplete 50; Write-Output \"PREF=$ProgressPreference\"",
+                    "sandbox": "off",
+                    "timeout_seconds": 15
+                }),
+                &ctx,
+            )
+            .await;
+
+        let _ = std::fs::remove_dir_all(&ws);
+        assert_eq!(res["success"], true, "unexpected result: {res}");
+        let stdout = res["stdout"].as_str().unwrap_or("");
+        let stderr = res["stderr"].as_str().unwrap_or("");
+        assert!(
+            stdout.contains("PREF=SilentlyContinue"),
+            "expected SilentlyContinue ProgressPreference, got stdout: {stdout:?}"
+        );
+        assert!(
+            !stderr.contains("CLIXML") && !stderr.contains("Preparing modules"),
+            "expected no CLIXML progress noise in stderr, got: {stderr:?}"
+        );
+        assert!(
+            stderr.trim().is_empty(),
+            "expected clean stderr, got: {stderr:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unsandboxed_grandchild_inheriting_pipes_does_not_hang_after_powershell_exits() {
+        let ws =
+            std::env::temp_dir().join(format!("gestu-ps-pipe-inh-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = make_unsandboxed_ctx(ws.clone());
+
+        let started = std::time::Instant::now();
+        let res = WindowsShellCommandTool
+            .execute(
+                json!({
+                    "command": "$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 25' -NoNewWindow -PassThru; Write-Output \"CHILD_PID=$($p.Id)\"; Write-Output 'PARENT_DONE'",
+                    "sandbox": "off",
+                    "timeout_seconds": 20
+                }),
+                &ctx,
+            )
+            .await;
+        let elapsed = started.elapsed();
+
+        let stdout = res["stdout"].as_str().unwrap_or("");
+        let child_pid = stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("CHILD_PID="))
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let child_alive_after_exit = child_pid.map(is_process_alive).unwrap_or(false);
+
+        // Clean up the detached child immediately so no orphan survives and blocking pipe
+        // readers unblock before test runtime teardown.
+        if let Some(pid) = child_pid {
+            terminate_pid(pid);
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+
+        assert_eq!(res["success"], true, "unexpected result: {res}");
+        assert!(
+            stdout.contains("PARENT_DONE"),
+            "expected collected parent stdout, got: {stdout:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "command hung waiting on inherited pipe instead of returning promptly: elapsed={elapsed:?}"
+        );
+        assert!(
+            child_pid.is_some(),
+            "expected grandchild PID in stdout, got: {stdout:?}"
+        );
+        assert!(
+            child_alive_after_exit,
+            "detached child should remain alive after normal PowerShell exit"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unsandboxed_timeout_kills_process_tree_and_returns_timeout_error() {
+        let ws =
+            std::env::temp_dir().join(format!("gestu-ps-timeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = make_unsandboxed_ctx(ws.clone());
+        let pid_file = ws.join("child.pid");
+
+        let res = WindowsShellCommandTool
+            .execute(
+                json!({
+                    "command": "$p = Start-Process -FilePath cmd.exe -ArgumentList '/c','ping','-n','30','127.0.0.1' -WindowStyle Hidden -PassThru; [System.IO.File]::WriteAllText('child.pid', $p.Id.ToString()); Start-Sleep -Seconds 30",
+                    "sandbox": "off",
+                    "timeout_seconds": 3
+                }),
+                &ctx,
+            )
+            .await;
+
+        assert_eq!(res["success"], false, "expected timeout failure: {res}");
+        assert_eq!(
+            res["error"].as_str(),
+            Some("Command timed out after 3s"),
+            "unexpected timeout error: {res}"
+        );
+
+        let child_pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild PID file should have been written before timeout")
+            .trim()
+            .parse()
+            .expect("grandchild PID should be numeric");
+
+        let mut alive = is_process_alive(child_pid);
+        for _ in 0..20 {
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            alive = is_process_alive(child_pid);
+        }
+        if alive {
+            terminate_pid(child_pid);
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+
+        assert!(
+            !alive,
+            "grandchild pid {child_pid} survived command timeout; process tree was not terminated"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unsandboxed_drop_before_completion_kills_process_tree() {
+        let ws = std::env::temp_dir().join(format!("gestu-ps-drop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = make_unsandboxed_ctx(ws.clone());
+        let pid_file = ws.join("child.pid");
+
+        let child_pid: u32 = {
+            let fut = WindowsShellCommandTool.execute(
+                json!({
+                    "command": "$p = Start-Process -FilePath cmd.exe -ArgumentList '/c','ping','-n','30','127.0.0.1' -WindowStyle Hidden -PassThru; [System.IO.File]::WriteAllText('child.pid', $p.Id.ToString()); Start-Sleep -Seconds 30",
+                    "sandbox": "off",
+                    "timeout_seconds": 30
+                }),
+                &ctx,
+            );
+            tokio::pin!(fut);
+
+            let wait_for_pid = async {
+                loop {
+                    if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                        && let Ok(pid) = raw.trim().parse::<u32>()
+                    {
+                        return pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+
+            tokio::select! {
+                _ = &mut fut => panic!("command finished unexpectedly before cancellation"),
+                pid = tokio::time::timeout(Duration::from_secs(10), wait_for_pid) => {
+                    pid.expect("timed out waiting for grandchild PID file")
+                }
+            }
+            // `fut` is dropped here before `child.wait()` completes.
+        };
+
+        let mut alive = is_process_alive(child_pid);
+        for _ in 0..20 {
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            alive = is_process_alive(child_pid);
+        }
+        if alive {
+            terminate_pid(child_pid);
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+
+        assert!(
+            !alive,
+            "grandchild pid {child_pid} survived future cancellation/drop; drop guard did not terminate job"
+        );
     }
 }

@@ -1403,20 +1403,20 @@ fn extract_psd(bytes: &[u8]) -> Result<ExtractedDocument, String> {
         out.push_str(&format!("\n[Adobe XMP Metadata]\n{xmp}\n"));
     }
 
-    // Render flattened composite to a ≤1024px JPEG preview for vision-capable models.
+    // Render flattened composite to a ≤1920px JPEG preview for vision-capable models.
     let preview_jpeg = if width > 0 && height > 0 && (width as u64) * (height as u64) <= 64_000_000
     {
         let rgba = psd.rgba();
         ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba).and_then(|buf| {
             let dyn_img = image::DynamicImage::ImageRgba8(buf);
-            let scaled = if width > 1024 || height > 1024 {
-                dyn_img.resize(1024, 1024, image::imageops::FilterType::Triangle)
+            let scaled = if width > 1920 || height > 1920 {
+                dyn_img.resize(1920, 1920, image::imageops::FilterType::CatmullRom)
             } else {
                 dyn_img
             };
             let rgb = scaled.to_rgb8();
             let mut jpeg = Cursor::new(Vec::new());
-            JpegEncoder::new_with_quality(&mut jpeg, 80)
+            JpegEncoder::new_with_quality(&mut jpeg, 86)
                 .encode_image(&rgb)
                 .ok()?;
             Some(jpeg.into_inner())

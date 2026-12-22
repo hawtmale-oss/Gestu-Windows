@@ -265,12 +265,13 @@ pub fn zoom_image_file(
         .max(16)
         .min(src_h.saturating_sub(cy).max(1));
 
+    const ZOOM_MAX_DIM: u32 = 1920;
     let cropped = dyn_img.crop_imm(cx, cy, cw, ch);
     let scale = zoom.clamp(1.0, 4.0);
     let mut target_w = ((cw as f64) * scale).round() as u32;
     let mut target_h = ((ch as f64) * scale).round() as u32;
-    if target_w > 1280 || target_h > 1280 {
-        let ratio = (1280.0 / (target_w.max(target_h) as f64)).min(1.0);
+    if target_w > ZOOM_MAX_DIM || target_h > ZOOM_MAX_DIM {
+        let ratio = (ZOOM_MAX_DIM as f64 / (target_w.max(target_h) as f64)).min(1.0);
         target_w = ((target_w as f64) * ratio).round().max(1.0) as u32;
         target_h = ((target_h as f64) * ratio).round().max(1.0) as u32;
     }
@@ -2291,6 +2292,40 @@ mod tests {
         assert_eq!(edge["clip_height"], 1);
         let out_file = PathBuf::from(out["_inline_image_path"].as_str().unwrap());
         assert!(out_file.is_file());
+
+        // Large 1080p zoomed crop preserves up to 1920px without being capped at 1280px,
+        // while oversized crops still bound cleanly to 1920px.
+        let hd_path = dir.join("hd.jpg");
+        image::RgbImage::from_pixel(1920, 1080, image::Rgb([15, 25, 35]))
+            .save(&hd_path)
+            .unwrap();
+        let hi_zoom = zoom_image_file(
+            &hd_path,
+            &dir,
+            0.0,
+            0.0,
+            Some(900.0),
+            Some(500.0),
+            2.0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hi_zoom["width"], 1800);
+        assert_eq!(hi_zoom["height"], 1000);
+
+        let bounded = zoom_image_file(
+            &hd_path,
+            &dir,
+            0.0,
+            0.0,
+            Some(1200.0),
+            Some(800.0),
+            3.0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(bounded["width"], 1920);
+        assert_eq!(bounded["height"], 1280);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

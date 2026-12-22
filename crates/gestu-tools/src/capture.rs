@@ -327,6 +327,55 @@ pub(super) fn locate(lock: &control::VisualTarget) -> Result<(i32, i32), String>
     let (x, y) = lock.locate(&img)?;
     Ok((x.round() as i32, y.round() as i32))
 }
+fn target_dimensions(width: i32, height: i32, zoomed: bool, zoom: f64, limit: u32) -> (u32, u32) {
+    let ratio = if zoomed {
+        zoom
+    } else {
+        (limit as f64 / width.max(height) as f64).min(1.)
+    };
+    (
+        (width as f64 * ratio).round().max(1.) as u32,
+        (height as f64 * ratio).round().max(1.) as u32,
+    )
+}
+
+fn encode_capture(
+    raw: &image::RgbImage,
+    tw: u32,
+    th: u32,
+    area: Area,
+    grid: bool,
+    zoomed: bool,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let [left, top, width, height] = area;
+    let mut rgb = if raw.dimensions() == (tw, th) {
+        raw.clone()
+    } else {
+        let filter = if zoomed {
+            image::imageops::FilterType::Lanczos3
+        } else {
+            image::imageops::FilterType::CatmullRom
+        };
+        image::imageops::resize(raw, tw, th, filter)
+    };
+    if grid {
+        crate::browser::draw_coordinate_grid(
+            &mut rgb,
+            left as f64,
+            top as f64,
+            width as f64,
+            height as f64,
+        );
+    }
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, if zoomed { 90 } else { quality })
+        .encode_image(&rgb)
+        .map_err(|e| e.to_string())?;
+    let (iw, ih) = rgb.dimensions();
+    Ok((bytes, iw, ih))
+}
+
 pub async fn shot(a: &Value, ctx: &ToolContext) -> Result<Value, String> {
     let _reading = crate::activity::reading();
     if let Some(ms) = a["wait_ms"].as_u64() {
@@ -421,15 +470,7 @@ pub async fn shot(a: &Value, ctx: &ToolContext) -> Result<Value, String> {
         parent = None;
     }
     let (bytes, iw, ih, raw) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let ratio = if zoomed {
-            zoom
-        } else {
-            (limit as f64 / width.max(height) as f64).min(1.)
-        };
-        let (tw, th) = (
-            (width as f64 * ratio).round().max(1.) as i32,
-            (height as f64 * ratio).round().max(1.) as i32,
-        );
+        let (tw, th) = target_dimensions(width, height, zoomed, zoom, limit);
         let raw = if let Some(rgb) = stored {
             rgb
         } else {
@@ -442,30 +483,8 @@ pub async fn shot(a: &Value, ctx: &ToolContext) -> Result<Value, String> {
             };
             bgra(buf, width, height)?
         };
-        let mut rgb = if raw.dimensions() == (tw as u32, th as u32) {
-            raw.clone()
-        } else {
-            image::imageops::resize(
-                &raw,
-                tw as u32,
-                th as u32,
-                image::imageops::FilterType::Triangle,
-            )
-        };
-        if grid {
-            crate::browser::draw_coordinate_grid(
-                &mut rgb,
-                left as f64,
-                top as f64,
-                width as f64,
-                height as f64,
-            );
-        }
-        let mut bytes = Vec::new();
-        JpegEncoder::new_with_quality(&mut bytes, if zoomed { 90 } else { quality })
-            .encode_image(&rgb)
-            .map_err(|e| e.to_string())?;
-        Ok((bytes, rgb.width(), rgb.height(), raw))
+        let (bytes, iw, ih) = encode_capture(&raw, tw, th, area, grid, zoomed, quality)?;
+        Ok((bytes, iw, ih, raw))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -499,11 +518,50 @@ pub async fn shot(a: &Value, ctx: &ToolContext) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn clips_edge() {
         assert_eq!(
             super::clip([-1920, 0, 1920, 1080], -1, 1079, 420., 280.),
             [-1, 1079, 1, 1]
         );
+    }
+
+    #[test]
+    fn first_pass_1080p_preserves_native_resolution_and_4k_bounds_with_exact_mapping() {
+        let settings = gestu_storage::settings::AppSettings::new(std::sync::Arc::new(
+            gestu_crypto::InMemorySettings::new(),
+        ));
+        let (limit, quality) = settings.vision_overview_spec();
+        assert_eq!(limit, 1920);
+        assert!(quality >= 85);
+
+        // Native 1920x1080 screen stays 1:1 on first pass (never crushed to 1280x720 or 896x504).
+        let (tw, th) = target_dimensions(1920, 1080, false, 2.0, limit);
+        assert_eq!((tw, th), (1920, 1080));
+        let raw_1080 = image::RgbImage::from_fn(1920, 1080, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 200])
+        });
+        let (bytes, iw, ih) =
+            encode_capture(&raw_1080, tw, th, [0, 0, 1920, 1080], false, false, quality).unwrap();
+        assert_eq!((iw, ih), (1920, 1080));
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1920, 1080));
+        let frame_1080 = Frame::new("desktop".into(), "sig".into(), [0., 0., 1920., 1080.], [iw, ih]);
+        assert_eq!(frame_1080.scale(), (1.0, 1.0));
+        assert_eq!(frame_1080.map(960., 540.).unwrap(), (960., 540.));
+
+        // 4K (3840x2160) display bounds cleanly to 1920x1080 and preserves exact coordinate mapping.
+        let (tw4k, th4k) = target_dimensions(3840, 2160, false, 2.0, limit);
+        assert_eq!((tw4k, th4k), (1920, 1080));
+        let frame_4k = Frame::new(
+            "desktop".into(),
+            "sig".into(),
+            [-3840., 0., 3840., 2160.],
+            [tw4k, th4k],
+        );
+        assert_eq!(frame_4k.scale(), (2.0, 2.0));
+        assert_eq!(frame_4k.map(960., 540.).unwrap(), (-1920., 1080.));
     }
 }
