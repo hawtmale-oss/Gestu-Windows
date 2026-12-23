@@ -849,17 +849,17 @@ impl Tool for WindowsShellCommandTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Run a PowerShell command for code, git, builds, CLI tools, and bulk file scripts ONLY. NEVER use PowerShell (Start-Process, Get-Process, Add-Type, WScript.Shell, SendKeys, -Verb RunAs) to launch GUI apps, list/focus/move windows, read UI, or simulate mouse/keyboard — use desktop_observe, desktop_act, desktop_launch_app, desktop_list_windows, desktop_window, and desktop_ui_action instead. Avoid broad recursive Get-ChildItem over Desktop/AppData/Program Files/drive roots. Use bg_start for daemons, calculate for math, gestu-widget for charts.".into(),
+            description: "Run PowerShell for code, git, builds, CLI, and file scripts ONLY. NEVER use PowerShell (Start-Process, Get-Process, Add-Type, WScript.Shell, SendKeys, -Verb RunAs) for GUI apps/windows/UI/input — use desktop_observe, desktop_act, desktop_launch_app, desktop_list_windows, desktop_window, desktop_ui_action. Avoid recursive Get-ChildItem over Desktop/AppData/Program Files/drive roots. Use bg_start for daemons, calculate for math, gestu-widget for charts.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "PowerShell command" },
-                    "cwd": { "type": "string", "description": "Workspace subdir" },
-                    "env": { "type": "object", "description": "Env vars (string values)" },
-                    "sandbox": { "type": "string", "enum": ["auto", "workspace-write", "read-only", "off"], "description": "Sandbox mode (default 'auto')" },
-                    "allow_network": { "type": "boolean", "description": "Allow outbound network in sandbox (default false)" },
-                    "as_root": { "type": "boolean", "description": "Run elevated/admin" },
-                    "timeout_seconds": { "type": "integer", "description": "Timeout 1..600s (default 45)" }
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "env": { "type": "object" },
+                    "sandbox": { "type": "string", "enum": ["auto", "workspace-write", "read-only", "off"] },
+                    "allow_network": { "type": "boolean" },
+                    "as_root": { "type": "boolean" },
+                    "timeout_seconds": { "type": "integer", "description": "1..600s (default 45)" }
                 },
                 "required": ["command"]
             }),

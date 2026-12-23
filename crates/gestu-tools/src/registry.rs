@@ -1052,13 +1052,14 @@ impl ToolRegistry {
             schema.description =
                 "Click a Windows point using screen or captured image coordinates.".into();
         }
+        compact_tool_schema(&mut schema);
         schema
     }
 
     fn find_tools_schema() -> ToolSchema {
         ToolSchema {
             name: "find_tools".into(),
-            description: "Search eligible tools. Pass next_offset as offset to continue.".into(),
+            description: "Search eligible tools. Pass next_offset as offset to page.".into(),
             parameters: json!({
                 "type":"object", "properties":{
                     "query":{"type":"string"},
@@ -1072,7 +1073,7 @@ impl ToolRegistry {
     fn load_tools_schema() -> ToolSchema {
         ToolSchema {
             name: "load_tools".into(),
-            description: "Load deferred built-in or MCP tools by name so their full schemas become available on the next step.".into(),
+            description: "Load deferred built-in or MCP tools by name for the next step.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1151,7 +1152,9 @@ impl ToolRegistry {
         }
         for t in allowed_mcp {
             if loaded.contains(&t.id) {
-                schemas.push(t.schema.clone());
+                let mut s = t.schema.clone();
+                compact_tool_schema(&mut s);
+                schemas.push(s);
             }
         }
         schemas
@@ -1316,7 +1319,9 @@ impl ToolExecutor for ToolRegistry {
         }
         for t in allowed_mcp {
             if !defer_mcp || loaded.contains(&t.id) {
-                schemas.push(t.schema.clone());
+                let mut s = t.schema.clone();
+                compact_tool_schema(&mut s);
+                schemas.push(s);
             }
         }
         schemas
@@ -1363,6 +1368,49 @@ impl ToolExecutor for ToolRegistry {
                 .await
         })
     }
+}
+
+fn strip_redundant_schema_fields(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            // Empty `"required": []` is universally redundant across OpenAI, Anthropic, Gemini,
+            // DeepSeek, Meta, and llama.cpp. Preserve `"properties": {}` on object schemas for
+            // strict cross-provider compatibility.
+            if map
+                .get("required")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                map.remove("required");
+            }
+            if let Some(Value::String(desc)) = map.get_mut("description") {
+                let trimmed = desc.trim();
+                if trimmed.len() != desc.len() {
+                    *desc = trimmed.to_string();
+                }
+            }
+            for child in map.values_mut() {
+                strip_redundant_schema_fields(child);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                strip_redundant_schema_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Normalizes a [`ToolSchema`] in place without altering tool/parameter names, types, enums, or
+/// provider-required `"properties": {}` objects, stripping universally redundant empty
+/// `"required": []` arrays and trimming extraneous description whitespace.
+pub fn compact_tool_schema(schema: &mut ToolSchema) {
+    let trimmed = schema.description.trim();
+    if trimmed.len() != schema.description.len() {
+        schema.description = trimmed.to_string();
+    }
+    strip_redundant_schema_fields(&mut schema.parameters);
 }
 
 fn compact_catalog_summary(description: &str, max_chars: usize) -> String {
@@ -3400,6 +3448,102 @@ mod tests {
             after_load.iter().any(|n| n == "execute_shell_command"),
             "execute_shell_command should appear in DesktopHarness after explicit load_tools"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compact_tool_schema_strips_empty_required_and_keeps_schemas_lean() {
+        let mut synthetic = ToolSchema {
+            name: "demo_tool".into(),
+            description: "  Compact demo tool.  ".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "nested": {
+                        "type": "object",
+                        "properties": {},
+                        "required": []
+                    }
+                },
+                "required": []
+            }),
+        };
+        compact_tool_schema(&mut synthetic);
+        assert_eq!(synthetic.description, "Compact demo tool.");
+        assert!(synthetic.parameters.get("required").is_none());
+        assert!(synthetic.parameters["properties"]["nested"].get("required").is_none());
+        // Preserve `"properties": {}` for cross-provider (Anthropic/OpenAI/vLLM) compatibility.
+        assert!(synthetic.parameters["properties"]["nested"]["properties"].is_object());
+
+        let tmp = tempfile_dir("schema_lean");
+        let settings = AppSettings::new(Arc::new(InMemorySettings::new()));
+        let ctx = test_tool_context(settings, tmp.clone());
+        let reg = ToolRegistry::new(Arc::new(ctx), crate::all_builtin_tools());
+
+        let to_json_len = |list: &[ToolSchema]| -> usize {
+            let arr: Vec<Value> = list
+                .iter()
+                .map(|s| {
+                    json!({
+                        "name": s.name,
+                        "description": s.description,
+                        "parameters": s.parameters,
+                    })
+                })
+                .collect();
+            serde_json::to_string(&arr).unwrap().len()
+        };
+
+        let full = reg.tool_schemas_for(false);
+        let local = reg.tool_schemas_for(true);
+        let harness = reg.desktop_harness_tool_schemas();
+
+        // All essential tools remain available in full chat/voice profiles.
+        for must_keep in [
+            "search_emails",
+            "read_email",
+            "web_search",
+            "execute_shell_command",
+            "desktop_observe",
+            "desktop_act",
+            "desktop_ui_tree",
+        ] {
+            assert!(
+                full.iter().any(|s| s.name == must_keep),
+                "essential tool '{must_keep}' must never be removed from full schemas"
+            );
+        }
+
+        // Zero schemas returned by ToolRegistry emit redundant empty `"required": []`.
+        for list in [&full, &local, &harness] {
+            for s in list {
+                assert!(
+                    !s.parameters
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty),
+                    "tool '{}' emitted redundant empty required array",
+                    s.name
+                );
+            }
+        }
+
+        let full_bytes = to_json_len(&full);
+        let local_bytes = to_json_len(&local);
+        let harness_bytes = to_json_len(&harness);
+        println!(
+            "Schema bytes: full_visible({})={} B, local_core({})={} B, desktop_harness({})={} B",
+            full.len(),
+            full_bytes,
+            local.len(),
+            local_bytes,
+            harness.len(),
+            harness_bytes
+        );
+        assert!(full_bytes < 55_000, "full schemas regressed to {full_bytes} B");
+        assert!(local_bytes < 35_000, "local_core schemas regressed to {local_bytes} B");
+        assert!(harness_bytes < 20_000, "desktop_harness schemas regressed to {harness_bytes} B");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

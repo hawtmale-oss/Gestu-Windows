@@ -1,6 +1,7 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use gestu_storage::models::{ChatMessage, ChatRole, MessagePart};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::catalog::ServiceDef;
@@ -67,6 +68,347 @@ pub const OVERFLOW_MIN_TOOL_MAX_CHARS: usize = 200;
 
 /// Max Unicode scalar values kept per tool output when building a compaction digest.
 pub const COMPACTION_TRANSCRIPT_TOOL_MAX_CHARS: usize = 1_500;
+
+/// 1-line note appended to tool results or synthetic screenshot messages when a prior tool
+/// screenshot attachment is stripped to save context.
+pub const STALE_SCREENSHOT_OMITTED_NOTE: &str =
+    "[Prior screenshot omitted to save context; re-observe if needed]";
+
+/// Minimum character length for a desktop observation JSON tool result to be compacted when stale.
+pub const DESKTOP_PAYLOAD_PRUNE_MIN_CHARS: usize = 700;
+
+/// Number of recent tool screenshots and desktop JSON payloads retained at a turn boundary.
+pub const TURN_BOUNDARY_DESKTOP_KEEP_IMAGES: usize = 2;
+pub const TURN_BOUNDARY_DESKTOP_KEEP_PAYLOADS: usize = 2;
+
+/// Rare long-turn checkpoint threshold (only triggers once >= 16 tool screenshots accumulate in
+/// context, pruning down to 4 images / 4 payloads so KV-cache prefix stays >93% warm).
+pub const LONG_TURN_DESKTOP_IMAGE_CHECKPOINT: usize = 16;
+pub const LONG_TURN_DESKTOP_KEEP_IMAGES: usize = 4;
+pub const LONG_TURN_DESKTOP_KEEP_PAYLOADS: usize = 4;
+
+/// Summary of work performed by [`prune_stale_desktop_history`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DesktopPruneStats {
+    pub pruned_images: usize,
+    pub pruned_tool_payloads: usize,
+    pub saved_chars: usize,
+}
+
+/// Returns `true` when `msg` is a synthetic inline tool-screenshot message emitted by the turn
+/// engine (`role == User`, `status_note == true`, raster image attachment named
+/// `desktop_screenshot.*` or `browser_screenshot.*`). Real user uploads (`status_note == false`)
+/// and `fs_read` files always return `false`.
+pub fn is_synthetic_tool_screenshot_message(msg: &ChatMessage) -> bool {
+    if msg.role != ChatRole::User || !msg.status_note || msg.attachments.is_empty() {
+        return false;
+    }
+    msg.attachments.iter().all(|att| {
+        crate::messages::is_raster_image_mime(&att.mime_type)
+            && att.file_name.as_deref().is_some_and(|name| {
+                let low = name.to_ascii_lowercase();
+                low.starts_with("desktop_screenshot.") || low.starts_with("browser_screenshot.")
+            })
+    })
+}
+
+/// Counts raster image attachments belonging to tool results (either attached directly to
+/// `ChatRole::Tool` or emitted as synthetic inline tool-screenshot messages). Never counts
+/// real `ChatRole::User` uploaded images.
+pub fn count_tool_images_in_history(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .map(|msg| {
+            if msg.role == ChatRole::Tool || is_synthetic_tool_screenshot_message(msg) {
+                msg.attachments
+                    .iter()
+                    .filter(|att| crate::messages::is_raster_image_mime(&att.mime_type))
+                    .count()
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+fn strip_omitted_note_suffix(content: &str) -> (&str, bool) {
+    let trimmed = content.trim_end();
+    if let Some(prefix) = trimmed.strip_suffix(STALE_SCREENSHOT_OMITTED_NOTE) {
+        (prefix.trim_end(), true)
+    } else {
+        (trimmed, false)
+    }
+}
+
+fn compact_desktop_observation_json(tool_name: Option<&str>, content: &str) -> Option<String> {
+    if let Some(name) = tool_name.map(str::trim).filter(|s| !s.is_empty())
+        && !name.to_ascii_lowercase().starts_with("desktop_")
+    {
+        return None;
+    }
+    let (json_candidate, had_note) = strip_omitted_note_suffix(content);
+    if json_candidate.chars().count() <= DESKTOP_PAYLOAD_PRUNE_MIN_CHARS {
+        return None;
+    }
+    let Value::Object(map) = serde_json::from_str::<Value>(json_candidate.trim()).ok()? else {
+        return None;
+    };
+    if map.get("pruned") == Some(&Value::Bool(true)) {
+        return None;
+    }
+
+    let has_controls = map.get("controls").is_some_and(Value::is_array);
+    let has_marks = map.get("marks").is_some_and(Value::is_array);
+    let has_marks_legend = map
+        .get("marks_legend")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        && (map.contains_key("frame_id")
+            || map.contains_key("mark_count")
+            || map.contains_key("window_id"));
+    let has_windows = map.get("windows").is_some_and(Value::is_array)
+        && (map.contains_key("monitors")
+            || map.contains_key("gestu_elevated")
+            || map.contains_key("total_matched")
+            || map.contains_key("count"));
+    let has_apps = map.get("apps").is_some_and(Value::is_array)
+        && (map.contains_key("count") || map.contains_key("success"));
+    let has_window_screen = map.contains_key("window_id") && map.contains_key("screen_width");
+
+    if !(has_controls
+        || has_marks
+        || has_marks_legend
+        || has_windows
+        || has_apps
+        || has_window_screen)
+    {
+        return None;
+    }
+
+    let mut summary = serde_json::Map::new();
+    if let Some(v) = map.get("success") {
+        summary.insert("success".into(), v.clone());
+    }
+    if let Some(v) = map.get("window_id") {
+        summary.insert("window_id".into(), v.clone());
+    }
+    if let Some(v) = map.get("window_title")
+        && v.as_str().is_none_or(|s| !s.is_empty())
+    {
+        summary.insert("window_title".into(), v.clone());
+    } else if let Some(title) = map.get("active_window").and_then(|aw| aw.get("title"))
+        && title.as_str().is_none_or(|s| !s.is_empty())
+    {
+        summary.insert("window_title".into(), title.clone());
+    }
+    if let Some(v) = map.get("frame_id") {
+        summary.insert("frame_id".into(), v.clone());
+    }
+    if let Some(v) = map.get("control_count") {
+        summary.insert("control_count".into(), v.clone());
+    } else if let Some(arr) = map.get("controls").and_then(Value::as_array) {
+        summary.insert("control_count".into(), json!(arr.len()));
+    }
+    if let Some(v) = map.get("mark_count") {
+        summary.insert("mark_count".into(), v.clone());
+    } else if let Some(arr) = map.get("marks").and_then(Value::as_array) {
+        summary.insert("mark_count".into(), json!(arr.len()));
+    }
+    if let Some(v) = map.get("count") {
+        summary.insert("count".into(), v.clone());
+    } else if let Some(arr) = map.get("windows").and_then(Value::as_array) {
+        summary.insert("count".into(), json!(arr.len()));
+    } else if let Some(arr) = map.get("apps").and_then(Value::as_array) {
+        summary.insert("count".into(), json!(arr.len()));
+    }
+    summary.insert("pruned".into(), Value::Bool(true));
+
+    let mut compact = Value::Object(summary).to_string();
+    if had_note {
+        compact.push('\n');
+        compact.push_str(STALE_SCREENSHOT_OMITTED_NOTE);
+    }
+    (compact.chars().count() < content.chars().count()).then_some(compact)
+}
+
+/// KV-cache-safe pruner for stale desktop screenshots and large desktop observation JSON blobs.
+///
+/// Designed to run ONCE at turn boundaries (before iteration 0 of a new user turn) and at rare
+/// long-turn checkpoints (never on every iteration mid-turn) so prompt prefixes stay cache-stable
+/// across Anthropic, OpenAI, Gemini, DeepSeek, Meta, and local `llama.cpp` KV caches.
+///
+/// - **Stale tool screenshots**: Keeps the newest `keep_recent_tool_images` raster image
+///   attachments belonging to tool results (`ChatRole::Tool` attachments and synthetic inline
+///   tool screenshot messages) and strips raster bytes from older ones, appending
+///   [`STALE_SCREENSHOT_OMITTED_NOTE`] once. Real `ChatRole::User` uploaded image attachments are
+///   NEVER touched.
+/// - **Stale verbose desktop JSON blobs**: Keeps the newest `keep_recent_desktop_payloads` large
+///   desktop observation JSON tool results (`desktop_ui_tree`, `desktop_observe`,
+///   `desktop_list_windows`, `desktop_list_apps`, etc.) and compacts older ones (>700 chars) into
+///   a crisp 1-line JSON summary with `"pruned": true`, never corrupting non-desktop tool outputs.
+pub fn prune_stale_desktop_history(
+    messages: &mut [ChatMessage],
+    keep_recent_tool_images: usize,
+    keep_recent_desktop_payloads: usize,
+) -> DesktopPruneStats {
+    let mut stats = DesktopPruneStats::default();
+    let mut first_mutated: Option<usize> = None;
+
+    // 1. Identify and compact stale large desktop observation JSON blobs on `ChatRole::Tool`.
+    let desktop_payload_candidates: Vec<(usize, String)> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, msg)| {
+            if msg.role != ChatRole::Tool {
+                return None;
+            }
+            let (_, tool_name, content, _) = msg.tool_result()?;
+            let compacted = compact_desktop_observation_json(tool_name.as_deref(), content)?;
+            Some((idx, compacted))
+        })
+        .collect();
+
+    if desktop_payload_candidates.len() > keep_recent_desktop_payloads {
+        let prune_n = desktop_payload_candidates.len() - keep_recent_desktop_payloads;
+        for (idx, compacted) in desktop_payload_candidates.into_iter().take(prune_n) {
+            let msg = &mut messages[idx];
+            for part in &mut msg.parts {
+                if let MessagePart::ToolResult { content, .. } = part {
+                    let old_chars = content.chars().count();
+                    let new_chars = compacted.chars().count();
+                    if new_chars < old_chars {
+                        *content = compacted;
+                        stats.pruned_tool_payloads += 1;
+                        stats.saved_chars += old_chars - new_chars;
+                        first_mutated = Some(first_mutated.map_or(idx, |m| m.min(idx)));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Identify and strip stale raster image attachments from tool results & synthetic inline
+    //    tool screenshots (NEVER touching real `ChatRole::User` uploaded attachments).
+    let mut tool_image_slots: Vec<(usize, usize)> = Vec::new();
+    for (msg_idx, msg) in messages.iter().enumerate() {
+        let eligible = msg.role == ChatRole::Tool || is_synthetic_tool_screenshot_message(msg);
+        if !eligible {
+            continue;
+        }
+        for (att_idx, att) in msg.attachments.iter().enumerate() {
+            if crate::messages::is_raster_image_mime(&att.mime_type) {
+                tool_image_slots.push((msg_idx, att_idx));
+            }
+        }
+    }
+
+    if tool_image_slots.len() > keep_recent_tool_images {
+        let prune_n = tool_image_slots.len() - keep_recent_tool_images;
+        let mut to_remove_by_msg: HashMap<usize, HashSet<usize>> = HashMap::new();
+        for (msg_idx, att_idx) in tool_image_slots.into_iter().take(prune_n) {
+            to_remove_by_msg
+                .entry(msg_idx)
+                .or_default()
+                .insert(att_idx);
+        }
+
+        let mut affected_indices: Vec<usize> = to_remove_by_msg.keys().copied().collect();
+        affected_indices.sort_unstable();
+
+        for msg_idx in affected_indices {
+            let remove_set = &to_remove_by_msg[&msg_idx];
+            let msg = &mut messages[msg_idx];
+            let mut stripped_here = 0usize;
+            let mut new_attachments = Vec::with_capacity(msg.attachments.len());
+            for (att_idx, att) in msg.attachments.drain(..).enumerate() {
+                if remove_set.contains(&att_idx) {
+                    stripped_here += 1;
+                    stats.pruned_images += 1;
+                    stats.saved_chars += att
+                        .data
+                        .chars()
+                        .count()
+                        .max(att.size_bytes.max(0) as usize);
+                } else {
+                    new_attachments.push(att);
+                }
+            }
+            msg.attachments = new_attachments;
+
+            if stripped_here == 0 {
+                continue;
+            }
+            first_mutated = Some(first_mutated.map_or(msg_idx, |m| m.min(msg_idx)));
+
+            if msg.role == ChatRole::Tool {
+                let mut noted = false;
+                for part in &mut msg.parts {
+                    if let MessagePart::ToolResult { content, .. } = part {
+                        if !content.contains(STALE_SCREENSHOT_OMITTED_NOTE) {
+                            if !content.is_empty() && !content.ends_with('\n') {
+                                content.push('\n');
+                            }
+                            content.push_str(STALE_SCREENSHOT_OMITTED_NOTE);
+                        }
+                        noted = true;
+                        break;
+                    }
+                }
+                if !noted && !msg.text().contains(STALE_SCREENSHOT_OMITTED_NOTE) {
+                    msg.parts
+                        .push(MessagePart::Text(STALE_SCREENSHOT_OMITTED_NOTE.to_string()));
+                }
+            } else if msg.attachments.is_empty() {
+                let old_text_chars = msg.text().chars().count();
+                let new_text_chars = STALE_SCREENSHOT_OMITTED_NOTE.chars().count();
+                stats.saved_chars += old_text_chars.saturating_sub(new_text_chars);
+                msg.parts = vec![MessagePart::Text(STALE_SCREENSHOT_OMITTED_NOTE.to_string())];
+            } else if !msg.text().contains(STALE_SCREENSHOT_OMITTED_NOTE) {
+                if let Some(MessagePart::Text(t)) = msg
+                    .parts
+                    .iter_mut()
+                    .find(|p| matches!(p, MessagePart::Text(_)))
+                {
+                    if !t.is_empty() && !t.ends_with('\n') {
+                        t.push('\n');
+                    }
+                    t.push_str(STALE_SCREENSHOT_OMITTED_NOTE);
+                } else {
+                    msg.parts
+                        .push(MessagePart::Text(STALE_SCREENSHOT_OMITTED_NOTE.to_string()));
+                }
+            }
+        }
+    }
+
+    // Clear Responses API chain IDs from the earliest mutated message onward so providers replay
+    // the freshly pruned prefix cleanly instead of referencing pre-prune server state.
+    if let Some(first) = first_mutated {
+        for msg in &mut messages[first..] {
+            msg.responses_id = None;
+        }
+    }
+
+    stats
+}
+
+/// Long-turn mid-loop checkpoint helper: returns `None` without mutating `messages` while tool
+/// screenshot count is below [`LONG_TURN_DESKTOP_IMAGE_CHECKPOINT`] (`16`), preserving 100%
+/// KV-cache prefix hits on normal turns. Once `>= 16` tool screenshots accumulate in a rare
+/// marathon turn, prunes once down to `4` screenshots and `4` desktop JSON payloads.
+pub fn maybe_checkpoint_desktop_history(
+    messages: &mut [ChatMessage],
+) -> Option<DesktopPruneStats> {
+    if count_tool_images_in_history(messages) < LONG_TURN_DESKTOP_IMAGE_CHECKPOINT {
+        return None;
+    }
+    Some(prune_stale_desktop_history(
+        messages,
+        LONG_TURN_DESKTOP_KEEP_IMAGES,
+        LONG_TURN_DESKTOP_KEEP_PAYLOADS,
+    ))
+}
 
 const MESSAGE_JSON_OVERHEAD_CHARS: usize = 48;
 const DEFAULT_REMOTE_CONTEXT_WINDOW: usize = 128_000;
@@ -2115,5 +2457,318 @@ mod tests {
                 svc.id
             );
         }
+    }
+
+    #[test]
+    fn prune_stale_desktop_history_strips_old_tool_images_and_compacts_old_desktop_json_safely() {
+        use gestu_storage::models::Attachment;
+
+        let mk_img = |name: &str, payload_len: usize| Attachment {
+            data: "A".repeat(payload_len),
+            mime_type: "image/jpeg".into(),
+            file_name: Some(name.into()),
+            uri: None,
+            size_bytes: payload_len as i64,
+        };
+
+        let mk_big_ui_tree = |idx: usize| {
+            let controls: Vec<Value> = (0..25)
+                .map(|c| {
+                    json!({
+                        "type": "Button",
+                        "name": format!("Control Item {idx}-{c}"),
+                        "runtime_id": format!("42.{idx}.{c}"),
+                        "rect": [10, c * 30, 140, 26],
+                        "click_x": 80,
+                        "click_y": c * 30 + 13,
+                        "patterns": ["Invoke"]
+                    })
+                })
+                .collect();
+            json!({
+                "success": true,
+                "window_id": format!("win_{idx}"),
+                "window_title": format!("App Window {idx}"),
+                "frame_id": format!("frame_{idx}"),
+                "screen_width": 1920,
+                "screen_height": 1080,
+                "control_count": controls.len(),
+                "controls": controls,
+            })
+            .to_string()
+        };
+
+        let mk_big_observe = |idx: usize| {
+            let legend = (1..=35)
+                .map(|m| format!("[{m}] Button \"Action Button {idx}-{m}\""))
+                .collect::<Vec<_>>()
+                .join("\n");
+            json!({
+                "success": true,
+                "window_id": format!("obs_win_{idx}"),
+                "active_window": {"title": format!("Observed App {idx}")},
+                "frame_id": format!("obs_frame_{idx}"),
+                "mark_count": 35,
+                "marks_legend": legend,
+            })
+            .to_string()
+        };
+
+        let big_email_body = json!({
+            "success": true,
+            "message": {
+                "subject": "Your Twitch 2FA verification code",
+                "from": "no-reply@twitch.tv",
+                "body": format!("Your code is 849201. {}", "Email content mentioning \"controls\":[1,2] ".repeat(40))
+            }
+        })
+        .to_string();
+
+        let big_file_read = json!({
+            "success": true,
+            "path": "crates/gestu-tools/src/native_action.rs",
+            "content": format!("fn inspect() {{ /* \"controls\":[], \"windows\":[] */ {} }}", "rust_code(); ".repeat(100))
+        })
+        .to_string();
+
+        // Build multi-turn history ending with a new User message (Turn 2 boundary):
+        // - Real user upload on u0 (even named desktop_screenshot.jpg!) must NEVER be touched.
+        // - fs_read inline image (status_note=true, non-screenshot filename) must NEVER be touched.
+        // - 4 tool screenshots (2 direct on ChatRole::Tool + 2 synthetic inline screenshots).
+        // - 4 large desktop JSON blobs (2 desktop_ui_tree + 1 desktop_observe + 1 desktop_list_windows).
+        // - 2 large non-desktop tool results (read_email + fs_read) must NEVER be touched.
+        let mut u0 = make_msg(
+            "u0",
+            ChatRole::User,
+            vec![MessagePart::Text("Help me configure this app".into())],
+        );
+        u0.attachments.push(mk_img("desktop_screenshot.jpg", 2048));
+
+        let mut t0 = make_msg(
+            "t0",
+            ChatRole::Tool,
+            vec![MessagePart::ToolResult {
+                tool_call_id: Some("c0".into()),
+                tool_name: Some("desktop_ui_tree".into()),
+                content: mk_big_ui_tree(0),
+                duration_ms: Some(15),
+            }],
+        );
+        t0.attachments.push(mk_img("shot0.jpg", 4096));
+        t0.responses_id = Some("resp_old".into());
+
+        let t_email = make_msg(
+            "t_email",
+            ChatRole::Tool,
+            vec![MessagePart::ToolResult {
+                tool_call_id: Some("ce".into()),
+                tool_name: Some("read_email".into()),
+                content: big_email_body.clone(),
+                duration_ms: Some(30),
+            }],
+        );
+
+        let t_fs = make_msg(
+            "t_fs",
+            ChatRole::Tool,
+            vec![MessagePart::ToolResult {
+                tool_call_id: Some("cf".into()),
+                tool_name: Some("fs_read".into()),
+                content: big_file_read.clone(),
+                duration_ms: Some(10),
+            }],
+        );
+
+        let mut fs_img = make_msg(
+            "fs_img",
+            ChatRole::User,
+            vec![MessagePart::Text("Inline image attached from fs_read.".into())],
+        );
+        fs_img.status_note = true;
+        fs_img.attachments.push(mk_img("diagram.png", 1024));
+
+        let mut t1 = make_msg(
+            "t1",
+            ChatRole::Tool,
+            vec![MessagePart::ToolResult {
+                tool_call_id: Some("c1".into()),
+                tool_name: Some("desktop_observe".into()),
+                content: mk_big_observe(1),
+                duration_ms: Some(25),
+            }],
+        );
+        t1.attachments.push(mk_img("shot1.jpg", 4096));
+
+        let t2 = make_msg(
+            "t2",
+            ChatRole::Tool,
+            vec![MessagePart::ToolResult {
+                tool_call_id: Some("c2".into()),
+                tool_name: Some("desktop_list_windows".into()),
+                content: json!({
+                    "success": true,
+                    "count": 20,
+                    "total_matched": 20,
+                    "monitors": [{"index": 0}],
+                    "windows": (0..20).map(|w| json!({"window_id": format!("w{w}"), "title": format!("Window Title {w} Extra Details")})).collect::<Vec<_>>(),
+                })
+                .to_string(),
+                duration_ms: Some(8),
+            }],
+        );
+        let mut shot2 = make_msg(
+            "shot2",
+            ChatRole::User,
+            vec![MessagePart::Text("Desktop view. Use its frame_id.".into())],
+        );
+        shot2.status_note = true;
+        shot2.attachments.push(mk_img("desktop_screenshot.jpg", 4096));
+
+        let t3 = make_msg(
+            "t3",
+            ChatRole::Tool,
+            vec![MessagePart::ToolResult {
+                tool_call_id: Some("c3".into()),
+                tool_name: Some("desktop_ui_tree".into()),
+                content: mk_big_ui_tree(3),
+                duration_ms: Some(12),
+            }],
+        );
+        let mut shot3 = make_msg(
+            "shot3",
+            ChatRole::User,
+            vec![MessagePart::Text("Desktop view. Use its frame_id.".into())],
+        );
+        shot3.status_note = true;
+        shot3.attachments.push(mk_img("desktop_screenshot.jpg", 4096));
+
+        let mut u1 = make_msg(
+            "u1",
+            ChatRole::User,
+            vec![MessagePart::Text("Now click Apply".into())],
+        );
+        u1.attachments.push(mk_img("user_ref.png", 1500));
+
+        let mut history = vec![u0, t0, t_email, t_fs, fs_img, t1, t2, shot2, t3, shot3, u1];
+        assert_eq!(count_tool_images_in_history(&history), 4);
+
+        let stats = prune_stale_desktop_history(&mut history, 2, 2);
+        assert_eq!(stats.pruned_images, 2);
+        assert_eq!(stats.pruned_tool_payloads, 2);
+        assert!(stats.saved_chars > 10_000, "saved_chars={}", stats.saved_chars);
+        assert_eq!(count_tool_images_in_history(&history), 2);
+
+        // Real user uploads (u0 and u1) and fs_read inline image MUST remain 100% untouched!
+        assert_eq!(history[0].attachments.len(), 1);
+        assert_eq!(history[0].attachments[0].data.len(), 2048);
+        assert_eq!(history[4].attachments.len(), 1);
+        assert_eq!(history[10].attachments.len(), 1);
+        assert_eq!(history[10].attachments[0].data.len(), 1500);
+
+        // Non-desktop tool results (read_email & fs_read) MUST remain byte-for-byte untouched!
+        assert_eq!(history[2].tool_result().unwrap().2, big_email_body);
+        assert_eq!(history[3].tool_result().unwrap().2, big_file_read);
+
+        // Older tool results (t0, t1) had images stripped + note appended + JSON compacted!
+        assert!(history[1].attachments.is_empty());
+        let t0_text = history[1].tool_result().unwrap().2;
+        assert!(t0_text.contains(STALE_SCREENSHOT_OMITTED_NOTE));
+        let t0_json_line = t0_text.lines().next().unwrap();
+        let t0_val: Value = serde_json::from_str(t0_json_line).unwrap();
+        assert_eq!(t0_val["pruned"], true);
+        assert_eq!(t0_val["success"], true);
+        assert_eq!(t0_val["window_id"], "win_0");
+        assert_eq!(t0_val["window_title"], "App Window 0");
+        assert_eq!(t0_val["frame_id"], "frame_0");
+        assert_eq!(t0_val["control_count"], 25);
+        assert!(history[1].responses_id.is_none());
+
+        assert!(history[5].attachments.is_empty());
+        let t1_text = history[5].tool_result().unwrap().2;
+        assert!(t1_text.contains(STALE_SCREENSHOT_OMITTED_NOTE));
+        let t1_val: Value = serde_json::from_str(t1_text.lines().next().unwrap()).unwrap();
+        assert_eq!(t1_val["pruned"], true);
+        assert_eq!(t1_val["window_id"], "obs_win_1");
+        assert_eq!(t1_val["window_title"], "Observed App 1");
+        assert_eq!(t1_val["frame_id"], "obs_frame_1");
+        assert_eq!(t1_val["mark_count"], 35);
+
+        // Latest 2 desktop payloads (t2, t3) and latest 2 tool screenshots (shot2, shot3) stayed verbatim!
+        assert!(history[6].tool_result().unwrap().2.contains("\"windows\":["));
+        assert_eq!(history[7].attachments.len(), 1);
+        assert!(history[8].tool_result().unwrap().2.contains("\"controls\":["));
+        assert_eq!(history[9].attachments.len(), 1);
+
+        // Idempotency: calling again does zero extra work and never duplicates the omitted note.
+        let second = prune_stale_desktop_history(&mut history, 2, 2);
+        assert_eq!(second, DesktopPruneStats::default());
+        assert_eq!(
+            history[1]
+                .tool_result()
+                .unwrap()
+                .2
+                .matches(STALE_SCREENSHOT_OMITTED_NOTE)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn long_turn_desktop_checkpoint_only_fires_at_16_images_not_every_iteration() {
+        use gestu_storage::models::Attachment;
+
+        let mut history = vec![make_msg(
+            "u0",
+            ChatRole::User,
+            vec![MessagePart::Text("Run marathon desktop workflow".into())],
+        )];
+        let mut triggers = Vec::new();
+
+        for step in 1..=30usize {
+            let mut tool_msg = make_msg(
+                &format!("t{step}"),
+                ChatRole::Tool,
+                vec![MessagePart::ToolResult {
+                    tool_call_id: Some(format!("c{step}")),
+                    tool_name: Some("desktop_observe".into()),
+                    content: json!({
+                        "success": true,
+                        "window_id": format!("w{step}"),
+                        "window_title": "Benchmark",
+                        "frame_id": format!("f{step}"),
+                        "mark_count": 30,
+                        "marks_legend": (1..=30)
+                            .map(|m| format!("[{m}] Button \"Step {step} Control {m}\""))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    })
+                    .to_string(),
+                    duration_ms: Some(20),
+                }],
+            );
+            tool_msg.attachments.push(Attachment {
+                data: "B".repeat(2048),
+                mime_type: "image/jpeg".into(),
+                file_name: Some("desktop_screenshot.jpg".into()),
+                uri: None,
+                size_bytes: 2048,
+            });
+            history.push(tool_msg);
+
+            if let Some(stats) = maybe_checkpoint_desktop_history(&mut history) {
+                triggers.push((step, stats));
+            }
+        }
+
+        // Must fire ONLY at step 16 (16 -> 4) and step 28 (4 + 12 = 16 -> 4), NOT on every iter!
+        assert_eq!(triggers.len(), 2, "expected exactly 2 checkpoints: {triggers:?}");
+        assert_eq!(triggers[0].0, 16);
+        assert_eq!(triggers[0].1.pruned_images, 12);
+        assert_eq!(triggers[0].1.pruned_tool_payloads, 12);
+        assert_eq!(triggers[1].0, 28);
+        assert_eq!(triggers[1].1.pruned_images, 12);
+        assert_eq!(triggers[1].1.pruned_tool_payloads, 12);
+        // After step 30: 4 kept from step 28 + steps 29, 30 = 6 images in context.
+        assert_eq!(count_tool_images_in_history(&history), 6);
     }
 }

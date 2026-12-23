@@ -1012,12 +1012,29 @@ impl ChatTurnEngine {
         let max_tool_iterations = max_tool_iterations_for(effective_full_access);
         let mut control_session =
             crate::control::Session::new(cancel_rx.cloned(), options.steering_queue.cloned());
+        let mut control_loop_tracker = crate::control::ControlLoopTracker::new();
         if let Some(user) = working_history
             .iter()
             .rev()
             .find(|m| m.role == ChatRole::User && !m.status_note)
         {
             control_session.user_instruction(&user.text());
+        }
+
+        // KV-cache-safe turn-boundary prune: run ONCE before iteration 0 so Turn 2+ starts lean
+        // without mutating earlier messages on subsequent iterations of this turn.
+        let boundary_prune = crate::compaction::prune_stale_desktop_history(
+            &mut request_history,
+            crate::compaction::TURN_BOUNDARY_DESKTOP_KEEP_IMAGES,
+            crate::compaction::TURN_BOUNDARY_DESKTOP_KEEP_PAYLOADS,
+        );
+        if boundary_prune.pruned_images > 0 || boundary_prune.pruned_tool_payloads > 0 {
+            debug!(
+                pruned_images = boundary_prune.pruned_images,
+                pruned_tool_payloads = boundary_prune.pruned_tool_payloads,
+                saved_chars = boundary_prune.saved_chars,
+                "pruned stale desktop history at turn boundary"
+            );
         }
 
         let mut next_iteration = 0;
@@ -1051,6 +1068,7 @@ impl ChatTurnEngine {
             if steered > 0 {
                 prev_iter_clean_desktop_step = false;
                 control_session.renew();
+                control_loop_tracker.reset();
                 if let Some(user) = working_history
                     .iter()
                     .rev()
@@ -2089,7 +2107,7 @@ impl ChatTurnEngine {
                     )
                 )
             };
-            let (results, exchanges) = if let Some(rx) = cancel_rx {
+            let (mut results, exchanges) = if let Some(rx) = cancel_rx {
                 let mut rx_clone = rx.clone();
                 if *rx_clone.borrow() {
                     return Err(LlmError::Cancelled);
@@ -2109,6 +2127,19 @@ impl ChatTurnEngine {
             } else {
                 batch_with_chat.await
             };
+
+            let iter_harness_hint = if !effective_dry_run {
+                control_loop_tracker.record_iteration(&calls)
+            } else {
+                None
+            };
+            let mut iter_hint_attached = false;
+            if let Some(hint) = iter_harness_hint
+                && let Some(last_out) = results.last_mut()
+            {
+                iter_hint_attached =
+                    crate::control::attach_harness_hint(&mut last_out.content, hint);
+            }
 
             for (pos, output) in exec_indices.iter().zip(results) {
                 let idx = *pos;
@@ -2186,6 +2217,13 @@ impl ChatTurnEngine {
             let mut batch_had_desktop_tool = false;
             let mut batch_all_clean_desktop = true;
             let mut batch_saw_duplicate_frame = false;
+
+            if let Some(hint) = iter_harness_hint
+                && !iter_hint_attached
+                && let Some(Some(last_out)) = planned_outputs.iter_mut().rev().find(|o| o.is_some())
+            {
+                crate::control::attach_harness_hint(&mut last_out.content, hint);
+            }
 
             for idx in 0..calls.len() {
                 if let Some(orig) = reuse_from_batch[idx]
@@ -2400,25 +2438,29 @@ impl ChatTurnEngine {
             // Append synthetic inline screenshot user messages only AFTER every `ChatRole::Tool`
             // output in the batch has been appended, so parallel tool calls (e.g. DeepSeek-V4.1-Flash-1214)
             // never have their `function_call_output` / `tool` replies split by a `user` message.
-            for (inline_msg, is_ephemeral_screen_shot) in deferred_inline_user_msgs {
+            for (inline_msg, _is_ephemeral_screen_shot) in deferred_inline_user_msgs {
                 request_history.push(inline_msg);
-                if is_ephemeral_screen_shot {
-                    let (trigger, keep) = inline_screenshot_window_for(target_is_local, ctx_window);
-                    let pruned =
-                        prune_inline_screenshots_batch(&mut request_history, trigger, keep);
-                    if pruned > 0 {
-                        last_attached_screenshot_sig.retain(|surface, _| {
-                            request_history
-                                .iter()
-                                .any(|m| attached_screenshot_surface(m) == Some(*surface))
-                        });
-                        debug!(
-                            pruned_screenshots = pruned,
-                            keep_recent = keep,
-                            "batch-pruned older inline screenshots to reduce vision tokens"
-                        );
-                    }
-                }
+            }
+
+            // Rare long-turn KV-cache-safe checkpoint (100% model-agnostic across cloud & local):
+            // only fires once >= 16 tool screenshots accumulate in context (keeping 4 recent
+            // screenshots & 4 desktop JSON payloads), leaving normal turns 100% prefix-stable
+            // and marathon turns ~93%+ KV-cache-warm.
+            if let Some(cp_stats) =
+                crate::compaction::maybe_checkpoint_desktop_history(&mut request_history)
+                && (cp_stats.pruned_images > 0 || cp_stats.pruned_tool_payloads > 0)
+            {
+                last_attached_screenshot_sig.retain(|surface, _| {
+                    request_history
+                        .iter()
+                        .any(|m| attached_screenshot_surface(m) == Some(*surface))
+                });
+                debug!(
+                    pruned_images = cp_stats.pruned_images,
+                    pruned_tool_payloads = cp_stats.pruned_tool_payloads,
+                    saved_chars = cp_stats.saved_chars,
+                    "long-turn checkpoint pruned stale desktop screenshots and payloads"
+                );
             }
 
             if !exchanges.is_empty() {
@@ -2440,6 +2482,7 @@ impl ChatTurnEngine {
                     total_decode_ms += exchange.decode_ms;
                 }
                 control_session.renew();
+                control_loop_tracker.reset();
                 if let Some(user) = working_history
                     .iter()
                     .rev()
@@ -2463,6 +2506,7 @@ impl ChatTurnEngine {
                 ) > 0
                 {
                     control_session.renew();
+                    control_loop_tracker.reset();
                     continue;
                 }
                 let ack = direct
@@ -4141,5 +4185,318 @@ mod tests {
         assert_eq!(parse_effort(&reqs[1]).as_deref(), Some("minimal"));
         // Iter 2 (after no_change recovery): restored to "medium"
         assert_eq!(parse_effort(&reqs[2]).as_deref(), Some("medium"));
+    }
+
+    #[tokio::test]
+    async fn engine_prunes_at_turn_boundary_and_long_turn_checkpoint_only_at_16_images() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MarathonObserveExec {
+            dir: std::path::PathBuf,
+            calls: AtomicUsize,
+        }
+
+        impl ToolExecutor for MarathonObserveExec {
+            fn tool_schemas(&self) -> Vec<ToolSchema> {
+                vec![ToolSchema {
+                    name: "desktop_observe".into(),
+                    description: "observe".into(),
+                    parameters: json!({"type":"object","properties":{}}),
+                }]
+            }
+            fn is_write_tool(&self, _name: &str) -> bool {
+                false
+            }
+            fn execute_tool<'a>(
+                &'a self,
+                call: &'a ToolCallRecord,
+            ) -> Pin<Box<dyn Future<Output = ToolExecutionOutput> + Send + 'a>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let path = self.dir.join(format!("obs_{n}.jpg"));
+                // Unique bytes per frame so duplicate-frame dedup doesn't suppress images.
+                std::fs::write(&path, format!("UNIQUE_DESKTOP_FRAME_{n:04}_DATA")).unwrap();
+                let legend = (1..=28)
+                    .map(|m| format!("[{m}] Button \"Control {n}-{m} Label\""))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let content = json!({
+                    "success": true,
+                    "window_id": format!("w{n}"),
+                    "window_title": "Marathon App",
+                    "frame_id": format!("f{n}"),
+                    "mark_count": 28,
+                    "marks_legend": legend,
+                    "_inline_image_path": path.display().to_string(),
+                })
+                .to_string();
+                let id = call.id.clone();
+                let name = call.name.clone();
+                Box::pin(async move {
+                    ToolExecutionOutput {
+                        tool_call_id: id,
+                        tool_name: name,
+                        content,
+                        succeeded: true,
+                        duration_ms: 2,
+                    }
+                })
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("gestu-checkpoint-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let total_steps = 17usize;
+        tokio::spawn(async move {
+            for step in 0..=total_steps {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 16384];
+                let mut expected_total = None;
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + cl);
+                    }
+                    if expected_total.is_some_and(|tot| buf.len() >= tot) {
+                        break;
+                    }
+                }
+                captured_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let body = if step < total_steps {
+                    format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{step}\",\"type\":\"function\",\"function\":{{\"name\":\"desktop_observe\",\"arguments\":\"{{\\\"step\\\":{step}}}\"}}}}]}}}}]}}\n\ndata: {{\"choices\":[{{\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                    )
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Completed 17 observations.\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let exec = MarathonObserveExec {
+            dir: tmp_dir.clone(),
+            calls: AtomicUsize::new(0),
+        };
+        // Use a remote service (`openai` pointing at our mock HTTP server — not loopback-local
+        // because `is_local_endpoint` only treats `is_on_device` or `openai-compatible` as local).
+        let mut remote_svc = service_by_id("openai");
+        remote_svc.protocol = crate::catalog::ApiProtocol::ChatCompletions;
+        let engine = ChatTurnEngine::new(reqwest::Client::new(), None);
+        let res = engine
+            .run_turn_with_options(
+                TurnParams {
+                    candidates: vec![ProviderCandidate {
+                        instance_id: "remote-test".into(),
+                        service: remote_svc.clone(),
+                        credentials: ServiceCredentials {
+                            api_key: "sk-test".into(),
+                            base_url: format!("http://{addr}/v1"),
+                            model_id: "gpt-4.1".into(),
+                            ..Default::default()
+                        },
+                        fallback_display_name: None,
+                    }],
+                    history: vec![ChatMessage {
+                        id: "u0".into(),
+                        role: ChatRole::User,
+                        parts: vec![MessagePart::Text("Inspect 17 frames".into())],
+                        attachments: vec![gestu_storage::models::Attachment {
+                            size_bytes: 16,
+                            data: "VVNFUl9VUMxPQUQ=".into(),
+                            mime_type: "image/png".into(),
+                            file_name: Some("user_pic.png".into()),
+                            uri: None,
+                        }],
+                        ui_submission: None,
+                        pending: false,
+                        fallback_service_name: None,
+                        status_note: false,
+                        responses_id: None,
+                        timestamp_epoch_ms: 1,
+                        stat: None,
+                        created_files: vec![],
+                    }],
+                    system_prompt: Some("You are Gestu.".into()),
+                    request_timeout: None,
+                    allow_tools: true,
+                },
+                Some(&exec),
+                None,
+                None,
+                TurnOptions {
+                    context_window_override: Some(1_000_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("17-step turn should succeed");
+
+        assert_eq!(res.last().unwrap().text(), "Completed 17 observations.");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), total_steps + 1);
+
+        // Count `"type":"image_url"` parts in each HTTP request body (1 user image + tool images):
+        // Requests 0..=15 must NEVER prune mid-turn (1, 2, 3, ..., 16 images in wire payload!).
+        // Request 16 (after 16th screenshot triggers checkpoint!) drops to 1 user + 4 tool = 5 images!
+        // Request 17 (after 17th screenshot) grows cleanly to 1 user + 5 tool = 6 images (no re-prune!).
+        let count_imgs = |raw: &str| raw.matches("\"type\":\"image_url\"").count();
+        for iter in 0..=15 {
+            assert_eq!(
+                count_imgs(&reqs[iter]),
+                1 + iter,
+                "iter {iter} must NOT prune mid-turn before threshold 16"
+            );
+            assert!(
+                !reqs[iter].contains(crate::compaction::STALE_SCREENSHOT_OMITTED_NOTE),
+                "iter {iter} should not have omitted screenshot notes yet"
+            );
+        }
+        assert_eq!(
+            count_imgs(&reqs[16]),
+            1 + 4,
+            "iter 16 must checkpoint 16 tool images down to 4 (plus 1 untouched user upload)"
+        );
+        assert!(
+            reqs[16].contains(crate::compaction::STALE_SCREENSHOT_OMITTED_NOTE),
+            "iter 16 must include omitted screenshot note"
+        );
+        assert!(
+            reqs[16].contains("\\\"pruned\\\":true"),
+            "iter 16 must also compact older desktop_observe JSON payloads"
+        );
+        assert_eq!(
+            count_imgs(&reqs[17]),
+            1 + 5,
+            "iter 17 must NOT re-prune on every iteration"
+        );
+
+        // Turn 2 boundary prune: starting a fresh turn with Turn 1's 17 large desktop_observe
+        // payloads + a new user prompt must compact Turn 1 down to 2 recent payloads BEFORE iter 0!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let captured_t2 = Arc::new(StdMutex::new(String::new()));
+        let cap_t2_srv = Arc::clone(&captured_t2);
+        tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 16384];
+            let mut expected = None;
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if expected.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let hdr = String::from_utf8_lossy(&buf[..pos]);
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected = Some(pos + 4 + cl);
+                }
+                if expected.is_some_and(|tot| buf.len() >= tot) {
+                    break;
+                }
+            }
+            *cap_t2_srv.lock().unwrap() = String::from_utf8_lossy(&buf).into_owned();
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Turn 2 done.\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let mut turn2_history = res;
+        turn2_history.push(ChatMessage {
+            id: "u1".into(),
+            role: ChatRole::User,
+            parts: vec![MessagePart::Text("Summarize what you saw".into())],
+            attachments: vec![],
+            ui_submission: None,
+            pending: false,
+            fallback_service_name: None,
+            status_note: false,
+            responses_id: None,
+            timestamp_epoch_ms: 2,
+            stat: None,
+            created_files: vec![],
+        });
+        let res2 = engine
+            .run_turn_with_options(
+                TurnParams {
+                    candidates: vec![ProviderCandidate {
+                        instance_id: "remote-test".into(),
+                        service: remote_svc,
+                        credentials: ServiceCredentials {
+                            api_key: "sk-test".into(),
+                            base_url: format!("http://{addr2}/v1"),
+                            model_id: "gpt-4.1".into(),
+                            ..Default::default()
+                        },
+                        fallback_display_name: None,
+                    }],
+                    history: turn2_history,
+                    system_prompt: Some("You are Gestu.".into()),
+                    request_timeout: None,
+                    allow_tools: false,
+                },
+                None,
+                None,
+                None,
+                TurnOptions {
+                    context_window_override: Some(1_000_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("turn 2 should succeed");
+        assert_eq!(res2.last().unwrap().text(), "Turn 2 done.");
+        let t2_req = captured_t2.lock().unwrap();
+        // 15 of the 17 Turn-1 desktop_observe payloads pruned at turn boundary; 2 kept verbatim;
+        // user upload on u0 still present!
+        assert_eq!(t2_req.matches("\\\"pruned\\\":true").count(), 15);
+        assert_eq!(t2_req.matches("\\\"marks_legend\\\":").count(), 2);
+        assert_eq!(count_imgs(&t2_req), 1, "user upload on u0 must remain intact");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

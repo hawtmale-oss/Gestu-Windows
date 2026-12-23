@@ -2568,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-app"
-version = "3.2.15"
+version = "3.2.16"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2608,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-crypto"
-version = "3.2.15"
+version = "3.2.16"
 dependencies = [
  "aes-gcm",
  "getrandom 0.3.4",
@@ -2621,7 +2621,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-llm"
-version = "3.2.15"
+version = "3.2.16"
 dependencies = [
  "base64 0.22.1",
  "calamine",
@@ -2651,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-model-fit"
-version = "3.2.15"
+version = "3.2.16"
 dependencies = [
  "windows 0.62.2",
  "windows-sys 0.61.2",
@@ -2659,7 +2659,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-storage"
-version = "3.2.15"
+version = "3.2.16"
 dependencies = [
  "cc",
  "chrono",
@@ -2678,7 +2678,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-tools"
-version = "3.2.15"
+version = "3.2.16"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2707,7 +2707,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-voice"
-version = "3.2.15"
+version = "3.2.16"
 dependencies = [
  "bzip2 0.6.1",
  "cpal",
@@ -2725,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "gestu-win"
-version = "3.2.15"
+version = "3.2.16"
 dependencies = [
  "chrono",
  "gestu-crypto",

@@ -27,8 +27,41 @@ const PHASE_A_POLL_INTERVAL: Duration = Duration::from_millis(35);
 const PHASE_B_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const DEFAULT_WAIT_CHANGE_MS: u64 = 250;
 const DEFAULT_SETTLE_MS: u64 = 650;
+const MAX_BLIND_WAIT_MS: u64 = 2500;
 const MAX_WAIT_FOR_CHANGE_MS: u64 = 5000;
 const MAX_SETTLE_MS: u64 = 3000;
+
+/// Resolves `(blind_sleep_ms, effective_wait_change_ms)` for `desktop_screenshot`:
+/// - Caps standalone blind `wait_ms` to `MAX_BLIND_WAIT_MS` (2500ms).
+/// - When `wait_for_change_ms > 0` (or `wait_override` > 0 or `settle_flag` is set), never stacks
+///   a blind `wait_ms` sleep ahead of change polling (`blind_sleep_ms = 0`); starts polling
+///   immediately so screenshots return as soon as the UI updates.
+pub(crate) fn resolve_screenshot_wait_budget(
+    wait_ms: Option<u64>,
+    wait_for_change_ms: Option<u64>,
+    wait_override: Option<u64>,
+    settle_flag: bool,
+    zoomed: bool,
+) -> (u64, u64) {
+    let clamped_wait_ms = wait_ms.unwrap_or(0).min(MAX_BLIND_WAIT_MS);
+    let effective_wait_change = if zoomed {
+        0
+    } else if let Some(ov) = wait_override {
+        ov.min(MAX_WAIT_FOR_CHANGE_MS)
+    } else {
+        match wait_for_change_ms {
+            Some(ms) => ms.min(MAX_WAIT_FOR_CHANGE_MS),
+            None if settle_flag => clamped_wait_ms.max(DEFAULT_WAIT_CHANGE_MS),
+            None => 0,
+        }
+    };
+    let blind_sleep_ms = if effective_wait_change > 0 {
+        0
+    } else {
+        clamped_wait_ms
+    };
+    (blind_sleep_ms, effective_wait_change)
+}
 /// Consecutive frame-to-frame diff threshold (%) for declaring the surface settled in Phase B.
 const SETTLE_STABLE_DIFF_PCT: f64 = 0.1;
 const REQUIRED_STABLE_FRAMES: u32 = 2;
@@ -1331,8 +1364,20 @@ async fn shot_inner(
     settle_override: Option<u64>,
 ) -> Result<Value, String> {
     let _reading = crate::activity::reading();
-    if let Some(ms) = a["wait_ms"].as_u64() {
-        tokio::time::sleep(Duration::from_millis(ms.min(10000))).await;
+    let zoomed = a.get("x").is_some() || a.get("y").is_some();
+    let settle_flag = a["settle"] == true
+        || a.get("settle_ms")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|ms| ms > 0);
+    let (blind_sleep_ms, wait_change_ms) = resolve_screenshot_wait_budget(
+        a["wait_ms"].as_u64(),
+        a["wait_for_change_ms"].as_u64(),
+        wait_override,
+        settle_flag,
+        zoomed,
+    );
+    if blind_sleep_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(blind_sleep_ms)).await;
     }
     control::check()?;
     let sig = stamp();
@@ -1345,7 +1390,6 @@ async fn shot_inner(
     } else {
         None
     };
-    let zoomed = a.get("x").is_some() || a.get("y").is_some();
     let (mut x, mut y) = if zoomed {
         (
             a["x"].as_f64().ok_or("Missing x")?,
@@ -1400,21 +1444,6 @@ async fn shot_inner(
     };
     let area = if zoomed { clip(d, x, y, w, h) } else { d };
 
-    let settle_flag = a["settle"] == true
-        || a.get("settle_ms")
-            .and_then(|v| v.as_u64())
-            .is_some_and(|ms| ms > 0);
-    let wait_change_ms = if zoomed {
-        0
-    } else if let Some(ov) = wait_override {
-        ov.min(MAX_WAIT_FOR_CHANGE_MS)
-    } else {
-        match a["wait_for_change_ms"].as_u64() {
-            Some(ms) => ms.min(MAX_WAIT_FOR_CHANGE_MS),
-            None if settle_flag => DEFAULT_WAIT_CHANGE_MS,
-            None => 0,
-        }
-    };
     let settle_ms = if zoomed {
         0
     } else if let Some(ov) = settle_override {
@@ -2278,5 +2307,43 @@ mod tests {
         assert!(out.changed, "must detect change against pre-scroll baseline");
         assert!(out.settled, "static post-scroll surface must settle cleanly");
         assert_eq!(out.frame, post_scroll, "must return live post-scroll pixels, never stale pre-scroll frame");
+    }
+
+    #[test]
+    fn screenshot_wait_budget_caps_blind_wait_and_never_stacks_with_wait_for_change() {
+        // Trace L753 regression: wait_ms=4000 + wait_for_change_ms=2500 must NOT sleep 4s first;
+        // start change polling immediately with 0 blind sleep.
+        assert_eq!(
+            resolve_screenshot_wait_budget(Some(4000), Some(2500), None, false, false),
+            (0, 2500)
+        );
+        // Standalone wait_ms is capped at 2500ms.
+        assert_eq!(
+            resolve_screenshot_wait_budget(Some(10_000), None, None, false, false),
+            (MAX_BLIND_WAIT_MS, 0)
+        );
+        assert_eq!(
+            resolve_screenshot_wait_budget(Some(600), None, None, false, false),
+            (600, 0)
+        );
+        // With settle=true and wait_ms, use adaptive change polling instead of blind sleep.
+        assert_eq!(
+            resolve_screenshot_wait_budget(Some(4000), None, None, true, false),
+            (0, MAX_BLIND_WAIT_MS)
+        );
+        assert_eq!(
+            resolve_screenshot_wait_budget(None, None, None, true, false),
+            (0, DEFAULT_WAIT_CHANGE_MS)
+        );
+        // Explicit wait_override (wait_for_surface_settle) suppresses blind sleep too.
+        assert_eq!(
+            resolve_screenshot_wait_budget(Some(4000), None, Some(300), false, false),
+            (0, 300)
+        );
+        // Zoomed crops still clamp wait_ms and skip change polling.
+        assert_eq!(
+            resolve_screenshot_wait_budget(Some(5000), Some(2500), None, false, true),
+            (MAX_BLIND_WAIT_MS, 0)
+        );
     }
 }

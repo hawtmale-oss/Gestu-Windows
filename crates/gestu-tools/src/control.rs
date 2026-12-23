@@ -122,16 +122,25 @@ pub fn put_image(dir: &Path, prefix: &str, bytes: Vec<u8>) -> Result<String, Str
     Ok(file.display().to_string())
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MarkTarget {
     pub id: u32,
     pub rect: [i32; 4],   // physical screen [x, y, w, h]
     pub center: [i32; 2], // physical screen [cx, cy]
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub hwnd: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub automation_id: String,
     pub control_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub offscreen: bool,
 }
 

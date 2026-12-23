@@ -6,8 +6,8 @@ pub struct MoveEmailTool;
 pub struct MarkEmailReadTool;
 
 fn schema(id: &str, description: &str, mut properties: Value, required: &[&str]) -> ToolSchema {
-    properties["account_id"] = json!({"type":"string","description":"Account ID or address"});
-    properties["account"] = json!({"type":"string","description":"Alternative to account_id"});
+    properties["account_id"] = json!({"type":"string"});
+    properties["account"] = json!({"type":"string"});
     if id != "reply_email" {
         properties["uid"] = json!({"type":"integer","minimum":1,"maximum":4294967295u64});
     }
@@ -28,15 +28,15 @@ impl Tool for ReplyEmailTool {
     fn schema(&self) -> ToolSchema {
         schema(
             self.id(),
-            "Send a threaded SMTP reply after confirmation. Get the original message_id with read_email. No separate Sent copy is filed.",
+            "Send a threaded SMTP reply after confirmation (get message_id from read_email).",
             json!({
-                "to":{"type":"string","description":"Comma-separated plain recipient addresses"},
-                "cc":{"type":"string","description":"Comma-separated plain Cc addresses"},
+                "to":{"type":"string","description":"Comma-separated addresses"},
+                "cc":{"type":"string"},
                 "subject":{"type":"string"},
                 "body":{"type":"string"},
-                "in_reply_to":{"type":"string","description":"Required original Message-ID including angle brackets, unless using message_id"},
-                "message_id":{"type":"string","description":"Alternative to in_reply_to"},
-                "references":{"type":"string","description":"Optional space-separated chain of earlier Message-IDs"}
+                "in_reply_to":{"type":"string","description":"Original Message-ID with angle brackets"},
+                "message_id":{"type":"string"},
+                "references":{"type":"string"}
             }),
             &["to", "subject", "body"],
         )
@@ -60,13 +60,13 @@ impl Tool for MoveEmailTool {
     fn schema(&self) -> ToolSchema {
         schema(
             self.id(),
-            "Move one UID after confirmation using IMAP MOVE. Specify one destination_folder (or folder or target_folder). Trash resolves to the server's Trash folder.",
+            "Move one UID via IMAP MOVE after confirmation (Trash resolves to server Trash).",
             json!({
-                "source_folder":{"type":"string","description":"Default INBOX"},
-                "source_mailbox":{"type":"string","description":"Alternative to source_folder"},
-                "destination_folder":{"type":"string","description":"Exact selectable folder name or Trash"},
-                "folder":{"type":"string","description":"Alternative to destination_folder"},
-                "target_folder":{"type":"string","description":"Alternative to destination_folder"}
+                "source_folder":{"type":"string"},
+                "source_mailbox":{"type":"string"},
+                "destination_folder":{"type":"string","description":"Target folder or Trash"},
+                "folder":{"type":"string"},
+                "target_folder":{"type":"string"}
             }),
             &["uid"],
         )
@@ -92,9 +92,9 @@ impl Tool for MarkEmailReadTool {
             self.id(),
             "Mark one IMAP UID read or unread after confirmation.",
             json!({
-                "folder":{"type":"string","description":"Default INBOX"},
-                "mailbox":{"type":"string","description":"Alternative to folder"},
-                "read":{"type":"boolean","description":"True (default) for read, false for unread"}
+                "folder":{"type":"string"},
+                "mailbox":{"type":"string"},
+                "read":{"type":"boolean","description":"Default true"}
             }),
             &["uid"],
         )

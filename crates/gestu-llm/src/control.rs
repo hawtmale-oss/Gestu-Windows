@@ -205,6 +205,15 @@ pub const NO_CHANGE_HINT_TIER_2: &str =
 pub const NO_CHANGE_HINT_TIER_3: &str =
     "3+ no-change actions: stop retrying this target, inspect desktop_list_windows for focus/minimization/popups/unsupported_framework/UIPI elevation, and re-plan";
 
+pub const OBSERVE_ONLY_POLL_HINT_TIER_1: &str =
+    "You have observed/polled 3+ times in a row without acting. If you are waiting on the user (login, 2FA, captcha, OAuth) or a long process, stop polling and ask the user; otherwise take action now.";
+pub const OBSERVE_ONLY_POLL_HINT_TIER_2: &str =
+    "STOP polling screenshots/windows — either act with a concrete step or return control to the user now.";
+pub const SINGLE_DESKTOP_PINGPONG_HINT: &str =
+    "Tip: batch consecutive steps on the same window (multiple fields, click+type+enter, menu clicks) into a single desktop_act call, and reuse window_id from new_windows returned by actions instead of calling desktop_list_windows.";
+pub const REPEATED_SHELL_PROBE_HINT: &str =
+    "Combine related inspection commands into one PowerShell script instead of running one command per turn.";
+
 /// Returns the tiered `_harness_hint` message for a consecutive no-change streak.
 pub fn no_change_loop_breaker_hint(consecutive_no_change: u8) -> Option<&'static str> {
     match consecutive_no_change {
@@ -213,6 +222,111 @@ pub fn no_change_loop_breaker_hint(consecutive_no_change: u8) -> Option<&'static
         2 => Some(NO_CHANGE_HINT_TIER_2),
         _ => Some(NO_CHANGE_HINT_TIER_3),
     }
+}
+
+fn is_desktop_observe_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "desktop_screenshot"
+            | "desktop_observe"
+            | "desktop_list_windows"
+            | "desktop_ui_tree"
+            | "desktop_active_window"
+    )
+}
+
+/// Turn-level loop & anti-pattern tracker injecting concise, KV-cache-friendly `_harness_hint`
+/// nudges directly into tool results when the model stalls in observe-only polling loops,
+/// single-step desktop ping-pong, or one-command-per-turn shell probing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ControlLoopTracker {
+    pub consecutive_observe_only: u32,
+    pub consecutive_single_desktop_steps: u32,
+    pub consecutive_single_shell_calls: u32,
+}
+
+impl ControlLoopTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_observe_only = 0;
+        self.consecutive_single_desktop_steps = 0;
+        self.consecutive_single_shell_calls = 0;
+    }
+
+    /// Updates all streak counters for one tool-call iteration and returns the highest-priority
+    /// `_harness_hint` to inject (if any).
+    pub fn record_iteration(&mut self, calls: &[ToolCallRecord]) -> Option<&'static str> {
+        if calls.is_empty() {
+            self.reset();
+            return None;
+        }
+
+        // 1. Observation-only polling loop breaker.
+        if calls.iter().all(|c| is_desktop_observe_only_tool(&c.name)) {
+            self.consecutive_observe_only = self.consecutive_observe_only.saturating_add(1);
+        } else {
+            self.consecutive_observe_only = 0;
+        }
+
+        // 2. Single-step desktop ping-pong nudge (resets on desktop_act, parallel calls, or non-desktop work).
+        if calls.len() == 1
+            && calls[0].name.starts_with("desktop_")
+            && calls[0].name != "desktop_act"
+        {
+            self.consecutive_single_desktop_steps =
+                self.consecutive_single_desktop_steps.saturating_add(1);
+        } else {
+            self.consecutive_single_desktop_steps = 0;
+        }
+
+        // 3. Repeated single-command shell probe nudge.
+        if calls.len() == 1 && calls[0].name == "execute_shell_command" {
+            self.consecutive_single_shell_calls =
+                self.consecutive_single_shell_calls.saturating_add(1);
+        } else {
+            self.consecutive_single_shell_calls = 0;
+        }
+
+        if self.consecutive_observe_only >= 5 {
+            Some(OBSERVE_ONLY_POLL_HINT_TIER_2)
+        } else if self.consecutive_observe_only >= 3 {
+            Some(OBSERVE_ONLY_POLL_HINT_TIER_1)
+        } else if self.consecutive_single_desktop_steps > 0
+            && self.consecutive_single_desktop_steps % 6 == 0
+        {
+            Some(SINGLE_DESKTOP_PINGPONG_HINT)
+        } else if self.consecutive_single_shell_calls >= 4 {
+            Some(REPEATED_SHELL_PROBE_HINT)
+        } else {
+            None
+        }
+    }
+}
+
+/// Injects `_harness_hint` into a JSON-object tool result string without overwriting any
+/// existing `_harness_hint` (merging with ` | ` when another hint is already present).
+pub fn attach_harness_hint(content: &mut String, hint: &str) -> bool {
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(content) else {
+        return false;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    match obj.get("_harness_hint").and_then(serde_json::Value::as_str) {
+        Some(existing) if existing.contains(hint) => return true,
+        Some(existing) if !existing.trim().is_empty() => {
+            let merged = format!("{existing} | {hint}");
+            obj.insert("_harness_hint".into(), json!(merged));
+        }
+        _ => {
+            obj.insert("_harness_hint".into(), json!(hint));
+        }
+    }
+    *content = val.to_string();
+    true
 }
 
 #[cfg(test)]
@@ -1182,5 +1296,137 @@ mod ordering {
         assert!(NO_CHANGE_HINT_TIER_2.contains("show_background"));
         assert!(NO_CHANGE_HINT_TIER_2.contains("desktop_ui_action"));
         assert!(NO_CHANGE_HINT_TIER_3.contains("unsupported_framework"));
+    }
+
+    #[test]
+    fn control_loop_tracker_breaks_observe_polling_ping_pong_and_shell_probing() {
+        let mk = |name: &str| ToolCallRecord {
+            id: "c".into(),
+            name: name.into(),
+            arguments: "{}".into(),
+            thought_signature: None,
+            responses_reasoning_items: None,
+        };
+
+        // 1. Observation-only polling breaker at 3 (Tier 1) and 5 (Tier 2), reset on action.
+        let mut tracker = ControlLoopTracker::new();
+        assert_eq!(tracker.record_iteration(&[mk("desktop_screenshot")]), None);
+        assert_eq!(tracker.consecutive_observe_only, 1);
+        assert_eq!(tracker.record_iteration(&[mk("desktop_list_windows")]), None);
+        assert_eq!(tracker.consecutive_observe_only, 2);
+        assert_eq!(
+            tracker.record_iteration(&[mk("desktop_ui_tree")]),
+            Some(OBSERVE_ONLY_POLL_HINT_TIER_1)
+        );
+        assert_eq!(tracker.consecutive_observe_only, 3);
+        assert_eq!(
+            tracker.record_iteration(&[mk("desktop_observe")]),
+            Some(OBSERVE_ONLY_POLL_HINT_TIER_1)
+        );
+        assert_eq!(tracker.consecutive_observe_only, 4);
+        assert_eq!(
+            tracker.record_iteration(&[mk("desktop_screenshot")]),
+            Some(OBSERVE_ONLY_POLL_HINT_TIER_2)
+        );
+        assert_eq!(tracker.consecutive_observe_only, 5);
+        // Even at 6 observe-only polls, Tier 2 stop-polling takes precedence over ping-pong tip.
+        assert_eq!(
+            tracker.record_iteration(&[mk("desktop_screenshot")]),
+            Some(OBSERVE_ONLY_POLL_HINT_TIER_2)
+        );
+        // Any acting call resets consecutive_observe_only.
+        assert_eq!(tracker.record_iteration(&[mk("desktop_click")]), None);
+        assert_eq!(tracker.consecutive_observe_only, 0);
+
+        // 2. Single-step desktop ping-pong nudge at 6 & 12, reset on desktop_act / parallel / non-desktop.
+        let mut pp = ControlLoopTracker::new();
+        let single_seq = [
+            "desktop_click",
+            "desktop_ui_action",
+            "desktop_list_windows",
+            "desktop_type_text",
+            "desktop_press_keys",
+        ];
+        for (i, name) in single_seq.iter().enumerate() {
+            assert_eq!(
+                pp.record_iteration(&[mk(name)]),
+                None,
+                "should not fire before 6th single step (i={i})"
+            );
+        }
+        assert_eq!(pp.consecutive_single_desktop_steps, 5);
+        assert_eq!(
+            pp.record_iteration(&[mk("desktop_ui_action")]),
+            Some(SINGLE_DESKTOP_PINGPONG_HINT)
+        );
+        assert_eq!(pp.consecutive_single_desktop_steps, 6);
+        // Continues silently until 12th step.
+        for _ in 0..5 {
+            assert_eq!(pp.record_iteration(&[mk("desktop_click")]), None);
+        }
+        assert_eq!(
+            pp.record_iteration(&[mk("desktop_press_keys")]),
+            Some(SINGLE_DESKTOP_PINGPONG_HINT)
+        );
+        assert_eq!(pp.consecutive_single_desktop_steps, 12);
+
+        // desktop_act resets single-step counter.
+        assert_eq!(pp.record_iteration(&[mk("desktop_act")]), None);
+        assert_eq!(pp.consecutive_single_desktop_steps, 0);
+
+        // Parallel tool calls reset single-step counter.
+        assert_eq!(pp.record_iteration(&[mk("desktop_click")]), None);
+        assert_eq!(pp.consecutive_single_desktop_steps, 1);
+        assert_eq!(
+            pp.record_iteration(&[mk("desktop_list_windows"), mk("desktop_ui_tree")]),
+            None
+        );
+        assert_eq!(pp.consecutive_single_desktop_steps, 0);
+
+        // Non-desktop work resets single-step counter.
+        assert_eq!(pp.record_iteration(&[mk("desktop_click")]), None);
+        assert_eq!(pp.consecutive_single_desktop_steps, 1);
+        assert_eq!(pp.record_iteration(&[mk("fs_read")]), None);
+        assert_eq!(pp.consecutive_single_desktop_steps, 0);
+
+        // 3. Repeated single shell probe nudge at >= 4, reset on non-shell or multi-call turn.
+        let mut sh = ControlLoopTracker::new();
+        for i in 1..=3 {
+            assert_eq!(sh.record_iteration(&[mk("execute_shell_command")]), None);
+            assert_eq!(sh.consecutive_single_shell_calls, i);
+        }
+        assert_eq!(
+            sh.record_iteration(&[mk("execute_shell_command")]),
+            Some(REPEATED_SHELL_PROBE_HINT)
+        );
+        assert_eq!(sh.consecutive_single_shell_calls, 4);
+        assert_eq!(
+            sh.record_iteration(&[mk("execute_shell_command")]),
+            Some(REPEATED_SHELL_PROBE_HINT)
+        );
+        assert_eq!(sh.consecutive_single_shell_calls, 5);
+        // Multi-call batch resets shell counter.
+        assert_eq!(
+            sh.record_iteration(&[mk("execute_shell_command"), mk("execute_shell_command")]),
+            None
+        );
+        assert_eq!(sh.consecutive_single_shell_calls, 0);
+
+        // 4. attach_harness_hint preserves existing _harness_hint when merging.
+        let mut body = json!({"success": true}).to_string();
+        assert!(attach_harness_hint(&mut body, SINGLE_DESKTOP_PINGPONG_HINT));
+        let v1: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v1["_harness_hint"], SINGLE_DESKTOP_PINGPONG_HINT);
+
+        let mut merged_body =
+            json!({"success": true, "_harness_hint": NO_CHANGE_HINT_TIER_1}).to_string();
+        assert!(attach_harness_hint(
+            &mut merged_body,
+            SINGLE_DESKTOP_PINGPONG_HINT
+        ));
+        let v2: serde_json::Value = serde_json::from_str(&merged_body).unwrap();
+        let hint_str = v2["_harness_hint"].as_str().unwrap();
+        assert!(hint_str.contains(NO_CHANGE_HINT_TIER_1));
+        assert!(hint_str.contains(SINGLE_DESKTOP_PINGPONG_HINT));
     }
 }

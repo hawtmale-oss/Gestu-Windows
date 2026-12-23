@@ -1079,16 +1079,16 @@ impl Tool for ListEmailsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Browse newest chronological message summaries in a folder without search criteria (optional unseen-only toggle).".into(),
+            description: "List newest email summaries in a folder (default INBOX).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "account_id": { "type": "string", "description":"Account ID or address instead of account" },
-                    "account": { "type": "string", "description": "Account id, label, or address" },
-                    "folder": { "type":"string","description":"Alternative to mailbox" },
-                    "mailbox": { "type": "string", "description": "Folder to browse (default INBOX)" },
-                    "limit": { "type": "integer", "description": "Recent messages to fetch (1..50, default 15)" },
-                    "unread_only": { "type": "boolean", "description": "Restrict listing to unseen messages" }
+                    "account_id": { "type": "string" },
+                    "account": { "type": "string" },
+                    "folder": { "type":"string" },
+                    "mailbox": { "type": "string" },
+                    "limit": { "type": "integer", "description": "1..50 (default 15)" },
+                    "unread_only": { "type": "boolean" }
                 }
             }),
         }
@@ -1156,16 +1156,15 @@ impl Tool for ReadEmailTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Read an email's headers and body by IMAP UID without marking it read."
-                .into(),
+            description: "Read email headers and body by IMAP UID (read-only).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "uid": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
-                    "account_id": { "type": "string", "description":"Account ID or address instead of account" },
+                    "account_id": { "type": "string" },
                     "account": { "type": "string" },
-                    "folder": { "type":"string","description":"Alternative to mailbox" },
-                    "mailbox": { "type": "string", "description": "Default INBOX" }
+                    "folder": { "type":"string" },
+                    "mailbox": { "type": "string" }
                 },
                 "required": ["uid"]
             }),
@@ -1242,19 +1241,19 @@ impl Tool for SearchEmailsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Search email using one or more of query (full text), from, subject or since. All filters must match.".into(),
+            description: "Search emails by query, from, subject, or since (all provided filters match).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Full-text match" },
-                    "from": { "type": "string", "description":"Sender contains" },
-                    "subject": { "type": "string", "description":"Subject contains" },
+                    "query": { "type": "string" },
+                    "from": { "type": "string" },
+                    "subject": { "type": "string" },
                     "since": { "type": "string", "description":"IMAP date e.g. 2-Jan-2026" },
-                    "account_id": { "type": "string", "description":"Account ID or address instead of account" },
-                    "account": { "type": "string", "description": "Connected profile selector (optional)" },
-                    "folder": { "type":"string","description":"Alternative to mailbox" },
-                    "mailbox": { "type": "string", "description": "Target folder scope (omitted uses primary inbox)" },
-                    "limit": { "type": "integer", "description": "Maximum matching hits (default 15, cap 50)" }
+                    "account_id": { "type": "string" },
+                    "account": { "type": "string" },
+                    "folder": { "type":"string" },
+                    "mailbox": { "type": "string" },
+                    "limit": { "type": "integer", "description": "1..50 (default 15)" }
                 },
                 "anyOf": [{"required":["query"]},{"required":["from"]},{"required":["subject"]},{"required":["since"]}]
             }),
@@ -1324,11 +1323,11 @@ impl Tool for SendEmailTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "to": { "type": "string", "description": "Recipient(s), comma-separated" },
-                    "cc": { "type": "string", "description": "CC recipient(s)" },
+                    "to": { "type": "string", "description": "Comma-separated recipients" },
+                    "cc": { "type": "string" },
                     "subject": { "type": "string" },
                     "body": { "type": "string" },
-                    "account_id": { "type": "string", "description":"Account ID or address instead of account" },
+                    "account_id": { "type": "string" },
                     "account": { "type": "string" }
                 },
                 "required": ["to", "subject", "body"]
@@ -1424,17 +1423,15 @@ impl Tool for DeleteEmailTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description:
-                "Move one IMAP UID to the Trash mailbox after explicit approval. Requires IMAP MOVE or IMAP4rev2."
-                    .into(),
+            description: "Move one IMAP UID to Trash after approval.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "uid": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
-                    "account_id": { "type": "string", "description":"Account ID or address instead of account" },
+                    "account_id": { "type": "string" },
                     "account": { "type": "string" },
-                    "folder": { "type":"string","description":"Alternative to mailbox" },
-                    "mailbox": { "type": "string", "description": "Default INBOX" }
+                    "folder": { "type":"string" },
+                    "mailbox": { "type": "string" }
                 },
                 "required": ["uid"]
             }),

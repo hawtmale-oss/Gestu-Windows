@@ -180,21 +180,21 @@ impl Tool for DesktopObserveTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Primary desktop perception tool: captures the target window (window_id, window_title, or process_name) or monitor, overlays crisp numbered Set-of-Mark corner pills ([1], [2], ...) on interactive UIA elements onto an annotated JPEG while keeping raw Frame pixels clean for zoom/diffing, and returns frame_id, marks_legend, visual_diff_pct, and settled_ms.".into(),
+            description: "Capture target window or monitor with numbered Set-of-Mark badges ([1], [2], ...) on interactive UIA controls; returns frame_id, marks_legend, visual_diff_pct, settled_ms.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "window_id": {"type": "string", "description": "Target window_id from desktop_list_windows"},
-                    "window_title": {"type": "string", "description": "Unique visible window title substring"},
-                    "process_name": {"type": "string", "description": "Target process name (e.g. Taskmgr.exe)"},
-                    "annotate": {"type": "boolean", "description": "Overlay numbered Set-of-Mark badges on interactive UIA elements (default true)"},
-                    "query": {"type": "string", "description": "Optional case-insensitive filter (supports | or , OR-terms) on element name/automation_id/type"},
-                    "max_marks": {"type": "integer", "minimum": 1, "maximum": 80, "description": "Max numbered marks to render (default 45, cap 80)"},
-                    "settle": {"type": "boolean", "description": "Wait adaptively for UI surface animation to settle before annotating (default false)"},
-                    "settle_ms": {"type": "integer", "minimum": 0, "maximum": 3000, "description": "Max adaptive settle window in ms when settle=true (default 500, cap 3000)"},
-                    "include_offscreen": {"type": "boolean", "description": "Include offscreen UIA elements if intersecting frame (default false; use desktop_ui_tree for offscreen inspection)"},
-                    "monitor_x": {"type": "integer", "description": "Optional screen X selecting which monitor to observe"},
-                    "monitor_y": {"type": "integer", "description": "Optional screen Y selecting which monitor to observe"}
+                    "window_id": {"type": "string"},
+                    "window_title": {"type": "string"},
+                    "process_name": {"type": "string"},
+                    "annotate": {"type": "boolean", "description": "Overlay SoM badges (default true)"},
+                    "query": {"type": "string", "description": "Filter by name/id/type (supports | or ,)"},
+                    "max_marks": {"type": "integer", "minimum": 1, "maximum": 80, "description": "Default 45"},
+                    "settle": {"type": "boolean", "description": "Wait for UI settle (default false)"},
+                    "settle_ms": {"type": "integer", "minimum": 0, "maximum": 3000, "description": "Default 500"},
+                    "include_offscreen": {"type": "boolean", "description": "Default false"},
+                    "monitor_x": {"type": "integer"},
+                    "monitor_y": {"type": "integer"}
                 }
             }),
         }
@@ -223,7 +223,7 @@ impl Tool for DesktopActiveWindowTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Report window_id, title, process_name, pid, elevated, minimized, maximized, and screen coordinates of the foreground window.".into(),
+            description: "Get foreground window_id, title, process_name, pid, elevated, state, and bounds.".into(),
             parameters: json!({ "type": "object", "properties": {} }),
         }
     }
@@ -296,14 +296,14 @@ impl Tool for DesktopListWindowsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "List top-level Windows apps (visible, minimized, maximized, cloaked, and optionally hidden system-tray apps) with window_id, process_name, pid, elevated status, covered status, bounds, and monitor layout. Every returned window_id works immediately in desktop_window, desktop_ui_tree, desktop_ui_action, desktop_screenshot, and desktop_click.".into(),
+            description: "List top-level windows with window_id, process_name, pid, elevated, state, bounds, and monitors.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Optional case-insensitive filter on title or process_name; supports | or , OR-terms (e.g. 'afterburner|task manager|riva')"},
-                    "include_minimized": {"type": "boolean", "description": "Include minimized and cloaked windows (default true)"},
-                    "include_hidden_tray": {"type": "boolean", "description": "Also surface hidden top-level windows of non-system tray apps (state='hidden_tray') AND a tray_icons array discovered via UIA on the taskbar notification area, overflow chevron, and open overflow popup with click_x/click_y (default false)"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Max windows to return (default 40)"}
+                    "query": {"type": "string", "description": "Title/process filter (supports | or ,)"},
+                    "include_minimized": {"type": "boolean", "description": "Default true"},
+                    "include_hidden_tray": {"type": "boolean", "description": "Include hidden tray windows & taskbar tray_icons (default false)"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 40"}
                 }
             }),
         }
@@ -332,24 +332,13 @@ impl Tool for DesktopListAppsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "List installed Windows Start Menu and Store/UWP/MSIX applications (name, AUMID, exe_path, is_running) natively via Windows Shell COM without PowerShell. Pass the returned name or AUMID directly to desktop_launch_app.".into(),
+            description: "List installed Windows Start/Store apps (name, AUMID, exe_path, is_running) natively for desktop_launch_app.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Optional case-insensitive substring filter over app name, AUMID, or executable path (omit or empty to list installed apps)"
-                    },
-                    "max_matches": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 200,
-                        "description": "Maximum number of apps to return (default 25, clamped 1..=200)"
-                    },
-                    "force_refresh": {
-                        "type": "boolean",
-                        "description": "Bypass the 60s StartApps cache and rescan Windows AppsFolder (default false)"
-                    }
+                    "query": {"type": "string", "description": "Substring filter on name, AUMID, or exe_path"},
+                    "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 25"},
+                    "force_refresh": {"type": "boolean", "description": "Bypass 60s cache (default false)"}
                 }
             }),
         }
@@ -398,7 +387,7 @@ impl Tool for DesktopWindowTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Focus, restore, show in background without stealing focus (show_background), minimize, maximize, move/resize, snap, or close any Windows window (including minimized, covered, off-screen, or hidden_tray windows) by window_id, window_title, or process_name.".into(),
+            description: "Manage a window (focus, restore, show_background without focus steal, minimize, maximize, move_resize, snap, close) by window_id, window_title, or process_name.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -407,19 +396,17 @@ impl Tool for DesktopWindowTool {
                     "process_name": {"type": "string"},
                     "action": {
                         "type": "string",
-                        "enum": ["focus", "restore", "show_background", "minimize", "maximize", "move_resize", "snap", "close"],
-                        "description": "Window action; 'show_background' restores a minimized window in the background via SW_SHOWNOACTIVATE without stealing focus"
+                        "enum": ["focus", "restore", "show_background", "minimize", "maximize", "move_resize", "snap", "close"]
                     },
-                    "x": {"type": "integer", "description": "Target X for action='move_resize'"},
-                    "y": {"type": "integer", "description": "Target Y for action='move_resize'"},
-                    "width": {"type": "integer", "minimum": 1, "description": "Target width for action='move_resize'"},
-                    "height": {"type": "integer", "minimum": 1, "description": "Target height for action='move_resize'"},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "width": {"type": "integer", "minimum": 1},
+                    "height": {"type": "integer", "minimum": 1},
                     "snap": {
                         "type": "string",
-                        "enum": ["left", "right", "top_left", "top_right", "bottom_left", "bottom_right", "center"],
-                        "description": "Snap layout on target monitor work area for action='snap'"
+                        "enum": ["left", "right", "top_left", "top_right", "bottom_left", "bottom_right", "center"]
                     },
-                    "monitor_index": {"type": "integer", "minimum": 0, "description": "Optional monitor index from desktop_list_windows for action='snap'"},
+                    "monitor_index": {"type": "integer", "minimum": 0},
                     "intent_id": {"type": "string"}
                 },
                 "required": ["action"]
@@ -450,14 +437,14 @@ impl Tool for DesktopLaunchAppTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Launch or reveal a Windows application cleanly in milliseconds by friendly name (e.g. 'MSI Afterburner', 'Task Manager', 'Notepad', 'Calculator'), installed StartApp display name or AUMID (from desktop_list_apps), local executable path, or built-in Windows URI (ms-settings:, calculator:, ms-photos:, ms-windows-store:, ms-clock:, ms-screenclip:, ms-paint:). Checks running/minimized/tray windows first when focus_if_running=true and returns the window_id.".into(),
+            description: "Launch or reveal a Windows app by name, StartApps AUMID (from desktop_list_apps), exe path, or Windows URI (ms-settings:, calculator:, etc.); returns window_id.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "app": {"type": "string", "description": "Friendly app name, StartApps name or AUMID (from desktop_list_apps), local executable path, or built-in Windows URI (ms-settings:, calculator:, ms-photos:, ms-windows-store:, ms-clock:, ms-screenclip:, ms-paint:)"},
-                    "args": {"type": "string", "description": "Optional launch arguments (plain flags/paths; shell metacharacters blocked)"},
-                    "focus_if_running": {"type": "boolean", "description": "Restore/focus an already-running or tray-hidden window first (default true)"},
-                    "wait_ms": {"type": "integer", "minimum": 0, "maximum": 8000, "description": "Wait up to wait_ms for the window to appear (default 2500, max 8000)"},
+                    "app": {"type": "string", "description": "App name, AUMID, exe path, or Windows URI"},
+                    "args": {"type": "string", "description": "Plain launch args (no shell metacharacters)"},
+                    "focus_if_running": {"type": "boolean", "description": "Default true"},
+                    "wait_ms": {"type": "integer", "minimum": 0, "maximum": 8000, "description": "Default 2500"},
                     "intent_id": {"type": "string"}
                 },
                 "required": ["app"]
@@ -488,21 +475,21 @@ impl Tool for DesktopMoveMouseTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Move the mouse pointer to a Set-of-Mark ID (mark) or (x, y). Pass coord_space='screenshot' or 'normalized' (0..1000) with frame_id from desktop_observe / desktop_screenshot, or set background=true for Level 4 PostMessage hover/move without stealing focus or moving the physical cursor.".into(),
+            description: "Move pointer to a Set-of-Mark ID or (x, y) in screen, screenshot, or normalized (0..1000) space, or set background=true for PostMessage hover.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id": {"type":"string","description":"ID from desktop_observe or desktop_screenshot"},
-                    "mark": {"type":"integer","minimum":1,"description":"Set-of-Mark ID from desktop_observe"},
+                    "frame_id": {"type":"string"},
+                    "mark": {"type":"integer","minimum":1},
                     "window_id": {"type":"string"},
                     "window_title": {"type":"string"},
                     "process_name": {"type":"string"},
-                    "reveal": {"type":"boolean","description":"Restore/focus the target window before moving (default true when a window selector is passed)"},
-                    "background": {"type":"boolean","description":"Level 4 background PostMessage pointer move (WM_MOUSEMOVE) without stealing focus or moving the physical mouse cursor (default false)"},
-                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
-                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "reveal": {"type":"boolean"},
+                    "background": {"type":"boolean","description":"PostMessage hover without focus steal"},
+                    "intent_id": {"type":"string"},
+                    "expect_title": {"type":"string"},
                     "timeout_ms": {"type":"integer","maximum":10000},
-                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
+                    "observe": {"type":"boolean"},
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "coord_space": { "type": "string", "enum": ["screen", "screenshot", "normalized"] }
@@ -676,7 +663,19 @@ pub(crate) async fn execute_mark_click(
                         out["observation_error"] = json!("Desktop screenshots disabled");
                     } else {
                         let mut view = json!({ "fresh": true });
-                        if let Some(w) = &bound {
+                        if out["window_closed"] == true {
+                            if let Some(parent_id) = out["parent_window"]["window_id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                            {
+                                view["window_id"] = json!(parent_id);
+                            }
+                        } else if let Some(new_id) = out["new_windows"][0]["window_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            view["window_id"] = json!(new_id);
+                        } else if let Some(w) = &bound {
                             view["window_id"] = json!(w.id);
                         }
                         match capture::shot(&view, ctx).await {
@@ -748,32 +747,32 @@ impl Tool for DesktopClickTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Click a Windows control once by Set-of-Mark ID (mark, auto-promoting standard single left-clicks to zero-hijack UIA when supported), by target label, or by (x, y) with coord_space='normalized' (0..1000), 'screenshot', or 'screen'. Supports click-and-hold (hold_ms 0..=5000) and Level 4 background PostMessage clicks (background=true) without stealing focus or moving the physical mouse cursor. Foreground clicks leave the physical cursor where it finishes.".into(),
+            description: "Click a Windows control by mark (auto-promotes single left-clicks to UIA when prefer_uia=true), target label, or (x, y). Supports hold_ms and background=true PostMessage clicks.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id": {"type":"string","description":"ID from desktop_observe or desktop_screenshot"},
-                    "mark": {"type":"integer","minimum":1,"description":"Set-of-Mark ID from desktop_observe (auto-promotes to zero-hijack UIA when prefer_uia=true)"},
-                    "prefer_uia": {"type":"boolean","description":"Auto-promote standard single left-click on a mark to zero-hijack UIA Invoke/Select/Toggle/Expand (default true)"},
-                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
-                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "frame_id": {"type":"string"},
+                    "mark": {"type":"integer","minimum":1},
+                    "prefer_uia": {"type":"boolean","description":"Auto-promote mark click to UIA (default true)"},
+                    "intent_id": {"type":"string"},
+                    "expect_title": {"type":"string"},
                     "timeout_ms": {"type":"integer","maximum":10000},
-                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
-                    "track":{"type":"boolean","description":"For a moving pixel target click its center from one screenshot. Reacquire locally just before input."},
-                    "report_expected":{"type":"boolean","description":"With finish and expect_text, return the exact verified text as final answer."},
-                    "finish":{"type":"boolean","description":"End immediately on final click. Return Done or the verified expected text."},
+                    "observe": {"type":"boolean"},
+                    "track":{"type":"boolean","description":"Reacquire moving pixel target before click"},
+                    "report_expected":{"type":"boolean","description":"With finish+expect_text, return verified text"},
+                    "finish":{"type":"boolean","description":"End turn on final click"},
                     "window_id":{"type":"string"},
                     "window_title":{"type":"string"},
                     "process_name":{"type":"string"},
-                    "reveal":{"type":"boolean","description":"Restore and bring covered/minimized target window forward after approval (default true when window_id/window_title/process_name is passed)"},
-                    "background":{"type":"boolean","description":"Level 4 background PostMessage click to target window without stealing focus or moving the physical mouse cursor (default false)"},
-                    "hold_ms":{"type":"integer","minimum":0,"maximum":5000,"description":"Hold mouse button down for hold_ms milliseconds before releasing (0..=5000)"},
-                    "clicks":{"type":"integer","minimum":1,"maximum":3,"description":"Number of clicks (1..=3; overrides double)"},
-                    "target":{"type":"string","description":"Unique label, word or number from the requested control"},
+                    "reveal":{"type":"boolean"},
+                    "background":{"type":"boolean","description":"PostMessage click without focus steal"},
+                    "hold_ms":{"type":"integer","minimum":0,"maximum":5000},
+                    "clicks":{"type":"integer","minimum":1,"maximum":3},
+                    "target":{"type":"string","description":"Unique control label"},
                     "role":{"type":"string"},
-                    "expect_text":{"type":"string","description":"Check visible window text after dispatch"},
-                    "current_position":{"type":"boolean","description":"Click at the pointer without a label or coordinates"},
-                    "modifiers":{"type":"string","description":"Example ctrl+shift"},
+                    "expect_text":{"type":"string"},
+                    "current_position":{"type":"boolean"},
+                    "modifiers":{"type":"string","description":"e.g. ctrl+shift"},
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
@@ -821,23 +820,23 @@ impl Tool for DesktopScrollTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Scroll the mouse wheel vertically or horizontally. Pass amount (positive up, negative down) or combine amount with direction ('up', 'down', 'left', 'right'). Optionally pass window_id/window_title/process_name (with reveal=true default) to scroll inside a specific window.".into(),
+            description: "Scroll wheel vertically or horizontally (positive up, negative down, or set direction).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id": {"type":"string","description":"ID from desktop_observe or desktop_screenshot (for mark or coord_space='screenshot'/'normalized')"},
-                    "mark": {"type":"integer","minimum":1,"description":"Optional Set-of-Mark ID from desktop_observe to scroll at"},
+                    "frame_id": {"type":"string"},
+                    "mark": {"type":"integer","minimum":1},
                     "window_id": {"type":"string"},
                     "window_title": {"type":"string"},
                     "process_name": {"type":"string"},
-                    "reveal": {"type":"boolean","description":"Restore/focus the target window before scrolling (default true when a window selector is passed)"},
-                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
-                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "reveal": {"type":"boolean"},
+                    "intent_id": {"type":"string"},
+                    "expect_title": {"type":"string"},
                     "timeout_ms": {"type":"integer","maximum":10000},
-                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
+                    "observe": {"type":"boolean"},
                     "coord_space":{"type":"string","enum":["screen","screenshot","normalized"]},
                     "amount": { "type": "integer" },
-                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Optional scroll direction ('up'/'down' vertical wheel, 'left'/'right' horizontal wheel)" },
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
                     "x": { "type": "number" },
                     "y": { "type": "number" }
                 },
@@ -869,19 +868,19 @@ impl Tool for DesktopTypeTextTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Type text into an external focused Windows app (optionally pass window_id/window_title/process_name to focus it first, or set background=true for Level 4 PostMessage typing without stealing focus; use `browser_type` for built-in browser).".into(),
+            description: "Type text into a Windows app (optional window selector, or background=true for PostMessage; use browser_type for built-in browser).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "window_id": {"type":"string","description":"Optional target window to focus (or target in background) before typing"},
-                    "window_title": {"type":"string","description":"Optional target window title to focus (or target in background) before typing"},
-                    "process_name": {"type":"string","description":"Optional target process name to focus (or target in background) before typing"},
-                    "reveal": {"type":"boolean","description":"Restore/focus target window when a window selector is given (default true unless background=true)"},
-                    "background": {"type":"boolean","description":"Level 4 background PostMessage text typing (WM_CHAR/WM_KEYDOWN) into target window without stealing focus (default false)"},
-                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
-                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "window_id": {"type":"string"},
+                    "window_title": {"type":"string"},
+                    "process_name": {"type":"string"},
+                    "reveal": {"type":"boolean"},
+                    "background": {"type":"boolean","description":"PostMessage typing without focus steal"},
+                    "intent_id": {"type":"string"},
+                    "expect_title": {"type":"string"},
                     "timeout_ms": {"type":"integer","maximum":10000},
-                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
+                    "observe": {"type":"boolean"},
                     "text": { "type": "string" }
                 },
                 "required": ["text"]
@@ -912,19 +911,19 @@ impl Tool for DesktopPressKeysTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Press key combinations like 'ctrl+s', 'alt+tab', 'ctrl+tab', or comma-separated chords. Optionally pass window_id/window_title/process_name to focus that window first, or set background=true for Level 4 PostMessage non-modifier key presses without stealing focus.".into(),
+            description: "Press keys/chords like 'ctrl+s' or comma-separated chords (optional window selector; background=true for non-modifier PostMessage keys).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "window_id": {"type":"string","description":"Optional target window to focus (or target in background) before sending keys"},
-                    "window_title": {"type":"string","description":"Optional target window title to focus (or target in background) before sending keys"},
-                    "process_name": {"type":"string","description":"Optional target process name to focus (or target in background) before sending keys"},
-                    "reveal": {"type":"boolean","description":"Restore/focus target window when a window selector is given (default true unless background=true)"},
-                    "background": {"type":"boolean","description":"Level 4 background PostMessage single non-modifier key presses into target window without stealing focus; modifier chords return unsupported_framework guidance (default false)"},
-                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
-                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "window_id": {"type":"string"},
+                    "window_title": {"type":"string"},
+                    "process_name": {"type":"string"},
+                    "reveal": {"type":"boolean"},
+                    "background": {"type":"boolean","description":"PostMessage non-modifier keys without focus steal"},
+                    "intent_id": {"type":"string"},
+                    "expect_title": {"type":"string"},
                     "timeout_ms": {"type":"integer","maximum":10000},
-                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
+                    "observe": {"type":"boolean"},
                     "hold_ms":{"type":"integer","minimum":0,"maximum":2000},
                     "keys": { "type": "string" }
                 },
@@ -1241,28 +1240,32 @@ impl Tool for DesktopScreenshotTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Capture window_id, window_title, or process_name, otherwise monitor. For window images use frame_id and coord_space=screenshot for clicks and crops.".into(),
+            description: "Capture window or monitor (with optional zoom crop or annotate=true SoM badges). Use frame_id with coord_space='screenshot' for clicks/crops.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id":{"type":"string"}, "coord_space":{"type":"string","enum":["screen","screenshot","normalized"]},
-                    "window_id":{"type":"string"},"window_title":{"type":"string"},"process_name":{"type":"string"},
-                    "annotate":{"type":"boolean","description":"Overlay numbered Set-of-Mark badges on interactive UIA elements and return marks_legend (default false)"},
-                    "query":{"type":"string","description":"Optional Set-of-Mark element filter when annotate=true"},
-                    "max_marks":{"type":"integer","minimum":1,"maximum":80,"description":"Max Set-of-Mark badges when annotate=true (default 45, cap 80)"},
-                    "settle":{"type":"boolean","description":"Wait adaptively for UI surface settle before encoding"},
-                    "settle_ms":{"type":"integer","minimum":0,"maximum":3000,"description":"Max adaptive settle duration in ms"},
-                    "include_offscreen":{"type":"boolean","description":"Include offscreen UIA elements when annotate=true (default false)"},
-                    "monitor_x":{"type":"integer"}, "monitor_y":{"type":"integer"},
-                    "wait_for_change_ms":{"type":"integer","minimum":0,"maximum":2500,"description":"Wait locally for visible change before encoding."},
-                    "wait_ms":{"type":"integer","minimum":0,"maximum":10000},
-                    "x": { "type": "number", "description": "Physical display X coordinate" },
-                    "y": { "type": "number", "description": "Physical display Y coordinate" },
-                    "width": { "type": "number", "description": "Closeup box width in screen pixels (default 420)" },
-                    "height": { "type": "number", "description": "Closeup box height in screen pixels (default 280)" },
-                    "zoom": { "type": "number", "description": "Upscale ratio 1.0..4.0 for native-DPI closeup (default 2.0)" },
-                    "grid_overlay": { "type": "boolean", "description": "Draw screen-coordinate reference ticks (default false)" },
-                    "image_path": { "type": "string", "description": "Previously captured display file to enlarge locally" }
+                    "frame_id":{"type":"string"},
+                    "coord_space":{"type":"string","enum":["screen","screenshot","normalized"]},
+                    "window_id":{"type":"string"},
+                    "window_title":{"type":"string"},
+                    "process_name":{"type":"string"},
+                    "annotate":{"type":"boolean","description":"Overlay SoM badges (default false)"},
+                    "query":{"type":"string"},
+                    "max_marks":{"type":"integer","minimum":1,"maximum":80},
+                    "settle":{"type":"boolean"},
+                    "settle_ms":{"type":"integer","minimum":0,"maximum":3000},
+                    "include_offscreen":{"type":"boolean"},
+                    "monitor_x":{"type":"integer"},
+                    "monitor_y":{"type":"integer"},
+                    "wait_for_change_ms":{"type":"integer","minimum":0,"maximum":2500},
+                    "wait_ms":{"type":"integer","minimum":0,"maximum":2500},
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "width": { "type": "number", "description": "Crop width (default 420)" },
+                    "height": { "type": "number", "description": "Crop height (default 280)" },
+                    "zoom": { "type": "number", "description": "1.0..4.0 (default 2.0)" },
+                    "grid_overlay": { "type": "boolean" },
+                    "image_path": { "type": "string", "description": "Saved image to zoom locally" }
                 }
             }),
         }
@@ -1360,20 +1363,20 @@ impl Tool for DesktopDragTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Drag the mouse from (from_x, from_y) to (to_x, to_y) smoothly (for selecting text, resizing, or drag-and-drop).".into(),
+            description: "Drag mouse smoothly from (from_x, from_y) to (to_x, to_y).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id": {"type":"string","description":"ID from the desktop image"},
+                    "frame_id": {"type":"string"},
                     "window_id": {"type":"string"},
                     "window_title": {"type":"string"},
                     "process_name": {"type":"string"},
-                    "reveal": {"type":"boolean","description":"Restore/focus the target window before dragging (default true when a window selector is passed)"},
-                    "intent_id": {"type":"string","description":"Reuse for the same intended action"},
-                    "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
+                    "reveal": {"type":"boolean"},
+                    "intent_id": {"type":"string"},
+                    "expect_title": {"type":"string"},
                     "timeout_ms": {"type":"integer","maximum":10000},
-                    "observe": {"type":"boolean","description":"Include the next desktop image after dispatch"},
-                    "modifiers":{"type":"string","description":"Example ctrl+shift"},
+                    "observe": {"type":"boolean"},
+                    "modifiers":{"type":"string"},
                     "from_x": { "type": "number" },
                     "from_y": { "type": "number" },
                     "to_x": { "type": "number" },
@@ -1409,26 +1412,25 @@ impl Tool for DesktopUiTreeTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Read Windows UI Automation controls in level-order (BFS) so navigation panes, tabs, toolbars, and primary buttons appear before deep table rows. Compact by default (interactive_only=true). Use query, control_types, or root_automation_id to narrow large apps; pass show_diff=true (or since=snapshot_id) for compact incremental deltas.".into(),
+            description: "Read Windows UIA controls in BFS order (compact interactive_only=true by default). Filter via query/control_types/root_automation_id; use show_diff=true or since for deltas.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "window_id": {"type": "string"},
-                    "window_title": {"type": "string", "description": "Unique title substring (default foreground)"},
-                    "process_name": {"type": "string", "description": "Process name selector (e.g. Taskmgr.exe)"},
-                    "since": {"type": "string", "description": "Previous snapshot_id for compact delta output"},
-                    "show_diff": {"type": "boolean", "description": "When true, return only UIA changes since the previous read of this window; falls back to full tree on baseline, option change, or >50 changes"},
-                    "query": {"type": "string", "description": "Optional case-insensitive substring filter on name, automation_id, or value"},
+                    "window_title": {"type": "string"},
+                    "process_name": {"type": "string"},
+                    "since": {"type": "string", "description": "Prior snapshot_id for delta"},
+                    "show_diff": {"type": "boolean", "description": "Return only UIA changes since previous read"},
+                    "query": {"type": "string", "description": "Substring filter on name/id/value"},
                     "control_types": {
                         "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Optional UIA control type filter (e.g. ['Button', 'TabItem', 'ListItem'])"
+                        "items": {"type": "string"}
                     },
-                    "interactive_only": {"type": "boolean", "description": "Keep interactive controls, tabs, and meaningful labels while skipping decorative Pane/Group/Custom noise (default true)"},
-                    "include_offscreen": {"type": "boolean", "description": "Include scrolled/collapsed offscreen items with offscreen:true (default true)"},
-                    "root_automation_id": {"type": "string", "description": "Optional automation_id to scope traversal to a subtree"},
-                    "max_depth": {"type": "integer", "description": "Max BFS depth (default 8, max 20)"},
-                    "max_elements": {"type": "integer", "description": "Max controls returned (default 100, max 300)"}
+                    "interactive_only": {"type": "boolean", "description": "Default true"},
+                    "include_offscreen": {"type": "boolean", "description": "Default true"},
+                    "root_automation_id": {"type": "string"},
+                    "max_depth": {"type": "integer", "description": "Default 8, max 20"},
+                    "max_elements": {"type": "integer", "description": "Default 100, max 300"}
                 }
             }),
         }

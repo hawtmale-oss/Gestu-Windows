@@ -870,32 +870,32 @@ impl Tool for BrowserClickTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Click, hover, or drag inside the built-in browser (never moves OS mouse). Target by `index` [N], `text`, `selector`, or `(x, y)` (plus `end_x`/`end_y` to drag).".into(),
+            description: "Click, hover, or drag inside the built-in browser by index [N], text, selector, or (x, y) (plus end_x/end_y to drag).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id":{"type":"string","description":"Latest image ID for this tab"},
-                    "observe":{"type":"boolean","description":"Return the next browser image with this result"},
-                    "intent_id":{"type":"string","description":"Reuse for retries of the same action"},
-                    "track":{"type":"boolean","description":"For a moving pixel target click its center from one screenshot. Reacquire locally just before input."},
-                    "report_expected":{"type":"boolean","description":"With finish and expect_text, return the exact verified text as final answer."},
-                    "finish":{"type":"boolean","description":"End immediately on final click. Return Done or the verified expected text."},
-                    "expect_text":{"type":"string","description":"Wait locally for this page text after input"},
+                    "frame_id":{"type":"string"},
+                    "observe":{"type":"boolean"},
+                    "intent_id":{"type":"string"},
+                    "track":{"type":"boolean","description":"Reacquire moving pixel target"},
+                    "report_expected":{"type":"boolean","description":"With finish+expect_text, return verified text"},
+                    "finish":{"type":"boolean","description":"End turn on final click"},
+                    "expect_text":{"type":"string"},
                     "timeout_ms":{"type":"integer","maximum":10000},
-                    "index": { "type": "integer", "description": "1-based [N] element index" },
-                    "text": { "type": "string", "description": "Visible label text to match" },
+                    "index": { "type": "integer", "description": "1-based [N] index" },
+                    "text": { "type": "string" },
                     "selector": { "type": "string", "description": "CSS selector" },
-                    "x": { "type": "number", "description": "X coordinate (with y, for canvas/custom UI)" },
-                    "y": { "type": "number", "description": "Y coordinate (with x)" },
-                    "end_x": { "type": "number", "description": "Drag destination X (with end_y)" },
-                    "end_y": { "type": "number", "description": "Drag destination Y (with end_x)" },
-                    "coord_space": { "type": "string", "enum": ["screenshot", "viewport"], "description": "Coord space: 'screenshot' (default) or 'viewport' CSS px" },
-                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left')" },
-                    "double": { "type": "boolean", "description": "Double-click (default false)" },
-                    "hover_only": { "type": "boolean", "description": "Hover without clicking (default false)" },
-                    "wait_ms": { "type": "integer", "description": "Post-action delay in ms (0..10000, default 0)" },
-                    "tab_id": { "type": "string", "description": "Target tab id" },
-                    "profile": { "type": "string", "description": "Browser profile id" }
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "end_x": { "type": "number" },
+                    "end_y": { "type": "number" },
+                    "coord_space": { "type": "string", "enum": ["screenshot", "viewport"] },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "double": { "type": "boolean" },
+                    "hover_only": { "type": "boolean" },
+                    "wait_ms": { "type": "integer", "description": "0..10000" },
+                    "tab_id": { "type": "string" },
+                    "profile": { "type": "string" }
                 }
             }),
         }
@@ -1112,25 +1112,25 @@ impl Tool for BrowserTypeTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Type text or send keys inside the built-in browser (never steals OS keyboard). Target by `index` [N], `label`, or `selector`, or omit to send to the focused element/canvas.".into(),
+            description: "Type text or send keys in built-in browser by index [N], label, selector, or focused element.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id":{"type":"string","description":"Latest image ID for this tab"},
-                    "observe":{"type":"boolean","description":"Return the next browser image with this result"},
-                    "intent_id":{"type":"string","description":"Reuse for retries of the same action"},
-                    "expect_text":{"type":"string","description":"Wait locally for this page text after input"},
+                    "frame_id":{"type":"string"},
+                    "observe":{"type":"boolean"},
+                    "intent_id":{"type":"string"},
+                    "expect_text":{"type":"string"},
                     "timeout_ms":{"type":"integer","maximum":10000},
-                    "index": { "type": "integer", "description": "1-based [N] element index" },
-                    "label": { "type": "string", "description": "Field label, placeholder, or aria-label" },
-                    "selector": { "type": "string", "description": "CSS selector" },
-                    "text": { "type": "string", "description": "Text or select option to enter" },
-                    "clear": { "type": "boolean", "description": "Clear existing value first (default true)" },
-                    "submit": { "type": "boolean", "description": "Submit/Enter after typing (default false)" },
-                    "press_key": { "type": "string", "description": "Key or chord (e.g. 'Enter', 'Escape', 'Space', 'ArrowRight', 'Ctrl+A')" },
-                    "wait_ms": { "type": "integer", "description": "Post-action delay in ms (0..10000, default 0)" },
-                    "tab_id": { "type": "string", "description": "Target tab id" },
-                    "profile": { "type": "string", "description": "Browser profile id" }
+                    "index": { "type": "integer", "description": "1-based [N] index" },
+                    "label": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "clear": { "type": "boolean", "description": "Default true" },
+                    "submit": { "type": "boolean" },
+                    "press_key": { "type": "string", "description": "Key/chord (e.g. Enter, Escape, Ctrl+A)" },
+                    "wait_ms": { "type": "integer" },
+                    "tab_id": { "type": "string" },
+                    "profile": { "type": "string" }
                 }
             }),
         }
@@ -1248,22 +1248,22 @@ impl Tool for BrowserScrollTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Scroll the browser page (down/up/top/bottom) or scroll an `index`/`selector` into view, returning refreshed [N] elements.".into(),
+            description: "Scroll browser page (down/up/top/bottom) or scroll index/selector into view.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id":{"type":"string","description":"Latest image ID for this tab"},
-                    "observe":{"type":"boolean","description":"Return the next browser image with this result"},
-                    "intent_id":{"type":"string","description":"Reuse for retries of the same action"},
-                    "expect_text":{"type":"string","description":"Wait locally for this page text after input"},
+                    "frame_id":{"type":"string"},
+                    "observe":{"type":"boolean"},
+                    "intent_id":{"type":"string"},
+                    "expect_text":{"type":"string"},
                     "timeout_ms":{"type":"integer","maximum":10000},
-                    "direction": { "type": "string", "enum": ["down", "up", "top", "bottom"], "description": "Direction (default 'down')" },
-                    "amount": { "type": "integer", "description": "Pixels for up/down (default 700)" },
-                    "index": { "type": "integer", "description": "Element [N] to scroll into view" },
-                    "selector": { "type": "string", "description": "CSS selector to scroll into view" },
-                    "wait_ms": { "type": "integer", "description": "Post-scroll delay in ms (0..10000, default 0)" },
-                    "tab_id": { "type": "string", "description": "Target tab id" },
-                    "profile": { "type": "string", "description": "Browser profile id" }
+                    "direction": { "type": "string", "enum": ["down", "up", "top", "bottom"] },
+                    "amount": { "type": "integer", "description": "Pixels (default 700)" },
+                    "index": { "type": "integer" },
+                    "selector": { "type": "string" },
+                    "wait_ms": { "type": "integer" },
+                    "tab_id": { "type": "string" },
+                    "profile": { "type": "string" }
                 }
             }),
         }
@@ -1409,23 +1409,23 @@ impl Tool for BrowserScreenshotTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Render the built-in WebView browser page viewport (DOM & web content) to JPEG for visual inspection, with optional sub-region magnification or saved tab-frame inspection.".into(),
+            description: "Capture built-in browser viewport to JPEG with optional zoom crop or saved frame magnification.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "frame_id":{"type":"string","description":"Latest image ID for this tab"},
-                    "wait_for_change_ms":{"type":"integer","minimum":0,"maximum":2500,"description":"Wait locally for visible change since the last full image."},
+                    "frame_id":{"type":"string"},
+                    "wait_for_change_ms":{"type":"integer","minimum":0,"maximum":2500},
                     "wait_ms":{"type":"integer","minimum":0,"maximum":10000},
-                    "x": { "type": "number", "description": "Horizontal viewport origin (top-left if bounds supplied, else focal point)" },
-                    "y": { "type": "number", "description": "Vertical viewport origin (top-left if bounds supplied, else focal point)" },
-                    "width": { "type": "number", "description": "Sub-region horizontal span in px (default 320)" },
-                    "height": { "type": "number", "description": "Sub-region vertical span in px (default 220)" },
-                    "coord_space": { "type": "string", "enum": ["screenshot", "viewport"], "description": "Coordinate basis: 'screenshot' (default) or 'viewport' CSS px" },
-                    "zoom": { "type": "number", "description": "Magnification factor 1.0..4.0 (default 2.5 for sub-region)" },
-                    "grid_overlay": { "type": "boolean", "description": "Overlay pixel ruler lines for click accuracy (default false)" },
-                    "image_path": { "type": "string", "description": "Saved web frame file to magnify directly instead of live rendering" },
-                    "tab_id": { "type": "string", "description": "Target browser tab id" },
-                    "profile": { "type": "string", "description": "Isolated browser profile id" }
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "width": { "type": "number", "description": "Crop width (default 320)" },
+                    "height": { "type": "number", "description": "Crop height (default 220)" },
+                    "coord_space": { "type": "string", "enum": ["screenshot", "viewport"] },
+                    "zoom": { "type": "number", "description": "1.0..4.0 (default 2.5)" },
+                    "grid_overlay": { "type": "boolean" },
+                    "image_path": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "profile": { "type": "string" }
                 }
             }),
         }
@@ -1580,21 +1580,20 @@ impl Tool for BrowserTabsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description:
-                "Manage browser tabs and isolated user profiles (separate cookies/storage).".into(),
+            description: "Manage browser tabs and isolated profiles.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["list", "new", "switch", "close", "list_profiles", "new_profile", "switch_profile", "purge_profile", "delete_profile", "purge_subagent_profiles"],
-                        "description": "Operation (default 'list'). `purge_profile`/`delete_profile`/`purge_subagent_profiles` are destructive and require user approval."
+                        "description": "Default 'list'; purge/delete require approval"
                     },
-                    "url": { "type": "string", "description": "URL for action='new'" },
-                    "index": { "type": "integer", "description": "1-based tab index for 'switch'/'close'" },
-                    "tab_id": { "type": "string", "description": "Tab id for 'switch'/'close'" },
-                    "profile": { "type": "string", "description": "Profile id (or 'all' with action='list')" },
-                    "label": { "type": "string", "description": "Display name for action='new_profile'" }
+                    "url": { "type": "string" },
+                    "index": { "type": "integer" },
+                    "tab_id": { "type": "string" },
+                    "profile": { "type": "string" },
+                    "label": { "type": "string" }
                 }
             }),
         }

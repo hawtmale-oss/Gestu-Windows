@@ -3117,6 +3117,9 @@ impl AppController {
                             return;
                         }
                         let was_waiting = this.capture.waiting.load(Ordering::SeqCst);
+                        if ev == SttEvent::Awake {
+                            this.voice_silent_restarts.store(0, Ordering::SeqCst);
+                        }
                         this.capture.mark_ready(ev == SttEvent::Awake);
                         if ev == SttEvent::Awake && was_waiting {
                             // User woke Gestu from standby with a hotword: jump straight into Chat view!
@@ -3163,7 +3166,8 @@ impl AppController {
                     SttEvent::FollowUp(text) => {
                         this.take_spoken_interruption(&text);
                     }
-                    SttEvent::End => this.end_voice_session(),
+                    SttEvent::End => this.handle_stt_end(false),
+                    SttEvent::Mute => this.handle_stt_end(true),
                     SttEvent::Partial(text) => {
                         if this.voice_mode() && read_recover(&this.is_speaking_msg_id).is_some() {
                             return;
@@ -5563,7 +5567,8 @@ Fix these in your next widget, and do not repeat them.",
             prompt.push_str(
                 "The user is speaking with you live in voice chat mode and will hear your reply spoken aloud by an on-device voice synthesizer. \
                  Lead with the answer. Speak naturally. Honor a requested short reply exactly. For a simple click and acknowledgment, use finish:true. \
-                 Reply in natural spoken prose only — do not emit `gestu-ui`, `gestu-widget`, or `gestu-art` blocks, bullet lists, markdown tables, em dashes, tildes, or raw code/file paths unless the user specifically asks to display them on screen (and if you show code or a table on screen, open with a brief spoken summary in plain English).",
+                 Reply in natural spoken prose only — do not emit `gestu-ui`, `gestu-widget`, or `gestu-art` blocks, bullet lists, markdown tables, em dashes, tildes, or raw code/file paths unless the user specifically asks to display them on screen (and if you show code or a table on screen, open with a brief spoken summary in plain English). \
+                 Do not call memory_log or memory_learn during hands-free voice turns unless the user explicitly asks you to save a memory (they require manual UI approval and stall voice replies).",
             );
         }
 

@@ -748,6 +748,57 @@ pub fn render_pills_onto_rgb(img: &mut RgbImage, pills: &[PlacedPill]) {
     }
 }
 
+/// Serializes a single Set-of-Mark element compactly, omitting empty/null/default fields
+/// (`automation_id` when empty, `name` when empty, `value` when empty, `hint` when empty,
+/// `patterns` when empty, `enabled` when `true`, `focused` when `false`, `offscreen` when `false`)
+/// while preserving `id`, `type`, `rect`, `center`, and all non-empty attributes.
+pub fn serialize_mark_compact(
+    mark: &MarkTarget,
+    value: Option<&str>,
+    hint: Option<&str>,
+    enabled: bool,
+    focused: bool,
+) -> Value {
+    let mut obj = serde_json::Map::with_capacity(8);
+    obj.insert("id".into(), json!(mark.id));
+    obj.insert("type".into(), json!(mark.control_type));
+    if !mark.name.is_empty() {
+        obj.insert("name".into(), json!(mark.name));
+    }
+    obj.insert("rect".into(), json!(mark.rect));
+    obj.insert("center".into(), json!(mark.center));
+    if !mark.automation_id.trim().is_empty() {
+        obj.insert("automation_id".into(), json!(mark.automation_id.trim()));
+    }
+    if let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("value".into(), json!(v));
+    }
+    if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("hint".into(), json!(h));
+    }
+    if !mark.patterns.is_empty() {
+        obj.insert("patterns".into(), json!(mark.patterns));
+    }
+    if !enabled {
+        obj.insert("enabled".into(), json!(false));
+    }
+    if focused {
+        obj.insert("focused".into(), json!(true));
+    }
+    if mark.offscreen {
+        obj.insert("offscreen".into(), json!(true));
+    }
+    Value::Object(obj)
+}
+
+/// Serializes a slice of `MarkTarget`s using [`serialize_mark_compact`].
+pub fn serialize_marks_compact(marks: &[MarkTarget]) -> Vec<Value> {
+    marks
+        .iter()
+        .map(|m| serialize_mark_compact(m, None, None, true, false))
+        .collect()
+}
+
 /// Formats a compact single-line-per-mark legend for LLM consumption:
 /// `[1] Button "Performance"`
 /// `[2] TabItem "Details" (selected)`
@@ -966,9 +1017,15 @@ pub async fn observe(
     if let Some(wid) = &win_id_str {
         out["window_id"] = json!(wid);
     }
-    out["window_title"] = json!(win_title_str);
-    out["process_name"] = json!(proc_name_str);
-    out["elevated"] = json!(elevated);
+    if !win_title_str.is_empty() {
+        out["window_title"] = json!(win_title_str);
+    }
+    if !proc_name_str.is_empty() {
+        out["process_name"] = json!(proc_name_str);
+    }
+    if elevated {
+        out["elevated"] = json!(true);
+    }
 
     // Ensure telemetry keys always exist.
     if out.get("visual_diff_pct").is_none() {
@@ -981,7 +1038,6 @@ pub async fn observe(
     let is_crop = args.get("x").is_some() || args.get("y").is_some();
     if !annotate || is_crop || !ctx.settings.is_tool_enabled("desktop_ui_tree", true) {
         out["mark_count"] = json!(0usize);
-        out["marks_legend"] = json!("");
         out["annotated"] = json!(false);
         return Ok(out);
     }
@@ -1013,7 +1069,6 @@ pub async fn observe(
 
     if raw_elements.is_empty() {
         out["mark_count"] = json!(0usize);
-        out["marks_legend"] = json!("");
         out["annotated"] = json!(false);
         return Ok(out);
     }
@@ -1089,11 +1144,12 @@ pub async fn observe(
         annotated_frame.publish(&mut out);
 
         out["mark_count"] = json!(mark_count);
-        out["marks_legend"] = json!(som_out.legend);
+        if !som_out.legend.is_empty() {
+            out["marks_legend"] = json!(som_out.legend);
+        }
         out["annotated"] = json!(true);
     } else {
         out["mark_count"] = json!(0usize);
-        out["marks_legend"] = json!("");
         out["annotated"] = json!(false);
     }
 
@@ -1430,5 +1486,142 @@ mod tests {
                 .await;
             })
             .await;
+    }
+
+    #[test]
+    fn compact_mark_serialization_omits_empty_defaults_and_shrinks_40_mark_payload() {
+        let mut verbose_marks = Vec::with_capacity(40);
+        let mut compact_marks = Vec::with_capacity(40);
+        let mut targets = Vec::with_capacity(40);
+
+        for i in 1..=40u32 {
+            let ct = match i % 4 {
+                0 => "Button",
+                1 => "TabItem",
+                2 => "Edit",
+                _ => "ListItem",
+            };
+            let rect = [20 + ((i as i32 - 1) % 5) * 180, 40 + ((i as i32 - 1) / 5) * 36, 150, 28];
+            let center = [rect[0] + rect[2] / 2, rect[1] + rect[3] / 2];
+            let auto_id = if i % 5 == 0 {
+                format!("id_{i}")
+            } else {
+                String::new()
+            };
+            let value = (i == 2).then_some("search query");
+            let hint = (i == 4).then_some("Ctrl+S");
+            let enabled = i != 9;
+            let focused = i == 2;
+            let offscreen = i == 17;
+            let patterns = if i % 4 == 3 {
+                Vec::new()
+            } else {
+                vec!["Invoke".into()]
+            };
+
+            let target = MarkTarget {
+                id: i,
+                rect,
+                center,
+                hwnd: 0,
+                name: format!("Action {i}"),
+                automation_id: auto_id.clone(),
+                control_type: ct.into(),
+                patterns: patterns.clone(),
+                offscreen,
+            };
+
+            verbose_marks.push(json!({
+                "id": target.id,
+                "type": target.control_type,
+                "name": target.name,
+                "automation_id": target.automation_id,
+                "value": value.unwrap_or(""),
+                "hint": hint.unwrap_or(""),
+                "patterns": target.patterns,
+                "enabled": enabled,
+                "focused": focused,
+                "offscreen": target.offscreen,
+                "rect": target.rect,
+                "center": target.center,
+            }));
+
+            compact_marks.push(serialize_mark_compact(&target, value, hint, enabled, focused));
+            targets.push(target);
+        }
+
+        // Verify defaults omitted & non-empty fields preserved.
+        let m1 = &compact_marks[0];
+        assert_eq!(m1["id"], 1);
+        assert_eq!(m1["type"], "TabItem");
+        assert_eq!(m1["name"], "Action 1");
+        assert!(m1["rect"].is_array() && m1["center"].is_array());
+        assert!(m1.get("automation_id").is_none());
+        assert!(m1.get("value").is_none());
+        assert!(m1.get("hint").is_none());
+        assert!(m1.get("enabled").is_none());
+        assert!(m1.get("focused").is_none());
+        assert!(m1.get("offscreen").is_none());
+
+        assert_eq!(compact_marks[1]["value"], "search query");
+        assert_eq!(compact_marks[1]["focused"], true);
+        assert_eq!(compact_marks[3]["hint"], "Ctrl+S");
+        assert_eq!(compact_marks[4]["automation_id"], "id_5");
+        assert_eq!(compact_marks[8]["enabled"], false);
+        assert_eq!(compact_marks[16]["offscreen"], true);
+        assert!(compact_marks[2].get("patterns").is_none());
+
+        // MarkTarget serde skip_serializing_if also strips empty defaults and round-trips cleanly.
+        let serialized_targets = serde_json::to_string(&targets).unwrap();
+        assert!(!serialized_targets.contains("\"automation_id\":\"\""));
+        assert!(!serialized_targets.contains("\"offscreen\":false"));
+        let decoded: Vec<MarkTarget> = serde_json::from_str(&serialized_targets).unwrap();
+        assert_eq!(decoded, targets);
+
+        let verbose_payload = json!({ "success": true, "mark_count": 40, "marks": verbose_marks });
+        let compact_payload = json!({ "success": true, "mark_count": 40, "marks": compact_marks });
+        let verbose_bytes = verbose_payload.to_string().len();
+        let compact_bytes = compact_payload.to_string().len();
+        let reduction_pct = (1.0 - (compact_bytes as f64 / verbose_bytes as f64)) * 100.0;
+        let raw_refs: Vec<RawElement> = targets
+            .iter()
+            .map(|t| RawElement {
+                name: t.name.clone(),
+                automation_id: t.automation_id.clone(),
+                control_type: t.control_type.clone(),
+                rect: t.rect,
+                hwnd: t.hwnd,
+                patterns: t.patterns.clone(),
+                enabled: true,
+                offscreen: t.offscreen,
+                value: None,
+                selected: None,
+                toggled: None,
+                expanded: None,
+            })
+            .collect();
+        let legend_items: Vec<(u32, &RawElement)> = raw_refs
+            .iter()
+            .enumerate()
+            .map(|(i, el)| ((i + 1) as u32, el))
+            .collect();
+        let legend_payload = json!({
+            "success": true,
+            "mark_count": 40,
+            "marks_legend": format_marks_legend(&legend_items),
+        });
+        let legend_bytes = legend_payload.to_string().len();
+        println!(
+            "40-mark observe payload: verbose={verbose_bytes} B -> compact_marks={compact_bytes} B ({reduction_pct:.1}% reduction), marks_legend={legend_bytes} B ({:.1}% reduction)",
+            (1.0 - (legend_bytes as f64 / verbose_bytes as f64)) * 100.0
+        );
+        assert!(
+            reduction_pct >= 40.0,
+            "expected >=40% reduction on 40-mark payload, got {reduction_pct:.1}% ({verbose_bytes} -> {compact_bytes})"
+        );
+        assert!(
+            legend_bytes < verbose_bytes / 4,
+            "marks_legend should be >75% smaller than verbose mark JSON"
+        );
     }
 }

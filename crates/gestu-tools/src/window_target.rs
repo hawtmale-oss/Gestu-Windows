@@ -288,6 +288,232 @@ pub(crate) fn window_rect(hwnd: HWND) -> [i32; 4] {
     }
 }
 
+pub(crate) fn pid_for_hwnd(hwnd: HWND) -> u32 {
+    if hwnd.0.is_null() {
+        return 0;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PidWindowSummary {
+    pub hwnd_u64: u64,
+    pub window_id: String,
+    pub title: String,
+    pub process_name: String,
+    pub rect: [i32; 4],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PidWindowDiff {
+    pub new_windows: Vec<PidWindowSummary>,
+    pub target_closed: bool,
+    pub fallback_window: Option<PidWindowSummary>,
+}
+
+/// Fast (~0.5ms) `EnumWindows` snapshot of visible top-level windows/dialogs/popups belonging
+/// to `pid`, preserving Z-order (frontmost first) while filtering out tooltips, shadows, and
+/// click-through/1x1 helper windows.
+pub(crate) fn snapshot_pid_windows(pid: u32) -> Vec<PidWindowSummary> {
+    if pid == 0 {
+        return Vec::new();
+    }
+    struct RawPidScan {
+        pid: u32,
+        hwnds: Vec<HWND>,
+    }
+    unsafe extern "system" fn enum_pid_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let state = &mut *(lparam.0 as *mut RawPidScan);
+            let mut win_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+            if win_pid == state.pid {
+                state.hwnds.push(hwnd);
+            }
+            BOOL(1)
+        }
+    }
+
+    let mut scan = RawPidScan {
+        pid,
+        hwnds: Vec::with_capacity(8),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_pid_proc),
+            LPARAM((&mut scan as *mut RawPidScan) as isize),
+        );
+    }
+    if scan.hwnds.is_empty() {
+        return Vec::new();
+    }
+
+    let process_name = process_name_for_pid(pid).unwrap_or_default();
+    let self_pid = std::process::id();
+    let mut out = Vec::with_capacity(scan.hwnds.len());
+
+    for hwnd in scan.hwnds {
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool()
+                || !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || is_window_cloaked(hwnd)
+            {
+                continue;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_CHILD.0) != 0 {
+                continue;
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if pid == self_pid && is_noactivate_overlay_style(ex_style) {
+                continue;
+            }
+            if (ex_style & WS_EX_TRANSPARENT.0) != 0 && (ex_style & WS_EX_LAYERED.0) != 0 {
+                continue;
+            }
+
+            let mut class_buf = [0u16; 256];
+            let class_len = GetClassNameW(hwnd, &mut class_buf).max(0) as usize;
+            if class_len == 0 {
+                continue;
+            }
+            let class_lower =
+                String::from_utf16_lossy(&class_buf[..class_len]).to_ascii_lowercase();
+            if class_lower.contains("tooltip")
+                || class_lower.contains("shadow")
+                || class_lower.starts_with("ole")
+                || class_lower.starts_with("cic")
+                || matches!(
+                    class_lower.as_str(),
+                    "ime"
+                        | "msctfime ui"
+                        | "dummydwmlistenerwindow"
+                        | "gdi+ hook window class"
+                        | "progman"
+                        | "workerw"
+                        | "shell_traywnd"
+                        | "shell_secondarytraywnd"
+                )
+            {
+                continue;
+            }
+
+            let rect = window_rect(hwnd);
+            if rect[2] < 24 || rect[3] < 18 {
+                continue;
+            }
+
+            let title = window_title(hwnd);
+            let title_trimmed = title.trim();
+            if title_trimmed.is_empty() {
+                // Keep real interactive popup menus (Win32 #32768, Qt QMenu popups) while
+                // skipping anonymous/non-activating helper surfaces.
+                let is_popup_menu = class_lower == "#32768"
+                    || class_lower.contains("popup")
+                    || class_lower.contains("menu");
+                if !is_popup_menu
+                    || (ex_style & (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0)) != 0
+                    || rect[2] < 40
+                    || rect[3] < 24
+                {
+                    continue;
+                }
+            }
+
+            out.push(PidWindowSummary {
+                hwnd_u64: hwnd.0 as usize as u64,
+                window_id: String::new(),
+                title,
+                process_name: process_name.clone(),
+                rect,
+            });
+        }
+    }
+    out
+}
+
+/// Computes newly opened windows/dialogs and target-window closure (+ parent fallback)
+/// between two `snapshot_pid_windows` captures for the same PID.
+pub(crate) fn diff_pid_windows(
+    before: &[PidWindowSummary],
+    after: &[PidWindowSummary],
+    target_hwnd_u64: u64,
+) -> PidWindowDiff {
+    let before_ids: HashSet<u64> = before.iter().map(|w| w.hwnd_u64).collect();
+    let new_windows: Vec<PidWindowSummary> = after
+        .iter()
+        .filter(|w| !before_ids.contains(&w.hwnd_u64))
+        .cloned()
+        .collect();
+
+    let target_closed = target_hwnd_u64 != 0
+        && before_ids.contains(&target_hwnd_u64)
+        && !after.iter().any(|w| w.hwnd_u64 == target_hwnd_u64);
+
+    let fallback_window = if target_closed {
+        after
+            .iter()
+            .find(|w| !w.title.trim().is_empty())
+            .or_else(|| after.first())
+            .cloned()
+    } else {
+        None
+    };
+
+    PidWindowDiff {
+        new_windows,
+        target_closed,
+        fallback_window,
+    }
+}
+
+fn resolve_summary_window_id(summary: &PidWindowSummary, ctx: &ToolContext) -> String {
+    if !summary.window_id.is_empty() {
+        return summary.window_id.clone();
+    }
+    if summary.hwnd_u64 != 0
+        && let Ok(reg) = register_hwnd(HWND(summary.hwnd_u64 as usize as *mut _), ctx)
+    {
+        return reg.id;
+    }
+    String::new()
+}
+
+/// Attaches `new_windows`, `window_closed`, and `parent_window` fields to a desktop tool JSON
+/// result when `diff` detected a new dialog/popup or closed target window.
+pub(crate) fn attach_pid_window_diff(out: &mut Value, diff: &PidWindowDiff, ctx: &ToolContext) {
+    if !diff.new_windows.is_empty() {
+        let mut arr = Vec::with_capacity(diff.new_windows.len());
+        for w in &diff.new_windows {
+            let wid = resolve_summary_window_id(w, ctx);
+            arr.push(json!({
+                "window_id": wid,
+                "title": w.title,
+                "process_name": w.process_name,
+                "rect": w.rect,
+            }));
+        }
+        out["new_windows"] = json!(arr);
+    }
+    if diff.target_closed {
+        out["window_closed"] = json!(true);
+        if let Some(fb) = &diff.fallback_window {
+            let wid = resolve_summary_window_id(fb, ctx);
+            out["parent_window"] = json!({
+                "window_id": wid,
+                "title": fb.title,
+                "process_name": fb.process_name,
+                "rect": fb.rect,
+            });
+        }
+    }
+}
+
 pub(crate) fn window_state(hwnd: HWND) -> &'static str {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
@@ -3916,11 +4142,11 @@ pub(crate) async fn read_with_diff(
         let job = tokio::task::spawn_blocking(move || {
             native::inspect_ui_tree_enhanced(w.handle(), &opts_worker, &cancel_worker)
         });
-        tokio::time::timeout(Duration::from_secs(4), job)
+        tokio::time::timeout(Duration::from_millis(2500), job)
             .await
             .map_err(|_| {
                 cancel.store(true, Ordering::Release);
-                "UI Automation provider timed out".to_string()
+                "UI Automation tree read timed out after 2500ms (common right after a modal dialog opens or while the app's UI thread is busy). Use desktop_observe or desktop_screenshot on that window_id instead of retrying desktop_ui_tree.".to_string()
             })?
             .map_err(|e| e.to_string())?
     };
@@ -4774,6 +5000,91 @@ mod tests {
         let cached = discover_start_apps(None, 10, false).expect("cached StartApps");
         assert!(!cached.is_empty());
         assert!(cached.len() <= 10);
+    }
+
+    #[test]
+    fn diff_pid_windows_detects_modal_popups_target_close_parent_fallback_and_unchanged() {
+        let main_win = PidWindowSummary {
+            hwnd_u64: 0x1001,
+            window_id: "w-main".into(),
+            title: "OBS 31.0 - Profile: Streaming".into(),
+            process_name: "obs64.exe".into(),
+            rect: [0, 0, 1920, 1080],
+        };
+        let modal_dialog = PidWindowSummary {
+            hwnd_u64: 0x2002,
+            window_id: "w-modal".into(),
+            title: "Rename Profile".into(),
+            process_name: "obs64.exe".into(),
+            rect: [600, 400, 420, 160],
+        };
+        let popup_menu = PidWindowSummary {
+            hwnd_u64: 0x3003,
+            window_id: "w-menu".into(),
+            title: String::new(),
+            process_name: "obs64.exe".into(),
+            rect: [120, 40, 200, 260],
+        };
+
+        // 1. Unchanged window set produces empty diff.
+        let unchanged = diff_pid_windows(
+            std::slice::from_ref(&main_win),
+            std::slice::from_ref(&main_win),
+            main_win.hwnd_u64,
+        );
+        assert!(unchanged.new_windows.is_empty());
+        assert!(!unchanged.target_closed);
+        assert!(unchanged.fallback_window.is_none());
+
+        // 2. New modal dialog opened on top of main window.
+        let opened = diff_pid_windows(
+            std::slice::from_ref(&main_win),
+            &[modal_dialog.clone(), main_win.clone()],
+            main_win.hwnd_u64,
+        );
+        assert_eq!(opened.new_windows, vec![modal_dialog.clone()]);
+        assert!(!opened.target_closed);
+        assert!(opened.fallback_window.is_none());
+
+        // 3. Target modal dialog closed -> target_closed=true & fallback picks titled parent window
+        //    even if an untitled popup is also present.
+        let closed = diff_pid_windows(
+            &[modal_dialog.clone(), main_win.clone()],
+            &[popup_menu.clone(), main_win.clone()],
+            modal_dialog.hwnd_u64,
+        );
+        assert_eq!(closed.new_windows, vec![popup_menu]);
+        assert!(closed.target_closed);
+        assert_eq!(closed.fallback_window, Some(main_win.clone()));
+
+        // 4. Target closed with no remaining windows for that PID -> fallback_window is None.
+        let all_closed = diff_pid_windows(&[modal_dialog.clone()], &[], modal_dialog.hwnd_u64);
+        assert!(all_closed.new_windows.is_empty());
+        assert!(all_closed.target_closed);
+        assert!(all_closed.fallback_window.is_none());
+
+        // 5. attach_pid_window_diff populates JSON fields cleanly.
+        let ctx = crate::tests::test_context(
+            gestu_storage::settings::AppSettings::new(Arc::new(
+                gestu_crypto::InMemorySettings::new(),
+            )),
+            std::env::temp_dir(),
+        );
+        let mut out_open = json!({"success": true});
+        attach_pid_window_diff(&mut out_open, &opened, &ctx);
+        assert_eq!(out_open["new_windows"][0]["window_id"], "w-modal");
+        assert_eq!(out_open["new_windows"][0]["title"], "Rename Profile");
+        assert_eq!(out_open["new_windows"][0]["process_name"], "obs64.exe");
+        assert!(out_open.get("window_closed").is_none());
+
+        let mut out_close = json!({"success": true});
+        attach_pid_window_diff(&mut out_close, &closed, &ctx);
+        assert_eq!(out_close["window_closed"], true);
+        assert_eq!(out_close["parent_window"]["window_id"], "w-main");
+        assert_eq!(
+            out_close["parent_window"]["title"],
+            "OBS 31.0 - Profile: Streaming"
+        );
     }
 
     #[tokio::test]

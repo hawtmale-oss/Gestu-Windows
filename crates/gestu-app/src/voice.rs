@@ -313,60 +313,15 @@ pub struct SpeechPack {
     pub default_input_device: std::sync::RwLock<Option<String>>,
 }
 
-pub fn is_end_phrase(text: &str) -> bool {
-    let norm = text
-        .split(|c: char| !c.is_alphanumeric())
+fn normalize_voice_phrase(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
-        .to_ascii_lowercase();
-    let is_core = |s: &str| {
-        matches!(
-            s,
-            "chill out"
-                | "chillout"
-                | "chill"
-                | "chill out gestu"
-                | "chill out jenny"
-                | "chill it"
-                | "she ll out"
-                | "shall out"
-                | "shell out"
-                | "enough"
-                | "that s enough"
-                | "thats enough"
-                | "that s all"
-                | "thats all"
-                | "all done"
-                | "i m done"
-                | "im done"
-                | "we re done"
-                | "leave it"
-                | "stop recording"
-                | "mute mic"
-                | "mute the mic"
-                | "mute microphone"
-                | "stop listening"
-                | "stop listenin"
-                | "stopped listening"
-                | "soft listening"
-                | "stop voice"
-                | "end voice"
-                | "end voice chat"
-                | "end voice mode"
-                | "goodbye gestu"
-                | "bye gestu"
-                | "stop voice chat"
-                | "turn off voice"
-                | "turn off mic"
-                | "turn off the mic"
-                | "switch off voice"
-                | "shut off voice"
-        )
-    };
-    if is_core(&norm) {
-        return true;
-    }
+        .to_ascii_lowercase()
+}
+
+fn strip_voice_fillers(norm: &str) -> String {
     let mut words = norm.split_whitespace().collect::<Vec<_>>();
     loop {
         match words.as_slice() {
@@ -412,7 +367,224 @@ pub fn is_end_phrase(text: &str) -> bool {
             break;
         }
     }
-    is_core(&words.join(" "))
+    words.join(" ")
+}
+
+/// Hard hardware-mic mute commands that turn off voice capture completely even when
+/// `wake_word_always_on` is enabled.
+pub fn is_hard_mute_phrase(text: &str) -> bool {
+    let norm = normalize_voice_phrase(text);
+    let is_core = |s: &str| {
+        matches!(
+            s,
+            "mute mic"
+                | "mute the mic"
+                | "mute microphone"
+                | "turn off mic"
+                | "turn off the mic"
+                | "turn off voice"
+                | "switch off voice"
+                | "shut off voice"
+        )
+    };
+    is_core(&norm) || is_core(&strip_voice_fillers(&norm))
+}
+
+pub fn is_sleep_phrase(text: &str) -> bool {
+    let norm = normalize_voice_phrase(text);
+    let is_core = |s: &str| {
+        matches!(
+            s,
+            "go to sleep" | "sleep now" | "go on standby" | "standby"
+        )
+    };
+    is_core(&norm) || is_core(&strip_voice_fillers(&norm))
+}
+
+/// Spoken narration-stop phrases ("stop dictating", "stop talking", "be quiet", "shut up") that
+/// must stop playback and keep the floor open without ever being sent as a prompt to the LLM.
+pub fn is_narration_stop_phrase(text: &str) -> bool {
+    let norm = normalize_voice_phrase(text);
+    let is_core = |s: &str| {
+        matches!(
+            s,
+            "stop dictating"
+                | "stop dictating to me"
+                | "stop dictating please"
+                | "stop dictation"
+                | "stopped dictating"
+                | "and stop dictating"
+                | "and stopped dictating"
+                | "stop talking"
+                | "stop talking to me"
+                | "stop talking please"
+                | "stopped talking"
+                | "and stop talking"
+                | "and stopped talking"
+                | "stop speaking"
+                | "stop speaking to me"
+                | "stop reading"
+                | "stop reading to me"
+                | "stop narrating"
+                | "quit talking"
+                | "don t talk"
+                | "dont talk"
+                | "be quiet"
+                | "be quiet please"
+                | "quiet please"
+                | "quiet down"
+                | "shut up"
+                | "stop it"
+                | "stop there"
+                | "please stop"
+                | "okay stop"
+                | "ok stop"
+                | "hey stop"
+                | "gestu stop"
+                | "stop gestu"
+                | "jenny stop"
+                | "stop jenny"
+                | "cut it out"
+        )
+    };
+    is_core(&norm) || is_core(&strip_voice_fillers(&norm))
+}
+
+/// Strips an explicit leading narration-stop cue ("stop dictating, go to sleep" /
+/// "stop dictating to me, check OBS") even if TTS just finished moments ago.
+pub fn narration_stop_remainder(text: &str) -> Option<&str> {
+    let mut trimmed = text.trim();
+    for filler in ["alright", "okay", "ok", "right", "er", "erm", "uh", "um"] {
+        if let Some(prefix) = trimmed.get(..filler.len())
+            && prefix.eq_ignore_ascii_case(filler)
+        {
+            let rest = &trimmed[filler.len()..];
+            if rest.chars().next().is_some_and(|c| !c.is_alphanumeric()) {
+                trimmed = rest.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ':' | '—')
+                });
+                break;
+            }
+        }
+    }
+    for cue in [
+        "stop dictating to me",
+        "stop dictating please",
+        "stop dictating",
+        "stopped dictating",
+        "stop dictation",
+        "stop talking to me",
+        "stop talking please",
+        "stop talking",
+        "stopped talking",
+        "stop speaking to me",
+        "stop speaking",
+        "stop reading to me",
+        "stop reading",
+        "stop narrating",
+        "quit talking",
+        "be quiet please",
+        "be quiet",
+        "quiet down",
+        "shut up",
+    ] {
+        if let Some(prefix) = trimmed.get(..cue.len())
+            && prefix.eq_ignore_ascii_case(cue)
+        {
+            let rest = &trimmed[cue.len()..];
+            if !rest.starts_with(char::is_alphanumeric) {
+                let rem = rest.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ':' | '—')
+                });
+                let tail_only = rem.trim_matches(|c: char| !c.is_alphanumeric());
+                if matches!(
+                    tail_only.to_ascii_lowercase().as_str(),
+                    "please" | "now" | "gestu" | "jenny" | "mate" | "to me" | "to me please"
+                ) {
+                    return Some("");
+                }
+                return Some(rem);
+            }
+        }
+    }
+    None
+}
+
+pub fn is_end_phrase(text: &str) -> bool {
+    if is_hard_mute_phrase(text) {
+        return true;
+    }
+    let norm = normalize_voice_phrase(text);
+    let is_core = |s: &str| {
+        matches!(
+            s,
+            "chill out"
+                | "chillout"
+                | "chill"
+                | "chill out gestu"
+                | "chill out jenny"
+                | "chill it"
+                | "she ll out"
+                | "shall out"
+                | "shell out"
+                | "enough"
+                | "that s enough"
+                | "thats enough"
+                | "that s all"
+                | "thats all"
+                | "all done"
+                | "i m done"
+                | "im done"
+                | "we re done"
+                | "leave it"
+                | "stop recording"
+                | "stop listening"
+                | "stop listenin"
+                | "stopped listening"
+                | "soft listening"
+                | "stop voice"
+                | "end voice"
+                | "end voice chat"
+                | "end voice mode"
+                | "goodbye gestu"
+                | "bye gestu"
+                | "stop voice chat"
+        )
+    };
+    is_core(&norm) || is_core(&strip_voice_fillers(&norm))
+}
+
+/// Action taken when releasing the active voice floor (soft end / hard mute).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceReleaseAction {
+    /// Keep the already-running persistent speech worker warm in `Mode::Waiting` (0ms restart).
+    KeepWarmStandby { notify_worker: bool },
+    /// Arm background wake-word standby cleanly.
+    StartBackgroundStandby,
+    /// Fully shut down the voice session and stop the microphone.
+    EndSession,
+}
+
+/// Pure decision function for [`AppController::release_voice_floor_or_end`].
+pub fn decide_voice_release_action(
+    hard_mute: bool,
+    wake_word_always_on: bool,
+    speech_pack_ready: bool,
+    voice_mode: bool,
+    persistent_mic: bool,
+    is_dictating: bool,
+    worker_already_waiting: bool,
+) -> VoiceReleaseAction {
+    if hard_mute || !wake_word_always_on || !speech_pack_ready {
+        return VoiceReleaseAction::EndSession;
+    }
+    if voice_mode && persistent_mic && is_dictating {
+        VoiceReleaseAction::KeepWarmStandby {
+            notify_worker: !worker_already_waiting,
+        }
+    } else {
+        VoiceReleaseAction::StartBackgroundStandby
+    }
 }
 
 impl AppController {
@@ -906,6 +1078,83 @@ impl AppController {
         ))
     }
 
+    /// Releases the active voice floor cleanly without killing always-on hotword standby.
+    /// - Always stops active TTS playback and desktop control immediately.
+    /// - When `!hard_mute` and `wake_word_always_on` is enabled with the speech pack installed,
+    ///   transitions into hotword standby (`VoicePhase::Waiting`) — keeping a warm persistent
+    ///   speech worker alive in `Mode::Waiting` with zero process-restart delay.
+    /// - Otherwise ends the voice session and shuts down the microphone.
+    pub fn release_voice_floor_or_end(self: &Arc<Self>, hard_mute: bool) {
+        self.release_voice_floor_or_end_inner(hard_mute, false);
+    }
+
+    pub(crate) fn handle_stt_end(self: &Arc<Self>, hard_mute: bool) {
+        // On a soft `SttEvent::End`, the Sherpa worker already moved itself into `Mode::Waiting`
+        // before emitting `CONTROL:END`, so we keep it warm without sending a redundant `SLEEP`.
+        self.release_voice_floor_or_end_inner(hard_mute, !hard_mute);
+    }
+
+    fn release_voice_floor_or_end_inner(
+        self: &Arc<Self>,
+        hard_mute: bool,
+        worker_already_waiting: bool,
+    ) {
+        gestu_llm::control::interrupt();
+        self.cancel_playback();
+        write_recover(&self.voice_live_status).clear();
+        write_recover(&self.dictation_partial).clear();
+
+        let action = decide_voice_release_action(
+            hard_mute,
+            self.settings.wake_word_always_on(),
+            self.speech_pack.ready.load(Ordering::Acquire),
+            self.voice_mode(),
+            self.capture.persistent_mic.load(Ordering::SeqCst),
+            self.is_dictating.load(Ordering::SeqCst),
+            worker_already_waiting,
+        );
+        match action {
+            VoiceReleaseAction::EndSession => self.end_voice_session(),
+            VoiceReleaseAction::KeepWarmStandby { notify_worker } => {
+                self.capture.hands_free.store(true, Ordering::SeqCst);
+                self.capture.enter_standby(true);
+                let fake_stt = std::env::var("GESTU_FAKE_STT").as_deref() == Ok("1");
+                if notify_worker && !fake_stt && !self.stt.enter_standby() {
+                    self.start_background_wake_standby();
+                    return;
+                }
+                let _ = self.ui_tx.send(UiNotification::Refresh);
+            }
+            VoiceReleaseAction::StartBackgroundStandby => {
+                self.start_background_wake_standby();
+            }
+        }
+    }
+
+    /// Explicitly puts a persistent voice session into hotword standby ("go to sleep"), falling
+    /// back to [`Self::release_voice_floor_or_end`] when no persistent worker is active.
+    fn enter_voice_standby(self: &Arc<Self>) {
+        gestu_llm::control::interrupt();
+        self.cancel_playback();
+        write_recover(&self.voice_live_status).clear();
+        write_recover(&self.dictation_partial).clear();
+        if self.voice_mode()
+            && self.capture.persistent_mic.load(Ordering::SeqCst)
+            && self.is_dictating.load(Ordering::SeqCst)
+        {
+            self.capture.hands_free.store(true, Ordering::SeqCst);
+            self.capture.enter_standby(true);
+            let fake_stt = std::env::var("GESTU_FAKE_STT").as_deref() == Ok("1");
+            if !fake_stt && !self.stt.enter_standby() {
+                self.release_voice_floor_or_end(false);
+                return;
+            }
+            let _ = self.ui_tx.send(UiNotification::Refresh);
+        } else {
+            self.release_voice_floor_or_end(false);
+        }
+    }
+
     /// Starts or ends a voice conversation.
     /// - If currently in quiet wake-word standby (`waiting == true`), wakes immediately into active
     ///   Listening instead of killing the microphone.
@@ -915,12 +1164,8 @@ impl AppController {
         if self.voice_mode() {
             if self.capture.waiting.load(Ordering::SeqCst) {
                 self.start_voice(false);
-            } else if self.settings.wake_word_always_on()
-                && self.speech_pack.ready.load(Ordering::Acquire)
-            {
-                self.start_background_wake_standby();
             } else {
-                self.end_voice_session();
+                self.release_voice_floor_or_end(false);
             }
             return;
         }
@@ -940,6 +1185,10 @@ impl AppController {
     /// Quietly arms local wake-word standby ("Hey Gestu", "Hey Agent", "Hey G", "One more thing")
     /// without navigating away from the user's current route or collapsing Home.
     pub fn start_background_wake_standby(self: &Arc<Self>) {
+        self.start_background_wake_standby_inner(true);
+    }
+
+    fn start_background_wake_standby_inner(self: &Arc<Self>, reset_restarts: bool) {
         if !self.speech_pack.ready.load(Ordering::Acquire) {
             return;
         }
@@ -954,7 +1203,9 @@ impl AppController {
             return;
         }
         self.end_voice_session();
-        self.voice_silent_restarts.store(0, Ordering::SeqCst);
+        if reset_restarts {
+            self.voice_silent_restarts.store(0, Ordering::SeqCst);
+        }
         self.capture.hands_free.store(true, Ordering::SeqCst);
         self.capture.persistent_mic.store(true, Ordering::SeqCst);
         self.capture.waiting.store(true, Ordering::SeqCst);
@@ -1073,8 +1324,28 @@ impl AppController {
             self.hand_back_voice();
             return true;
         }
+        if is_sleep_phrase(text) {
+            self.enter_voice_standby();
+            return true;
+        }
         if is_end_phrase(text) {
-            self.end_voice_session();
+            self.release_voice_floor_or_end(is_hard_mute_phrase(text));
+            return true;
+        }
+        if is_narration_stop_phrase(text) {
+            self.interrupt_and_listen();
+            return true;
+        }
+        if let Some(rest) = narration_stop_remainder(text) {
+            if rest.is_empty() {
+                self.interrupt_and_listen();
+            } else if is_sleep_phrase(rest) {
+                self.enter_voice_standby();
+            } else if is_end_phrase(rest) {
+                self.release_voice_floor_or_end(is_hard_mute_phrase(rest));
+            } else {
+                self.take_spoken_interruption(rest);
+            }
             return true;
         }
         if read_recover(&self.is_speaking_msg_id).is_some()
@@ -1082,6 +1353,10 @@ impl AppController {
         {
             if rest.is_empty() {
                 self.interrupt_and_listen();
+            } else if is_sleep_phrase(rest) {
+                self.enter_voice_standby();
+            } else if is_end_phrase(rest) {
+                self.release_voice_floor_or_end(is_hard_mute_phrase(rest));
             } else {
                 self.take_spoken_interruption(rest);
             }
@@ -1138,7 +1413,31 @@ impl AppController {
         *write_recover(&self.dictation_partial) = String::new();
 
         if self.capture.persistent_mic.load(Ordering::SeqCst) {
-            self.end_voice_session();
+            let can_self_heal = self.settings.wake_word_always_on()
+                && self.speech_pack.ready.load(Ordering::Acquire);
+            if can_self_heal {
+                let attempt = self.voice_silent_restarts.fetch_add(1, Ordering::SeqCst) + 1;
+                self.end_voice_session();
+                if let Some(delay) = silent_restart_backoff(attempt) {
+                    let expected_gen = self.dictation_generation.load(Ordering::SeqCst);
+                    let this = Arc::clone(self);
+                    self.runtime.spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        if this.dictation_generation.load(Ordering::SeqCst) == expected_gen
+                            && this.settings.wake_word_always_on()
+                            && this.speech_pack.ready.load(Ordering::Acquire)
+                            && !this.voice_mode()
+                            && !this.is_dictating.load(Ordering::SeqCst)
+                        {
+                            this.start_background_wake_standby_inner(false);
+                        }
+                    });
+                    return;
+                }
+                self.voice_silent_restarts.store(0, Ordering::SeqCst);
+            } else {
+                self.end_voice_session();
+            }
             let _ = self.ui_tx.send(UiNotification::StatusMessage(
                 "Voice microphone disconnected.".into(),
             ));
@@ -1282,6 +1581,110 @@ mod tests {
         assert!(!is_end_phrase("Let's chill out after we finish this game."));
         assert!(!is_end_phrase("Is that enough detail?"));
         assert!(!is_end_phrase("I had enough coffee."));
+    }
+
+    #[test]
+    fn hard_mute_vs_soft_end_and_narration_stop_classification() {
+        for phrase in [
+            "Mute mic",
+            "Mute the mic",
+            "Mute microphone",
+            "Turn off mic",
+            "Alright, turn off the mic.",
+            "Turn off voice",
+            "Switch off voice",
+            "Shut off voice",
+        ] {
+            assert!(is_hard_mute_phrase(phrase), "hard mute: {phrase}");
+            assert!(is_end_phrase(phrase), "hard mute also ends: {phrase}");
+        }
+        for phrase in [
+            "Chill out!",
+            "Stop listening",
+            "Stop recording",
+            "That's enough",
+            "All done",
+            "I'm done",
+            "Goodbye Gestu",
+            "Stop voice",
+        ] {
+            assert!(is_end_phrase(phrase), "soft end: {phrase}");
+            assert!(!is_hard_mute_phrase(phrase), "not hard mute: {phrase}");
+        }
+        for phrase in [
+            "Stop dictating",
+            "Stop dictating to me",
+            "Stop dictation",
+            "Stopped dictating",
+            "Stop talking to me",
+            "Stop speaking to me",
+            "Stop reading to me",
+            "Stop narrating",
+            "Quit talking",
+            "Stop talking please",
+            "Stop dictating please",
+            "Don't talk",
+            "Dont talk",
+            "Be quiet please",
+            "Quiet down",
+            "Shut up",
+            "Okay, stop dictating please.",
+        ] {
+            assert!(
+                is_narration_stop_phrase(phrase),
+                "narration stop: {phrase}"
+            );
+            assert!(!is_end_phrase(phrase), "must not end session: {phrase}");
+        }
+        assert!(!is_narration_stop_phrase("Don't talk about politics."));
+        assert_eq!(
+            narration_stop_remainder("Stop dictating to me, check OBS"),
+            Some("check OBS")
+        );
+        assert_eq!(
+            narration_stop_remainder("Stop dictating, go to sleep."),
+            Some("go to sleep.")
+        );
+        assert!(is_sleep_phrase("go to sleep."));
+        assert_eq!(narration_stop_remainder("Stop dictating, please."), Some(""));
+        assert_eq!(narration_stop_remainder("Don't talk about politics."), None);
+    }
+
+    #[test]
+    fn release_voice_floor_preserves_hotword_standby_unless_disabled_or_hard_muted() {
+        // Soft end with wake_word_always_on + live persistent worker keeps warm standby (0ms).
+        assert_eq!(
+            decide_voice_release_action(false, true, true, true, true, true, true),
+            VoiceReleaseAction::KeepWarmStandby {
+                notify_worker: false
+            }
+        );
+        assert_eq!(
+            decide_voice_release_action(false, true, true, true, true, true, false),
+            VoiceReleaseAction::KeepWarmStandby {
+                notify_worker: true
+            }
+        );
+        // Soft end with wake_word_always_on + non-persistent/stopped mic starts background standby.
+        assert_eq!(
+            decide_voice_release_action(false, true, true, true, false, false, false),
+            VoiceReleaseAction::StartBackgroundStandby
+        );
+        // Soft end when wake_word_always_on is OFF ends the voice session.
+        assert_eq!(
+            decide_voice_release_action(false, false, true, true, true, true, true),
+            VoiceReleaseAction::EndSession
+        );
+        // Soft end when speech pack is not ready ends the voice session.
+        assert_eq!(
+            decide_voice_release_action(false, true, false, true, true, true, true),
+            VoiceReleaseAction::EndSession
+        );
+        // Hard mic mute ALWAYS ends the voice session even when wake_word_always_on is ON.
+        assert_eq!(
+            decide_voice_release_action(true, true, true, true, true, true, false),
+            VoiceReleaseAction::EndSession
+        );
     }
 
     fn make_msg(role: ChatRole, parts: Vec<MessagePart>, status_note: bool) -> ChatMessage {

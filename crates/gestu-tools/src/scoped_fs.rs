@@ -1105,22 +1105,20 @@ impl Tool for FsSearchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description:
-                "Search a folder (literal or regex, glob and .gitignore) or one UTF-8 file up to 2 MB (literal or regex, paged by offset/limit)."
-                    .into(),
+            description: "Search a folder or single UTF-8 file (<=2 MB) by literal or regex.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Literal text or regex to search for." },
-                    "path": { "type": "string", "description": "File or folder (default: root)" },
-                    "offset":{"type":"integer","minimum":0,"description":"Single file only. Lines to skip. Resume at next_offset."},
-                    "limit":{"type":"integer","minimum":1,"description":"Single file only. Maximum hits, default 20, cap 60."},
-                    "pattern": { "type": "string", "description": "File glob for folders (e.g. '*.{rs,toml}'), or fallback search query when query is omitted." },
-                    "regex": { "type": "boolean", "description": "Treat query as regex (default false)" },
-                    "case_sensitive": { "type": "boolean", "description": "Case-sensitive (default false)" },
-                    "context_lines": { "type": "integer", "description": "Context lines (0..6, default 0)" },
-                    "mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "Output mode (default 'content')" },
-                    "include_ignored": { "type": "boolean", "description": "Include .gitignore files (default false)" }
+                    "query": { "type": "string" },
+                    "path": { "type": "string" },
+                    "offset":{"type":"integer","minimum":0,"description":"Single file line offset"},
+                    "limit":{"type":"integer","minimum":1,"description":"Single file max hits (default 20, cap 60)"},
+                    "pattern": { "type": "string", "description": "Folder file glob (e.g. '*.{rs,toml}')" },
+                    "regex": { "type": "boolean" },
+                    "case_sensitive": { "type": "boolean" },
+                    "context_lines": { "type": "integer", "description": "0..6" },
+                    "mode": { "type": "string", "enum": ["content", "files_with_matches", "count"] },
+                    "include_ignored": { "type": "boolean" }
                 },
                 "required": ["query"]
             }),

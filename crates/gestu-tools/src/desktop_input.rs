@@ -1761,6 +1761,17 @@ pub(crate) async fn run_bound_with_options(
         (target_hwnd.0 as usize, needs_broker)
     };
 
+    let watch_pid = bound
+        .map(|w| w.pid)
+        .unwrap_or_else(|| target::pid_for_hwnd(HWND(target_hwnd_raw as *mut _)));
+    let track_pid_windows =
+        watch_pid != 0 && matches!(id, "desktop_click" | "desktop_press_keys");
+    let before_pid_wins = if track_pid_windows {
+        target::snapshot_pid_windows(watch_pid)
+    } else {
+        Vec::new()
+    };
+
     let _control_active = ControlActiveGuard::arm();
     let input_activity = crate::activity::input();
 
@@ -2184,9 +2195,30 @@ pub(crate) async fn run_bound_with_options(
         out["x"] = json!(x);
         out["y"] = json!(y);
     }
+    if track_pid_windows {
+        if expected.is_none() && !observe && opts.claim_action {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+        let after_pid_wins = target::snapshot_pid_windows(watch_pid);
+        let pid_diff =
+            target::diff_pid_windows(&before_pid_wins, &after_pid_wins, target_hwnd_raw as u64);
+        target::attach_pid_window_diff(&mut out, &pid_diff, ctx);
+    }
     if observe {
         let mut view = json!({"fresh": true});
-        if let Some(w) = bound {
+        if out["window_closed"] == true {
+            if let Some(parent_id) = out["parent_window"]["window_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                view["window_id"] = json!(parent_id);
+            }
+        } else if let Some(new_id) = out["new_windows"][0]["window_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            view["window_id"] = json!(new_id);
+        } else if let Some(w) = bound {
             view["window_id"] = json!(w.id);
         }
         match capture::shot(&view, ctx).await {

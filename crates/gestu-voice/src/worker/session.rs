@@ -82,12 +82,14 @@ enum Control {
     Interrupt,
     Sleep,
     End,
+    Mute,
 }
 
 #[derive(Copy, Clone, Debug)]
 enum ParentCommand {
     Resume(Instant),
     EnterCommands,
+    EnterStandby,
 }
 
 fn normalize_phrase(text: &str) -> String {
@@ -117,7 +119,7 @@ fn is_standalone_interrupt(normalized: &str) -> bool {
 }
 
 fn is_standalone_single_word_trigger(normalized: &str) -> bool {
-    is_standalone_interrupt(normalized) || normalized == "agent"
+    is_standalone_interrupt(normalized) || matches!(normalized, "agent" | "chill")
 }
 
 /// Called only after a leading interruption was verified by the streaming
@@ -182,11 +184,26 @@ fn control(text: &str) -> Option<Control> {
             Some(Control::Wake)
         }
         "stop talking"
+        | "stop talking to me"
+        | "stop talking please"
         | "stopped talking"
         | "and stopped talking"
         | "and stop talking"
+        | "stop dictating"
+        | "stop dictating to me"
+        | "stop dictating please"
+        | "stop dictation"
+        | "stopped dictating"
+        | "and stop dictating"
+        | "and stopped dictating"
         | "stop speaking"
+        | "stop speaking to me"
         | "stop reading"
+        | "stop reading to me"
+        | "stop narrating"
+        | "quit talking"
+        | "don t talk"
+        | "dont talk"
         | "stop it"
         | "stop there"
         | "please stop"
@@ -198,7 +215,9 @@ fn control(text: &str) -> Option<Control> {
         | "jenny stop"
         | "stop jenny"
         | "be quiet"
+        | "be quiet please"
         | "quiet please"
+        | "quiet down"
         | "shut up"
         | "never mind"
         | "nevermind"
@@ -226,6 +245,14 @@ fn control(text: &str) -> Option<Control> {
         | "all right stop"
         | "let me interrupt" => Some(Control::Interrupt),
         "go to sleep" | "sleep now" | "go on standby" | "standby" => Some(Control::Sleep),
+        "mute mic"
+        | "mute the mic"
+        | "mute microphone"
+        | "turn off voice"
+        | "turn off mic"
+        | "turn off the mic"
+        | "switch off voice"
+        | "shut off voice" => Some(Control::Mute),
         "chill out"
         | "chillout"
         | "chill"
@@ -246,9 +273,6 @@ fn control(text: &str) -> Option<Control> {
         | "we re done"
         | "leave it"
         | "stop recording"
-        | "mute mic"
-        | "mute the mic"
-        | "mute microphone"
         | "stop listening"
         | "stop listenin"
         | "stopped listening"
@@ -259,12 +283,7 @@ fn control(text: &str) -> Option<Control> {
         | "end voice mode"
         | "goodbye gestu"
         | "bye gestu"
-        | "stop voice chat"
-        | "turn off voice"
-        | "turn off mic"
-        | "turn off the mic"
-        | "switch off voice"
-        | "shut off voice" => Some(Control::End),
+        | "stop voice chat" => Some(Control::End),
         other if is_standalone_interrupt(other) => Some(Control::Interrupt),
         _ => None,
     }
@@ -430,15 +449,15 @@ impl Mode {
             return None;
         }
         // During playback (`Commands`), the recognizer can join the end of the speaker's
-        // sentence to the interruption or stop command, so match trailing 1..=3 words (with
-        // single-word "stop"/"wait"/"agent" guarded). In standby (`Waiting`), allow stripping
-        // at most one stray leading filler/noise syllable ("uh", "oh", "the", "yeah", "so") so
-        // real ambient sentences like "they said hey Gestu" still never false-wake.
+        // sentence to the interruption or stop command, so match trailing 1..=4 words (with
+        // single-word "stop"/"wait"/"agent"/"chill" guarded). In standby (`Waiting`), allow
+        // stripping at most one stray leading filler/noise syllable ("uh", "oh", "the", "yeah",
+        // "so") so real ambient sentences like "they said hey Gestu" still never false-wake.
         let command = if *self == Self::Commands {
             let norm = normalize_phrase(text);
             let words = norm.split_whitespace().collect::<Vec<_>>();
             control(&norm).or_else(|| {
-                for tail_len in [3usize, 2, 1] {
+                for tail_len in [4usize, 3, 2, 1] {
                     if words.len() >= tail_len {
                         let tail = words[words.len() - tail_len..].join(" ");
                         if tail_len == 1
@@ -447,8 +466,9 @@ impl Mode {
                         {
                             continue;
                         }
-                        if let Some(c @ (Control::Interrupt | Control::End | Control::Wake)) =
-                            control(&tail)
+                        if let Some(
+                            c @ (Control::Interrupt | Control::End | Control::Mute | Control::Wake),
+                        ) = control(&tail)
                         {
                             return Some(c);
                         }
@@ -458,38 +478,40 @@ impl Mode {
             })
         } else if self.standby() {
             let norm = normalize_phrase(text);
-            control(&norm).or_else(|| {
-                let (first, rest) = norm.split_once(' ')?;
-                if matches!(
-                    first,
-                    "uh" | "um"
-                        | "er"
-                        | "erm"
-                        | "oh"
-                        | "ah"
-                        | "eh"
-                        | "hm"
-                        | "hmm"
-                        | "the"
-                        | "a"
-                        | "so"
-                        | "well"
-                        | "yeah"
-                        | "aye"
-                        | "right"
-                        | "alright"
-                        | "ok"
-                        | "okay"
-                ) {
-                    control(rest)
-                } else {
+            control(&norm)
+                .or_else(|| {
+                    let (first, rest) = norm.split_once(' ')?;
+                    matches!(
+                        first,
+                        "uh" | "um"
+                            | "er"
+                            | "erm"
+                            | "oh"
+                            | "ah"
+                            | "eh"
+                            | "hm"
+                            | "hmm"
+                            | "the"
+                            | "a"
+                            | "so"
+                            | "well"
+                            | "yeah"
+                            | "aye"
+                            | "right"
+                            | "alright"
+                            | "ok"
+                            | "okay"
+                    )
+                    .then(|| control(rest))
+                    .flatten()
+                })
+                .or_else(|| {
                     let stripped = strip_end_fillers(&norm);
                     (stripped != norm)
                         .then(|| control(&stripped))
                         .flatten()
-                        .filter(|c| *c == Control::End)
-                }
-            })
+                        .filter(|c| matches!(c, Control::End | Control::Mute))
+                })
         } else {
             let norm = normalize_phrase(text);
             control(&norm).or_else(|| {
@@ -497,11 +519,18 @@ impl Mode {
                 (stripped != norm)
                     .then(|| control(&stripped))
                     .flatten()
-                    .filter(|c| *c == Control::End)
+                    .filter(|c| {
+                        matches!(c, Control::End | Control::Mute | Control::Sleep)
+                            || (*c == Control::Interrupt && stripped.contains(' '))
+                    })
             })
         };
         match command? {
-            Control::End => Some("CONTROL:END"),
+            Control::Mute => Some("CONTROL:MUTE"),
+            Control::End => {
+                *self = Self::Waiting;
+                Some("CONTROL:END")
+            }
             Control::Wake if self.standby() => {
                 *self = Self::Listening;
                 Some("CONTROL:AWAKE")
@@ -511,8 +540,136 @@ impl Mode {
                 *self = Self::Waiting;
                 Some("CONTROL:SLEEP")
             }
-            Control::Interrupt if *self == Self::Commands => Some("CONTROL:INTERRUPT"),
+            Control::Interrupt if matches!(*self, Self::Commands | Self::Listening) => {
+                Some("CONTROL:INTERRUPT")
+            }
             _ => Some(""), // Consume repeated wake/interrupt without sending it.
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct ControlEffect {
+    reset_audio: bool,
+    emit: Option<&'static str>,
+    exit: bool,
+}
+
+/// Core persistent-session mode & parent-command state machine, shared directly by `run_session`
+/// and unit tests so mode transitions and RESUME/soft-end guarantees stay verified without audio.
+#[derive(Debug)]
+struct SessionControl {
+    mode: Mode,
+    resume: Option<Instant>,
+    interrupted_at: Option<Instant>,
+    keep_cue_audio: bool,
+    quiet: u32,
+}
+
+impl SessionControl {
+    fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            resume: None,
+            interrupted_at: None,
+            keep_cue_audio: false,
+            quiet: 0,
+        }
+    }
+
+    fn on_parent_command(&mut self, cmd: ParentCommand) -> ControlEffect {
+        match cmd {
+            ParentCommand::Resume(when) => {
+                // Accept RESUME in every persistent mode (Commands, Listening, Idle, Waiting)
+                // so the parent's `capture.ready` never stalls on `VoicePhase::Starting`.
+                if self.mode != Mode::Once {
+                    self.resume = Some(self.interrupted_at.take().unwrap_or(when));
+                }
+                ControlEffect {
+                    reset_audio: false,
+                    emit: None,
+                    exit: false,
+                }
+            }
+            ParentCommand::EnterCommands => {
+                self.resume = None;
+                self.interrupted_at = None;
+                self.keep_cue_audio = false;
+                if self.mode.enter_playback() {
+                    self.quiet = 0;
+                    ControlEffect {
+                        reset_audio: true,
+                        emit: None,
+                        exit: false,
+                    }
+                } else {
+                    ControlEffect {
+                        reset_audio: false,
+                        emit: None,
+                        exit: false,
+                    }
+                }
+            }
+            ParentCommand::EnterStandby => {
+                self.resume = None;
+                self.interrupted_at = None;
+                self.keep_cue_audio = false;
+                self.quiet = 0;
+                self.mode = Mode::Waiting;
+                ControlEffect {
+                    reset_audio: true,
+                    emit: Some("CONTROL:SLEEP"),
+                    exit: false,
+                }
+            }
+        }
+    }
+
+    fn poll_resume(&mut self, captured: Instant) -> Option<ControlEffect> {
+        let when = self.resume?;
+        if captured < when {
+            return None;
+        }
+        let reset_audio = !self.keep_cue_audio;
+        self.mode = Mode::Listening;
+        self.quiet = 0;
+        self.resume = None;
+        Some(ControlEffect {
+            reset_audio,
+            emit: Some("CONTROL:AWAKE"),
+            exit: false,
+        })
+    }
+
+    fn apply_command(&mut self, text: &str) -> Option<ControlEffect> {
+        let event = self.mode.command(text)?;
+        self.quiet = 0;
+        match event {
+            "CONTROL:MUTE" => Some(ControlEffect {
+                reset_audio: true,
+                emit: Some(event),
+                exit: true,
+            }),
+            "CONTROL:END" | "CONTROL:SLEEP" => {
+                self.resume = None;
+                self.interrupted_at = None;
+                self.keep_cue_audio = false;
+                Some(ControlEffect {
+                    reset_audio: true,
+                    emit: Some(event),
+                    exit: false,
+                })
+            }
+            "" => Some(ControlEffect {
+                reset_audio: false,
+                emit: None,
+                exit: false,
+            }),
+            ev => Some(ControlEffect {
+                reset_audio: false,
+                emit: Some(ev),
+                exit: false,
+            }),
         }
     }
 }
@@ -535,6 +692,9 @@ pub(super) fn listen(root: &Path, start: SessionStart, opts: &ListenOptions) -> 
                     }
                     Some("COMMANDS") => {
                         let _ = tx.try_send(ParentCommand::EnterCommands);
+                    }
+                    Some("SLEEP") => {
+                        let _ = tx.try_send(ParentCommand::EnterStandby);
                     }
                     _ => break,
                 }
@@ -559,14 +719,15 @@ type Accept<'a> = dyn FnMut(i32, &[f32], Instant) -> Result<bool, String> + 'a;
 // can exercise the complete microphone loop without opening a real device.
 fn run_session(
     root: &Path,
-    mut mode: Mode,
+    initial_mode: Mode,
     auto_sleep_on_quiet: bool,
     opts: &ListenOptions,
     rx: mpsc::Receiver<ParentCommand>,
     capture: impl FnOnce(&mut Accept<'_>) -> Result<(), String>,
     mut emit: impl FnMut(&str),
 ) -> Result<(), String> {
-    let hands_free = mode != Mode::Once;
+    let hands_free = initial_mode != Mode::Once;
+    let mut ctrl = SessionControl::new(initial_mode);
     let mut listener: Option<Listener> = None;
     let mut final_rec = None;
     let mut preview = preview::Preview::default();
@@ -579,31 +740,17 @@ fn run_session(
     let mut meter = InputMeter::default();
     let mut speech_peak_rms: f32 = 0.0;
     let mut last_partial_change: Option<Instant> = None;
-    let mut quiet = 0;
     let mut start = None;
-    let mut resume = None;
-    let mut interrupted_at = None;
-    let mut keep_cue_audio = false;
     let mut final_turn = None;
     let pause_ms = (opts.pause_timeout_secs.clamp(0.7, 3.5) * 1000.0).round() as u32;
     capture(&mut |rate, samples, captured| {
         if hands_free {
             loop {
                 match rx.try_recv() {
-                    Ok(ParentCommand::Resume(when)) => {
-                        if mode == Mode::Commands {
-                            // Keep packets spoken immediately after the cue while
-                            // the parent cancels TTS and sends RESUME.
-                            resume = Some(interrupted_at.take().unwrap_or(when));
-                        }
-                    }
-                    Ok(ParentCommand::EnterCommands) => {
-                        resume = None;
-                        interrupted_at = None;
-                        keep_cue_audio = false;
-                        if mode.enter_playback() {
+                    Ok(cmd) => {
+                        let effect = ctrl.on_parent_command(cmd);
+                        if effect.reset_audio {
                             preview.reset();
-                            quiet = 0;
                             if let Some(eng) = listener.as_mut() {
                                 eng.reset();
                             }
@@ -615,6 +762,9 @@ fn run_session(
                             speech_peak_rms = 0.0;
                             last_partial_change = None;
                             start = None;
+                        }
+                        if let Some(ev) = effect.emit {
+                            emit(ev);
                         }
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -636,13 +786,13 @@ fn run_session(
             }
         }
         let engine = listener.as_mut().unwrap();
-        if let Some(when) = resume {
-            if captured < when {
+        if ctrl.resume.is_some() {
+            let Some(effect) = ctrl.poll_resume(captured) else {
                 return Ok(false);
-            }
+            };
             // Only a leading, explicit cue can keep the current utterance.
             // Ordinary playback boundaries must discard queued speaker echo.
-            if !keep_cue_audio {
+            if effect.reset_audio {
                 preview.reset();
                 engine.reset();
                 speech.clear();
@@ -653,23 +803,23 @@ fn run_session(
                 speech_peak_rms = 0.0;
                 last_partial_change = None;
             }
-            mode = Mode::Listening;
             start = None;
-            resume = None;
-            emit("CONTROL:AWAKE");
+            if let Some(ev) = effect.emit {
+                emit(ev);
+            }
         }
         let (changed, done) = engine.accept(rate, samples);
         let sr = rate.max(8_000) as usize;
         let pkt_ms = ((samples.len() as u64 * 1000) / sr as u64).max(1) as u32;
         let pre_roll_cap = sr; // 1.0 s pre-roll guarantees quiet initial syllables are never clipped
-        let max_speech_samples = if mode.accepts_turn() {
+        let max_speech_samples = if ctrl.mode.accepts_turn() {
             sr.saturating_mul(110)
         } else {
             sr.saturating_mul(8)
         };
         let pkt_rms = preprocess::rms(samples);
         let onset_thresh = (noise_floor * 2.4).max(0.006);
-        if let Some(level) = meter.sample(mode, captured, pkt_rms, onset_thresh) {
+        if let Some(level) = meter.sample(ctrl.mode, captured, pkt_rms, onset_thresh) {
             emit(&format!("LEVEL:{level}"));
         }
         if changed && !engine.partial.is_empty() {
@@ -696,7 +846,7 @@ fn run_session(
             }
         } else {
             let elapsed = captured.duration_since(*start.get_or_insert(captured));
-            if mode.accepts_turn() && elapsed > Duration::from_secs(115) {
+            if ctrl.mode.accepts_turn() && elapsed > Duration::from_secs(115) {
                 return Err(
                     "Please pause between thoughts. The long recording was discarded.".into(),
                 );
@@ -719,7 +869,7 @@ fn run_session(
         let elapsed = captured.duration_since(*start.get_or_insert(captured));
         // A revised caption is display-only. Wake, interruption, endpoint
         // detection and the final fallback all use the original stream.
-        if mode.accepts_turn() && !engine.partial.is_empty() && !done {
+        if ctrl.mode.accepts_turn() && !engine.partial.is_empty() && !done {
             if let Some(caption) = preview.update(
                 &engine.partial,
                 &speech,
@@ -733,18 +883,18 @@ fn run_session(
         // Waiting for silence while the speakers are playing can prevent a
         // barge-in or stop-recording command entirely. Fire immediately on a
         // complete command in a partial.
-        if changed && mode == Mode::Commands && !done && !keep_cue_audio {
-            let mut candidate = mode;
+        if changed && ctrl.mode == Mode::Commands && !done && !ctrl.keep_cue_audio {
+            let mut candidate = ctrl.mode;
             match candidate.command(&engine.partial) {
                 Some("CONTROL:INTERRUPT") if normalize_phrase(&engine.partial) != "stop" => {
-                    interrupted_at = Some(captured);
+                    ctrl.interrupted_at = Some(captured);
                     emit("CONTROL:INTERRUPT");
                     // A partial lags behind the audio. The first words of the
                     // question may already be in the clip when the cue fires.
                     // Keep known cue variants such as "stopped talking" too.
                     // A command matched only at the end of echo must reset.
                     if crate::interruption_remainder(&engine.partial).is_some() {
-                        keep_cue_audio = true;
+                        ctrl.keep_cue_audio = true;
                         return Ok(false);
                     }
                     engine.reset();
@@ -758,8 +908,29 @@ fn run_session(
                     start = None;
                     return Ok(false);
                 }
-                Some("CONTROL:END") => {
-                    emit("CONTROL:END");
+                Some(ev @ ("CONTROL:END" | "CONTROL:SLEEP")) => {
+                    // Soft end / sleep transitions directly into warm wake-word standby
+                    // (`Mode::Waiting`) instead of exiting so hotwords keep listening at 0ms.
+                    ctrl.mode = Mode::Waiting;
+                    ctrl.resume = None;
+                    ctrl.interrupted_at = None;
+                    ctrl.keep_cue_audio = false;
+                    ctrl.quiet = 0;
+                    preview.reset();
+                    engine.reset();
+                    speech.clear();
+                    pre_roll.clear();
+                    speech_started = false;
+                    speech_active_ms = 0;
+                    trailing_quiet_ms = 0;
+                    speech_peak_rms = 0.0;
+                    last_partial_change = None;
+                    start = None;
+                    emit(ev);
+                    return Ok(false);
+                }
+                Some("CONTROL:MUTE") => {
+                    emit("CONTROL:MUTE");
                     return Ok(true);
                 }
                 _ => {}
@@ -771,13 +942,13 @@ fn run_session(
         //   450 ms with a settled non-empty partial (even over PC fan noise!) so hotwords
         //   feel instant and are always verified by Whisper/Parakeet.
         // - In Listening/Once, finalize after `pause_ms` of quiet if Zipformer missed an endpoint.
-        let partial_settled = !mode.accepts_turn()
-            && (mode != Mode::Commands || trailing_quiet_ms >= 180)
+        let partial_settled = !ctrl.mode.accepts_turn()
+            && (ctrl.mode != Mode::Commands || trailing_quiet_ms >= 180)
             && !engine.partial.is_empty()
             && last_partial_change.is_some_and(|t| {
                 captured.saturating_duration_since(t) >= Duration::from_millis(450)
             });
-        let vad_done = if mode.accepts_turn() {
+        let vad_done = if ctrl.mode.accepts_turn() {
             speech_started && speech_active_ms >= 220 && trailing_quiet_ms >= pause_ms
         } else {
             (speech_started && speech_active_ms >= 140 && trailing_quiet_ms >= 450)
@@ -785,28 +956,27 @@ fn run_session(
         };
 
         // Bound memory and model context even in a noisy room with no pauses (5s max for hotword clips).
-        if !done && !vad_done && (mode.accepts_turn() || elapsed < Duration::from_secs(5)) {
+        if !done && !vad_done && (ctrl.mode.accepts_turn() || elapsed < Duration::from_secs(5)) {
             return Ok(false);
         }
         preview.reset();
         let text = std::mem::take(&mut engine.partial);
-        if mode == Mode::Once {
+        if ctrl.mode == Mode::Once {
             final_turn = Some((text, rate));
             return Ok(true);
         }
-        let continued = std::mem::take(&mut keep_cue_audio);
-        if !continued && let Some(event) = mode.command(&text) {
-            if !event.is_empty() {
-                emit(event);
-            } else if mode == Mode::Listening {
+        let continued = std::mem::take(&mut ctrl.keep_cue_audio);
+        if !continued && let Some(effect) = ctrl.apply_command(&text) {
+            if let Some(ev) = effect.emit {
+                emit(ev);
+            } else if ctrl.mode == Mode::Listening {
                 // A repeated wake word consumed the partial. Release the user's floor.
                 emit("READY");
             }
-            if event == "CONTROL:END" {
+            if effect.exit {
                 return Ok(true);
             }
-            quiet = 0;
-        } else if mode.standby() || mode == Mode::Commands {
+        } else if ctrl.mode.standby() || ctrl.mode == Mode::Commands {
             // Streaming Zipformer often mishears short hotwords ("Hey G" -> "H G",
             // "One more ting" -> "ONE MORNING", "Chill out" -> "SHE'LL OUSE").
             // Verify short spoken bursts with our warm cached Whisper/Parakeet recognizer!
@@ -819,44 +989,55 @@ fn run_session(
                 if let Some(rec) = final_rec.as_ref()
                     && let Ok(refined) = rec.transcribe(&text, rate, &speech)
                 {
-                    if mode == Mode::Commands
+                    if ctrl.mode == Mode::Commands
                         && let Some(rest) = crate::interruption_remainder(&refined)
                         && !rest.is_empty()
                     {
-                        // One continuous utterance, already transcribed. Do not
-                        // RESUME until its answer finishes or echo can leak in.
-                        emit(&format!("CONTROL:FOLLOWUP:{rest}"));
-                        quiet = 0;
-                    } else if !continued && let Some(event) = mode.command(&refined) {
-                        if !event.is_empty() {
-                            emit(event);
+                        if let Some(effect) = ctrl.apply_command(rest) {
+                            if let Some(ev) = effect.emit {
+                                emit(ev);
+                            }
+                            if effect.exit {
+                                return Ok(true);
+                            }
+                        } else {
+                            // One continuous utterance, already transcribed. Do not
+                            // RESUME until its answer finishes or echo can leak in.
+                            emit(&format!("CONTROL:FOLLOWUP:{rest}"));
+                            ctrl.quiet = 0;
                         }
-                        if event == "CONTROL:END" {
+                    } else if !continued && let Some(effect) = ctrl.apply_command(&refined) {
+                        if let Some(ev) = effect.emit {
+                            emit(ev);
+                        }
+                        if effect.exit {
                             return Ok(true);
                         }
-                        quiet = 0;
-                    } else if mode.standby()
+                    } else if ctrl.mode.standby()
                         && let Some(one_breath) = strip_wake_prefix(&refined)
                     {
                         emit("CONTROL:AWAKE");
-                        mode = Mode::Commands;
+                        ctrl.mode = Mode::Commands;
                         emit(&format!("FINAL:{one_breath}"));
-                        quiet = 0;
+                        ctrl.quiet = 0;
                     }
                 }
             }
-        } else if mode == Mode::Listening {
+        } else if ctrl.mode == Mode::Listening {
             if text.is_empty() && speech_active_ms < 220 {
                 if auto_sleep_on_quiet {
-                    quiet += 1;
-                    if quiet >= 3 {
-                        quiet = 0;
-                        mode = Mode::Idle;
+                    ctrl.quiet += 1;
+                    if ctrl.quiet >= 3 {
+                        ctrl.quiet = 0;
+                        ctrl.resume = None;
+                        ctrl.interrupted_at = None;
+                        ctrl.keep_cue_audio = false;
+                        ctrl.mode = Mode::Idle;
                         emit("CONTROL:IDLE");
                     }
                 }
             } else {
-                quiet = 0;
+                ctrl.quiet = 0;
                 emit("PROCESSING");
                 if final_rec.is_none() {
                     final_rec = Some(std::sync::Arc::new(FinalRecognizer::load(
@@ -873,19 +1054,19 @@ fn run_session(
                 } else {
                     result.as_str()
                 };
-                if let Some(event) = mode.command(result) {
-                    if !event.is_empty() {
-                        emit(event);
+                if let Some(effect) = ctrl.apply_command(result) {
+                    if let Some(ev) = effect.emit {
+                        emit(ev);
                     } else {
                         // Consumed no-op control phrase (e.g. repeated wake word while
                         // already listening): clear parent's "Transcribing…" state back to ready.
                         emit("READY");
                     }
-                    if event == "CONTROL:END" {
+                    if effect.exit {
                         return Ok(true);
                     }
                 } else if !result.is_empty() {
-                    mode = Mode::Commands;
+                    ctrl.mode = Mode::Commands;
                     emit(&format!("FINAL:{result}"));
                 } else {
                     // Empty offline result (e.g. brief noise burst filtered out): clear the
@@ -1308,21 +1489,35 @@ mod tests {
         assert_eq!(mode.command("Go to sleep"), Some("CONTROL:SLEEP"));
         assert_eq!(mode, Mode::Waiting);
         for mut mode in [Mode::Waiting, Mode::Listening, Mode::Commands] {
-            assert_eq!(mode.command("Stop listening!"), Some("CONTROL:END"));
-            assert_eq!(mode.command("Chill out!"), Some("CONTROL:END"));
-            assert_eq!(mode.command("Enough!"), Some("CONTROL:END"));
-            assert_eq!(mode.command("That's enough."), Some("CONTROL:END"));
-            assert_eq!(mode.command("She'll out."), Some("CONTROL:END"));
+            for phrase in [
+                "Stop listening!",
+                "Chill out!",
+                "Enough!",
+                "That's enough.",
+                "She'll out.",
+            ] {
+                let mut m = mode;
+                assert_eq!(m.command(phrase), Some("CONTROL:END"), "{phrase}");
+                assert_eq!(m, Mode::Waiting, "soft end must keep standby alive: {phrase}");
+            }
+            assert_eq!(mode.command("Mute mic!"), Some("CONTROL:MUTE"));
+            assert_eq!(mode.command("Turn off the mic."), Some("CONTROL:MUTE"));
+        }
+        for phrase in [
+            "Okay, chill out please.",
+            "Alright, stop listening.",
+            "Okay that's enough.",
+            "Chillout",
+            "Soft listening.",
+            "Erm, stop voice mate.",
+            "Cheers, all done.",
+        ] {
+            let mut listen = Mode::Listening;
+            assert_eq!(listen.command(phrase), Some("CONTROL:END"), "{phrase}");
+            assert_eq!(listen, Mode::Waiting);
         }
         let mut listen = Mode::Listening;
-        assert_eq!(listen.command("Okay, chill out please."), Some("CONTROL:END"));
-        assert_eq!(listen.command("Alright, stop listening."), Some("CONTROL:END"));
-        assert_eq!(listen.command("Okay that's enough."), Some("CONTROL:END"));
-        assert_eq!(listen.command("Chillout"), Some("CONTROL:END"));
-        assert_eq!(listen.command("Soft listening."), Some("CONTROL:END"));
-        assert_eq!(listen.command("Erm, stop voice mate."), Some("CONTROL:END"));
-        assert_eq!(listen.command("Alright, turn off the mic."), Some("CONTROL:END"));
-        assert_eq!(listen.command("Cheers, all done."), Some("CONTROL:END"));
+        assert_eq!(listen.command("Alright, turn off the mic."), Some("CONTROL:MUTE"));
         assert_eq!(
             strip_wake_prefix("Erm, hey guest, open my browser."),
             Some("open my browser.".to_string())
@@ -1355,5 +1550,153 @@ mod tests {
         );
         assert_eq!(strip_wake_prefix("They said hey gestu yesterday."), None);
         assert_eq!(strip_wake_prefix("Hey G"), None);
+    }
+
+    #[test]
+    fn stop_dictating_and_narration_interrupts_work_in_commands_and_listening() {
+        let phrases = [
+            "Stop dictating",
+            "Stop dictating to me",
+            "Stop dictation",
+            "Stopped dictating",
+            "Stop talking to me",
+            "Stop speaking to me",
+            "Stop reading to me",
+            "Stop narrating",
+            "Quit talking",
+            "Stop talking please",
+            "Stop dictating please",
+            "Don't talk",
+            "Dont talk",
+            "Be quiet please",
+            "Quiet down",
+        ];
+        for phrase in phrases {
+            assert_eq!(control(phrase), Some(Control::Interrupt), "{phrase}");
+            let mut commands = Mode::Commands;
+            assert_eq!(
+                commands.command(phrase),
+                Some("CONTROL:INTERRUPT"),
+                "Mode::Commands should interrupt on {phrase}"
+            );
+            let mut listening = Mode::Listening;
+            assert_eq!(
+                listening.command(phrase),
+                Some("CONTROL:INTERRUPT"),
+                "Mode::Listening should interrupt on {phrase}"
+            );
+            // Standby must not false-wake on ambient interrupt phrases.
+            let mut waiting = Mode::Waiting;
+            assert_eq!(waiting.command(phrase), Some(""), "Waiting ignores {phrase}");
+            assert_eq!(waiting, Mode::Waiting);
+        }
+        // Trailing 4-word interrupt after speaker echo in Mode::Commands must still fire.
+        let mut commands = Mode::Commands;
+        assert_eq!(
+            commands.command("the file is ready stop dictating to me"),
+            Some("CONTROL:INTERRUPT")
+        );
+        assert_eq!(
+            commands.command("opening the browser stop talking to me"),
+            Some("CONTROL:INTERRUPT")
+        );
+        // Filler-wrapped narration stops in Mode::Listening also interrupt cleanly.
+        let mut listening = Mode::Listening;
+        assert_eq!(
+            listening.command("Okay, stop dictating please."),
+            Some("CONTROL:INTERRUPT")
+        );
+        assert_eq!(
+            listening.command("Hey Gestu, stop talking to me."),
+            Some("CONTROL:INTERRUPT")
+        );
+    }
+
+    #[test]
+    fn resume_command_always_wakes_listening_from_every_persistent_mode() {
+        let t0 = Instant::now();
+        for start_mode in [Mode::Commands, Mode::Idle, Mode::Waiting, Mode::Listening] {
+            let mut ctrl = SessionControl::new(start_mode);
+            let effect = ctrl.on_parent_command(ParentCommand::Resume(t0));
+            assert_eq!(effect.emit, None);
+            assert!(!effect.exit);
+            assert!(
+                ctrl.resume.is_some(),
+                "RESUME must be accepted in {start_mode:?}"
+            );
+            // Packets captured before `when` wait cleanly; packets at/after `when` emit AWAKE.
+            if let Some(earlier) = t0.checked_sub(Duration::from_millis(10)) {
+                assert_eq!(ctrl.poll_resume(earlier), None);
+            }
+            let woke = ctrl
+                .poll_resume(t0 + Duration::from_millis(10))
+                .expect("RESUME must emit CONTROL:AWAKE");
+            assert_eq!(woke.emit, Some("CONTROL:AWAKE"));
+            assert!(woke.reset_audio);
+            assert!(!woke.exit);
+            assert_eq!(ctrl.mode, Mode::Listening);
+            assert!(ctrl.resume.is_none());
+        }
+
+        // When a verified cue kept cue audio, RESUME preserves audio buffers while waking.
+        let mut ctrl = SessionControl::new(Mode::Commands);
+        ctrl.interrupted_at = Some(t0);
+        ctrl.keep_cue_audio = true;
+        ctrl.on_parent_command(ParentCommand::Resume(t0 + Duration::from_millis(50)));
+        let woke = ctrl.poll_resume(t0 + Duration::from_millis(10)).unwrap();
+        assert_eq!(woke.emit, Some("CONTROL:AWAKE"));
+        assert!(!woke.reset_audio);
+        assert_eq!(ctrl.mode, Mode::Listening);
+    }
+
+    #[test]
+    fn soft_end_keeps_worker_alive_in_waiting_while_hard_mute_exits() {
+        for start_mode in [Mode::Listening, Mode::Commands] {
+            for phrase in ["Chill out", "Stop listening", "That's enough", "All done"] {
+                let mut ctrl = SessionControl::new(start_mode);
+                let effect = ctrl
+                    .apply_command(phrase)
+                    .expect("soft end must match command");
+                assert_eq!(effect.emit, Some("CONTROL:END"));
+                assert!(
+                    !effect.exit,
+                    "soft end '{phrase}' must NOT kill the worker process"
+                );
+                assert_eq!(ctrl.mode, Mode::Waiting);
+
+                // Hotword immediately wakes the same warm worker with zero restart.
+                let wake = ctrl
+                    .apply_command("Hey Gestu")
+                    .expect("hotword must wake immediately after soft end");
+                assert_eq!(wake.emit, Some("CONTROL:AWAKE"));
+                assert!(!wake.exit);
+                assert_eq!(ctrl.mode, Mode::Listening);
+            }
+        }
+
+        // Parent SLEEP command also transitions warmly into Mode::Waiting without exiting.
+        let mut ctrl = SessionControl::new(Mode::Listening);
+        let sleep = ctrl.on_parent_command(ParentCommand::EnterStandby);
+        assert_eq!(sleep.emit, Some("CONTROL:SLEEP"));
+        assert!(sleep.reset_audio);
+        assert!(!sleep.exit);
+        assert_eq!(ctrl.mode, Mode::Waiting);
+
+        // Hard mic mute phrases still exit the worker cleanly.
+        for phrase in [
+            "Mute mic",
+            "Mute the mic",
+            "Mute microphone",
+            "Turn off mic",
+            "Turn off the mic",
+            "Turn off voice",
+            "Switch off voice",
+            "Shut off voice",
+        ] {
+            let mut ctrl = SessionControl::new(Mode::Listening);
+            let mute = ctrl.apply_command(phrase).expect("hard mute must match");
+            assert_eq!(mute.emit, Some("CONTROL:MUTE"), "{phrase}");
+            assert!(mute.exit, "hard mute '{phrase}' must exit worker");
+        }
     }
 }

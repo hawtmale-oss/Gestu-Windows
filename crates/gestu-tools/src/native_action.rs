@@ -23,6 +23,17 @@ pub const UIA_DIFF_CACHE_MAX_HWNDS: usize = 16;
 pub const UIA_DIFF_MAX_CHANGES: usize = 50;
 pub const UIA_BOUNDS_ROUND_STEP: i32 = 4;
 
+const UIA_MODAL_DETECT_MIN_MS: u64 = 350;
+const UIA_POLL_INTERVAL_MS: u64 = 60;
+const UIA_ACTION_STALL_TIMEOUT_MS: u64 = 2200;
+
+#[derive(Clone, Debug)]
+struct ResolvedElementInfo {
+    rect_ltrb: [i32; 4],
+    control_type: String,
+    name: String,
+}
+
 /// Extended request struct for programmatic UI Automation action execution,
 /// supporting `width`/`height` (for `resize`) and `move_x`/`move_y` (for `move_element`)
 /// alongside `value` (for `set_value` and `window_state`).
@@ -246,20 +257,20 @@ impl Tool for NativeAction {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Act on a Windows UI Automation control in window_id, window_title, or process_name (works on covered or scrolled-offscreen controls; auto-scrolls offscreen items; focus restores/reveals the window first). Supports exact or case-insensitive substring match by automation_id, name, and control_type/role, plus index disambiguation.".into(),
+            description: "Run a Windows UIA action on a control (works covered/offscreen; auto-scrolls; focus reveals window). Match by mark, automation_id, name, control_type/role, index, or x/y.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "window_id": {"type": "string"},
                     "window_title": {"type": "string"},
                     "process_name": {"type": "string"},
-                    "frame_id": {"type": "string", "description": "Optional frame_id from desktop_observe or desktop_screenshot"},
-                    "mark": {"type": "integer", "minimum": 1, "description": "Optional Set-of-Mark ID from desktop_observe"},
+                    "frame_id": {"type": "string"},
+                    "mark": {"type": "integer", "minimum": 1},
                     "automation_id": {"type": "string"},
                     "name": {"type": "string"},
-                    "control_type": {"type": "string", "description": "UIA control type filter (e.g. Button, TabItem, ListItem, Edit, CheckBox, TreeItem)"},
+                    "control_type": {"type": "string", "description": "UIA type (Button, TabItem, ListItem, Edit, CheckBox, TreeItem)"},
                     "role": {"type": "string", "description": "Alias for control_type"},
-                    "index": {"type": "integer", "minimum": 0, "description": "0-based disambiguation index when multiple controls match"},
+                    "index": {"type": "integer", "minimum": 0, "description": "0-based match index"},
                     "action": {
                         "type": "string",
                         "enum": [
@@ -277,15 +288,15 @@ impl Tool for NativeAction {
                             "move_element"
                         ]
                     },
-                    "value": {"type": "string", "description": "Text value for action='set_value', or 'normal'/'maximized'/'minimized' for action='window_state'"},
-                    "width": {"type": "number", "description": "Target width for action='resize' (UIA TransformPattern)"},
-                    "height": {"type": "number", "description": "Target height for action='resize' (UIA TransformPattern)"},
-                    "move_x": {"type": "number", "description": "Target screen X for action='move_element' (falls back to x if omitted)"},
-                    "move_y": {"type": "number", "description": "Target screen Y for action='move_element' (falls back to y if omitted)"},
+                    "value": {"type": "string", "description": "For set_value, or normal/maximized/minimized for window_state"},
+                    "width": {"type": "number", "description": "Target width for resize"},
+                    "height": {"type": "number", "description": "Target height for resize"},
+                    "move_x": {"type": "number", "description": "Target X for move_element"},
+                    "move_y": {"type": "number", "description": "Target Y for move_element"},
                     "expect_text": {"type": "string"},
                     "x": {"type": "number"},
                     "y": {"type": "number"},
-                    "coord_space": {"type": "string", "enum": ["screen", "screenshot", "normalized"], "description": "Coordinate space for x/y (default 'screen')"},
+                    "coord_space": {"type": "string", "enum": ["screen", "screenshot", "normalized"]},
                     "intent_id": {"type": "string"}
                 },
                 "required": ["action"]
@@ -862,39 +873,51 @@ pub(crate) async fn run_with_options(
         None
     };
 
-    let target_hwnd = win
-        .as_ref()
-        .map(|w| w.handle())
-        .or_else(|| {
-            resolved_mark
-                .as_ref()
-                .filter(|m| m.hwnd != 0)
-                .map(|m| HWND(m.hwnd as *mut _))
-        })
-        .or_else(|| {
-            if action == "move_element" {
-                return None;
-            }
-            let (Some(x), Some(y)) = (
-                a.get("x").and_then(Value::as_i64),
-                a.get("y").and_then(Value::as_i64),
-            ) else {
-                return None;
-            };
-            let h = target::top_window_at_ignoring_own_overlays((x as i32, y as i32));
-            (!h.0.is_null()).then_some(h)
-        })
-        .unwrap_or_else(|| unsafe { GetForegroundWindow() });
+    let (target_hwnd_u64, target_pid, use_broker) = {
+        let target_hwnd = win
+            .as_ref()
+            .map(|w| w.handle())
+            .or_else(|| {
+                resolved_mark
+                    .as_ref()
+                    .filter(|m| m.hwnd != 0)
+                    .map(|m| HWND(m.hwnd as *mut _))
+            })
+            .or_else(|| {
+                if action == "move_element" {
+                    return None;
+                }
+                let (Some(x), Some(y)) = (
+                    a.get("x").and_then(Value::as_i64),
+                    a.get("y").and_then(Value::as_i64),
+                ) else {
+                    return None;
+                };
+                let h = target::top_window_at_ignoring_own_overlays((x as i32, y as i32));
+                (!h.0.is_null()).then_some(h)
+            })
+            .unwrap_or_else(|| unsafe { GetForegroundWindow() });
+        let hwnd_u64 = target_hwnd.0 as usize as u64;
+        let pid = win
+            .as_ref()
+            .map(|w| w.pid)
+            .unwrap_or_else(|| target::pid_for_hwnd(target_hwnd));
+        let broker = !target::current_process_elevated()
+            && !target_hwnd.0.is_null()
+            && target::is_window_elevated(target_hwnd);
+        (hwnd_u64, pid, broker)
+    };
+    let before_wins = if action != "get_value" && target_pid != 0 {
+        target::snapshot_pid_windows(target_pid)
+    } else {
+        Vec::new()
+    };
 
-    let target_hwnd_u64 = target_hwnd.0 as usize as u64;
     if action != "get_value" && target_hwnd_u64 != 0 {
         crate::input_watch::record_agent_window_action(target_hwnd_u64);
     }
 
-    let use_broker = !target::current_process_elevated()
-        && !target_hwnd.0.is_null()
-        && target::is_window_elevated(target_hwnd);
-
+    let mut did_attach_pid_diff = false;
     let mut out = if use_broker {
         let mut emitted_from_mark = false;
         if action != "get_value"
@@ -913,7 +936,7 @@ pub(crate) async fn run_with_options(
         }
 
         let data_dir = ctx.data_dir.clone();
-        let hwnd_raw = target_hwnd.0 as usize as u64;
+        let hwnd_raw = target_hwnd_u64;
         let args_for_broker = a.clone();
         let mark_for_broker = resolved_mark.clone();
         let mut broker_out = tokio::task::spawn_blocking(move || {
@@ -963,6 +986,7 @@ pub(crate) async fn run_with_options(
         broker_out
     } else {
         let lease = gestu_llm::control::TURN.try_with(|s| s.lease()).ok();
+        let lease_poll = lease.clone();
         let generation = gestu_llm::control::generation();
         let expired = Arc::new(AtomicBool::new(false));
         struct Cancel(Arc<AtomicBool>);
@@ -974,8 +998,14 @@ pub(crate) async fn run_with_options(
         let _cancel = Cancel(expired.clone());
         let cancel_worker = expired.clone();
 
+        let resolved_info: Arc<Mutex<Option<ResolvedElementInfo>>> = Arc::new(Mutex::new(None));
+        let resolved_info_worker = resolved_info.clone();
+        let action_dispatched = Arc::new(AtomicBool::new(false));
+        let action_dispatched_worker = action_dispatched.clone();
+
         let a_worker = a.clone();
-        let task = tokio::task::spawn_blocking(move || {
+        let mark_worker = resolved_mark.clone();
+        let mut task = tokio::task::spawn_blocking(move || {
             let scoped_hwnd = scoped.as_ref().map(|w| w.handle());
             let check = || -> Result<(), Value> {
                 if cancel_worker.load(Ordering::Acquire)
@@ -991,21 +1021,248 @@ pub(crate) async fn run_with_options(
             execute_uia_action_impl(
                 scoped_hwnd,
                 &a_worker,
-                resolved_mark.as_ref(),
+                mark_worker.as_ref(),
                 mark_id_out,
                 true,
                 &cancel_worker,
                 &check,
+                Some(&resolved_info_worker),
+                Some(&action_dispatched_worker),
             )
         });
 
-        tokio::time::timeout(Duration::from_secs(4), task)
-            .await
-            .map_err(|_| err_val("Provider timed out. Outcome unknown. Inspect before retrying."))?
-            .map_err(|e| err_val(e.to_string()))??
+        let started = Instant::now();
+        let mut poll_tick = tokio::time::interval(Duration::from_millis(UIA_POLL_INTERVAL_MS));
+        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        poll_tick.tick().await;
+
+        let can_open_modal = matches!(action.as_str(), "invoke" | "toggle" | "expand" | "select");
+        loop {
+            tokio::select! {
+                res = &mut task => {
+                    break res.map_err(|e| err_val(e.to_string()))??;
+                }
+                _ = poll_tick.tick() => {
+                    if lease_poll.as_ref().is_some_and(|l| !l.valid())
+                        || generation != gestu_llm::control::generation()
+                    {
+                        expired.store(true, Ordering::Release);
+                        return Err(err_val("Native control interrupted"));
+                    }
+
+                    let elapsed = started.elapsed();
+                    let dispatched = action_dispatched.load(Ordering::Acquire);
+
+                    if elapsed >= Duration::from_millis(UIA_MODAL_DETECT_MIN_MS)
+                        && target_pid != 0
+                        && dispatched
+                        && can_open_modal
+                    {
+                        let after_wins = target::snapshot_pid_windows(target_pid);
+                        let diff = target::diff_pid_windows(
+                            &before_wins,
+                            &after_wins,
+                            target_hwnd_u64,
+                        );
+                        if !diff.new_windows.is_empty() {
+                            expired.store(true, Ordering::Release);
+                            let mut modal_out = json!({
+                                "success": true,
+                                "action": action,
+                                "delivery": "uia",
+                                "modal_dialog_opened": true,
+                                "verification": "modal_dialog_opened",
+                                "active_window": read_active_window_for(ctx),
+                                "note": "Action opened a new modal dialog/popup. Target its window_id directly without calling desktop_list_windows.",
+                            });
+                            target::attach_pid_window_diff(&mut modal_out, &diff, ctx);
+                            did_attach_pid_diff = true;
+                            break modal_out;
+                        }
+                        if diff.target_closed {
+                            expired.store(true, Ordering::Release);
+                            let mut closed_out = json!({
+                                "success": true,
+                                "action": action,
+                                "delivery": "uia",
+                                "verification": "window_closed",
+                                "active_window": read_active_window_for(ctx),
+                                "note": "Action closed the target dialog/window. Reuse parent_window.window_id directly without calling desktop_list_windows.",
+                            });
+                            target::attach_pid_window_diff(&mut closed_out, &diff, ctx);
+                            did_attach_pid_diff = true;
+                            break closed_out;
+                        }
+                    }
+
+                    if elapsed >= Duration::from_millis(UIA_ACTION_STALL_TIMEOUT_MS) {
+                        expired.store(true, Ordering::Release);
+                        let final_diff = if target_pid != 0 {
+                            let after_wins = target::snapshot_pid_windows(target_pid);
+                            Some(target::diff_pid_windows(
+                                &before_wins,
+                                &after_wins,
+                                target_hwnd_u64,
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some(ref diff) = final_diff
+                            && dispatched
+                            && can_open_modal
+                        {
+                            if !diff.new_windows.is_empty() {
+                                let mut modal_out = json!({
+                                    "success": true,
+                                    "action": action,
+                                    "delivery": "uia",
+                                    "modal_dialog_opened": true,
+                                    "verification": "modal_dialog_opened",
+                                    "active_window": read_active_window_for(ctx),
+                                    "note": "Action opened a new modal dialog/popup. Target its window_id directly without calling desktop_list_windows.",
+                                });
+                                target::attach_pid_window_diff(&mut modal_out, diff, ctx);
+                                did_attach_pid_diff = true;
+                                break modal_out;
+                            }
+                            if diff.target_closed {
+                                let mut closed_out = json!({
+                                    "success": true,
+                                    "action": action,
+                                    "delivery": "uia",
+                                    "verification": "window_closed",
+                                    "active_window": read_active_window_for(ctx),
+                                    "note": "Action closed the target dialog/window. Reuse parent_window.window_id directly without calling desktop_list_windows.",
+                                });
+                                target::attach_pid_window_diff(&mut closed_out, diff, ctx);
+                                did_attach_pid_diff = true;
+                                break closed_out;
+                            }
+                        }
+
+                        let info_opt = resolved_info.lock().ok().and_then(|g| g.clone());
+                        if let Some(info) = info_opt {
+                            let [l, t, r, b] = info.rect_ltrb;
+                            let w = r - l;
+                            let h = b - t;
+                            if w > 0 && h > 0 {
+                                let cx = l + w / 2;
+                                let cy = t + h / 2;
+                                let window_alive_unchanged = final_diff
+                                    .as_ref()
+                                    .is_none_or(|d| d.new_windows.is_empty() && !d.target_closed)
+                                    && win.as_ref().map_or_else(
+                                        || {
+                                            target::is_valid_visible_window(HWND(
+                                                target_hwnd_u64 as usize as *mut _,
+                                            ))
+                                        },
+                                        |win_ref| win_ref.check().is_ok(),
+                                    );
+                                // Safe auto-click fallback ONLY for action='invoke' on a visible
+                                // Button while target window is still alive and unchanged (e.g. Qt
+                                // modal 'OK' button wedged inside nested COM loop).
+                                if action == "invoke"
+                                    && info.control_type.eq_ignore_ascii_case("Button")
+                                    && window_alive_unchanged
+                                    && crate::control::check().is_ok()
+                                {
+                                    let click_args = json!({
+                                        "x": cx,
+                                        "y": cy,
+                                        "coord_space": "screen",
+                                        "button": "left",
+                                        "reveal": true,
+                                    });
+                                    let opts = input::InputOptions::macro_step(
+                                        resolved_mark.clone(),
+                                        None,
+                                    );
+                                    if let Ok(mut clicked) = input::run_bound_with_options(
+                                        "desktop_click",
+                                        click_args,
+                                        ctx,
+                                        win.as_ref(),
+                                        opts,
+                                    )
+                                    .await
+                                    {
+                                        clicked["action"] = json!("invoke");
+                                        clicked["delivery"] = json!("uia_timeout_click_fallback");
+                                        clicked["uia_timed_out"] = json!(true);
+                                        clicked["fallback_click"] = json!({
+                                            "x": cx,
+                                            "y": cy,
+                                            "coord_space": "screen",
+                                        });
+                                        clicked["control_type"] = json!(info.control_type);
+                                        clicked["control_name"] = json!(info.name);
+                                        if target_pid != 0 {
+                                            tokio::time::sleep(Duration::from_millis(35)).await;
+                                            let after_click =
+                                                target::snapshot_pid_windows(target_pid);
+                                            let post_diff = target::diff_pid_windows(
+                                                &before_wins,
+                                                &after_click,
+                                                target_hwnd_u64,
+                                            );
+                                            target::attach_pid_window_diff(
+                                                &mut clicked,
+                                                &post_diff,
+                                                ctx,
+                                            );
+                                            did_attach_pid_diff = true;
+                                        }
+                                        break clicked;
+                                    }
+                                }
+
+                                if matches!(
+                                    action.as_str(),
+                                    "invoke" | "toggle" | "select" | "expand"
+                                ) {
+                                    return Err(json!({
+                                        "success": false,
+                                        "timed_out": true,
+                                        "action": action,
+                                        "error": "UIA provider timed out after 2.2s. Click fallback_click or inspect with desktop_observe.",
+                                        "fallback_click": {
+                                            "x": cx,
+                                            "y": cy,
+                                            "coord_space": "screen",
+                                        },
+                                        "control_type": info.control_type,
+                                        "control_name": info.name,
+                                    }));
+                                }
+                            }
+                        }
+
+                        return Err(json!({
+                            "success": false,
+                            "timed_out": true,
+                            "action": action,
+                            "error": "UIA provider timed out after 2.2s. Inspect with desktop_observe or desktop_screenshot before retrying.",
+                        }));
+                    }
+                }
+            }
+        }
     };
 
-    if target_hwnd_u64 != 0 {
+    if !did_attach_pid_diff && action != "get_value" && target_pid != 0 {
+        if matches!(
+            action.as_str(),
+            "invoke" | "toggle" | "expand" | "select" | "collapse"
+        ) {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+        let after_wins = target::snapshot_pid_windows(target_pid);
+        let diff = target::diff_pid_windows(&before_wins, &after_wins, target_hwnd_u64);
+        target::attach_pid_window_diff(&mut out, &diff, ctx);
+    }
+
+    if target_hwnd_u64 != 0 && out["window_closed"] != true {
         if action != "get_value" {
             crate::input_watch::record_agent_window_action(target_hwnd_u64);
         }
@@ -1020,7 +1277,10 @@ pub(crate) async fn run_with_options(
     }
     if let Some(w) = win {
         out["window_id"] = json!(w.id);
-        if let Some(text) = expect {
+        if let Some(text) = expect
+            && out["window_closed"] != true
+            && out["modal_dialog_opened"] != true
+        {
             target::verify(&mut out, &w, &text, 1200).await;
         }
     }
@@ -1043,9 +1303,20 @@ pub(crate) fn execute_uia_action_broker(
         }
         Ok(())
     };
-    execute_uia_action_impl(scoped_hwnd, args, mark, mark_id, false, &cancel, &check)
+    execute_uia_action_impl(
+        scoped_hwnd,
+        args,
+        mark,
+        mark_id,
+        false,
+        &cancel,
+        &check,
+        None,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_uia_action_impl(
     scoped_hwnd: Option<HWND>,
     a_worker: &Value,
@@ -1054,6 +1325,8 @@ fn execute_uia_action_impl(
     emit_local_cues: bool,
     cancel_worker: &AtomicBool,
     check: &dyn Fn() -> Result<(), Value>,
+    resolved_info: Option<&Arc<Mutex<Option<ResolvedElementInfo>>>>,
+    action_dispatched: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, Value> {
     let action_worker = a_worker["action"]
         .as_str()
@@ -1352,6 +1625,37 @@ fn execute_uia_action_impl(
                 err_val(target::diagnose_input_error(target_hwnd, raw))
             };
 
+            // Record the resolved element's screen bounds BEFORE calling Invoke()/Toggle()/Expand()
+            // so stalled COM modal-loop calls can recover immediately with exact fallback coords.
+            if let Some(slot) = resolved_info
+                && let Ok(rect) = el.CurrentBoundingRectangle()
+                && rect.right > rect.left
+                && rect.bottom > rect.top
+            {
+                let el_ct = el
+                    .CurrentControlType()
+                    .map(control_type_name)
+                    .unwrap_or("Control")
+                    .to_string();
+                let el_name = el
+                    .CurrentName()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(ResolvedElementInfo {
+                        rect_ltrb: [rect.left, rect.top, rect.right, rect.bottom],
+                        control_type: el_ct,
+                        name: el_name,
+                    });
+                }
+            }
+
+            let mark_dispatched = || {
+                if let Some(flag) = action_dispatched {
+                    flag.store(true, Ordering::Release);
+                }
+            };
+
             // Emit zero-hijack Agent Cursor visual cues locally, or capture metadata for the parent.
             let visual_meta = if action_worker != "get_value" {
                 if emit_local_cues {
@@ -1370,6 +1674,7 @@ fn execute_uia_action_impl(
             let verified = match action_worker.as_str() {
                 "focus" => {
                     check()?;
+                    mark_dispatched();
                     el.SetFocus().map_err(uia_err)?;
                     el.CurrentHasKeyboardFocus().is_ok_and(|b| b.as_bool())
                 }
@@ -1398,6 +1703,7 @@ fn execute_uia_action_impl(
                     if let Some((parent, ctrl, h)) = message {
                         use windows::Win32::{Foundation::WPARAM, UI::WindowsAndMessaging::*};
                         check()?;
+                        mark_dispatched();
                         let notification =
                             WPARAM(usize::from(ctrl) | ((BN_CLICKED as usize) << 16));
                         if SendMessageTimeoutW(
@@ -1420,6 +1726,7 @@ fn execute_uia_action_impl(
                         el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                     {
                         check()?;
+                        mark_dispatched();
                         p.Invoke().map_err(uia_err)?;
                     } else if let Ok(legacy) = el
                         .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
@@ -1427,6 +1734,7 @@ fn execute_uia_action_impl(
                         )
                     {
                         check()?;
+                        mark_dispatched();
                         legacy.DoDefaultAction().map_err(uia_err)?;
                         delivery = "legacy_iaccessible";
                     } else {
@@ -1446,6 +1754,7 @@ fn execute_uia_action_impl(
                             ));
                         }
                         check()?;
+                        mark_dispatched();
                         if SendMessageTimeoutW(
                             h,
                             BM_CLICK,
@@ -1472,6 +1781,7 @@ fn execute_uia_action_impl(
                         )
                         .map_err(uia_err)?;
                     check()?;
+                    mark_dispatched();
                     p.Select().map_err(uia_err)?;
                     p.CurrentIsSelected().is_ok_and(|b| b.as_bool())
                 }
@@ -1481,6 +1791,7 @@ fn execute_uia_action_impl(
                         .map_err(uia_err)?;
                     let before = p.CurrentToggleState().map_err(uia_err)?;
                     check()?;
+                    mark_dispatched();
                     p.Toggle().map_err(uia_err)?;
                     let after = p.CurrentToggleState().ok();
                     if let Some(st) = after {
@@ -1497,6 +1808,7 @@ fn execute_uia_action_impl(
                         .filter(|s| s.chars().count() <= MAX_TYPED_CHARS)
                         .ok_or_else(|| err_val("Invalid value"))?;
                     check()?;
+                    mark_dispatched();
                     p.SetValue(&v.into()).map_err(uia_err)?;
                     p.CurrentValue().is_ok_and(|s| s.to_string() == v)
                 }
@@ -1538,6 +1850,7 @@ fn execute_uia_action_impl(
                         )
                         .map_err(uia_err)?;
                     check()?;
+                    mark_dispatched();
                     p.Expand().map_err(uia_err)?;
                     let state = p.CurrentExpandCollapseState().ok();
                     if let Some(st) = state {
@@ -1554,6 +1867,7 @@ fn execute_uia_action_impl(
                         )
                         .map_err(uia_err)?;
                     check()?;
+                    mark_dispatched();
                     p.Collapse().map_err(uia_err)?;
                     let state = p.CurrentExpandCollapseState().ok();
                     if let Some(st) = state {
@@ -1570,6 +1884,7 @@ fn execute_uia_action_impl(
                         )
                         .map_err(uia_err)?;
                     check()?;
+                    mark_dispatched();
                     p.ScrollIntoView().map_err(uia_err)?;
                     scrolled_into_view = true;
                     std::thread::sleep(Duration::from_millis(35));
@@ -1593,6 +1908,7 @@ fn execute_uia_action_impl(
                         .GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId)
                         .map_err(uia_err)?;
                     check()?;
+                    mark_dispatched();
                     p.SetWindowVisualState(target_state).map_err(uia_err)?;
                     std::thread::sleep(Duration::from_millis(25));
                     let after = p.CurrentWindowVisualState().ok();
@@ -1800,6 +2116,91 @@ unsafe fn read_element_runtime_id(el: &IUIAutomationElement) -> Option<String> {
     formatted.filter(|s| !s.is_empty())
 }
 
+/// Compact representation of a single UI Automation control node for JSON serialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UiControlRecord {
+    pub depth: usize,
+    pub control_type: String,
+    pub name: String,
+    pub automation_id: String,
+    pub value: Option<String>,
+    pub runtime_id: Option<String>,
+    pub path: String,
+    pub rect: Option<[i32; 4]>,
+    pub patterns: Vec<String>,
+    pub enabled: bool,
+    pub offscreen: bool,
+    pub focused: bool,
+    pub selected: bool,
+    pub toggled: Option<String>,
+    pub expanded: Option<bool>,
+}
+
+/// Serializes a UIA control node compactly, omitting empty/null/default fields (`enabled: true`,
+/// `offscreen: false`, `focused: false`, `selected: false`, empty `automation_id`/`value`/
+/// `patterns`/`name`, absent `toggled`/`expanded`, and `depth` when `0` or when `runtime_id` is
+/// present) while preserving all non-empty attributes, bounds/coords, and `runtime_id`/`path`.
+pub fn serialize_ui_control(ctrl: &UiControlRecord) -> Value {
+    let mut obj = serde_json::Map::with_capacity(10);
+    obj.insert("type".into(), json!(ctrl.control_type));
+    if !ctrl.name.is_empty() {
+        let short: String = ctrl.name.chars().take(120).collect();
+        obj.insert("name".into(), json!(short));
+    }
+    if !ctrl.enabled {
+        obj.insert("enabled".into(), json!(false));
+    }
+    if let Some(rid) = ctrl.runtime_id.as_deref().filter(|s| !s.is_empty()) {
+        obj.insert("runtime_id".into(), json!(rid));
+    } else {
+        if ctrl.depth > 0 {
+            obj.insert("depth".into(), json!(ctrl.depth));
+        }
+        if !ctrl.path.is_empty() {
+            obj.insert("path".into(), json!(ctrl.path));
+        }
+    }
+    if let Some([x, y, w, h]) = ctrl.rect
+        && w > 0
+        && h > 0
+    {
+        obj.insert("click_x".into(), json!(x + w / 2));
+        obj.insert("click_y".into(), json!(y + h / 2));
+        obj.insert("rect".into(), json!([x, y, w, h]));
+    }
+    let trimmed_id = ctrl.automation_id.trim();
+    if !trimmed_id.is_empty() {
+        obj.insert("automation_id".into(), json!(trimmed_id));
+    }
+    if let Some(v) = ctrl.value.as_deref().filter(|s| !s.is_empty()) {
+        let short: String = v.chars().take(160).collect();
+        obj.insert("value".into(), json!(short));
+    }
+    if !ctrl.patterns.is_empty() {
+        obj.insert("patterns".into(), json!(ctrl.patterns));
+    }
+    if ctrl.offscreen {
+        obj.insert("offscreen".into(), json!(true));
+    }
+    if ctrl.focused {
+        obj.insert("focused".into(), json!(true));
+    }
+    if ctrl.selected {
+        obj.insert("selected".into(), json!(true));
+    }
+    if let Some(t) = ctrl.toggled.as_deref().filter(|s| !s.is_empty()) {
+        if t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") {
+            obj.insert("toggled".into(), json!(true));
+        } else if !t.eq_ignore_ascii_case("off") && !t.eq_ignore_ascii_case("false") {
+            obj.insert("toggled".into(), json!(t));
+        }
+    }
+    if let Some(exp) = ctrl.expanded {
+        obj.insert("expanded".into(), json!(exp));
+    }
+    Value::Object(obj)
+}
+
 /// Enhanced BFS UI Automation tree walker with:
 /// - Canonical advertised `patterns` (including `Invoke`, `SelectionItem`, `Toggle`,
 ///   `ExpandCollapse`, `Value`, `ScrollItem`, `Window`, `Transform`),
@@ -1939,82 +2340,51 @@ pub(crate) fn inspect_ui_tree_enhanced(
                     w,
                     h,
                 ) {
-                    let mut item = json!({
-                        "depth": depth,
-                        "type": ct_name,
-                        "name": name.chars().take(120).collect::<String>(),
-                        "enabled": enabled,
-                    });
-                    if let Some(rid) = read_element_runtime_id(&el) {
-                        item["runtime_id"] = json!(rid);
-                    } else if !tree_path.is_empty() {
-                        item["path"] = json!(tree_path);
-                    }
-                    if w > 0 && h > 0 {
-                        item["click_x"] = json!(rect.left + w / 2);
-                        item["click_y"] = json!(rect.top + h / 2);
-                        item["rect"] = json!([rect.left, rect.top, w, h]);
-                    }
-                    if !auto_id.is_empty() {
-                        item["automation_id"] = json!(auto_id);
-                    }
-                    if let Some(v) = value {
-                        item["value"] = json!(v.chars().take(160).collect::<String>());
-                    }
-
-                    let mut patterns: Vec<&'static str> = Vec::new();
+                    let mut patterns: Vec<String> = Vec::new();
                     if has_invoke {
-                        patterns.push("Invoke");
+                        patterns.push("Invoke".into());
                     }
                     if has_select {
-                        patterns.push("SelectionItem");
+                        patterns.push("SelectionItem".into());
                     }
                     if has_toggle {
-                        patterns.push("Toggle");
+                        patterns.push("Toggle".into());
                     }
                     if has_expand {
-                        patterns.push("ExpandCollapse");
+                        patterns.push("ExpandCollapse".into());
                     }
                     if has_value {
-                        patterns.push("Value");
+                        patterns.push("Value".into());
                     }
                     if has_scroll {
-                        patterns.push("ScrollItem");
+                        patterns.push("ScrollItem".into());
                     }
                     if has_window {
-                        patterns.push("Window");
+                        patterns.push("Window".into());
                     }
                     if has_transform {
-                        patterns.push("Transform");
-                    }
-                    if !patterns.is_empty() {
-                        item["patterns"] = json!(patterns);
+                        patterns.push("Transform".into());
                     }
 
-                    if is_offscreen {
-                        item["offscreen"] = json!(true);
-                    }
-                    if has_focus {
-                        item["focused"] = json!(true);
-                    }
-                    if has_select
+                    let selected = has_select
                         && cached_bool_prop_local(&el, UIA_SelectionItemIsSelectedPropertyId)
-                            == Some(true)
-                    {
-                        item["selected"] = json!(true);
-                    }
-                    if has_toggle
+                            == Some(true);
+                    let toggled = if has_toggle
                         && let Some(raw_t) =
                             cached_i32_prop_local(&el, UIA_ToggleToggleStatePropertyId)
                     {
                         let st = ToggleState(raw_t);
                         if st == ToggleState_On {
-                            item["toggled"] = json!(true);
+                            Some("on".into())
                         } else if st == ToggleState_Indeterminate {
-                            item["toggled"] = json!("indeterminate");
+                            Some("indeterminate".into())
+                        } else {
+                            None
                         }
-                    }
-                    if has_expand
+                    } else {
+                        None
+                    };
+                    let expanded = if has_expand
                         && let Some(raw_e) = cached_i32_prop_local(
                             &el,
                             UIA_ExpandCollapseExpandCollapseStatePropertyId,
@@ -2024,11 +2394,33 @@ pub(crate) fn inspect_ui_tree_enhanced(
                         if st == ExpandCollapseState_Expanded
                             || st == ExpandCollapseState_PartiallyExpanded
                         {
-                            item["expanded"] = json!(true);
+                            Some(true)
                         } else if st == ExpandCollapseState_Collapsed {
-                            item["expanded"] = json!(false);
+                            Some(false)
+                        } else {
+                            None
                         }
-                    }
+                    } else {
+                        None
+                    };
+
+                    let item = serialize_ui_control(&UiControlRecord {
+                        depth,
+                        control_type: ct_name.to_string(),
+                        name: name.clone(),
+                        automation_id: auto_id,
+                        value,
+                        runtime_id: read_element_runtime_id(&el),
+                        path: tree_path.clone(),
+                        rect: (w > 0 && h > 0).then_some([rect.left, rect.top, w, h]),
+                        patterns,
+                        enabled,
+                        offscreen: is_offscreen,
+                        focused: has_focus,
+                        selected,
+                        toggled,
+                        expanded,
+                    });
 
                     controls.push(item);
                     if controls.len() >= opts.max_elements {
@@ -2084,18 +2476,23 @@ pub(crate) fn inspect_ui_tree_enhanced(
         }
         match result {
             Ok(controls) => {
+                let is_truncated = incomplete || controls.len() >= opts.max_elements;
                 let mut out = json!({
                     "success": true,
-                    "window_title": title,
                     "screen_width": GetSystemMetrics(SM_CXSCREEN),
                     "screen_height": GetSystemMetrics(SM_CYSCREEN),
                     "control_count": controls.len(),
                     "visited_count": visited_count,
-                    "truncated": incomplete || controls.len() >= opts.max_elements,
-                    "has_unreadable_elements": unreadable_children > 0,
                     "controls": controls,
                 });
+                if !title.is_empty() {
+                    out["window_title"] = json!(title);
+                }
+                if is_truncated {
+                    out["truncated"] = json!(true);
+                }
                 if unreadable_children > 0 {
+                    out["has_unreadable_elements"] = json!(true);
                     out["unreadable_children"] = json!(unreadable_children);
                 }
                 out
@@ -2321,13 +2718,17 @@ fn node_summary_added_json(node: &UiaNodeSummary) -> Value {
     let mut item = json!({
         "key": node.key,
         "type": node.control_type,
-        "name": node.name,
-        "enabled": node.enabled,
     });
+    if !node.name.is_empty() {
+        item["name"] = json!(node.name);
+    }
+    if !node.enabled {
+        item["enabled"] = json!(false);
+    }
     if !node.automation_id.is_empty() {
         item["automation_id"] = json!(node.automation_id);
     }
-    if let Some(v) = &node.value {
+    if let Some(v) = node.value.as_deref().filter(|s| !s.is_empty()) {
         item["value"] = json!(v);
     }
     if node.focused {
@@ -3013,5 +3414,155 @@ mod tests {
         for kept in 6..(UIA_DIFF_CACHE_MAX_HWNDS as u64 + 6) {
             assert!(local_cache.contains_key(&(0xBB00_0000u64 + kept)));
         }
+    }
+
+    #[test]
+    fn compact_ui_control_serialization_omits_defaults_and_shrinks_50_control_tree() {
+        let mut verbose_controls = Vec::with_capacity(50);
+        let mut compact_controls = Vec::with_capacity(50);
+
+        for i in 0..50usize {
+            let ct = match i % 5 {
+                0 => "Button",
+                1 => "Edit",
+                2 => "CheckBox",
+                3 => "TabItem",
+                _ => "Text",
+            };
+            let name = format!("Control {i}");
+            let auto_id = if i % 4 == 0 {
+                format!("AutoId_{i}")
+            } else {
+                String::new()
+            };
+            let value = if i % 10 == 1 {
+                Some(format!("val_{i}"))
+            } else {
+                Some(String::new())
+            };
+            let patterns: Vec<String> = match ct {
+                "Button" => vec!["Invoke".into()],
+                "CheckBox" => vec!["Toggle".into()],
+                "TabItem" => vec!["SelectionItem".into()],
+                "Edit" => vec!["Value".into()],
+                _ => Vec::new(),
+            };
+            let enabled = i != 7;
+            let offscreen = i == 19;
+            let focused = i == 1;
+            let selected = i == 3;
+            let toggled = (i == 2).then(|| "on".to_string());
+            let expanded = (i == 12).then_some(true);
+            let rect = [20 + (i as i32 % 5) * 160, 40 + (i as i32 / 5) * 36, 140, 28];
+
+            let rec = UiControlRecord {
+                depth: 3,
+                control_type: ct.into(),
+                name: name.clone(),
+                automation_id: auto_id.clone(),
+                value: value.clone(),
+                runtime_id: Some(format!("42.1.{i}")),
+                path: format!("0.1.{i}"),
+                rect: Some(rect),
+                patterns: patterns.clone(),
+                enabled,
+                offscreen,
+                focused,
+                selected,
+                toggled: toggled.clone(),
+                expanded,
+            };
+
+            // Full/verbose control object emitting every empty/null/default field.
+            verbose_controls.push(json!({
+                "depth": rec.depth,
+                "type": rec.control_type,
+                "name": rec.name,
+                "automation_id": rec.automation_id,
+                "value": rec.value.as_deref().unwrap_or(""),
+                "patterns": rec.patterns,
+                "enabled": rec.enabled,
+                "offscreen": rec.offscreen,
+                "focused": rec.focused,
+                "selected": rec.selected,
+                "toggle_state": rec.toggled,
+                "expand_state": rec.expanded,
+                "runtime_id": rec.runtime_id,
+                "click_x": rect[0] + rect[2] / 2,
+                "click_y": rect[1] + rect[3] / 2,
+                "rect": rect,
+            }));
+
+            compact_controls.push(serialize_ui_control(&rec));
+        }
+
+        // Verify omitted defaults vs preserved non-empty/non-default attributes.
+        let c0 = &compact_controls[0];
+        assert_eq!(c0["type"], "Button");
+        assert_eq!(c0["name"], "Control 0");
+        assert_eq!(c0["automation_id"], "AutoId_0");
+        assert_eq!(c0["runtime_id"], "42.1.0");
+        assert_eq!(c0["patterns"], json!(["Invoke"]));
+        assert!(c0["click_x"].is_i64() && c0["click_y"].is_i64() && c0["rect"].is_array());
+        assert!(c0.get("enabled").is_none(), "enabled=true must be omitted");
+        assert!(c0.get("offscreen").is_none(), "offscreen=false must be omitted");
+        assert!(c0.get("focused").is_none(), "focused=false must be omitted");
+        assert!(c0.get("value").is_none(), "empty value must be omitted");
+
+        // Disabled / offscreen / focused / selected / toggled / value / empty-patterns checks.
+        assert_eq!(compact_controls[7]["enabled"], false);
+        assert_eq!(compact_controls[19]["offscreen"], true);
+        assert_eq!(compact_controls[1]["focused"], true);
+        assert_eq!(compact_controls[1]["value"], "val_1");
+        assert_eq!(compact_controls[3]["selected"], true);
+        assert_eq!(compact_controls[2]["toggled"], true);
+        assert_eq!(compact_controls[12]["expanded"], true);
+        assert!(compact_controls[9].get("patterns").is_none());
+        assert!(compact_controls[9].get("automation_id").is_none());
+
+        // Fallback path preserved when runtime_id is absent.
+        let no_rid = serialize_ui_control(&UiControlRecord {
+            depth: 2,
+            control_type: "Button".into(),
+            name: "Fallback".into(),
+            path: "0.2.3".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(no_rid["path"], "0.2.3");
+        assert_eq!(no_rid["depth"], 2);
+
+        // Consumers (extract_node_summaries & elements_from_ui_tree) decode omitted defaults accurately.
+        let compact_tree = json!({
+            "success": true,
+            "control_count": compact_controls.len(),
+            "controls": compact_controls,
+        });
+        let verbose_tree = json!({
+            "success": true,
+            "control_count": verbose_controls.len(),
+            "controls": verbose_controls,
+        });
+        let summaries = extract_node_summaries(&compact_tree);
+        assert_eq!(summaries.len(), 50);
+        assert!(summaries.get("rid:42.1.0").unwrap().enabled);
+        assert!(!summaries.get("rid:42.1.7").unwrap().enabled);
+        assert!(summaries.get("rid:42.1.1").unwrap().focused);
+
+        let raw_els = crate::som::elements_from_ui_tree(&compact_tree, 0x1000);
+        assert_eq!(raw_els.len(), 50);
+        assert!(raw_els[0].enabled);
+        assert!(!raw_els[7].enabled);
+
+        let verbose_bytes = verbose_tree.to_string().len();
+        let compact_bytes = compact_tree.to_string().len();
+        let reduction_pct = (1.0 - (compact_bytes as f64 / verbose_bytes as f64)) * 100.0;
+        println!(
+            "50-control UIA tree: verbose={verbose_bytes} B -> compact={compact_bytes} B ({reduction_pct:.1}% reduction)"
+        );
+        assert!(
+            reduction_pct >= 45.0,
+            "expected >=45% reduction on 50-control UIA tree, got {reduction_pct:.1}% ({verbose_bytes} -> {compact_bytes})"
+        );
     }
 }

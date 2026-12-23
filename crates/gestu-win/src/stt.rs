@@ -42,6 +42,7 @@ pub enum SttEvent {
     Interrupt,
     FollowUp(String),
     End,
+    Mute,
     Partial(String),
     Final(String),
     Error(String),
@@ -54,6 +55,7 @@ pub type SttCallback = Arc<dyn Fn(SttEvent) + Send + Sync>;
 enum SttControlCmd {
     Resume,
     Commands,
+    Sleep,
 }
 
 struct ActiveDictation {
@@ -79,6 +81,7 @@ fn worker_events_keep_readiness_and_commands_separate_from_text() {
             SttEvent::FollowUp("Where are we?".into()),
         ),
         ("CONTROL:END", SttEvent::End),
+        ("CONTROL:MUTE", SttEvent::Mute),
         ("FINAL:CONTROL:END", SttEvent::Final("CONTROL:END".into())),
     ] {
         assert_eq!(parse_stt_stdout_line(line), Some(expected));
@@ -163,6 +166,17 @@ impl WindowsStt {
             .as_ref()
             .and_then(|session| session.control.as_ref())
             .is_some_and(|tx| tx.try_send(SttControlCmd::Commands).is_ok())
+    }
+
+    /// Move the running local recognizer into wake-word standby (`Mode::Waiting`) without
+    /// restarting the speech worker process.
+    pub fn enter_standby(&self) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|session| session.control.as_ref())
+            .is_some_and(|tx| tx.try_send(SttControlCmd::Sleep).is_ok())
     }
 
     pub fn start_session(
@@ -265,6 +279,7 @@ impl WindowsStt {
                     let line: &[u8] = match cmd {
                         SttControlCmd::Resume => b"RESUME\n",
                         SttControlCmd::Commands => b"COMMANDS\n",
+                        SttControlCmd::Sleep => b"SLEEP\n",
                     };
                     if input.write_all(line).await.is_err() {
                         break;
@@ -385,6 +400,7 @@ pub(crate) fn parse_stt_stdout_line(line: &str) -> Option<SttEvent> {
         "CONTROL:SLEEP" => return Some(SttEvent::Sleep),
         "CONTROL:INTERRUPT" => return Some(SttEvent::Interrupt),
         "CONTROL:END" => return Some(SttEvent::End),
+        "CONTROL:MUTE" => return Some(SttEvent::Mute),
         "STOPPED" => return Some(SttEvent::Stopped),
         _ => {}
     }

@@ -590,6 +590,10 @@ where
                     "expand_collapse_state",
                     "window_visual_state",
                     "window_id",
+                    "modal_dialog_opened",
+                    "new_windows",
+                    "window_closed",
+                    "parent_window",
                     "x",
                     "y",
                     "launched_via",
@@ -720,7 +724,7 @@ impl Tool for DesktopActTool {
             ("args", json!({ "type": "string" })),
             ("focus_if_running", json!({ "type": "boolean" })),
             ("wait_ms", json!({ "type": "integer", "minimum": 0, "maximum": 8000 })),
-            ("action", json!({ "type": "string", "description": "Window action (focus, restore, show_background, minimize, maximize, move_resize, snap, close) or UIA action (invoke, toggle, expand, collapse, set_value, get_value, select, focus, scroll_into_view, window_state, resize, move_element)" })),
+            ("action", json!({ "type": "string", "description": "Window (focus/restore/show_background/minimize/maximize/move_resize/snap/close) or UIA action (invoke/toggle/expand/collapse/set_value/get_value/select/focus/scroll_into_view/window_state/resize/move_element)" })),
             ("snap", json!({ "type": "string" })),
             ("monitor_index", json!({ "type": "integer", "minimum": 0 })),
             ("target", json!({ "type": "string" })),
@@ -729,7 +733,7 @@ impl Tool for DesktopActTool {
             ("name", json!({ "type": "string" })),
             ("automation_id", json!({ "type": "string" })),
             ("index", json!({ "type": "integer", "minimum": 0 })),
-            ("value", json!({ "type": "string", "description": "Value for ui_action='set_value' or 'normal'/'maximized'/'minimized' for ui_action='window_state'" })),
+            ("value", json!({ "type": "string", "description": "For ui_action set_value or window_state" })),
             ("expect_text", json!({ "type": "string" })),
             ("x", json!({ "type": "number" })),
             ("y", json!({ "type": "number" })),
@@ -737,10 +741,10 @@ impl Tool for DesktopActTool {
             ("from_y", json!({ "type": "number" })),
             ("to_x", json!({ "type": "number" })),
             ("to_y", json!({ "type": "number" })),
-            ("width", json!({ "type": "number", "minimum": 1, "description": "Target width for focus_window move_resize or ui_action resize" })),
-            ("height", json!({ "type": "number", "minimum": 1, "description": "Target height for focus_window move_resize or ui_action resize" })),
-            ("move_x", json!({ "type": "number", "description": "Target X for ui_action='move_element'" })),
-            ("move_y", json!({ "type": "number", "description": "Target Y for ui_action='move_element'" })),
+            ("width", json!({ "type": "number", "minimum": 1 })),
+            ("height", json!({ "type": "number", "minimum": 1 })),
+            ("move_x", json!({ "type": "number" })),
+            ("move_y", json!({ "type": "number" })),
             ("coord_space", json!({ "type": "string", "enum": ["screen", "screenshot", "normalized"] })),
             ("button", json!({ "type": "string", "enum": ["left", "right", "middle"] })),
             ("double", json!({ "type": "boolean" })),
@@ -748,10 +752,10 @@ impl Tool for DesktopActTool {
             ("modifiers", json!({ "type": "string" })),
             ("current_position", json!({ "type": "boolean" })),
             ("reveal", json!({ "type": "boolean" })),
-            ("background", json!({ "type": "boolean", "description": "Level 4 background PostMessage input without stealing focus or moving the physical mouse (supported on click, mark_click, move_mouse, type_text, press_keys)" })),
+            ("background", json!({ "type": "boolean", "description": "PostMessage input without focus steal" })),
             ("text", json!({ "type": "string" })),
             ("keys", json!({ "type": "string" })),
-            ("hold_ms", json!({ "type": "integer", "minimum": 0, "maximum": 5000, "description": "Hold duration in ms (0..=5000 for click/mark_click, 0..=2000 for press_keys)" })),
+            ("hold_ms", json!({ "type": "integer", "minimum": 0, "maximum": 5000 })),
             ("amount", json!({ "type": "integer" })),
             ("direction", json!({ "type": "string", "enum": ["up", "down", "left", "right"] })),
             ("settle_ms", json!({ "type": "integer", "minimum": 0, "maximum": 3000 })),
@@ -762,7 +766,7 @@ impl Tool for DesktopActTool {
 
         ToolSchema {
             name: self.id().into(),
-            description: "Execute a compound multi-step Windows GUI macro (1..=12 steps) under ONE approval gate with Level 4 background PostMessage input (background=true), Level 3 non-activating restore (show_background), expanded UIA actions (toggle/expand/collapse/scroll_into_view/window_state/resize/move_element), click-and-hold (hold_ms 0..=5000), zero-hijack UIA auto-promotion on mark_click, active 60fps Agent Cursor + user-takeover safety on foreground steps, and an automatic settled Set-of-Mark post-action screenshot.".into(),
+            description: "Run 1..=12 desktop GUI steps under one approval gate (supports mark_click with UIA auto-promotion, background=true PostMessage, show_background, UIA actions, hold_ms) and return a settled Set-of-Mark observation.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -770,22 +774,21 @@ impl Tool for DesktopActTool {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": 12,
-                        "description": "Ordered sequence of 1..=12 desktop actions",
                         "items": {
                             "type": "object",
                             "properties": Value::Object(step_props),
                             "required": ["op"]
                         }
                     },
-                    "window_id": { "type": "string", "description": "Optional default target window_id inherited by steps" },
-                    "window_title": { "type": "string", "description": "Optional default target window_title inherited by steps" },
-                    "process_name": { "type": "string", "description": "Optional default target process_name inherited by steps" },
-                    "frame_id": { "type": "string", "description": "Optional frame_id from desktop_observe" },
-                    "observe": { "type": "boolean", "description": "Capture settled Set-of-Mark observation after the final step (default true)" },
-                    "annotate": { "type": "boolean", "description": "Overlay numbered Set-of-Mark badges on the post-action observation (default true)" },
-                    "max_marks": { "type": "integer", "minimum": 1, "maximum": 80, "description": "Max Set-of-Mark badges in post-action observation (default 45, max 80)" },
-                    "settle_ms": { "type": "integer", "minimum": 0, "maximum": 3000, "description": "Max adaptive post-action settle duration in ms (default 500, cap 3000)" },
-                    "intent_id": { "type": "string", "description": "Optional idempotency key for the macro" }
+                    "window_id": { "type": "string" },
+                    "window_title": { "type": "string" },
+                    "process_name": { "type": "string" },
+                    "frame_id": { "type": "string" },
+                    "observe": { "type": "boolean", "description": "Post-macro observe (default true)" },
+                    "annotate": { "type": "boolean", "description": "SoM badges on observe (default true)" },
+                    "max_marks": { "type": "integer", "minimum": 1, "maximum": 80 },
+                    "settle_ms": { "type": "integer", "minimum": 0, "maximum": 3000 },
+                    "intent_id": { "type": "string" }
                 },
                 "required": ["steps"]
             }),
@@ -861,12 +864,30 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
     let _control_active = (!is_pure_background_macro).then(ControlActiveGuard::arm);
     let _input_activity = (!is_pure_background_macro).then(crate::activity::input);
 
-    // 4. Snapshot pre-action foreground state & baseline thumbnail for post-action diff telemetry.
+    // 4. Snapshot pre-action foreground state, target PID windows, and baseline thumbnail.
     let before_fg_hwnd = unsafe { GetForegroundWindow().0 as usize };
     let before_fg_title = read_active_window()["title"]
         .as_str()
         .unwrap_or("")
         .to_string();
+    let (before_target_hwnd_u64, before_target_pid) = {
+        let resolved_win = validated
+            .default_window
+            .as_ref()
+            .and_then(|(k, v)| target::select_any(&json!({ k: v }), ctx).ok())
+            .or_else(|| initial_frame.as_ref().and_then(|f| f.window.as_ref().map(|(w, _)| w.clone())));
+        if let Some(w) = resolved_win {
+            (w.hwnd_u64(), w.pid)
+        } else {
+            let fg_hwnd = windows::Win32::Foundation::HWND(before_fg_hwnd as *mut _);
+            (before_fg_hwnd as u64, target::pid_for_hwnd(fg_hwnd))
+        }
+    };
+    let before_pid_wins = if before_target_pid != 0 {
+        target::snapshot_pid_windows(before_target_pid)
+    } else {
+        Vec::new()
+    };
     let baseline_thumb = initial_frame
         .as_ref()
         .and_then(|f| f.thumb().cloned())
@@ -1192,9 +1213,13 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
     )
     .await;
 
-    // Ensure non-observe path still reports accurate window_changed / no_visible_change / active_window.
+    // Ensure non-observe path still reports accurate window_changed / no_visible_change / active_window,
+    // and attach any newly opened dialogs/popups or target window closure for the target PID.
     let mut final_out = out;
     if !validated.observe {
+        if before_target_pid != 0 {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
         let after_fg_hwnd = unsafe { GetForegroundWindow().0 as usize };
         let after_fg_title = read_active_window()["title"]
             .as_str()
@@ -1209,6 +1234,17 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
             win_changed
         ));
         final_out["active_window"] = read_active_window_for(ctx);
+    }
+
+    if before_target_pid != 0 {
+        let after_pid_wins = target::snapshot_pid_windows(before_target_pid);
+        let pid_diff =
+            target::diff_pid_windows(&before_pid_wins, &after_pid_wins, before_target_hwnd_u64);
+        target::attach_pid_window_diff(&mut final_out, &pid_diff, ctx);
+        if !pid_diff.new_windows.is_empty() || pid_diff.target_closed {
+            final_out["window_changed"] = json!(true);
+            final_out["no_visible_change"] = json!(false);
+        }
     }
 
     Ok(final_out)
