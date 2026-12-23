@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -383,24 +383,330 @@ fn persist_compaction_checkpoints(
     }
 }
 
-/// Extracts fenced code blocks matching `target_lang` (case-insensitive) from markdown text.
-pub fn extract_fenced_blocks(markdown: &str, target_lang: &str) -> Vec<String> {
+/// Canonical UI fence category recognized in assistant markdown replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractedUiKind {
+    GestuUi,
+    GestuWidget,
+    GestuArt,
+}
+
+/// One extracted fenced code block with truncation and auto-detection metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedFencedBlock {
+    pub content: String,
+    pub lang: String,
+    pub closed: bool,
+    pub auto_detected: bool,
+}
+
+/// Normalizes a fence info string (taking the first whitespace token, lowercased) into a
+/// canonical built-in UI fence kind when it matches any supported alias.
+pub fn classify_ui_fence_lang(info: &str) -> Option<ExtractedUiKind> {
+    let token = info
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| matches!(c, '`' | '~' | ',' | ';'))
+        .to_ascii_lowercase();
+    match token.as_str() {
+        "gestu-ui" | "gestu_ui" | "gestuui" | "interactive-ui" | "interactive_ui" => {
+            Some(ExtractedUiKind::GestuUi)
+        }
+        "gestu-widget" | "gestu_widget" | "live-widget" | "live_widget" => {
+            Some(ExtractedUiKind::GestuWidget)
+        }
+        "gestu-art" | "gestu_art" => Some(ExtractedUiKind::GestuArt),
+        _ => None,
+    }
+}
+
+/// Strips an outer wrapping markdown code fence (` ``` `, ` ```` `, `~~~`, etc., `\n` or `\r\n`)
+/// if a model accidentally nested a fence inside a `gestu-ui` or `gestu-widget` block.
+pub(crate) fn strip_wrapping_fence(s: &str) -> &str {
+    let mut cur = s.trim();
+    for _ in 0..2 {
+        let Some(first_ch) = cur.chars().next() else {
+            break;
+        };
+        if first_ch != '`' && first_ch != '~' {
+            break;
+        }
+        let open_len = cur.chars().take_while(|&c| c == first_ch).count();
+        if open_len < 3 {
+            break;
+        }
+        let after_open = &cur[open_len..];
+        let Some(nl_pos) = after_open.find('\n') else {
+            break;
+        };
+        let info = after_open[..nl_pos].trim_end_matches('\r');
+        if first_ch == '`' && info.contains('`') {
+            break;
+        }
+        let mut inner = &after_open[nl_pos + 1..];
+        let trimmed_end = inner.trim_end();
+        if let Some(last_line_start) = trimmed_end.rfind('\n').map(|i| i + 1).or(Some(0)) {
+            let last_line = trimmed_end[last_line_start..].trim();
+            let close_len = last_line.chars().take_while(|&c| c == first_ch).count();
+            if close_len >= open_len && last_line[close_len..].trim().is_empty() {
+                inner = trimmed_end[..last_line_start].trim_end_matches(['\r', '\n']);
+            }
+        }
+        cur = inner.trim();
+    }
+    cur
+}
+
+fn looks_like_widget_spec(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') || trimmed.contains("<script") {
+        return false;
+    }
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+        if obj.contains_key("children")
+            || obj.contains_key("type")
+            || obj.contains_key("component")
+            || obj.contains_key("kind")
+            || obj.contains_key("node")
+        {
+            return false;
+        }
+        let has_inputs = obj
+            .get("inputs")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty() && arr.iter().any(Value::is_object));
+        let has_outputs = obj
+            .get("outputs")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let has_chart = obj.get("chart").is_some_and(Value::is_object);
+        let has_ask = obj
+            .get("ask")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        return (has_inputs && (has_outputs || has_chart || has_ask))
+            || (has_outputs && has_chart);
+    }
+    // Truncated or slightly malformed widget spec JSON inside a mislabeled ```json block.
+    trimmed.contains("\"inputs\"")
+        && (trimmed.contains("\"outputs\"") || trimmed.contains("\"chart\""))
+        && !trimmed.contains("\"children\"")
+        && !trimmed.contains("\"type\":\"card\"")
+        && !trimmed.contains("\"type\": \"card\"")
+        && !trimmed.contains("\"type\":\"column\"")
+        && !trimmed.contains("\"type\": \"column\"")
+}
+
+fn value_looks_like_gestu_ui(val: &Value) -> bool {
+    match val {
+        Value::Object(obj) => {
+            if let Some(t) = obj
+                .get("type")
+                .or_else(|| obj.get("component"))
+                .or_else(|| obj.get("kind"))
+                .and_then(Value::as_str)
+            {
+                let lower = t.trim().to_ascii_lowercase();
+                return match lower.as_str() {
+                    "column" | "row" | "card" | "box" | "vstack" | "hstack" | "grid" => {
+                        obj.contains_key("children") || obj.contains_key("title")
+                    }
+                    "choice" | "radio_group" => obj.contains_key("options"),
+                    "chip_group" => obj.contains_key("chips"),
+                    "tabs" => obj.contains_key("tabs"),
+                    "accordion" => obj.contains_key("children") && obj.contains_key("title"),
+                    "table" => {
+                        (obj.contains_key("headers") || obj.contains_key("columns"))
+                            && obj.contains_key("rows")
+                    }
+                    "chart" => {
+                        (obj.contains_key("labels") && obj.contains_key("values"))
+                            || obj.contains_key("data")
+                    }
+                    "alert" => obj.contains_key("message") && obj.contains_key("severity"),
+                    "list" => obj.contains_key("items"),
+                    "stat" => obj.contains_key("label") && obj.contains_key("value"),
+                    "button" => obj.contains_key("label") && obj.contains_key("action"),
+                    "slider" => obj.contains_key("min") && obj.contains_key("max"),
+                    "select" => obj.contains_key("options") && obj.contains_key("id"),
+                    "text_input" => {
+                        obj.contains_key("id")
+                            && (obj.contains_key("placeholder") || obj.contains_key("label"))
+                    }
+                    "checkbox" | "switch" => {
+                        obj.contains_key("id")
+                            && obj.contains_key("label")
+                            && obj.contains_key("checked")
+                    }
+                    "countdown" => obj.contains_key("seconds"),
+                    "progress" => obj.contains_key("value") && obj.contains_key("label"),
+                    _ => false,
+                };
+            }
+            for wrapper in ["components", "children"] {
+                if let Some(arr) = obj.get(wrapper).and_then(Value::as_array)
+                    && arr.first().is_some_and(value_looks_like_gestu_ui)
+                {
+                    return true;
+                }
+            }
+            for wrapper in ["ui", "card"] {
+                if let Some(inner) = obj.get(wrapper)
+                    && value_looks_like_gestu_ui(inner)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(arr) => arr.first().is_some_and(value_looks_like_gestu_ui),
+        _ => false,
+    }
+}
+
+fn looks_like_gestu_ui_json(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (!trimmed.starts_with('{') && !trimmed.starts_with('[')) {
+        return false;
+    }
+    if looks_like_widget_spec(trimmed) {
+        return false;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return value_looks_like_gestu_ui(&val);
+    }
+    // Check NDJSON (first non-empty line).
+    if let Some(first_line) = trimmed.lines().map(str::trim).find(|l| !l.is_empty())
+        && first_line.len() < trimmed.len()
+        && let Ok(val) = serde_json::from_str::<Value>(first_line)
+        && value_looks_like_gestu_ui(&val)
+    {
+        return true;
+    }
+    // Lenient structural heuristic for malformed/truncated Gestu-UI JSON in ```json fences
+    // (e.g. missing closing bracket or stray quote on a local model's choice card).
+    let has_type_key = trimmed.contains("\"type\"") || trimmed.contains("\"component\"");
+    if !has_type_key {
+        return false;
+    }
+    let has_ui_type = [
+        "\"column\"",
+        "\"row\"",
+        "\"card\"",
+        "\"vstack\"",
+        "\"hstack\"",
+        "\"grid\"",
+        "\"choice\"",
+        "\"chip_group\"",
+        "\"radio_group\"",
+        "\"text_input\"",
+        "\"accordion\"",
+        "\"tabs\"",
+        "\"countdown\"",
+    ]
+    .iter()
+    .any(|tok| trimmed.contains(tok));
+    let has_ui_prop = [
+        "\"children\"",
+        "\"options\"",
+        "\"confirmLabel\"",
+        "\"collectFrom\"",
+        "\"placeholder\"",
+        "\"headers\"",
+        "\"severity\"",
+        "\"chips\"",
+        "\"tabs\"",
+        "\"items\"",
+    ]
+    .iter()
+    .any(|tok| trimmed.contains(tok));
+    has_ui_type && has_ui_prop
+}
+
+fn looks_like_gestu_widget_html(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("gestu.state(")
+        || lower.contains("gestu.send(")
+        || lower.contains("gestu.ask(")
+        || lower.contains("data-bind=")
+}
+
+fn classify_extracted_block(
+    target_lang: &str,
+    target_kind: Option<ExtractedUiKind>,
+    block_lang: &str,
+    body: &str,
+) -> Option<bool> {
+    if let Some(kind) = target_kind {
+        if classify_ui_fence_lang(block_lang) == Some(kind) {
+            return Some(false);
+        }
+        let lower_lang = block_lang.to_ascii_lowercase();
+        if matches!(lower_lang.as_str(), "" | "json" | "jsonc" | "json5" | "ndjson") {
+            let unwrapped = strip_wrapping_fence(body);
+            match kind {
+                ExtractedUiKind::GestuWidget if looks_like_widget_spec(unwrapped) => {
+                    return Some(true);
+                }
+                ExtractedUiKind::GestuUi if looks_like_gestu_ui_json(unwrapped) => {
+                    return Some(true);
+                }
+                _ => {}
+            }
+        } else if matches!(lower_lang.as_str(), "html" | "htm" | "xhtml")
+            && kind == ExtractedUiKind::GestuWidget
+            && looks_like_gestu_widget_html(body)
+        {
+            return Some(true);
+        }
+        None
+    } else if block_lang.eq_ignore_ascii_case(target_lang) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Extracts fenced code blocks matching `target_lang` (including UI aliases, mislabeled
+/// `json`/`html` UI blocks, nested 4+ backtick / tilde fences, and EOF-unclosed truncated blocks).
+pub fn extract_fenced_blocks_detailed(
+    markdown: &str,
+    target_lang: &str,
+) -> Vec<ExtractedFencedBlock> {
+    struct OpenFence {
+        ch: char,
+        len: usize,
+        lang: String,
+        buf: String,
+    }
+
+    let target_kind = classify_ui_fence_lang(target_lang);
     let mut blocks = Vec::new();
-    let mut in_target = false;
-    let mut fence_ch = '`';
-    let mut fence_len = 0usize;
-    let mut buf = String::new();
+    let mut open: Option<OpenFence> = None;
 
     for line in markdown.lines() {
         let trimmed = line.trim_start();
-        if in_target {
-            let close_count = trimmed.chars().take_while(|&c| c == fence_ch).count();
-            if close_count >= fence_len && trimmed[close_count..].trim().is_empty() {
-                blocks.push(std::mem::take(&mut buf));
-                in_target = false;
+        if let Some(ref mut cur) = open {
+            let close_count = trimmed.chars().take_while(|&c| c == cur.ch).count();
+            if close_count >= cur.len && trimmed[close_count..].trim().is_empty() {
+                let finished = open.take().unwrap();
+                if let Some(auto_detected) = classify_extracted_block(
+                    target_lang,
+                    target_kind,
+                    &finished.lang,
+                    &finished.buf,
+                ) {
+                    blocks.push(ExtractedFencedBlock {
+                        content: finished.buf,
+                        lang: finished.lang,
+                        closed: true,
+                        auto_detected,
+                    });
+                }
             } else {
-                buf.push_str(line);
-                buf.push('\n');
+                cur.buf.push_str(line);
+                cur.buf.push('\n');
             }
         } else if let Some(ch) = trimmed.chars().next()
             && (ch == '`' || ch == '~')
@@ -408,51 +714,187 @@ pub fn extract_fenced_blocks(markdown: &str, target_lang: &str) -> Vec<String> {
             let count = trimmed.chars().take_while(|&c| c == ch).count();
             if count >= 3 {
                 let info = trimmed[count..].trim();
-                let lang = info.split_whitespace().next().unwrap_or("");
-                if lang.eq_ignore_ascii_case(target_lang) {
-                    in_target = true;
-                    fence_ch = ch;
-                    fence_len = count;
-                    buf.clear();
+                // CommonMark forbids backticks in a backtick fence info string (guards inline code).
+                if ch == '`' && info.contains('`') {
+                    continue;
                 }
+                let lang = info
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| matches!(c, '`' | '~' | ',' | ';'))
+                    .to_ascii_lowercase();
+                open = Some(OpenFence {
+                    ch,
+                    len: count,
+                    lang,
+                    buf: String::new(),
+                });
             }
         }
     }
+
+    // Capture EOF-unclosed fence (e.g. truncated by max_tokens) so callers can diagnose truncation.
+    if let Some(unclosed) = open
+        && !unclosed.buf.trim().is_empty()
+        && let Some(auto_detected) =
+            classify_extracted_block(target_lang, target_kind, &unclosed.lang, &unclosed.buf)
+    {
+        blocks.push(ExtractedFencedBlock {
+            content: unclosed.buf,
+            lang: unclosed.lang,
+            closed: false,
+            auto_detected,
+        });
+    }
+
     blocks
 }
 
-fn append_feedback_slot(slot: &RwLock<Option<String>>, entry: &str) {
-    let trimmed = entry.trim();
-    if trimmed.is_empty() {
-        return;
+/// Extracts fenced code blocks matching `target_lang` (case-insensitive, plus UI aliases and
+/// mislabeled UI `json`/`html` auto-detection) from markdown text.
+pub fn extract_fenced_blocks(markdown: &str, target_lang: &str) -> Vec<String> {
+    extract_fenced_blocks_detailed(markdown, target_lang)
+        .into_iter()
+        .map(|b| b.content)
+        .collect()
+}
+
+/// Validates one extracted `gestu-ui` block and returns a concrete, actionable diagnostic for the
+/// model's next turn (or `None` when clean).
+pub(crate) fn diagnose_gestu_ui_block(block: &ExtractedFencedBlock) -> Option<String> {
+    let unwrapped = strip_wrapping_fence(&block.content).trim();
+    let parsed = crate::ui::dynamic_ui::parse_gestu_ui(unwrapped);
+    if parsed.is_some() {
+        let mut notes = Vec::new();
+        if !block.closed {
+            notes.push(
+                "- A `gestu-ui` block was missing its closing ``` fence (truncated at EOF). Always close every ```gestu-ui fence.".to_string(),
+            );
+        }
+        if block.auto_detected {
+            let used = if block.lang.is_empty() {
+                "plain code fence".to_string()
+            } else {
+                format!("```{}", block.lang)
+            };
+            notes.push(format!(
+                "- Used {used} instead of ```gestu-ui for an interactive UI card. Always use ```gestu-ui (never ```json)."
+            ));
+        }
+        return (!notes.is_empty()).then(|| notes.join("\n"));
     }
-    let mut guard = write_recover(&slot);
-    match guard.as_mut() {
-        Some(existing) => {
+
+    let mut msg = match serde_json::from_str::<Value>(unwrapped) {
+        Err(err) => {
+            if !block.closed {
+                format!(
+                    "- A `gestu-ui` block was truncated before its closing fence (unclosed fence at EOF) and failed JSON parsing at line {}, col {}: {err}. Keep the layout more compact so the closing ``` fence fits.",
+                    err.line(),
+                    err.column()
+                )
+            } else {
+                format!(
+                    "- A `gestu-ui` block failed JSON parsing at line {}, col {}: {err}.",
+                    err.line(),
+                    err.column()
+                )
+            }
+        }
+        Ok(val) => {
+            if looks_like_widget_spec(unwrapped) {
+                "- A `gestu-ui` block contained a `gestu-widget` calculator/chart spec (`inputs`/`outputs`/`chart`). Emit calculators and live charts inside a ```gestu-widget fence instead.".to_string()
+            } else if let Some(node_type) = val.get("type").and_then(Value::as_str) {
+                format!(
+                    "- A `gestu-ui` block used unrecognized root node type `{node_type}`. Use a valid root container such as `column`, `row`, or `card`."
+                )
+            } else {
+                "- A `gestu-ui` block contained valid JSON but lacked a recognized Gestu-UI root object (missing a `\"type\"` field such as `\"column\"` or `\"card\"`).".to_string()
+            }
+        }
+    };
+    if block.auto_detected {
+        msg.push_str(" Always use ```gestu-ui (never ```json).");
+    }
+    Some(msg)
+}
+
+const MAX_FEEDBACK_CONVERSATIONS: usize = 64;
+const MAX_FEEDBACK_BYTES_PER_CONV: usize = 2_000;
+
+/// Bounded per-conversation one-shot feedback map keyed by `conv_id`.
+/// Isolates UI/widget diagnostics across parallel conversations and evicts the oldest
+/// conversation when more than [`MAX_FEEDBACK_CONVERSATIONS`] accumulate.
+#[derive(Default)]
+pub struct ConversationFeedbackMap {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl ConversationFeedbackMap {
+    pub fn append(&mut self, conv_id: &str, entry: &str) {
+        let trimmed = entry.trim();
+        if conv_id.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(conv_id) {
             if !existing.contains(trimmed) {
                 existing.push('\n');
                 existing.push_str(trimmed);
-                if existing.len() > 2_000 {
-                    let mut cut = 2_000;
-                    while !existing.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    existing.truncate(cut);
-                }
+                truncate_utf8(existing, MAX_FEEDBACK_BYTES_PER_CONV);
             }
+            return;
         }
-        None => {
-            let mut s = trimmed.to_string();
-            if s.len() > 2_000 {
-                let mut cut = 2_000;
-                while !s.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                s.truncate(cut);
-            }
-            *guard = Some(s);
+        while self.entries.len() >= MAX_FEEDBACK_CONVERSATIONS {
+            let Some(oldest) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            self.entries.remove(&oldest);
         }
+        let mut s = trimmed.to_string();
+        truncate_utf8(&mut s, MAX_FEEDBACK_BYTES_PER_CONV);
+        self.entries.insert(conv_id.to_string(), s);
+        self.order.push_back(conv_id.to_string());
     }
+
+    pub fn take(&mut self, conv_id: &str) -> Option<String> {
+        let val = self.entries.remove(conv_id);
+        if val.is_some() {
+            self.order.retain(|id| id != conv_id);
+        }
+        val
+    }
+
+    #[allow(dead_code)]
+    pub fn clear(&mut self, conv_id: &str) {
+        let _ = self.take(conv_id);
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn truncate_utf8(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut cut = max_bytes;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+}
+
+/// Resolves effective `(dynamic_ui, vector_art)` prompt flags.
+/// Hands-free/live voice mode (`voice_mode == true`) disables interactive UI blocks so spoken
+/// replies stay natural prose (regular text chat with `read_replies_aloud` has `voice_mode == false`
+/// and keeps interactive UI unaffected).
+fn chat_ui_flags(chat_ui: bool, voice_mode: bool, vector_art_setting: bool) -> (bool, bool) {
+    let dynamic_ui = chat_ui && !voice_mode;
+    let vector_art = dynamic_ui && vector_art_setting;
+    (dynamic_ui, vector_art)
 }
 
 /// Silent startup update checks run at most once per 24h.
@@ -822,13 +1264,15 @@ pub struct AppController {
     /// Monotonic epoch bumped whenever speech starts or stops so in-flight narrator rewrites and
     /// playback loops abort instantaneously on Stop / barge-in / Escape.
     pub speech_epoch: watch::Sender<u64>,
-    /// Parse/validation issues from the previous assistant `gestu-ui` layout (consumed next turn).
-    pub last_ui_issues: RwLock<Option<String>>,
+    /// Parse/validation issues from the previous assistant `gestu-ui` layout, isolated per
+    /// conversation ID (consumed on the next turn in that conversation).
+    pub last_ui_issues: RwLock<ConversationFeedbackMap>,
     /// S30: latest conversation-store failure, rendered as a Chat banner.
     /// Separate from last_ui_issues (which feeds the LLM prompt).
     pub last_db_issue: RwLock<Option<String>>,
-    /// Sanitizer findings or runtime script errors from the previous live widget (consumed next turn).
-    pub last_widget_report: RwLock<Option<String>>,
+    /// Sanitizer findings or runtime script errors from the previous live widget, isolated per
+    /// conversation ID (consumed on the next turn in that conversation).
+    pub last_widget_report: RwLock<ConversationFeedbackMap>,
     tts_voices_cache: Arc<RwLock<Vec<String>>>,
     pub mcp_statuses: Arc<RwLock<HashMap<String, McpServerStatus>>>,
     geometry_debouncer: Mutex<GeometryDebouncer>,
@@ -1709,9 +2153,9 @@ impl AppController {
             dictation_partial: RwLock::new(String::new()),
             is_speaking_msg_id: RwLock::new(None),
             speech_epoch: watch::channel(0u64).0,
-            last_ui_issues: RwLock::new(None),
+            last_ui_issues: RwLock::new(ConversationFeedbackMap::default()),
             last_db_issue: RwLock::new(None),
-            last_widget_report: RwLock::new(None),
+            last_widget_report: RwLock::new(ConversationFeedbackMap::default()),
             tts_voices_cache: Arc::new(RwLock::new(Vec::new())),
             mcp_statuses: Arc::new(RwLock::new(HashMap::new())),
             geometry_debouncer: Mutex::new(GeometryDebouncer::default()),
@@ -2250,8 +2694,6 @@ impl AppController {
             Some(&prev_id),
             &fresh.id,
         );
-        *write_recover(&self.last_ui_issues) = None;
-        *write_recover(&self.last_widget_report) = None;
         if let Err(e) = create_result {
             self.report_db_error("create conversation", &e);
         }
@@ -2277,8 +2719,6 @@ impl AppController {
                 Some(&prev_id),
                 id,
             );
-            *write_recover(&self.last_ui_issues) = None;
-            *write_recover(&self.last_widget_report) = None;
             self.settings.set_current_conversation_id(id);
             *write_recover(&self.current_conversation_id) = id.to_string();
             *write_recover(&self.chat_messages) =
@@ -2317,8 +2757,14 @@ impl AppController {
         let _ = self.ui_tx.send(UiNotification::Refresh);
     }
 
+    #[allow(dead_code)]
     pub fn record_ui_issue(&self, issue: impl Into<String>) {
-        append_feedback_slot(&self.last_ui_issues, &issue.into());
+        let conv_id = read_recover(&self.current_conversation_id).clone();
+        self.record_ui_issue_for(&conv_id, issue);
+    }
+
+    pub fn record_ui_issue_for(&self, conv_id: &str, issue: impl Into<String>) {
+        write_recover(&self.last_ui_issues).append(conv_id, &issue.into());
     }
 
     /// S23: surface a conversation-store write/read failure instead of
@@ -2340,7 +2786,12 @@ impl AppController {
     }
 
     pub fn record_widget_report(&self, report: impl Into<String>) {
-        append_feedback_slot(&self.last_widget_report, &report.into());
+        let conv_id = read_recover(&self.current_conversation_id).clone();
+        self.record_widget_report_for(&conv_id, report);
+    }
+
+    pub fn record_widget_report_for(&self, conv_id: &str, report: impl Into<String>) {
+        write_recover(&self.last_widget_report).append(conv_id, &report.into());
     }
 
     /// S17: targeted cache refresh for one conversation (replaces the
@@ -3878,8 +4329,6 @@ impl AppController {
             Some(&cur_id),
             &new_id,
         );
-        *write_recover(&self.last_ui_issues) = None;
-        *write_recover(&self.last_widget_report) = None;
         if let Err(e) = branch_result {
             self.report_db_error("create branched conversation", &e);
         }
@@ -4193,35 +4642,60 @@ impl AppController {
                                             && msg.tool_calls().is_empty();
                                         if is_final_assistant {
                                             let body = msg.text();
-                                            for ui_code in extract_fenced_blocks(&body, "gestu-ui") {
-                                                if crate::ui::dynamic_ui::parse_gestu_ui(&ui_code)
-                                                    .is_none()
+                                            for ui_block in
+                                                extract_fenced_blocks_detailed(&body, "gestu-ui")
+                                            {
+                                                if let Some(issue) =
+                                                    diagnose_gestu_ui_block(&ui_block)
                                                 {
-                                                    this_ev.record_ui_issue(
-                                                        "- A `gestu-ui` block failed to parse as valid JSON/NDJSON UI layout.",
-                                                    );
+                                                    this_ev.record_ui_issue_for(&conv_id, issue);
                                                 }
                                             }
-                                            for widget_code in
-                                                extract_fenced_blocks(&body, "gestu-widget")
-                                            {
-                                                let trimmed_widget = widget_code.trim();
-                                                if crate::widget_spec::is_spec(trimmed_widget)
-                                                    && let Err(err) =
-                                                        crate::widget_spec::expand(trimmed_widget)
-                                                {
-                                                    this_ev.record_widget_report(format!(
-                                                        "- JSON widget spec error: {err}"
-                                                    ));
+                                            for widget_block in extract_fenced_blocks_detailed(
+                                                &body,
+                                                "gestu-widget",
+                                            ) {
+                                                if !widget_block.closed {
+                                                    this_ev.record_widget_report_for(
+                                                        &conv_id,
+                                                        "- A `gestu-widget` block was truncated before its closing fence (unclosed code fence). Keep widgets compact so the full document completes.",
+                                                    );
                                                 }
-                                                let sanitized =
-                                                    crate::live_widget::sanitize(&widget_code);
+                                                if widget_block.auto_detected {
+                                                    let used = if widget_block.lang.is_empty() {
+                                                        "plain code fence".to_string()
+                                                    } else {
+                                                        format!("```{}", widget_block.lang)
+                                                    };
+                                                    this_ev.record_widget_report_for(
+                                                        &conv_id,
+                                                        format!(
+                                                            "- Used {used} instead of ```gestu-widget for a live widget. Always use ```gestu-widget."
+                                                        ),
+                                                    );
+                                                }
+                                                let unwrapped_widget =
+                                                    strip_wrapping_fence(&widget_block.content)
+                                                        .trim();
+                                                if crate::widget_spec::is_spec(unwrapped_widget)
+                                                    && let Err(err) =
+                                                        crate::widget_spec::expand(unwrapped_widget)
+                                                {
+                                                    this_ev.record_widget_report_for(
+                                                        &conv_id,
+                                                        format!("- JSON widget spec error: {err}"),
+                                                    );
+                                                }
+                                                let sanitized = crate::live_widget::sanitize(
+                                                    &widget_block.content,
+                                                );
                                                 if let Some(report) =
                                                     crate::live_widget::format_findings_report(
                                                         &sanitized.findings,
                                                     )
                                                 {
-                                                    this_ev.record_widget_report(report);
+                                                    this_ev
+                                                        .record_widget_report_for(&conv_id, report);
                                                 }
                                             }
                                         }
@@ -4508,11 +4982,16 @@ impl AppController {
                 history_snapshot
             };
 
-            // Attach one-shot UI/widget error feedback and newly triggered skills to the trailing
-            // user message in the transient request seed rather than mutating the pinned system
-            // prompt, preserving KV prefix cache across the entire prior conversation.
+            // Attach one-shot UI/widget error feedback (scoped strictly to this conversation) and
+            // newly triggered skills to the trailing user message in the transient request seed
+            // rather than mutating the pinned system prompt, preserving KV prefix cache across the
+            // entire prior conversation.
+            let voice_only_turn = this.voice_mode()
+                && *read_recover(&this.current_conversation_id) == conv_id_done;
             if let Some(ref pinned_sp) = sys_prompt
                 && let Some(tail_note) = this.take_ephemeral_turn_tail_notes(
+                    &conv_id_done,
+                    !voice_only_turn,
                     last_user_text.as_deref(),
                     is_local_turn,
                     pinned_sp,
@@ -4796,7 +5275,10 @@ impl AppController {
         use std::hash::{Hash, Hasher};
 
         let is_local = gestu_llm::catalog::is_local_endpoint(&active.service, &active.credentials);
-        let voice_mode = self.voice_mode();
+        let voice_mode =
+            self.voice_mode() && *read_recover(&self.current_conversation_id) == conv_id;
+        let (dynamic_ui, vector_art) =
+            chat_ui_flags(true, voice_mode, self.settings.vector_art_enabled());
         let (_, loaded) = self.registry.catalog_sections_for(is_local);
         let active_ws = self.harness.workspace_root();
         let workspace_path = active_ws.is_dir().then_some(active_ws);
@@ -4822,8 +5304,8 @@ impl AppController {
             model_id: active.credentials.model_id.clone(),
             is_local,
             voice_mode,
-            dynamic_ui: true,
-            vector_art: self.settings.vector_art_enabled(),
+            dynamic_ui,
+            vector_art,
             memory_enabled: self.settings.is_memory_enabled(),
             memory_writes_enabled: self.settings.is_memory_writes_enabled(),
             scheduling_enabled: self.settings.is_scheduling_enabled(),
@@ -4843,6 +5325,8 @@ impl AppController {
         let built = self.build_system_prompt_with_context_inner(
             active,
             true,
+            voice_mode,
+            Some(conv_id),
             None,
             first_user_prompt,
             false,
@@ -4859,32 +5343,36 @@ impl AppController {
 
     fn take_ephemeral_turn_tail_notes(
         &self,
+        conv_id: &str,
+        include_ui_feedback: bool,
         last_user_prompt: Option<&str>,
         is_local: bool,
         pinned_sys_prompt: &str,
     ) -> Option<String> {
         let mut sections: Vec<String> = Vec::new();
-        if let Some(issues) = write_recover(&self.last_ui_issues).take()
-            && !issues.trim().is_empty()
-        {
-            sections.push(format!(
-                "## UI Issues In Your Last Layout\n\
+        if include_ui_feedback {
+            if let Some(issues) = write_recover(&self.last_ui_issues).take(conv_id)
+                && !issues.trim().is_empty()
+            {
+                sections.push(format!(
+                    "## UI Issues In Your Last Layout\n\
 Parts of the gestu-ui you produced did not render as intended:\n\
 {}\n\
 Fix these in your next layout, and do not repeat them.",
-                issues.trim()
-            ));
-        }
-        if let Some(report) = write_recover(&self.last_widget_report).take()
-            && !report.trim().is_empty()
-        {
-            sections.push(format!(
-                "## Live Widget Report For Your Last Answer\n\
+                    issues.trim()
+                ));
+            }
+            if let Some(report) = write_recover(&self.last_widget_report).take(conv_id)
+                && !report.trim().is_empty()
+            {
+                sections.push(format!(
+                    "## Live Widget Report For Your Last Answer\n\
 Your last live widget did not run as you wrote it:\n\
 {}\n\
 Fix these in your next widget, and do not repeat them.",
-                report.trim()
-            ));
+                    report.trim()
+                ));
+            }
         }
         if let Some(prompt) = last_user_prompt.map(str::trim).filter(|s| !s.is_empty()) {
             let active_ws = self.harness.workspace_root();
@@ -4917,6 +5405,7 @@ Fix these in your next widget, and do not repeat them.",
         [
             "desktop_observe",
             "desktop_act",
+            "desktop_list_apps",
             "desktop_list_windows",
             "desktop_window",
             "desktop_launch_app",
@@ -4932,12 +5421,13 @@ Fix these in your next widget, and do not repeat them.",
 
     /// Returns a compact, fast (~<1ms) `[Desktop State]` footer for transient user-turn
     /// injection (never appended to the system prompt, keeping KV prefix caches intact).
+    /// Also drains any one-shot external-activity notice from `gestu_tools::input_watch`.
     fn format_desktop_state_for_model(&self) -> Option<String> {
         if !self.has_desktop_tools_enabled() {
             return None;
         }
         let (title, process) = foreground_window_summary();
-        Some(format_desktop_state_note(
+        Some(gestu_tools::desktop_control::format_desktop_state_footer(
             &title,
             &process,
             current_process_is_elevated(),
@@ -4951,9 +5441,12 @@ Fix these in your next widget, and do not repeat them.",
         workspace_override: Option<&Path>,
         user_prompt: Option<&str>,
     ) -> String {
+        let conv_id = chat_ui.then(|| read_recover(&self.current_conversation_id).clone());
         self.build_system_prompt_with_context_inner(
             active,
             chat_ui,
+            chat_ui && self.voice_mode(),
+            conv_id.as_deref(),
             workspace_override,
             user_prompt,
             true,
@@ -4964,6 +5457,8 @@ Fix these in your next widget, and do not repeat them.",
         &self,
         active: &ProviderCandidate,
         chat_ui: bool,
+        voice_only: bool,
+        conv_id: Option<&str>,
         workspace_override: Option<&Path>,
         user_prompt: Option<&str>,
         include_ephemeral_ui_reports: bool,
@@ -5002,13 +5497,15 @@ Fix these in your next widget, and do not repeat them.",
             .map(|a| a.email)
             .filter(|e| !e.trim().is_empty())
             .collect();
-        let last_ui_issues = if chat_ui && include_ephemeral_ui_reports {
-            write_recover(&self.last_ui_issues).take()
+        let (effective_dynamic_ui, effective_vector_art) =
+            chat_ui_flags(chat_ui, voice_only, self.settings.vector_art_enabled());
+        let last_ui_issues = if effective_dynamic_ui && include_ephemeral_ui_reports {
+            conv_id.and_then(|id| write_recover(&self.last_ui_issues).take(id))
         } else {
             None
         };
-        let last_widget_report = if chat_ui && include_ephemeral_ui_reports {
-            write_recover(&self.last_widget_report).take()
+        let last_widget_report = if effective_dynamic_ui && include_ephemeral_ui_reports {
+            conv_id.and_then(|id| write_recover(&self.last_widget_report).take(id))
         } else {
             None
         };
@@ -5050,8 +5547,8 @@ Fix these in your next widget, and do not repeat them.",
             loaded_tools_section: loaded.as_deref(),
             pinned_notes: (!notes.trim().is_empty()).then_some(notes.as_str()),
             runtime: Some(&rt),
-            dynamic_ui: chat_ui,
-            vector_art: chat_ui && self.settings.vector_art_enabled(),
+            dynamic_ui: effective_dynamic_ui,
+            vector_art: effective_vector_art,
             email_accounts,
             last_ui_issues,
             last_widget_report,
@@ -5061,12 +5558,12 @@ Fix these in your next widget, and do not repeat them.",
             workspace_hint: workspace_hint.as_deref(),
         });
 
-        if chat_ui && self.voice_mode() {
+        if chat_ui && voice_only {
             prompt.push_str("\n\n## Active Voice Conversation\n");
             prompt.push_str(
                 "The user is speaking with you live in voice chat mode and will hear your reply spoken aloud by an on-device voice synthesizer. \
                  Lead with the answer. Speak naturally. Honor a requested short reply exactly. For a simple click and acknowledgment, use finish:true. \
-                 Avoid bullet lists, markdown tables, em dashes, tildes, or raw code/file paths unless the user specifically asks to display them on screen (and if you show code or a table on screen, open with a brief spoken summary in plain English).",
+                 Reply in natural spoken prose only — do not emit `gestu-ui`, `gestu-widget`, or `gestu-art` blocks, bullet lists, markdown tables, em dashes, tildes, or raw code/file paths unless the user specifically asks to display them on screen (and if you show code or a table on screen, open with a brief spoken summary in plain English).",
             );
         }
 
@@ -9275,15 +9772,160 @@ mod tests {
         let sanitized = crate::live_widget::sanitize(&widgets[0]);
         assert!(crate::live_widget::format_findings_report(&sanitized.findings).is_some());
 
-        let slot = RwLock::new(None);
-        append_feedback_slot(&slot, "- Issue A");
-        append_feedback_slot(&slot, "- Issue A");
-        append_feedback_slot(&slot, "- Issue B");
+        let mut map = ConversationFeedbackMap::default();
+        map.append("conv-a", "- Issue A");
+        map.append("conv-a", "- Issue A");
+        map.append("conv-a", "- Issue B");
+        map.append("conv-b", "- Issue C");
         assert_eq!(
-            slot.write().unwrap().take().as_deref(),
+            map.take("conv-a").as_deref(),
             Some("- Issue A\n- Issue B")
         );
-        assert_eq!(slot.read().unwrap().as_deref(), None);
+        assert_eq!(map.take("conv-a"), None);
+        // Conversation B's feedback is completely isolated from A.
+        assert_eq!(map.take("conv-b").as_deref(), Some("- Issue C"));
+        assert_eq!(map.take("conv-b"), None);
+    }
+
+    #[test]
+    fn extract_fenced_blocks_supports_aliases_nested_fences_truncation_and_auto_detection() {
+        // 1. Aliases and multi-token info strings (`gestu-ui json`, `interactive_ui`, `live-widget`, `gestu_art`).
+        let alias_md = "\
+```gestu-ui json
+{\"type\":\"card\",\"title\":\"A\",\"children\":[]}
+```
+```interactive_ui
+{\"type\":\"card\",\"title\":\"B\",\"children\":[]}
+```
+```gestu_ui
+{\"type\":\"card\",\"title\":\"C\",\"children\":[]}
+```
+```live-widget html
+<div>ok</div>
+```
+```gestu_art
+<svg viewBox=\"0 0 10 10\"><title>T</title></svg>
+```
+";
+        assert_eq!(extract_fenced_blocks(alias_md, "gestu-ui").len(), 3);
+        assert_eq!(extract_fenced_blocks(alias_md, "gestu-widget").len(), 1);
+        assert_eq!(extract_fenced_blocks(alias_md, "gestu-art").len(), 1);
+
+        // 2. 4-backtick block containing inner triple-backtick fences must NOT split prematurely.
+        let nested_md = "\
+````gestu-widget
+<pre>
+```js
+const x = 1;
+```
+</pre>
+````
+````markdown
+Example only (must be ignored):
+```gestu-ui
+{\"type\":\"card\",\"children\":[]}
+```
+````
+";
+        let nested_widgets = extract_fenced_blocks_detailed(nested_md, "gestu-widget");
+        assert_eq!(nested_widgets.len(), 1);
+        assert!(nested_widgets[0].closed);
+        assert!(nested_widgets[0].content.contains("const x = 1;"));
+        assert!(nested_widgets[0].content.contains("</pre>"));
+        // The gestu-ui fence inside an outer 4-backtick markdown block must NOT be extracted.
+        assert!(extract_fenced_blocks(nested_md, "gestu-ui").is_empty());
+
+        // 3. EOF-unclosed truncated fence is captured with closed == false and concrete diagnostic.
+        let truncated_md = "Here is your card:\n```gestu-ui\n{\"type\":\"column\",\"children\":[{\"type\":\"card\"";
+        let truncated = extract_fenced_blocks_detailed(truncated_md, "gestu-ui");
+        assert_eq!(truncated.len(), 1);
+        assert!(!truncated[0].closed);
+        let diag = diagnose_gestu_ui_block(&truncated[0]).expect("truncation diagnostic");
+        assert!(diag.contains("truncated"));
+
+        // 4. Mislabeled ```json blocks containing Gestu-UI or widget specs are auto-detected,
+        //    while ordinary JSON config blocks are ignored.
+        let mislabeled_md = "\
+```json
+{\"type\":\"column\",\"children\":[{\"type\":\"card\",\"children\":[{\"type\":\"choice\",\"id\":\"p\",\"options\":[{\"label\":\"A\",\"value\":\"a\"}]}]}]}
+```
+```json
+{\"title\":\"Savings\",\"inputs\":[{\"id\":\"r\",\"label\":\"Rate\",\"max\":10,\"value\":5}],\"outputs\":[{\"label\":\"Out\",\"formula\":\"r*2\"}]}
+```
+```json
+{\"host\":\"localhost\",\"port\":8080}
+```
+```html
+<input type=\"range\" data-bind=\"rate\"><script>Gestu.state({rate:5});</script>
+```
+```html
+<div class=\"plain\">Hello world</div>
+```
+";
+        let auto_ui = extract_fenced_blocks_detailed(mislabeled_md, "gestu-ui");
+        assert_eq!(auto_ui.len(), 1);
+        assert!(auto_ui[0].auto_detected);
+        assert_eq!(auto_ui[0].lang, "json");
+        let ui_tip = diagnose_gestu_ui_block(&auto_ui[0]).expect("should warn against ```json");
+        assert!(ui_tip.contains("```gestu-ui"));
+
+        let auto_widgets = extract_fenced_blocks_detailed(mislabeled_md, "gestu-widget");
+        assert_eq!(auto_widgets.len(), 2);
+        assert!(auto_widgets.iter().all(|w| w.auto_detected));
+
+        // 4b. json5/xhtml aliases and strict widget-spec discrimination (bare {"chart":{}} ignored).
+        let extra_md = "\
+```json5
+{\"title\":\"Calc\",\"inputs\":[{\"id\":\"x\",\"max\":10,\"value\":2}],\"ask\":[\"Why?\"]}
+```
+```xhtml
+<button onclick=\"Gestu.ask('More')\">Ask</button>
+```
+```json
+{\"chart\":{\"foo\":1}}
+```
+";
+        assert_eq!(extract_fenced_blocks(extra_md, "gestu-widget").len(), 2);
+
+        // 5. strip_wrapping_fence unwraps nested ```json / ```` / ~~~ / CRLF before widget_spec::is_spec.
+        let wrapped_spec = "```json\r\n{\"inputs\":[{\"id\":\"x\",\"max\":10,\"value\":2}],\"outputs\":[{\"formula\":\"x*3\"}]}\r\n```";
+        assert!(crate::widget_spec::is_spec(strip_wrapping_fence(wrapped_spec)));
+        let tilde_spec = "~~~\n{\"inputs\":[{\"id\":\"x\",\"max\":10,\"value\":2}],\"outputs\":[{\"formula\":\"x*3\"}]}\n~~~";
+        assert!(crate::widget_spec::is_spec(strip_wrapping_fence(tilde_spec)));
+
+        // 6. Concrete JSON syntax error includes line & column numbers.
+        let bad_ui = ExtractedFencedBlock {
+            content: "{\n  \"type\": \"card\",\n  \"children\": [@@@\n}".into(),
+            lang: "gestu-ui".into(),
+            closed: true,
+            auto_detected: false,
+        };
+        let err_diag = diagnose_gestu_ui_block(&bad_ui).expect("parse error diagnostic");
+        assert!(err_diag.contains("line 3"), "got: {err_diag}");
+    }
+
+    #[test]
+    fn feedback_map_evicts_oldest_over_capacity_and_voice_mode_disables_dynamic_ui() {
+        let mut map = ConversationFeedbackMap::default();
+        for i in 0..(MAX_FEEDBACK_CONVERSATIONS + 5) {
+            map.append(&format!("conv-{i}"), &format!("- issue {i}"));
+        }
+        assert_eq!(map.len(), MAX_FEEDBACK_CONVERSATIONS);
+        // Oldest 5 entries evicted; newest preserved.
+        assert_eq!(map.take("conv-0"), None);
+        assert_eq!(map.take("conv-4"), None);
+        assert_eq!(map.take("conv-5").as_deref(), Some("- issue 5"));
+        assert_eq!(
+            map.take(&format!("conv-{}", MAX_FEEDBACK_CONVERSATIONS + 4))
+                .as_deref(),
+            Some(format!("- issue {}", MAX_FEEDBACK_CONVERSATIONS + 4).as_str())
+        );
+
+        // Voice mode disables dynamic_ui/vector_art; normal chat (including read_replies_aloud) keeps them.
+        assert_eq!(chat_ui_flags(true, true, true), (false, false));
+        assert_eq!(chat_ui_flags(true, false, true), (true, true));
+        assert_eq!(chat_ui_flags(true, false, false), (true, false));
+        assert_eq!(chat_ui_flags(false, false, true), (false, false));
     }
 
     /// S2b: dispatch preset resolution — task override wins when set,
@@ -9898,15 +10540,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
 
         // Compact [Desktop State] footer formatting & user-message tail append.
-        let note = format_desktop_state_note("Task Manager", "Taskmgr.exe", false);
+        let note = format_desktop_state_note("Task Manager", "Taskmgr.exe", false, None);
         assert!(note.starts_with("[Desktop State]\n"));
         assert!(note.contains("Task Manager"));
         assert!(note.contains("Taskmgr.exe"));
         assert!(note.contains("gestu_elevated: false"));
 
-        let elevated_note = format_desktop_state_note("", "explorer.exe", true);
+        let elevated_note = format_desktop_state_note("", "explorer.exe", true, None);
         assert!(elevated_note.contains("explorer.exe"));
         assert!(elevated_note.contains("gestu_elevated: true"));
+
+        let with_ext = format_desktop_state_note(
+            "Notepad",
+            "notepad.exe",
+            false,
+            Some("External user input interacted with watched window(s): \"Notepad\" (hwnd=0x42). Re-observe before relying on an earlier snapshot."),
+        );
+        assert!(with_ext.contains("External user input interacted with watched window(s):"));
+        assert!(with_ext.contains("Re-observe before relying on an earlier snapshot."));
 
         let mut msgs = vec![ChatMessage {
             id: "u1".into(),
@@ -9978,16 +10629,19 @@ fn extract_desktop_window_hint(content: &str) -> Option<String> {
         .map(|s| s.chars().take(80).collect())
 }
 
-fn format_desktop_state_note(fg_title: &str, fg_process: &str, gestu_elevated: bool) -> String {
-    let title = fg_title.trim();
-    let proc_name = fg_process.trim();
-    let fg_desc = match (title.is_empty(), proc_name.is_empty()) {
-        (false, false) => format!("\"{title}\" ({proc_name})"),
-        (false, true) => format!("\"{title}\""),
-        (true, false) => proc_name.to_string(),
-        (true, true) => "(none)".to_string(),
-    };
-    format!("[Desktop State]\nForeground window: {fg_desc} | gestu_elevated: {gestu_elevated}")
+#[cfg(test)]
+fn format_desktop_state_note(
+    fg_title: &str,
+    fg_process: &str,
+    gestu_elevated: bool,
+    external_activity_notice: Option<&str>,
+) -> String {
+    gestu_tools::desktop_control::format_desktop_state_note(
+        fg_title,
+        fg_process,
+        gestu_elevated,
+        external_activity_notice,
+    )
 }
 
 #[cfg(windows)]

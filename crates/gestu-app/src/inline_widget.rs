@@ -30,6 +30,16 @@ const MAX_HEIGHT: f32 = 900.0;
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(33);
 /// Widgets kept alive while hidden; older hidden ones are closed.
 const MAX_LIVE: usize = 6;
+/// Initial retry backoff after `create_widget` fails (doubles up to `FAILURE_BACKOFF_MAX`).
+const FAILURE_BACKOFF_BASE: Duration = Duration::from_secs(5);
+const FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(60);
+const MAX_FAILED_TRACKED: usize = 64;
+
+struct FailedWidget {
+    message: String,
+    failed_at: Instant,
+    attempts: u32,
+}
 
 /// Where one widget should be, in physical pixels relative to the owner's client area.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +65,8 @@ struct Pending {
 static PAGES: Mutex<Option<HashMap<String, Pending>>> = Mutex::new(None);
 /// Heights the widgets reported, by key (logical px).
 static HEIGHTS: Mutex<Option<HashMap<String, f32>>> = Mutex::new(None);
+/// Failed inline widget keys with backoff + concise error messages (prevents per-frame retries).
+static FAILED: Mutex<Option<HashMap<String, FailedWidget>>> = Mutex::new(None);
 /// Placements reported during the frame being drawn.
 static FRAME: Mutex<Vec<Placement>> = Mutex::new(Vec::new());
 /// What was last sent to the host, so an unchanged frame sends nothing.
@@ -90,11 +102,91 @@ pub fn debug_snapshot() -> serde_json::Value {
         .collect();
     let reported_heights: HashMap<String, f32> =
         lock_recover(&HEIGHTS).as_ref().cloned().unwrap_or_default();
+    let failed_widgets: HashMap<String, String> = lock_recover(&FAILED)
+        .as_ref()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.clone(), v.message.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     serde_json::json!({
         "visibleCount": placements.len(),
         "placements": placements,
         "reportedHeights": reported_heights,
+        "failedWidgets": failed_widgets,
     })
+}
+
+fn failure_backoff(attempts: u32) -> Duration {
+    let mult = 1u32
+        .checked_shl(attempts.saturating_sub(1).min(4))
+        .unwrap_or(16);
+    FAILURE_BACKOFF_BASE
+        .saturating_mul(mult)
+        .min(FAILURE_BACKOFF_MAX)
+}
+
+fn record_failure(key: &str, message: String) {
+    let clipped: String = message.trim().chars().take(200).collect();
+    let msg = if clipped.is_empty() {
+        "Inline WebView2 could not initialize.".to_string()
+    } else {
+        clipped
+    };
+    {
+        let mut guard = lock_recover(&FAILED);
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= MAX_FAILED_TRACKED && !map.contains_key(key) {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.failed_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        let now = Instant::now();
+        map.entry(key.to_string())
+            .and_modify(|e| {
+                e.message = msg.clone();
+                e.failed_at = now;
+                e.attempts = e.attempts.saturating_add(1);
+            })
+            .or_insert(FailedWidget {
+                message: msg,
+                failed_at: now,
+                attempts: 1,
+            });
+    }
+    if let Some(tx) = UI_TX.get() {
+        let _ = tx.send(UiNotification::Refresh);
+    }
+}
+
+fn clear_failure(key: &str) {
+    let removed = {
+        let mut guard = lock_recover(&FAILED);
+        guard.as_mut().and_then(|m| m.remove(key)).is_some()
+    };
+    if removed && let Some(tx) = UI_TX.get() {
+        let _ = tx.send(UiNotification::Refresh);
+    }
+}
+
+fn is_in_backoff(key: &str, now: Instant) -> bool {
+    let guard = lock_recover(&FAILED);
+    let Some(entry) = guard.as_ref().and_then(|m| m.get(key)) else {
+        return false;
+    };
+    now.saturating_duration_since(entry.failed_at) < failure_backoff(entry.attempts)
+}
+
+fn failure_state(key: &str, now: Instant) -> Option<(String, bool)> {
+    let guard = lock_recover(&FAILED);
+    let entry = guard.as_ref()?.get(key)?;
+    let in_backoff = now.saturating_duration_since(entry.failed_at) < failure_backoff(entry.attempts);
+    Some((entry.message.clone(), in_backoff))
 }
 
 /// A stable key for a widget in a given realm: a theme change rebuilds the widget in its colours.
@@ -195,8 +287,56 @@ pub fn report(
 
 /// The widget's box in the transcript. The live widget window is placed over it each frame.
 pub fn inline_area(card_id: &str, source: &str, palette: &GestuPalette) -> gpui_kit::AnyElement {
-    use gpui_kit::{IntoElement, ParentElement, Styled, canvas, div, px};
+    use gpui_kit::{FontWeight, IntoElement, ParentElement, Styled, canvas, div, px};
     let key = widget_key(card_id, source, palette);
+    if let Some((err_msg, in_backoff)) = failure_state(&key, Instant::now()) {
+        let src = source.to_string();
+        let pal = *palette;
+        let retry_key = key.clone();
+        let mut card = div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(crate::theme::argb_to_hsla(palette.surface_container))
+            .border_1()
+            .border_color(crate::theme::argb_to_hsla(palette.error).opacity(0.45))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(crate::theme::argb_to_hsla(palette.error))
+                    .child("Inline widget preview unavailable"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(crate::theme::argb_to_hsla(palette.on_background))
+                    .child(err_msg),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(crate::theme::argb_to_hsla(palette.on_surface_variant))
+                    .child("Use \"Open Live Window\" below to launch it separately."),
+            );
+        if !in_backoff {
+            // Backoff expired: let one retry attempt happen on the host without leaving a blank box.
+            card = card.child(
+                canvas(
+                    move |bounds, window, _cx| report(&retry_key, &src, &pal, bounds, window),
+                    |_, _, _, _| {},
+                )
+                .w(px(1.0))
+                .h(px(1.0)),
+            );
+        }
+        return card.into_any_element();
+    }
     let height = height_for(&key);
     let src = source.to_string();
     let pal = *palette;
@@ -434,11 +574,19 @@ fn run_host() {
         match event {
             Event::UserEvent(HostCmd::Frame(list)) => {
                 let shown: HashSet<String> = list.iter().map(|p| p.key.clone()).collect();
+                let now = Instant::now();
                 for p in list {
-                    if !live.contains_key(&p.key)
-                        && let Some(l) = create_widget(web_ctx.as_mut(), target, &p)
-                    {
-                        live.insert(p.key.clone(), l);
+                    if !live.contains_key(&p.key) && !is_in_backoff(&p.key, now) {
+                        match create_widget(web_ctx.as_mut(), target, &p) {
+                            CreateOutcome::Ready(l) => {
+                                clear_failure(&p.key);
+                                live.insert(p.key.clone(), l);
+                            }
+                            CreateOutcome::Failed(err) => {
+                                record_failure(&p.key, err);
+                            }
+                            CreateOutcome::MissingPage => {}
+                        }
                     }
                     if let Some(l) = live.get_mut(&p.key) {
                         l.owner = p.owner;
@@ -475,16 +623,26 @@ fn run_host() {
     });
 }
 
+enum CreateOutcome {
+    Ready(Live),
+    Failed(String),
+    MissingPage,
+}
+
 fn create_widget(
     web_ctx: Option<&mut wry::WebContext>,
     target: &tao::event_loop::EventLoopWindowTarget<HostCmd>,
     p: &Placement,
-) -> Option<Live> {
+) -> CreateOutcome {
     use tao::platform::windows::WindowBuilderExtWindows;
-    let (page, token) = {
+    let Some((page, token)) = ({
         let guard = lock_recover(&PAGES);
-        let entry = guard.as_ref()?.get(&p.key)?;
-        (entry.page.clone(), entry.token.clone())
+        guard
+            .as_ref()
+            .and_then(|m| m.get(&p.key))
+            .map(|entry| (entry.page.clone(), entry.token.clone()))
+    }) else {
+        return CreateOutcome::MissingPage;
     };
     let window = match tao::window::WindowBuilder::new()
         .with_title("Gestu widget")
@@ -504,7 +662,7 @@ fn create_widget(
         Ok(w) => w,
         Err(err) => {
             tracing::warn!(error = %err, key = %p.key, "failed to create inline widget host window");
-            return None;
+            return CreateOutcome::Failed(format!("Could not create widget host window: {err}"));
         }
     };
 
@@ -529,10 +687,10 @@ fn create_widget(
         Ok(wv) => wv,
         Err(err) => {
             tracing::warn!(error = %err, key = %p.key, "failed to create inline widget WebView2");
-            return None;
+            return CreateOutcome::Failed(format!("WebView2 failed to start: {err}"));
         }
     };
-    Some(Live {
+    CreateOutcome::Ready(Live {
         window,
         webview,
         owner: p.owner,
@@ -643,5 +801,38 @@ mod tests {
         end_frame(false);
         assert_eq!(*LAST_SENT.lock().unwrap(), vec![p]);
         assert!(FRAME.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_widgets_enter_backoff_and_clear_on_recovery() {
+        let key = "test-failed-backoff-key";
+        clear_failure(key);
+        assert!(!is_in_backoff(key, Instant::now()));
+        assert!(failure_state(key, Instant::now()).is_none());
+
+        record_failure(key, "WebView2 runtime missing".into());
+        let now = Instant::now();
+        assert!(is_in_backoff(key, now));
+        let (msg, in_backoff) = failure_state(key, now).expect("recorded failure");
+        assert!(msg.contains("WebView2 runtime missing"));
+        assert!(in_backoff);
+
+        // Exponential backoff grows cleanly and caps at FAILURE_BACKOFF_MAX.
+        assert_eq!(failure_backoff(1), Duration::from_secs(5));
+        assert_eq!(failure_backoff(2), Duration::from_secs(10));
+        assert_eq!(failure_backoff(3), Duration::from_secs(20));
+        assert_eq!(failure_backoff(4), Duration::from_secs(40));
+        assert_eq!(failure_backoff(5), FAILURE_BACKOFF_MAX);
+        assert_eq!(failure_backoff(20), FAILURE_BACKOFF_MAX);
+
+        // Once backoff elapses, is_in_backoff becomes false while the message remains visible until recovery.
+        let later = now + Duration::from_secs(6);
+        assert!(!is_in_backoff(key, later));
+        let (_, still_backing_off) = failure_state(key, later).expect("still tracked");
+        assert!(!still_backing_off);
+
+        // Recovery clears failure state completely.
+        clear_failure(key);
+        assert!(failure_state(key, Instant::now()).is_none());
     }
 }

@@ -410,4 +410,25 @@ mod tests {
             Some(0.0)
         );
     }
+
+    #[test]
+    fn deepseek_v4_1_flash_1214_and_1017_pricing_match_across_providers() {
+        let expected = Some(ModelPrice {
+            input_per_million: 0.27,
+            cached_input_per_million: 0.07,
+            output_per_million: 1.10,
+        });
+        for (svc, model) in [
+            ("deepseek", "deepseek-flash"),
+            ("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
+            ("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+            ("fireworksai", "accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+            ("fireworksai", "accounts/fireworks/models/deepseek-v4p1-flash-1017"),
+            ("together", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+            ("together", "deepseek-ai/DeepSeek-V4.1-Flash-1214-fast"),
+            ("together", "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+        ] {
+            assert_eq!(price_for(svc, model), expected, "{svc}/{model}");
+        }
+    }
 }

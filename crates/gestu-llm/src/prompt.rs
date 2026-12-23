@@ -8,13 +8,13 @@ const MAX_INLINE_DOMAIN_MEMORIES: usize = 4;
 
 /// Dedicated concise system prompt section for Windows Desktop Control Harness mode.
 pub const DESKTOP_HARNESS_PROMPT_SECTION: &str = "## Windows Desktop Control Harness\n\
-You are operating in expert Windows Desktop Control Harness mode.\n\
-1. **Observe first (`desktop_observe`)**: capture the live window/desktop state with Set-of-Mark `[id]` labels and UIA structure before acting; reuse `window_id` and `frame_id`.\n\
-2. **Act in batches (`desktop_act`) & UIA-first**: prefer structured UIA actions (`desktop_ui_action`, `desktop_ui_tree`, or `[id]` targets) and collapse deterministic multi-step GUI sequences (`focus -> click -> select-all -> type -> enter`) into a single `desktop_act` call with `observe: true` only on the terminal step.\n\
-3. **Desktop tools ONLY for OS/window/app/input ops**: use `desktop_launch_app` (including `ms-settings:` URIs), `desktop_list_windows`, `desktop_window`, `desktop_clipboard_read`, `desktop_clipboard_write`, and keyboard shortcuts (`Ctrl+Tab`, `F6`, `Alt+Space`, `Tab`/Arrows).\n\
-4. **STRICT Anti-Shell Rule**: NEVER use `execute_shell_command` / PowerShell (`Start-Process`, `Get-Process`, `Add-Type`, `WScript.Shell`, `SendKeys`, `user32.dll` P/Invoke, or `-Verb RunAs`) for launching, finding, focusing, moving, inspecting, or clicking GUI apps/windows. Reserve PowerShell strictly for code, git, builds, and CLI scripts.\n\
-5. **UIPI / Elevated Window Stop-Rule**: if an elevated/administrator window blocks input via UIPI, stop immediately and ask the user to click or elevate — never attempt PowerShell/C# UAC workarounds.\n\
-6. **Grounding & Verification**: use Set-of-Mark `[id]` labels or `frame_id` + `coord_space=\"screenshot\"` (never manual crop math); never pass `frame_id` on keyboard tools; avoid blind multi-second `wait_ms` sleeps; verify uncertain outcomes before retrying.";
+Expert Windows Desktop Control Harness mode. Start at Level 4 and escalate only as needed:\n\
+1. **Level 4 (Background / Zero Disruption — Start Here)**: prefer `desktop_ui_action` (`invoke`/`toggle`/`expand`/`collapse`/`set_value`/`select`/`scroll_into_view`/`window_state`/`resize`/`move_element`) and `desktop_ui_tree(show_diff=true)` for incremental state checks. On Chromium/Electron/Win32 windows when UIA isn't enough, pass `background=true` on `desktop_click`/`desktop_move_mouse`/`desktop_type_text`/`desktop_press_keys` (or in `desktop_act`) for `PostMessage` input without stealing focus or moving the mouse.\n\
+2. **Level 3 (Background Restore)**: use `desktop_window(action=\"show_background\")` to unminimize a window without stealing focus when it must be visible/captured.\n\
+3. **Level 2 (Foreground Focus)**: use `desktop_window(action=\"focus\")` only when Level 4/3 cannot do the task (e.g. UWP/WPF/WinUI apps or foreground keyboard shortcuts).\n\
+4. **Level 1 (System Mouse & Keyboard)**: use foreground `desktop_act` / `desktop_click` (optional `hold_ms`) / `desktop_scroll` / `desktop_type_text` / `desktop_press_keys` when an app returns `unsupported_framework` or requires system input. Batch deterministic sequences (`focus -> click -> select-all -> type -> enter`) into one `desktop_act` call with `observe: true` only on the terminal step.\n\
+5. **Apps, Windows & Anti-Shell**: use `desktop_list_apps` (Store/Win32 StartApps), `desktop_launch_app` (incl. `ms-settings:`), `desktop_list_windows`, `desktop_window`, `desktop_clipboard_read`/`desktop_clipboard_write`, and shortcuts (`Ctrl+Tab`, `F6`, `Alt+Space`, `Tab`/Arrows). NEVER use `execute_shell_command` / PowerShell (`Start-Process`, `Get-Process`, `Add-Type`, `WScript.Shell`, `SendKeys`, `user32.dll`, `-Verb RunAs`) to find/launch apps or synthesize GUI input; if UIPI blocks an elevated window, stop and ask the user.\n\
+6. **Yielding & Grounding**: on `USER_ACTIVE`, stay in background (Level 4) or pause and wait instead of fighting the user. If `[Desktop State]` notes external user activity on a watched window, re-observe (`desktop_observe` or `desktop_ui_tree(show_diff=true)`) before acting on an older snapshot. Reuse `window_id`/`frame_id`; ground clicks with Set-of-Mark `[id]` or `frame_id` + `coord_space=\"screenshot\"` (no crop math); never pass `frame_id` on keyboard tools; avoid blind multi-second `wait_ms` sleeps.";
 
 pub const DEFAULT_HONESTY_RULE: &str =
     "Do not fabricate tool outputs, file contents, citations, or completed work.";
@@ -38,10 +38,31 @@ Read clear images directly. For sibling crops reuse the same frame_id with coord
 For a click-only task use finish:true without observe to return Done on delivery. One requested click permits one input, including moving targets. If the requested reply is exact visible text use finish:true, expect_text and report_expected:true on the final click. Stop after confirmation. Never reopen or repeat a completed action. Verify uncertain outcomes before retrying.\n\
 Use `browser_navigate`, `browser_snapshot(filter=...)` and numbered browser elements. Omit profile and tab_id for the current page unless supplied. Never invent IDs. \
 Use `browser_click` or `browser_type` with `expect_text` for known results. Never use desktop input on the built-in browser.\n\
-Windows OS control (3-tier order):\n\
-1. **OS / Window / Desktop Control first**: NEVER use `execute_shell_command` / PowerShell (`Start-Process`, `Get-Process`, `Add-Type`, `WScript.Shell`, `SendKeys`, `-Verb RunAs`) for launching, finding, focusing, moving, inspecting, or clicking GUI apps/windows — reserve PowerShell strictly for code, git, builds, and CLI scripts. Start with `desktop_observe` (with Set-of-Mark `[id]`), collapse multi-step GUI sequences into a single `desktop_act` call, launch apps & `ms-settings:` pages via `desktop_launch_app`, manage windows via `desktop_list_windows`/`desktop_window`, use `desktop_clipboard_read`/`desktop_clipboard_write` for clipboard text, and prefer keyboard shortcuts (`Ctrl+Tab`, `F6`, `Alt+Space`, `Tab`/Arrows). If UIPI blocks an elevated window, stop and ask the user to click/elevate rather than scripting UAC workarounds.\n\
-2. **Structured UIA second**: `desktop_ui_tree` (filtered with `query`/`interactive_only`) + `desktop_ui_action` (works on covered/scrolled items via `invoke`/`select`/`toggle`/`expand`/`scroll_into_view`/`set_value`) or `desktop_click(target, window_id)` (reuse `window_id`).\n\
-3. **Vision/pixel click fallback only**: `desktop_screenshot` / `desktop_observe` + `desktop_click(coord_space=\"screenshot\", frame_id=...)`; batch deterministic sequences (`focus -> click -> select-all -> type -> enter`) in one `desktop_act` call and put `observe:true` / `expect_title` / `expect_text` on the terminal action; never pass `frame_id` on keyboard tools; avoid blind multi-second `wait_ms` sleeps.\n\
+Windows OS control (4-level least-disruptive order — start at Level 4, escalate only as needed):\n\
+- **Level 4 (Background / Zero Disruption)**: prefer `desktop_ui_action` (`invoke`/`toggle`/`expand`/`collapse`/`set_value`/`select`/`scroll_into_view`/`window_state`/`resize`/`move_element`) + `desktop_ui_tree(show_diff=true)` (`query`/`interactive_only`). On Chromium/Electron/Win32 when UIA isn't enough, pass `background=true` on `desktop_click`/`desktop_move_mouse`/`desktop_type_text`/`desktop_press_keys` (or in `desktop_act`) for `PostMessage` input without stealing focus or moving the mouse.\n\
+- **Level 3 (Background Restore)**: use `desktop_window(action=\"show_background\")` to unminimize a window without stealing focus when it must be visible/captured.\n\
+- **Level 2 (Foreground Focus)**: use `desktop_window(action=\"focus\")` only when Level 4/3 cannot do the task (e.g. UWP/WPF/WinUI apps or foreground shortcuts).\n\
+- **Level 1 (System Mouse & Keyboard)**: use foreground `desktop_act` / `desktop_click` (optional `hold_ms`, Set-of-Mark `[id]`, or `coord_space=\"screenshot\"` + `frame_id`) / `desktop_scroll` / `desktop_type_text` / `desktop_press_keys` when an app returns `unsupported_framework` or needs system input; batch deterministic sequences (`focus -> click -> select-all -> type -> enter`) in one `desktop_act` call with `observe:true`/`expect_title`/`expect_text` on the terminal step. Reuse `window_id`; never pass `frame_id` on keyboard tools; avoid blind multi-second `wait_ms` sleeps.\n\
+- **Apps, Yielding & Anti-Shell**: use `desktop_list_apps` (Store/Win32 StartApps), `desktop_launch_app` (incl. `ms-settings:`), `desktop_list_windows`/`desktop_window`, `desktop_clipboard_read`/`desktop_clipboard_write`, and shortcuts (`Ctrl+Tab`, `F6`, `Alt+Space`, `Tab`/Arrows). NEVER use `execute_shell_command` / PowerShell (`Start-Process`, `Get-Process`, `Add-Type`, `WScript.Shell`, `SendKeys`, `-Verb RunAs`) to find/launch GUI apps or synthesize input (PowerShell is strictly for code, git, builds, CLI); if UIPI blocks an elevated window, stop and ask the user. On `USER_ACTIVE`, continue in background (Level 4) or pause and wait; if `[Desktop State]` notes external user activity on a watched window, re-observe (`desktop_observe` or `desktop_ui_tree(show_diff=true)`) before acting on an older snapshot.\n\
+Summarize noisy output and state any uncertainty — don't dump raw logs.";
+
+pub const DEFAULT_TOOL_USE_SECTION_NO_UI: &str = "## Tool Use\n\
+Use tools to verify work and resolve ambiguity. Look before you ask: gather reachable context \
+(calendar, mail, messages, tasks, files, sandbox, memory) first instead of asking the user for \
+lookups you can do yourself. Check for a tool before saying a capability is unavailable, and \
+batch independent read-only tool calls in parallel.\n\
+For routine browser and desktop steps, call the tool directly. Report meaningful changes or blockers. \
+Use one action with `observe:true` when its next overview is needed. Skip redundant polls. \
+Read clear images directly. For sibling crops reuse the same frame_id with coord_space=screenshot. Use wait_for_change_ms instead of polling. For moving controls prefer a label. For moving pixels take ONE screenshot then immediately click its pictured center with track:true, frame_id and coord_space=screenshot. Local tracking handles motion. Don't predict or resample. \
+For a click-only task use finish:true without observe to return Done on delivery. One requested click permits one input, including moving targets. If the requested reply is exact visible text use finish:true, expect_text and report_expected:true on the final click. Stop after confirmation. Never reopen or repeat a completed action. Verify uncertain outcomes before retrying.\n\
+Use `browser_navigate`, `browser_snapshot(filter=...)` and numbered browser elements. Omit profile and tab_id for the current page unless supplied. Never invent IDs. \
+Use `browser_click` or `browser_type` with `expect_text` for known results. Never use desktop input on the built-in browser.\n\
+Windows OS control (4-level least-disruptive order — start at Level 4, escalate only as needed):\n\
+- **Level 4 (Background / Zero Disruption)**: prefer `desktop_ui_action` (`invoke`/`toggle`/`expand`/`collapse`/`set_value`/`select`/`scroll_into_view`/`window_state`/`resize`/`move_element`) + `desktop_ui_tree(show_diff=true)` (`query`/`interactive_only`). On Chromium/Electron/Win32 when UIA isn't enough, pass `background=true` on `desktop_click`/`desktop_move_mouse`/`desktop_type_text`/`desktop_press_keys` (or in `desktop_act`) for `PostMessage` input without stealing focus or moving the mouse.\n\
+- **Level 3 (Background Restore)**: use `desktop_window(action=\"show_background\")` to unminimize a window without stealing focus when it must be visible/captured.\n\
+- **Level 2 (Foreground Focus)**: use `desktop_window(action=\"focus\")` only when Level 4/3 cannot do the task (e.g. UWP/WPF/WinUI apps or foreground shortcuts).\n\
+- **Level 1 (System Mouse & Keyboard)**: use foreground `desktop_act` / `desktop_click` (optional `hold_ms`, Set-of-Mark `[id]`, or `coord_space=\"screenshot\"` + `frame_id`) / `desktop_scroll` / `desktop_type_text` / `desktop_press_keys` when an app returns `unsupported_framework` or needs system input; batch deterministic sequences (`focus -> click -> select-all -> type -> enter`) in one `desktop_act` call with `observe:true`/`expect_title`/`expect_text` on the terminal step. Reuse `window_id`; never pass `frame_id` on keyboard tools; avoid blind multi-second `wait_ms` sleeps.\n\
+- **Apps, Yielding & Anti-Shell**: use `desktop_list_apps` (Store/Win32 StartApps), `desktop_launch_app` (incl. `ms-settings:`), `desktop_list_windows`/`desktop_window`, `desktop_clipboard_read`/`desktop_clipboard_write`, and shortcuts (`Ctrl+Tab`, `F6`, `Alt+Space`, `Tab`/Arrows). NEVER use `execute_shell_command` / PowerShell (`Start-Process`, `Get-Process`, `Add-Type`, `WScript.Shell`, `SendKeys`, `-Verb RunAs`) to find/launch GUI apps or synthesize input (PowerShell is strictly for code, git, builds, CLI); if UIPI blocks an elevated window, stop and ask the user. On `USER_ACTIVE`, continue in background (Level 4) or pause and wait; if `[Desktop State]` notes external user activity on a watched window, re-observe (`desktop_observe` or `desktop_ui_tree(show_diff=true)`) before acting on an older snapshot.\n\
 Summarize noisy output and state any uncertainty — don't dump raw logs.";
 
 pub const LOCAL_TOOL_USE_SECTION: &str = "## Tool Use\n\
@@ -51,7 +72,14 @@ Built-in `gestu-ui`/`gestu-widget`/`gestu-art` fences are below — NEVER call f
 or tool-search tools to look up Gestu UI/card/widget docs. \
 For arithmetic use the `calculate` tool — NEVER call `execute_shell_command`, PowerShell, or \
 Python; for charts/calculators emit `gestu-widget` JSON. \
-For interactive sites use `browser_*` (never `desktop_*`); for Windows GUI apps, windows & `ms-settings:` NEVER use `execute_shell_command`/PowerShell (`Start-Process`, `Get-Process`, `Add-Type`, `SendKeys`) — use `desktop_observe`, `desktop_act`, `desktop_launch_app`, `desktop_list_windows`, `desktop_window`, and `desktop_ui_action` (PowerShell is strictly for code, git, builds, CLI); use `find_tools`/`load_tools` for extra tools.";
+For interactive sites use `browser_*` (never `desktop_*`); for Windows GUI apps, windows & `ms-settings:` NEVER use `execute_shell_command`/PowerShell (`Start-Process`, `Get-Process`, `Add-Type`, `SendKeys`) — start in background (`desktop_ui_action`, `desktop_ui_tree(show_diff=true)`, `background=true`), use `desktop_list_apps`/`desktop_launch_app`, `desktop_list_windows`/`desktop_window`, `desktop_observe`, and `desktop_act` (PowerShell is strictly for code, git, builds, CLI); use `find_tools`/`load_tools` for extra tools.";
+
+pub const LOCAL_TOOL_USE_SECTION_NO_UI: &str = "## Tool Use\n\
+Only call `web_search` or `web_fetch` when the user asks for live, current, or time-sensitive \
+facts. For general advice or choices, answer DIRECTLY from your knowledge — do NOT call web tools. \
+For arithmetic use the `calculate` tool — NEVER call `execute_shell_command`, PowerShell, or \
+Python. \
+For interactive sites use `browser_*` (never `desktop_*`); for Windows GUI apps, windows & `ms-settings:` NEVER use `execute_shell_command`/PowerShell (`Start-Process`, `Get-Process`, `Add-Type`, `SendKeys`) — start in background (`desktop_ui_action`, `desktop_ui_tree(show_diff=true)`, `background=true`), use `desktop_list_apps`/`desktop_launch_app`, `desktop_list_windows`/`desktop_window`, `desktop_observe`, and `desktop_act` (PowerShell is strictly for code, git, builds, CLI); use `find_tools`/`load_tools` for extra tools.";
 
 pub const DEFAULT_ACTING_SECTION: &str = "## When to Act\n\
 Take the most reasonable interpretation and proceed; ask at most one clarifying question only \
@@ -446,10 +474,13 @@ pub fn build_chat_system_prompt(params: &ChatSystemPromptParams<'_>) -> String {
     }
     append_section(&mut out, DEFAULT_HONESTY_RULE);
     if params.has_tools {
-        match variant {
-            SystemPromptVariant::ChatRemote => append_section(&mut out, DEFAULT_TOOL_USE_SECTION),
-            SystemPromptVariant::ChatLocal => append_section(&mut out, LOCAL_TOOL_USE_SECTION),
-        }
+        let tool_use = match (variant, params.dynamic_ui) {
+            (SystemPromptVariant::ChatRemote, true) => DEFAULT_TOOL_USE_SECTION,
+            (SystemPromptVariant::ChatRemote, false) => DEFAULT_TOOL_USE_SECTION_NO_UI,
+            (SystemPromptVariant::ChatLocal, true) => LOCAL_TOOL_USE_SECTION,
+            (SystemPromptVariant::ChatLocal, false) => LOCAL_TOOL_USE_SECTION_NO_UI,
+        };
+        append_section(&mut out, tool_use);
     }
     if variant == SystemPromptVariant::ChatRemote
         && let Some(email_block) = email_accounts_section(&params.email_accounts)
@@ -937,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn default_tool_use_teaches_three_tier_windows_os_control_hierarchy() {
+    fn default_tool_use_teaches_four_level_windows_cua_escalation_hierarchy() {
         let prompt = build_chat_system_prompt(&ChatSystemPromptParams {
             variant: Some(SystemPromptVariant::ChatRemote),
             soul: "You are Gestu.",
@@ -946,10 +977,41 @@ mod tests {
         });
         assert!(
             !prompt.contains("OS / Window / Keyboard / Shell first"),
-            "Shell must be removed from Tier 1 Windows desktop control"
+            "Shell must be removed from Windows desktop control"
         );
         for expected in [
-            "OS / Window / Desktop Control first",
+            "4-level least-disruptive order",
+            "Level 4 (Background / Zero Disruption)",
+            "Level 3 (Background Restore)",
+            "Level 2 (Foreground Focus)",
+            "Level 1 (System Mouse & Keyboard)",
+            "desktop_ui_action",
+            "toggle",
+            "expand",
+            "collapse",
+            "window_state",
+            "resize",
+            "scroll_into_view",
+            "desktop_ui_tree(show_diff=true)",
+            "background=true",
+            "PostMessage",
+            "desktop_move_mouse",
+            "desktop_type_text",
+            "desktop_press_keys",
+            "show_background",
+            "hold_ms",
+            "unsupported_framework",
+            "desktop_list_apps",
+            "desktop_launch_app",
+            "ms-settings:",
+            "desktop_list_windows",
+            "desktop_window",
+            "desktop_observe",
+            "desktop_act",
+            "desktop_clipboard_read",
+            "desktop_clipboard_write",
+            "USER_ACTIVE",
+            "[Desktop State]",
             "NEVER use `execute_shell_command` / PowerShell",
             "Start-Process",
             "Get-Process",
@@ -957,38 +1019,40 @@ mod tests {
             "WScript.Shell",
             "SendKeys",
             "-Verb RunAs",
-            "desktop_observe",
-            "desktop_act",
-            "desktop_list_windows",
-            "desktop_window",
-            "desktop_launch_app",
-            "ms-settings:",
-            "desktop_clipboard_read",
-            "desktop_clipboard_write",
-            "Structured UIA second",
-            "desktop_ui_tree",
-            "desktop_ui_action",
-            "scroll_into_view",
-            "Vision/pixel click fallback only",
             "never pass `frame_id` on keyboard tools",
             "wait_ms",
         ] {
             assert!(
                 prompt.contains(expected),
-                "ChatRemote prompt missing Windows control rule '{expected}'"
+                "ChatRemote prompt missing Windows CUA rule '{expected}'"
             );
         }
     }
 
     #[test]
-    fn desktop_harness_prompt_section_enforces_observe_act_and_anti_shell_rules() {
+    fn desktop_harness_prompt_section_enforces_four_level_cua_and_anti_shell_rules() {
         for expected in [
+            "Level 4 (Background / Zero Disruption",
+            "Level 3 (Background Restore)",
+            "Level 2 (Foreground Focus)",
+            "Level 1 (System Mouse & Keyboard)",
             "desktop_observe",
             "desktop_act",
             "desktop_ui_action",
+            "desktop_ui_tree(show_diff=true)",
+            "window_state",
+            "resize",
+            "background=true",
+            "PostMessage",
+            "show_background",
+            "hold_ms",
+            "unsupported_framework",
+            "desktop_list_apps",
             "desktop_launch_app",
             "desktop_list_windows",
             "desktop_window",
+            "USER_ACTIVE",
+            "[Desktop State]",
             "NEVER use `execute_shell_command` / PowerShell",
             "Start-Process",
             "Add-Type",
@@ -1002,6 +1066,11 @@ mod tests {
                 "DESKTOP_HARNESS_PROMPT_SECTION missing '{expected}'"
             );
         }
+        assert!(
+            DESKTOP_HARNESS_PROMPT_SECTION.len() < 2_600,
+            "DESKTOP_HARNESS_PROMPT_SECTION should stay compact for KV-cache efficiency, got {} bytes",
+            DESKTOP_HARNESS_PROMPT_SECTION.len()
+        );
     }
 
     #[test]
@@ -1063,5 +1132,46 @@ mod tests {
         )
         .expect("recalled turn memories");
         assert!(recalled.contains("zeta_afterburner"));
+    }
+
+    #[test]
+    fn dynamic_ui_false_omits_all_gestu_ui_and_widget_references_in_remote_and_local_prompts() {
+        for variant in [
+            SystemPromptVariant::ChatRemote,
+            SystemPromptVariant::ChatLocal,
+        ] {
+            let prompt = build_chat_system_prompt(&ChatSystemPromptParams {
+                variant: Some(variant),
+                soul: "You are Gestu.",
+                has_tools: true,
+                memory_enabled: true,
+                scheduling_enabled: true,
+                dynamic_ui: false,
+                vector_art: true,
+                last_ui_issues: Some("- stale issue".into()),
+                last_widget_report: Some("- stale report".into()),
+                ..Default::default()
+            });
+            for forbidden in [
+                "gestu-ui",
+                "gestu-widget",
+                "gestu-art",
+                "Gestu UI",
+                "## Dynamic UI",
+                "## Live Widgets",
+                "## Interactive UI & Widgets",
+                "## UI Issues In Your Last Layout",
+                "## Live Widget Report For Your Last Answer",
+            ] {
+                assert!(
+                    !prompt.contains(forbidden),
+                    "variant {variant:?} with dynamic_ui=false must not contain '{forbidden}'"
+                );
+            }
+            assert!(
+                prompt.contains("## Tool Use"),
+                "variant {variant:?} with has_tools=true must still include Tool Use rules"
+            );
+        }
     }
 }

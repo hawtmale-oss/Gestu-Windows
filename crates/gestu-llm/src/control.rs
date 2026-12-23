@@ -167,6 +167,7 @@ pub fn is_control_observation_call(name: &str, arguments: &str) -> bool {
         | "desktop_ui_tree"
         | "desktop_active_window"
         | "desktop_list_windows"
+        | "desktop_list_apps"
         | "browser_screenshot"
         | "browser_snapshot"
         | "browser_read" => true,
@@ -198,11 +199,11 @@ pub fn is_mutating_control_call(name: &str, arguments: &str) -> bool {
 }
 
 pub const NO_CHANGE_HINT_TIER_1: &str =
-    "No visible change detected: run desktop_observe to refresh marks";
+    "No visible change detected: run desktop_ui_tree(show_diff=true) or desktop_observe to refresh state/marks";
 pub const NO_CHANGE_HINT_TIER_2: &str =
-    "2 consecutive no-change actions: switch modality — try desktop_ui_action, keyboard shortcut, or zoom crop instead of repeating the same click";
+    "2 consecutive no-change actions: switch modality/level — try desktop_ui_action (Level 4), desktop_window(action=\"show_background\"|\"focus\") if minimized/unfocused, keyboard shortcut, or zoom crop instead of repeating the same click";
 pub const NO_CHANGE_HINT_TIER_3: &str =
-    "3+ no-change actions: stop retrying this target, inspect desktop_list_windows for focus/popups/UIPI elevation, and re-plan";
+    "3+ no-change actions: stop retrying this target, inspect desktop_list_windows for focus/minimization/popups/unsupported_framework/UIPI elevation, and re-plan";
 
 /// Returns the tiered `_harness_hint` message for a consecutive no-change streak.
 pub fn no_change_loop_breaker_hint(consecutive_no_change: u8) -> Option<&'static str> {
@@ -873,9 +874,11 @@ mod ordering {
     async fn observation_classification_and_pure_readonly_batch_execution() {
         let _gen_read = TEST_GEN_LOCK.read().await;
         assert!(is_control("desktop_list_windows"));
+        assert!(is_control("desktop_list_apps"));
         assert!(is_control("desktop_window"));
         assert!(is_control("desktop_launch_app"));
         assert!(is_control_observation_call("desktop_list_windows", "{}"));
+        assert!(is_control_observation_call("desktop_list_apps", "{}"));
         assert!(is_control_observation_call("desktop_screenshot", "{}"));
         assert!(is_control_observation_call("desktop_ui_tree", "{}"));
         assert!(is_control_observation_call("desktop_active_window", "{}"));
@@ -899,6 +902,7 @@ mod ordering {
         assert!(is_mutating_control_call("desktop_window", "{}"));
         assert!(is_mutating_control_call("desktop_launch_app", "{}"));
         assert!(!is_mutating_control_call("desktop_list_windows", "{}"));
+        assert!(!is_mutating_control_call("desktop_list_apps", "{}"));
 
         struct ReadOnlyExec;
         impl ToolExecutor for ReadOnlyExec {
@@ -1172,5 +1176,11 @@ mod ordering {
         assert_eq!(session.consecutive_no_change(), 1);
         session.renew();
         assert_eq!(session.consecutive_no_change(), 0);
+
+        // Verify CUA escalation guidance is present in the tiered hints.
+        assert!(NO_CHANGE_HINT_TIER_1.contains("show_diff=true"));
+        assert!(NO_CHANGE_HINT_TIER_2.contains("show_background"));
+        assert!(NO_CHANGE_HINT_TIER_2.contains("desktop_ui_action"));
+        assert!(NO_CHANGE_HINT_TIER_3.contains("unsupported_framework"));
     }
 }

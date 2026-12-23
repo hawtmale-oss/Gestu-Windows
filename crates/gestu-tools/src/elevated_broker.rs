@@ -144,6 +144,30 @@ pub enum BrokerRequest {
         button: String,
         double: bool,
         modifiers: Option<String>,
+        #[serde(default)]
+        hold_ms: Option<u64>,
+    },
+    BgClick {
+        hwnd: u64,
+        x: i32,
+        y: i32,
+        button: String,
+        clicks: u32,
+        #[serde(default)]
+        hold_ms: u64,
+    },
+    BgMove {
+        hwnd: u64,
+        x: i32,
+        y: i32,
+    },
+    BgTypeText {
+        hwnd: u64,
+        text: String,
+    },
+    BgPressKeys {
+        hwnd: u64,
+        keys: Vec<String>,
     },
     Move {
         x: i32,
@@ -641,6 +665,7 @@ fn spawn_parent_watchdog(parent_pid: u32) {
 /// Early entrypoint invoked from `gestu-app/src/main.rs` when launched with
 /// `Gestu.exe --elevated-broker <handshake_path>` (before GPUI/SingleInstance/logging init).
 pub fn run_broker_from_handshake_path(handshake_path: &Path) -> i32 {
+    crate::input_watch::set_in_broker_process(true);
     set_per_monitor_dpi_awareness();
 
     if handshake_path.as_os_str().is_empty() {
@@ -659,6 +684,21 @@ pub fn run_broker_from_handshake_path(handshake_path: &Path) -> i32 {
     }
 }
 
+fn broker_bg_result(
+    res: Result<crate::background_input::BgInputOutcome, String>,
+) -> (BrokerResponse, bool) {
+    match res {
+        Ok(outcome) => match serde_json::to_value(outcome) {
+            Ok(data) => (BrokerResponse::ok_data(data), false),
+            Err(e) => (
+                BrokerResponse::err(format!("Failed serializing background outcome: {e}")),
+                false,
+            ),
+        },
+        Err(e) => (BrokerResponse::err(e), false),
+    }
+}
+
 fn dispatch_rpc(req: BrokerRequest) -> (BrokerResponse, bool) {
     match req {
         BrokerRequest::Ping => (BrokerResponse::ok_empty(), false),
@@ -673,10 +713,42 @@ fn dispatch_rpc(req: BrokerRequest) -> (BrokerResponse, bool) {
             button,
             double,
             modifiers,
-        } => match input::broker_click(x, y, &button, double, modifiers.as_deref()) {
+            hold_ms,
+        } => match input::broker_click_with_hold(
+            x,
+            y,
+            &button,
+            double,
+            modifiers.as_deref(),
+            input::clamp_click_hold_ms(hold_ms.unwrap_or(0)),
+        ) {
             Ok(()) => (BrokerResponse::ok_empty(), false),
             Err(e) => (BrokerResponse::err(e), false),
         },
+        BrokerRequest::BgClick {
+            hwnd,
+            x,
+            y,
+            button,
+            clicks,
+            hold_ms,
+        } => broker_bg_result(crate::background_input::bg_click(
+            hwnd,
+            x,
+            y,
+            &button,
+            clicks,
+            crate::background_input::clamp_hold_ms(hold_ms),
+        )),
+        BrokerRequest::BgMove { hwnd, x, y } => {
+            broker_bg_result(crate::background_input::bg_move(hwnd, x, y))
+        }
+        BrokerRequest::BgTypeText { hwnd, text } => {
+            broker_bg_result(crate::background_input::bg_type_text(hwnd, &text))
+        }
+        BrokerRequest::BgPressKeys { hwnd, keys } => {
+            broker_bg_result(crate::background_input::bg_press_keys(hwnd, &keys))
+        }
         BrokerRequest::Drag {
             from_x,
             from_y,
@@ -1152,6 +1224,86 @@ pub fn shutdown_broker() {
 // High-Level Typed Client Helpers for Desktop Tools
 // ---------------------------------------------------------------------------
 
+/// Returns `true` when `hwnd` belongs to an elevated (Administrator) process while the current
+/// Gestu process is running un-elevated, so operations must route through the Elevated Broker.
+pub fn hwnd_requires_elevation(hwnd: u64) -> bool {
+    if hwnd == 0 || target::current_process_elevated() {
+        return false;
+    }
+    target::is_window_elevated(HWND(hwnd as usize as *mut _))
+}
+
+fn parse_bg_outcome(
+    resp: BrokerResponse,
+    fallback_err: &str,
+) -> Result<crate::background_input::BgInputOutcome, String> {
+    if !resp.ok {
+        return Err(resp.error.unwrap_or_else(|| fallback_err.to_string()));
+    }
+    let data = resp
+        .data
+        .ok_or_else(|| format!("{fallback_err}: empty payload"))?;
+    serde_json::from_value(data)
+        .map_err(|e| format!("Invalid background input response from broker: {e}"))
+}
+
+pub fn bg_click(
+    data_dir: &Path,
+    hwnd: u64,
+    x: i32,
+    y: i32,
+    button: &str,
+    clicks: u32,
+    hold_ms: u64,
+) -> Result<crate::background_input::BgInputOutcome, String> {
+    let resp = execute(
+        data_dir,
+        BrokerRequest::BgClick {
+            hwnd,
+            x,
+            y,
+            button: button.to_string(),
+            clicks,
+            hold_ms: crate::background_input::clamp_hold_ms(hold_ms),
+        },
+    )?;
+    parse_bg_outcome(resp, "Elevated Desktop Broker background click failed")
+}
+
+pub fn bg_move(
+    data_dir: &Path,
+    hwnd: u64,
+    x: i32,
+    y: i32,
+) -> Result<crate::background_input::BgInputOutcome, String> {
+    let resp = execute(data_dir, BrokerRequest::BgMove { hwnd, x, y })?;
+    parse_bg_outcome(resp, "Elevated Desktop Broker background move failed")
+}
+
+pub fn bg_type_text(
+    data_dir: &Path,
+    hwnd: u64,
+    text: &str,
+) -> Result<crate::background_input::BgInputOutcome, String> {
+    let resp = execute(
+        data_dir,
+        BrokerRequest::BgTypeText {
+            hwnd,
+            text: text.to_string(),
+        },
+    )?;
+    parse_bg_outcome(resp, "Elevated Desktop Broker background type_text failed")
+}
+
+pub fn bg_press_keys(
+    data_dir: &Path,
+    hwnd: u64,
+    keys: Vec<String>,
+) -> Result<crate::background_input::BgInputOutcome, String> {
+    let resp = execute(data_dir, BrokerRequest::BgPressKeys { hwnd, keys })?;
+    parse_bg_outcome(resp, "Elevated Desktop Broker background press_keys failed")
+}
+
 pub fn execute_input(data_dir: &Path, req: BrokerRequest) -> Result<(), String> {
     let resp = execute(data_dir, req)?;
     if resp.ok {
@@ -1509,5 +1661,137 @@ mod tests {
 
         state.clear_backoff();
         assert!(state.check_backoff(t0).is_ok());
+    }
+
+    #[test]
+    fn broker_request_serde_round_trip_for_hold_ms_and_background_rpcs() {
+        // Click with hold_ms present
+        let click_with_hold = BrokerRequest::Click {
+            x: Some(120),
+            y: Some(240),
+            button: "left".into(),
+            double: false,
+            modifiers: Some("ctrl".into()),
+            hold_ms: Some(750),
+        };
+        let raw = serde_json::to_string(&click_with_hold).expect("serialize click with hold_ms");
+        let parsed: BrokerRequest = serde_json::from_str(&raw).expect("deserialize click with hold_ms");
+        match parsed {
+            BrokerRequest::Click {
+                x,
+                y,
+                button,
+                double,
+                modifiers,
+                hold_ms,
+            } => {
+                assert_eq!((x, y, button.as_str(), double, modifiers.as_deref(), hold_ms), (Some(120), Some(240), "left", false, Some("ctrl"), Some(750)));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Backward-compatible Click without hold_ms defaults to None
+        let legacy_json = r#"{"op":"click","x":10,"y":20,"button":"right","double":true,"modifiers":null}"#;
+        let legacy_parsed: BrokerRequest = serde_json::from_str(legacy_json).expect("deserialize legacy click");
+        match legacy_parsed {
+            BrokerRequest::Click { hold_ms, button, double, .. } => {
+                assert_eq!(hold_ms, None);
+                assert_eq!(button, "right");
+                assert!(double);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // BgClick, BgMove, BgTypeText, BgPressKeys round-trips
+        let bg_cases = [
+            BrokerRequest::BgClick {
+                hwnd: 0x1234,
+                x: 50,
+                y: 80,
+                button: "left".into(),
+                clicks: 2,
+                hold_ms: 400,
+            },
+            BrokerRequest::BgMove {
+                hwnd: 0x1234,
+                x: 90,
+                y: 110,
+            },
+            BrokerRequest::BgTypeText {
+                hwnd: 0x1234,
+                text: "hello background".into(),
+            },
+            BrokerRequest::BgPressKeys {
+                hwnd: 0x1234,
+                keys: vec!["enter".into(), "tab".into()],
+            },
+            BrokerRequest::WindowAction {
+                hwnd: 0x1234,
+                action: "show_background".into(),
+                x: None,
+                y: None,
+                width: None,
+                height: None,
+                snap: None,
+                monitor_index: None,
+                was_hidden_tray: false,
+            },
+            BrokerRequest::UiAction {
+                hwnd: 0x1234,
+                args: serde_json::json!({
+                    "action": "resize",
+                    "width": 800.0,
+                    "height": 600.0,
+                    "move_x": 100.0,
+                    "move_y": 150.0,
+                }),
+                mark: None,
+            },
+        ];
+
+        for req in bg_cases {
+            let encoded = serde_json::to_string(&req).expect("serialize request");
+            let decoded: BrokerRequest = serde_json::from_str(&encoded).expect("deserialize request");
+            let reencoded = serde_json::to_value(&decoded).expect("re-serialize request");
+            assert_eq!(reencoded, serde_json::to_value(&req).unwrap());
+        }
+
+        // Zero HWND never requires elevation.
+        assert!(!hwnd_requires_elevation(0));
+
+        // Verify dispatch_rpc handles invalid-HWND Bg* and WindowAction(show_background) cleanly.
+        let (r1, sd1) = dispatch_rpc(BrokerRequest::BgMove { hwnd: 0, x: 1, y: 2 });
+        assert!(!r1.ok && !sd1);
+        let (r2, sd2) = dispatch_rpc(BrokerRequest::BgClick {
+            hwnd: 0,
+            x: 1,
+            y: 2,
+            button: "left".into(),
+            clicks: 1,
+            hold_ms: 99999,
+        });
+        assert!(!r2.ok && !sd2);
+        let (r3, sd3) = dispatch_rpc(BrokerRequest::BgTypeText {
+            hwnd: 0,
+            text: "hi".into(),
+        });
+        assert!(!r3.ok && !sd3);
+        let (r4, sd4) = dispatch_rpc(BrokerRequest::BgPressKeys {
+            hwnd: 0,
+            keys: vec!["enter".into()],
+        });
+        assert!(!r4.ok && !sd4);
+        let (r5, sd5) = dispatch_rpc(BrokerRequest::WindowAction {
+            hwnd: 0,
+            action: "show_background".into(),
+            x: None,
+            y: None,
+            width: None,
+            height: None,
+            snap: None,
+            monitor_index: None,
+            was_hidden_tray: false,
+        });
+        assert!(!r5.ok && !sd5);
     }
 }

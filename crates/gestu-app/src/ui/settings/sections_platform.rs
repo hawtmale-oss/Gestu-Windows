@@ -213,6 +213,7 @@ pub(super) fn tool_title(id: &str) -> String {
         "subagent" => "Delegate work to an agent".into(),
         "fs_mkdir" => "Create a folder".into(),
         "fs_delete" => "Delete a file or folder".into(),
+        "desktop_list_apps" => "List installed apps".into(),
         "desktop_screenshot" => "Capture the screen".into(),
         "open_url" => "Open a link".into(),
         _ => {
@@ -2624,6 +2625,15 @@ mod tests {
         let old_label = ["One-Click Popular", " Presets:"].concat();
         assert!(!src.contains(&old_label));
     }
+
+    #[test]
+    fn desktop_list_apps_has_friendly_label_and_desktop_control_category() {
+        assert_eq!(super::tool_title("desktop_list_apps"), "List installed apps");
+        assert_eq!(
+            super::categorize_tool("desktop_list_apps"),
+            "Desktop Control"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2637,7 +2647,7 @@ mod update_actions {
             "notesUrl":"https://gestu.ca/changelog/#v3.2.3-win"
         });
         let info = |v| gestu_win::updater::parse_windows_manifest(&json.to_string(), v).unwrap();
-        for current in ["3.2.3", "3.2.4", "3.2.5", "3.2.6", "3.2.7", "3.2.8", "3.2.9", "3.2.10", "3.2.11", "3.2.12", "3.2.13", "3.2.14"] {
+        for current in ["3.2.3", "3.2.4", "3.2.5", "3.2.6", "3.2.7", "3.2.8", "3.2.9", "3.2.10", "3.2.11", "3.2.12", "3.2.13", "3.2.14", "3.2.15"] {
             assert!(UpdateUiState::Checked(info(current)).action().is_none());
         }
         let newer = info("3.2.2");

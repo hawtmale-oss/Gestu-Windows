@@ -391,6 +391,7 @@ struct HookThreadState {
     keyboard: DoubleEscDetector,
     latched: bool,
     triggered_reason: Option<&'static str>,
+    last_ext_move_notify_ms: u64,
 }
 
 thread_local! {
@@ -412,21 +413,44 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         let msg = wparam.0 as u32;
         let now_ms = activity::visual_now_ms();
+        let injected =
+            (info.flags & (FLAG_LLMHF_INJECTED | FLAG_LLMHF_LOWER_IL_INJECTED)) != 0;
+        let mut should_notify_external = false;
         HOOK_STATE.with(|cell| {
-            if let Ok(mut state) = cell.try_borrow_mut()
-                && !state.latched
-                && state
-                    .mouse
-                    .on_event(msg, [info.pt.x, info.pt.y], info.flags, now_ms)
-            {
-                let reason = if msg == WM_MOUSEMOVE {
-                    "physical mouse movement (>24px)"
-                } else {
-                    "physical mouse click"
-                };
-                trigger_sticky_takeover(&mut state, reason);
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                if !injected {
+                    match msg {
+                        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                        | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                            should_notify_external = true;
+                        }
+                        WM_MOUSEMOVE
+                            if now_ms.saturating_sub(state.last_ext_move_notify_ms) >= 50 =>
+                        {
+                            state.last_ext_move_notify_ms = now_ms;
+                            should_notify_external = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !state.latched
+                    && state
+                        .mouse
+                        .on_event(msg, [info.pt.x, info.pt.y], info.flags, now_ms)
+                {
+                    let reason = if msg == WM_MOUSEMOVE {
+                        "physical mouse movement (>24px)"
+                    } else {
+                        "physical mouse click"
+                    };
+                    trigger_sticky_takeover(&mut state, reason);
+                }
             }
         });
+        if should_notify_external {
+            // Non-blocking (atomic fast-path + try_lock fallback) so WH_MOUSE_LL never stalls.
+            activity::notify_physical_mouse_input(info.pt.x, info.pt.y);
+        }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }

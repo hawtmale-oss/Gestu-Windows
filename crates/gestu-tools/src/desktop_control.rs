@@ -1,9 +1,8 @@
-use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use gestu_llm::stream::ToolSchema;
 use image::codecs::jpeg::JpegEncoder;
@@ -102,6 +101,55 @@ impl Drop for ControlActiveGuard {
             crate::activity::set_control_active(false);
         }
     }
+}
+
+pub(crate) fn desktop_error_json(e: String) -> Value {
+    if e.starts_with("USER_ACTIVE:") {
+        json!({ "success": false, "code": "USER_ACTIVE", "error": e })
+    } else {
+        json!({ "success": false, "error": e })
+    }
+}
+
+/// Formats the compact `[Desktop State]` turn footer injected into the trailing user turn
+/// (never mutating the system prompt, preserving KV prefix cache). When `external_activity_notice`
+/// is `Some(non_empty)`, appends it as a concise line alerting the model to re-observe.
+pub fn format_desktop_state_note(
+    fg_title: &str,
+    fg_process: &str,
+    gestu_elevated: bool,
+    external_activity_notice: Option<&str>,
+) -> String {
+    let title = fg_title.trim();
+    let proc_name = fg_process.trim();
+    let fg_desc = match (title.is_empty(), proc_name.is_empty()) {
+        (false, false) => format!("\"{title}\" ({proc_name})"),
+        (false, true) => format!("\"{title}\""),
+        (true, false) => proc_name.to_string(),
+        (true, true) => "(none)".to_string(),
+    };
+    let base = format!(
+        "[Desktop State]\nForeground window: {fg_desc} | gestu_elevated: {gestu_elevated}"
+    );
+    if let Some(notice) = external_activity_notice
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("{base}\n{notice}")
+    } else {
+        base
+    }
+}
+
+/// Builds the live `[Desktop State]` turn footer and drains any pending one-shot
+/// external-activity notice from [`crate::input_watch::drain_external_activity_notices`].
+pub fn format_desktop_state_footer(
+    fg_title: &str,
+    fg_process: &str,
+    gestu_elevated: bool,
+) -> String {
+    let notice = crate::input_watch::drain_external_activity_notices();
+    format_desktop_state_note(fg_title, fg_process, gestu_elevated, notice.as_deref())
 }
 
 pub(crate) async fn confirm_desktop(ctx: &ToolContext, action_desc: &str, detail: &str) -> bool {
@@ -273,6 +321,72 @@ impl Tool for DesktopListWindowsTool {
     }
 }
 
+pub struct DesktopListAppsTool;
+impl Tool for DesktopListAppsTool {
+    fn id(&self) -> &'static str {
+        "desktop_list_apps"
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.id().into(),
+            description: "List installed Windows Start Menu and Store/UWP/MSIX applications (name, AUMID, exe_path, is_running) natively via Windows Shell COM without PowerShell. Pass the returned name or AUMID directly to desktop_launch_app.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter over app name, AUMID, or executable path (omit or empty to list installed apps)"
+                    },
+                    "max_matches": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum number of apps to return (default 25, clamped 1..=200)"
+                    },
+                    "force_refresh": {
+                        "type": "boolean",
+                        "description": "Bypass the 60s StartApps cache and rescan Windows AppsFolder (default false)"
+                    }
+                }
+            }),
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        args: Value,
+        _ctx: &'a ToolContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            let query = args["query"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let max_matches = args["max_matches"]
+                .as_u64()
+                .unwrap_or(25)
+                .clamp(1, 200) as usize;
+            let force_refresh = args["force_refresh"].as_bool().unwrap_or(false);
+            let res = tokio::task::spawn_blocking(move || {
+                target::discover_start_apps(query.as_deref(), max_matches, force_refresh)
+            })
+            .await;
+            match res {
+                Ok(Ok(apps)) => json!({
+                    "success": true,
+                    "count": apps.len(),
+                    "apps": apps,
+                }),
+                Ok(Err(e)) => json!({ "success": false, "error": e }),
+                Err(e) => json!({ "success": false, "error": e.to_string() }),
+            }
+        })
+    }
+}
+
 pub struct DesktopWindowTool;
 impl Tool for DesktopWindowTool {
     fn id(&self) -> &'static str {
@@ -284,7 +398,7 @@ impl Tool for DesktopWindowTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Focus, restore, minimize, maximize, move/resize, snap, or close any Windows window (including minimized, covered, off-screen, or hidden_tray windows) by window_id, window_title, or process_name.".into(),
+            description: "Focus, restore, show in background without stealing focus (show_background), minimize, maximize, move/resize, snap, or close any Windows window (including minimized, covered, off-screen, or hidden_tray windows) by window_id, window_title, or process_name.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -293,7 +407,8 @@ impl Tool for DesktopWindowTool {
                     "process_name": {"type": "string"},
                     "action": {
                         "type": "string",
-                        "enum": ["focus", "restore", "minimize", "maximize", "move_resize", "snap", "close"]
+                        "enum": ["focus", "restore", "show_background", "minimize", "maximize", "move_resize", "snap", "close"],
+                        "description": "Window action; 'show_background' restores a minimized window in the background via SW_SHOWNOACTIVATE without stealing focus"
                     },
                     "x": {"type": "integer", "description": "Target X for action='move_resize'"},
                     "y": {"type": "integer", "description": "Target Y for action='move_resize'"},
@@ -319,7 +434,7 @@ impl Tool for DesktopWindowTool {
         Box::pin(async move {
             target::manage_window(args, ctx)
                 .await
-                .unwrap_or_else(|e| json!({"success": false, "error": e}))
+                .unwrap_or_else(desktop_error_json)
         })
     }
 }
@@ -335,11 +450,11 @@ impl Tool for DesktopLaunchAppTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Launch or reveal a Windows application cleanly in milliseconds by friendly name (e.g. 'MSI Afterburner', 'Task Manager', 'Notepad', 'Calculator'), executable path, or built-in Windows URI (ms-settings:, calculator:, ms-photos:, ms-windows-store:, ms-clock:, ms-screenclip:, ms-paint:). Checks running/minimized/tray windows first when focus_if_running=true and returns the window_id.".into(),
+            description: "Launch or reveal a Windows application cleanly in milliseconds by friendly name (e.g. 'MSI Afterburner', 'Task Manager', 'Notepad', 'Calculator'), installed StartApp display name or AUMID (from desktop_list_apps), local executable path, or built-in Windows URI (ms-settings:, calculator:, ms-photos:, ms-windows-store:, ms-clock:, ms-screenclip:, ms-paint:). Checks running/minimized/tray windows first when focus_if_running=true and returns the window_id.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "app": {"type": "string", "description": "Friendly app name, local executable path, or built-in Windows URI (ms-settings:, calculator:, ms-photos:, ms-windows-store:, ms-clock:, ms-screenclip:, ms-paint:)"},
+                    "app": {"type": "string", "description": "Friendly app name, StartApps name or AUMID (from desktop_list_apps), local executable path, or built-in Windows URI (ms-settings:, calculator:, ms-photos:, ms-windows-store:, ms-clock:, ms-screenclip:, ms-paint:)"},
                     "args": {"type": "string", "description": "Optional launch arguments (plain flags/paths; shell metacharacters blocked)"},
                     "focus_if_running": {"type": "boolean", "description": "Restore/focus an already-running or tray-hidden window first (default true)"},
                     "wait_ms": {"type": "integer", "minimum": 0, "maximum": 8000, "description": "Wait up to wait_ms for the window to appear (default 2500, max 8000)"},
@@ -357,7 +472,7 @@ impl Tool for DesktopLaunchAppTool {
         Box::pin(async move {
             target::launch_app(args, ctx)
                 .await
-                .unwrap_or_else(|e| json!({"success": false, "error": e}))
+                .unwrap_or_else(desktop_error_json)
         })
     }
 }
@@ -373,7 +488,7 @@ impl Tool for DesktopMoveMouseTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Move the mouse pointer to a Set-of-Mark ID (mark) or (x, y). Pass coord_space='screenshot' or 'normalized' (0..1000) with frame_id from desktop_observe / desktop_screenshot.".into(),
+            description: "Move the mouse pointer to a Set-of-Mark ID (mark) or (x, y). Pass coord_space='screenshot' or 'normalized' (0..1000) with frame_id from desktop_observe / desktop_screenshot, or set background=true for Level 4 PostMessage hover/move without stealing focus or moving the physical cursor.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -383,6 +498,7 @@ impl Tool for DesktopMoveMouseTool {
                     "window_title": {"type":"string"},
                     "process_name": {"type":"string"},
                     "reveal": {"type":"boolean","description":"Restore/focus the target window before moving (default true when a window selector is passed)"},
+                    "background": {"type":"boolean","description":"Level 4 background PostMessage pointer move (WM_MOUSEMOVE) without stealing focus or moving the physical mouse cursor (default false)"},
                     "intent_id": {"type":"string","description":"Reuse for the same intended action"},
                     "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
                     "timeout_ms": {"type":"integer","maximum":10000},
@@ -402,7 +518,7 @@ impl Tool for DesktopMoveMouseTool {
         Box::pin(async move {
             input::run(self.id(), args, ctx)
                 .await
-                .unwrap_or_else(|e| json!({"success":false,"error":e}))
+                .unwrap_or_else(desktop_error_json)
         })
     }
 }
@@ -453,12 +569,13 @@ pub(crate) async fn execute_mark_click(
         })?
         .clone();
 
+    let is_bg = a["background"] == true;
     let explicit_window = a.get("window_id").is_some()
         || a.get("window_title").is_some()
         || a.get("process_name").is_some();
-    let reveal = a["reveal"].as_bool().unwrap_or(explicit_window);
+    let reveal = a["reveal"].as_bool().unwrap_or(explicit_window && !is_bg);
     let bound = if explicit_window {
-        Some(if reveal {
+        Some(if is_bg || reveal {
             target::select_any(&a, ctx)?
         } else {
             target::select(&a, ctx)?
@@ -488,13 +605,21 @@ pub(crate) async fn execute_mark_click(
 
     let prefer_uia = a["prefer_uia"].as_bool().unwrap_or(true);
     let double = a["double"] == true;
+    let clicks = a
+        .get("clicks")
+        .and_then(Value::as_u64)
+        .map(|c| c.clamp(1, 3) as u32)
+        .unwrap_or(if double { 2 } else { 1 });
+    let click_hold_ms = input::clamp_click_hold_ms(a["hold_ms"].as_u64().unwrap_or(0));
     let has_mods = a["modifiers"]
         .as_str()
         .is_some_and(|s| !s.trim().is_empty());
     let tracked = a["track"] == true;
     let uia_action = if prefer_uia
+        && !is_bg
         && button == "left"
-        && !double
+        && clicks == 1
+        && click_hold_ms == 0
         && !has_mods
         && !tracked
         && ctx.settings.is_tool_enabled("desktop_ui_tree", true)
@@ -623,7 +748,7 @@ impl Tool for DesktopClickTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Click a Windows control once by Set-of-Mark ID (mark, auto-promoting standard single left-clicks to zero-hijack UIA when supported), by target label, or by (x, y) with coord_space='normalized' (0..1000), 'screenshot', or 'screen'. Physical cursor stays where it finishes.".into(),
+            description: "Click a Windows control once by Set-of-Mark ID (mark, auto-promoting standard single left-clicks to zero-hijack UIA when supported), by target label, or by (x, y) with coord_space='normalized' (0..1000), 'screenshot', or 'screen'. Supports click-and-hold (hold_ms 0..=5000) and Level 4 background PostMessage clicks (background=true) without stealing focus or moving the physical mouse cursor. Foreground clicks leave the physical cursor where it finishes.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -641,6 +766,9 @@ impl Tool for DesktopClickTool {
                     "window_title":{"type":"string"},
                     "process_name":{"type":"string"},
                     "reveal":{"type":"boolean","description":"Restore and bring covered/minimized target window forward after approval (default true when window_id/window_title/process_name is passed)"},
+                    "background":{"type":"boolean","description":"Level 4 background PostMessage click to target window without stealing focus or moving the physical mouse cursor (default false)"},
+                    "hold_ms":{"type":"integer","minimum":0,"maximum":5000,"description":"Hold mouse button down for hold_ms milliseconds before releasing (0..=5000)"},
+                    "clicks":{"type":"integer","minimum":1,"maximum":3,"description":"Number of clicks (1..=3; overrides double)"},
                     "target":{"type":"string","description":"Unique label, word or number from the requested control"},
                     "role":{"type":"string"},
                     "expect_text":{"type":"string","description":"Check visible window text after dispatch"},
@@ -677,7 +805,7 @@ impl Tool for DesktopClickTool {
             } else {
                 input::run(self.id(), args, ctx).await
             };
-            result.unwrap_or_else(|e| json!({"success":false,"error":e}))
+            result.unwrap_or_else(desktop_error_json)
         })
     }
 }
@@ -725,7 +853,7 @@ impl Tool for DesktopScrollTool {
         Box::pin(async move {
             input::run(self.id(), args, ctx)
                 .await
-                .unwrap_or_else(|e| json!({"success":false,"error":e}))
+                .unwrap_or_else(desktop_error_json)
         })
     }
 }
@@ -741,14 +869,15 @@ impl Tool for DesktopTypeTextTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Type text into an external focused Windows app (optionally pass window_id/window_title/process_name to focus it first; use `browser_type` for built-in browser).".into(),
+            description: "Type text into an external focused Windows app (optionally pass window_id/window_title/process_name to focus it first, or set background=true for Level 4 PostMessage typing without stealing focus; use `browser_type` for built-in browser).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "window_id": {"type":"string","description":"Optional target window to focus before typing"},
-                    "window_title": {"type":"string","description":"Optional target window title to focus before typing"},
-                    "process_name": {"type":"string","description":"Optional target process name to focus before typing"},
-                    "reveal": {"type":"boolean","description":"Restore/focus target window when a window selector is given (default true)"},
+                    "window_id": {"type":"string","description":"Optional target window to focus (or target in background) before typing"},
+                    "window_title": {"type":"string","description":"Optional target window title to focus (or target in background) before typing"},
+                    "process_name": {"type":"string","description":"Optional target process name to focus (or target in background) before typing"},
+                    "reveal": {"type":"boolean","description":"Restore/focus target window when a window selector is given (default true unless background=true)"},
+                    "background": {"type":"boolean","description":"Level 4 background PostMessage text typing (WM_CHAR/WM_KEYDOWN) into target window without stealing focus (default false)"},
                     "intent_id": {"type":"string","description":"Reuse for the same intended action"},
                     "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
                     "timeout_ms": {"type":"integer","maximum":10000},
@@ -767,7 +896,7 @@ impl Tool for DesktopTypeTextTool {
         Box::pin(async move {
             input::run(self.id(), args, ctx)
                 .await
-                .unwrap_or_else(|e| json!({"success":false,"error":e}))
+                .unwrap_or_else(desktop_error_json)
         })
     }
 }
@@ -783,14 +912,15 @@ impl Tool for DesktopPressKeysTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Press key combinations like 'ctrl+s', 'alt+tab', 'ctrl+tab', or comma-separated chords. Optionally pass window_id/window_title/process_name to focus that window first.".into(),
+            description: "Press key combinations like 'ctrl+s', 'alt+tab', 'ctrl+tab', or comma-separated chords. Optionally pass window_id/window_title/process_name to focus that window first, or set background=true for Level 4 PostMessage non-modifier key presses without stealing focus.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "window_id": {"type":"string","description":"Optional target window to focus before sending keys"},
-                    "window_title": {"type":"string","description":"Optional target window title to focus before sending keys"},
-                    "process_name": {"type":"string","description":"Optional target process name to focus before sending keys"},
-                    "reveal": {"type":"boolean","description":"Restore/focus target window when a window selector is given (default true)"},
+                    "window_id": {"type":"string","description":"Optional target window to focus (or target in background) before sending keys"},
+                    "window_title": {"type":"string","description":"Optional target window title to focus (or target in background) before sending keys"},
+                    "process_name": {"type":"string","description":"Optional target process name to focus (or target in background) before sending keys"},
+                    "reveal": {"type":"boolean","description":"Restore/focus target window when a window selector is given (default true unless background=true)"},
+                    "background": {"type":"boolean","description":"Level 4 background PostMessage single non-modifier key presses into target window without stealing focus; modifier chords return unsupported_framework guidance (default false)"},
                     "intent_id": {"type":"string","description":"Reuse for the same intended action"},
                     "expect_title": {"type":"string","description":"Wait for the foreground title to contain this text"},
                     "timeout_ms": {"type":"integer","maximum":10000},
@@ -810,7 +940,7 @@ impl Tool for DesktopPressKeysTool {
         Box::pin(async move {
             input::run(self.id(), args, ctx)
                 .await
-                .unwrap_or_else(|e| json!({"success":false,"error":e}))
+                .unwrap_or_else(desktop_error_json)
         })
     }
 }
@@ -1263,7 +1393,7 @@ impl Tool for DesktopDragTool {
         Box::pin(async move {
             input::run(self.id(), args, ctx)
                 .await
-                .unwrap_or_else(|e| json!({"success":false,"error":e}))
+                .unwrap_or_else(desktop_error_json)
         })
     }
 }
@@ -1279,7 +1409,7 @@ impl Tool for DesktopUiTreeTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.id().into(),
-            description: "Read Windows UI Automation controls in level-order (BFS) so navigation panes, tabs, toolbars, and primary buttons appear before deep table rows. Compact by default (interactive_only=true). Use query, control_types, or root_automation_id to narrow large apps; reuse window_id and pass since=snapshot_id for deltas.".into(),
+            description: "Read Windows UI Automation controls in level-order (BFS) so navigation panes, tabs, toolbars, and primary buttons appear before deep table rows. Compact by default (interactive_only=true). Use query, control_types, or root_automation_id to narrow large apps; pass show_diff=true (or since=snapshot_id) for compact incremental deltas.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1287,6 +1417,7 @@ impl Tool for DesktopUiTreeTool {
                     "window_title": {"type": "string", "description": "Unique title substring (default foreground)"},
                     "process_name": {"type": "string", "description": "Process name selector (e.g. Taskmgr.exe)"},
                     "since": {"type": "string", "description": "Previous snapshot_id for compact delta output"},
+                    "show_diff": {"type": "boolean", "description": "When true, return only UIA changes since the previous read of this window; falls back to full tree on baseline, option change, or >50 changes"},
                     "query": {"type": "string", "description": "Optional case-insensitive substring filter on name, automation_id, or value"},
                     "control_types": {
                         "type": "array",
@@ -1310,7 +1441,13 @@ impl Tool for DesktopUiTreeTool {
         Box::pin(async move {
             let result = async {
                 let win = target::select_any(&args, ctx)?;
-                target::read(&win, &args, true).await
+                let out = target::read(&win, &args, true).await?;
+                let title = out["window_title"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| target::window_title(win.handle()));
+                crate::input_watch::watch_window(win.hwnd_u64(), title);
+                Ok::<Value, String>(out)
             }
             .await;
             result.unwrap_or_else(|e: String| json!({"success":false,"error":e}))
@@ -1568,33 +1705,6 @@ pub(crate) fn build_uia_cache_request(
     }
 }
 
-unsafe fn cached_bool_prop(
-    el: &IUIAutomationElement,
-    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
-) -> Option<bool> {
-    let v = unsafe { el.GetCachedPropertyValue(prop) }.ok()?;
-    bool::try_from(&v).ok()
-}
-
-unsafe fn cached_i32_prop(
-    el: &IUIAutomationElement,
-    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
-) -> Option<i32> {
-    let v = unsafe { el.GetCachedPropertyValue(prop) }.ok()?;
-    i32::try_from(&v).ok()
-}
-
-unsafe fn cached_string_prop(
-    el: &IUIAutomationElement,
-    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
-) -> Option<String> {
-    let v = unsafe { el.GetCachedPropertyValue(prop) }.ok()?;
-    BSTR::try_from(&v)
-        .ok()
-        .map(|b| b.to_string())
-        .filter(|s| !s.is_empty())
-}
-
 fn find_window_by_title(needle: &str) -> Option<HWND> {
     struct Search {
         needle_lower: String,
@@ -1637,241 +1747,6 @@ fn find_window_by_title(needle: &str) -> Option<HWND> {
     exact.next().is_none().then_some(h)
 }
 
-fn inspect_ui_tree(hwnd: HWND, opts: &UiTreeOptions, cancel: &AtomicBool) -> Value {
-    unsafe {
-        if hwnd.0.is_null() {
-            return json!({ "success": false, "error": "No target window handle available." });
-        }
-        let mut buf = [0u16; 512];
-        let len = GetWindowTextW(hwnd, &mut buf);
-        let title = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
-
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let did_init = hr.is_ok();
-        let mut incomplete = false;
-        let mut visited_count = 0usize;
-
-        let result = (|| -> Result<Vec<Value>, String> {
-            let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|e| format!("UI Automation COM init failed: {e}"))?;
-            let cache_req = build_uia_cache_request(&automation)?;
-            let mut root = automation
-                .ElementFromHandleBuildCache(hwnd, &cache_req)
-                .map_err(|e| format!("ElementFromHandle failed: {e}"))?;
-
-            if let Some(root_id) = opts.root_automation_id.as_deref() {
-                let cond = automation
-                    .CreatePropertyCondition(UIA_AutomationIdPropertyId, &root_id.into())
-                    .map_err(|e| format!("CreatePropertyCondition failed: {e}"))?;
-                root = root
-                    .FindFirstBuildCache(TreeScope_Descendants, &cond, &cache_req)
-                    .map_err(|_| format!("No subtree matched root_automation_id '{root_id}'"))?;
-            }
-
-            let walker = automation
-                .ControlViewWalker()
-                .map_err(|e| format!("ControlViewWalker failed: {e}"))?;
-
-            let max_visited = (opts.max_elements * 20).clamp(2000, 6000);
-            let mut controls = Vec::with_capacity(opts.max_elements.min(128));
-            let mut queue: VecDeque<(IUIAutomationElement, usize, String)> = VecDeque::new();
-            queue.push_back((root, 0, String::new()));
-
-            while let Some((el, depth, parent_name)) = queue.pop_front() {
-                if cancel.load(Ordering::Acquire) {
-                    return Err("UI Automation walk cancelled".into());
-                }
-                if controls.len() >= opts.max_elements {
-                    incomplete = true;
-                    break;
-                }
-                visited_count += 1;
-                if visited_count > max_visited {
-                    incomplete = true;
-                    break;
-                }
-
-                let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
-                let auto_id = el
-                    .CachedAutomationId()
-                    .map(|b| b.to_string())
-                    .unwrap_or_default();
-                let ct = el.CachedControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
-                let ct_name = control_type_name(ct);
-                let enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
-                let is_offscreen = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
-                let is_password = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
-                let has_focus = el
-                    .CachedHasKeyboardFocus()
-                    .map(|b| b.as_bool())
-                    .unwrap_or(false);
-                let rect = el.CachedBoundingRectangle().unwrap_or_default();
-                let w = rect.right - rect.left;
-                let h = rect.bottom - rect.top;
-
-                let has_invoke =
-                    cached_bool_prop(&el, UIA_IsInvokePatternAvailablePropertyId).unwrap_or(false);
-                let has_select =
-                    cached_bool_prop(&el, UIA_IsSelectionItemPatternAvailablePropertyId)
-                        .unwrap_or(false);
-                let has_toggle =
-                    cached_bool_prop(&el, UIA_IsTogglePatternAvailablePropertyId).unwrap_or(false);
-                let has_expand =
-                    cached_bool_prop(&el, UIA_IsExpandCollapsePatternAvailablePropertyId)
-                        .unwrap_or(false);
-                let has_value =
-                    cached_bool_prop(&el, UIA_IsValuePatternAvailablePropertyId).unwrap_or(false);
-                let has_scroll = cached_bool_prop(&el, UIA_IsScrollItemPatternAvailablePropertyId)
-                    .unwrap_or(false);
-
-                let has_interactive_pattern =
-                    has_invoke || has_select || has_toggle || has_expand || has_value;
-
-                let value = if is_password || !has_value {
-                    None
-                } else {
-                    cached_string_prop(&el, UIA_ValueValuePropertyId)
-                };
-
-                if should_keep_control(
-                    opts,
-                    ct_name,
-                    &name,
-                    &auto_id,
-                    value.as_deref(),
-                    &parent_name,
-                    has_interactive_pattern,
-                    is_offscreen,
-                    w,
-                    h,
-                ) {
-                    let mut item = json!({
-                        "depth": depth,
-                        "type": ct_name,
-                        "name": name.chars().take(120).collect::<String>(),
-                        "enabled": enabled,
-                    });
-                    if w > 0 && h > 0 {
-                        item["click_x"] = json!(rect.left + w / 2);
-                        item["click_y"] = json!(rect.top + h / 2);
-                        item["rect"] = json!([rect.left, rect.top, w, h]);
-                    }
-                    if !auto_id.is_empty() {
-                        item["automation_id"] = json!(auto_id);
-                    }
-                    if let Some(v) = value {
-                        item["value"] = json!(v.chars().take(160).collect::<String>());
-                    }
-
-                    let mut patterns: Vec<&'static str> = Vec::new();
-                    if has_invoke {
-                        patterns.push("invoke");
-                    }
-                    if has_select {
-                        patterns.push("select");
-                    }
-                    if has_toggle {
-                        patterns.push("toggle");
-                    }
-                    if has_expand {
-                        patterns.push("expand");
-                    }
-                    if has_value {
-                        patterns.push("value");
-                    }
-                    if has_scroll {
-                        patterns.push("scroll");
-                    }
-                    if !patterns.is_empty() {
-                        item["patterns"] = json!(patterns);
-                    }
-
-                    if is_offscreen {
-                        item["offscreen"] = json!(true);
-                    }
-                    if has_focus {
-                        item["focused"] = json!(true);
-                    }
-                    if has_select
-                        && cached_bool_prop(&el, UIA_SelectionItemIsSelectedPropertyId)
-                            == Some(true)
-                    {
-                        item["selected"] = json!(true);
-                    }
-                    if has_toggle
-                        && let Some(raw_t) = cached_i32_prop(&el, UIA_ToggleToggleStatePropertyId)
-                    {
-                        let st = ToggleState(raw_t);
-                        if st == ToggleState_On {
-                            item["toggled"] = json!(true);
-                        } else if st == ToggleState_Indeterminate {
-                            item["toggled"] = json!("indeterminate");
-                        }
-                    }
-                    if has_expand
-                        && let Some(raw_e) =
-                            cached_i32_prop(&el, UIA_ExpandCollapseExpandCollapseStatePropertyId)
-                    {
-                        let st = ExpandCollapseState(raw_e);
-                        if st == ExpandCollapseState_Expanded
-                            || st == ExpandCollapseState_PartiallyExpanded
-                        {
-                            item["expanded"] = json!(true);
-                        } else if st == ExpandCollapseState_Collapsed {
-                            item["expanded"] = json!(false);
-                        }
-                    }
-
-                    controls.push(item);
-                    if controls.len() >= opts.max_elements {
-                        incomplete = true;
-                        break;
-                    }
-                }
-
-                if depth >= opts.max_depth {
-                    if !incomplete && walker.GetFirstChildElement(&el).is_ok() {
-                        incomplete = true;
-                    }
-                    continue;
-                }
-
-                if let Ok(mut child) = walker.GetFirstChildElementBuildCache(&el, &cache_req) {
-                    loop {
-                        if cancel.load(Ordering::Acquire) {
-                            return Err("UI Automation walk cancelled".into());
-                        }
-                        queue.push_back((child.clone(), depth + 1, name.clone()));
-                        match walker.GetNextSiblingElementBuildCache(&child, &cache_req) {
-                            Ok(next) => child = next,
-                            Err(_) => break,
-                        }
-                    }
-                }
-            }
-            Ok(controls)
-        })();
-
-        if did_init {
-            CoUninitialize();
-        }
-        match result {
-            Ok(controls) => json!({
-                "success": true,
-                "window_title": title,
-                "screen_width": GetSystemMetrics(SM_CXSCREEN),
-                "screen_height": GetSystemMetrics(SM_CYSCREEN),
-                "control_count": controls.len(),
-                "visited_count": visited_count,
-                "truncated": incomplete || controls.len() >= opts.max_elements,
-                "controls": controls,
-            }),
-            Err(e) => json!({ "success": false, "error": e }),
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "control_bench.rs"]
 mod control_bench;
@@ -1881,6 +1756,7 @@ pub fn desktop_control_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(DesktopObserveTool),
         Arc::new(crate::desktop_act::DesktopActTool),
         Arc::new(DesktopActiveWindowTool),
+        Arc::new(DesktopListAppsTool),
         Arc::new(DesktopListWindowsTool),
         Arc::new(DesktopWindowTool),
         Arc::new(DesktopLaunchAppTool),
@@ -2384,5 +2260,139 @@ mod desktop_tests {
         }
         drop(g1);
         assert!(!crate::activity::takeover_enabled());
+    }
+
+    #[test]
+    fn wave2_cua_tools_and_schemas_expose_list_apps_show_diff_background_hold_ms_and_uia() {
+        let tools = desktop_control_tools();
+        let by_id = |id: &str| tools.iter().find(|t| t.id() == id).cloned().unwrap();
+
+        // desktop_list_apps registered as ReadOnly with query/max_matches/force_refresh
+        let list_apps = by_id("desktop_list_apps");
+        assert_eq!(list_apps.effect(), ToolEffect::ReadOnly);
+        let la_props = &list_apps.schema().parameters["properties"];
+        assert!(la_props["query"].is_object());
+        assert_eq!(la_props["max_matches"]["maximum"], json!(200));
+        assert!(la_props["force_refresh"].is_object());
+
+        // desktop_ui_tree exposes show_diff
+        let ui_tree_props = &by_id("desktop_ui_tree").schema().parameters["properties"];
+        assert_eq!(ui_tree_props["show_diff"]["type"], json!("boolean"));
+
+        // desktop_window exposes show_background
+        let win_enum = by_id("desktop_window").schema().parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(win_enum.iter().any(|v| v == "show_background"));
+
+        // desktop_launch_app documents StartApps / AUMID support
+        let launch_desc = by_id("desktop_launch_app").schema().description;
+        assert!(launch_desc.contains("AUMID") && launch_desc.contains("desktop_list_apps"));
+
+        // desktop_ui_action exposes all expanded actions + width/height/move_x/move_y
+        let uia_props = &by_id("desktop_ui_action").schema().parameters["properties"];
+        let uia_enum = uia_props["action"]["enum"].as_array().unwrap();
+        for act in [
+            "invoke",
+            "toggle",
+            "expand",
+            "collapse",
+            "set_value",
+            "select",
+            "focus",
+            "scroll_into_view",
+            "window_state",
+            "resize",
+            "move_element",
+        ] {
+            assert!(
+                uia_enum.iter().any(|v| v == act),
+                "desktop_ui_action missing '{act}'"
+            );
+        }
+        for geom in ["width", "height", "move_x", "move_y"] {
+            assert!(
+                uia_props[geom].is_object(),
+                "desktop_ui_action missing '{geom}'"
+            );
+        }
+
+        // desktop_click exposes hold_ms (0..=5000) & background
+        let click_props = &by_id("desktop_click").schema().parameters["properties"];
+        assert_eq!(click_props["hold_ms"]["maximum"], json!(5000));
+        assert_eq!(click_props["background"]["type"], json!("boolean"));
+
+        // desktop_move_mouse, desktop_type_text, desktop_press_keys expose background
+        for id in [
+            "desktop_move_mouse",
+            "desktop_type_text",
+            "desktop_press_keys",
+        ] {
+            let props = &by_id(id).schema().parameters["properties"];
+            assert_eq!(
+                props["background"]["type"],
+                json!("boolean"),
+                "{id} missing background boolean property"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_state_footer_includes_drained_external_activity_notice_when_present() {
+        let plain = format_desktop_state_note("Notepad", "notepad.exe", false, None);
+        assert!(plain.starts_with("[Desktop State]\n"));
+        assert!(plain.contains("Notepad"));
+        assert!(!plain.contains("External user input"));
+
+        let with_notice = format_desktop_state_note(
+            "Notepad",
+            "notepad.exe",
+            false,
+            Some("External user input interacted with watched window(s): \"Notepad\" (hwnd=0x1001). Re-observe before relying on an earlier snapshot."),
+        );
+        assert!(with_notice.starts_with("[Desktop State]\n"));
+        assert!(with_notice.contains("External user input interacted with watched window(s):"));
+        assert!(with_notice.contains("Re-observe before relying on an earlier snapshot."));
+
+        // Structured USER_ACTIVE error JSON tags code="USER_ACTIVE".
+        let ua = desktop_error_json("USER_ACTIVE: the user is currently typing".into());
+        assert_eq!(ua["success"], false);
+        assert_eq!(ua["code"], "USER_ACTIVE");
+        let regular = desktop_error_json("Some error".into());
+        assert_eq!(regular["success"], false);
+        assert!(regular.get("code").is_none());
+    }
+
+    #[tokio::test]
+    async fn background_input_validates_target_and_keys_before_confirmation() {
+        let ctx = crate::tests::test_context(
+            gestu_storage::settings::AppSettings::new(Arc::new(
+                gestu_crypto::InMemorySettings::new(),
+            )),
+            std::env::temp_dir(),
+        );
+        // background type_text without any window target must return a clean error.
+        let res = DesktopTypeTextTool
+            .execute(json!({ "text": "hello", "background": true }), &ctx)
+            .await;
+        assert_eq!(res["success"], false);
+        assert!(
+            res["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Background input requires a target window"),
+            "unexpected error: {res}"
+        );
+
+        // background press_keys with unknown key must reject upfront.
+        let res2 = DesktopPressKeysTool
+            .execute(json!({ "keys": "F25", "background": true }), &ctx)
+            .await;
+        assert_eq!(res2["success"], false);
+        assert!(
+            res2["error"].as_str().unwrap_or("").contains("Unknown key"),
+            "unexpected error: {res2}"
+        );
     }
 }

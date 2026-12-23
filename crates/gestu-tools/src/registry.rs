@@ -851,6 +851,7 @@ impl ToolRegistry {
                     | "desktop_screenshot"
                     | "desktop_ui_tree"
                     | "desktop_active_window"
+                    | "desktop_list_apps"
                     | "desktop_list_windows"
                     | "desktop_clipboard_read"
                     | "browser_snapshot"
@@ -1204,6 +1205,7 @@ pub enum ToolProfile {
 pub const DESKTOP_PRIORITY_TOOL_ORDER: &[&str] = &[
     "desktop_observe",
     "desktop_act",
+    "desktop_list_apps",
     "desktop_launch_app",
     "desktop_list_windows",
     "desktop_window",
@@ -1232,6 +1234,7 @@ fn is_desktop_harness_core_builtin(id: &str) -> bool {
 pub const LOCAL_CORE_BUILTIN_TOOLS: &[&str] = &[
     "desktop_observe",
     "desktop_act",
+    "desktop_list_apps",
     "desktop_launch_app",
     "desktop_list_windows",
     "desktop_window",
@@ -3348,6 +3351,14 @@ mod tests {
             names.get(1).map(String::as_str),
             Some("desktop_act"),
             "desktop_act must be second in DesktopHarness profile, got {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "desktop_list_apps"),
+            "DesktopHarness profile must include `desktop_list_apps`, got {names:?}"
+        );
+        assert_eq!(
+            reg.builtin_effect("desktop_list_apps"),
+            Some(ToolEffect::ReadOnly)
         );
         for required in DESKTOP_PRIORITY_TOOL_ORDER {
             assert!(

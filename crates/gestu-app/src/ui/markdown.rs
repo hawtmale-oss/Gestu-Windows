@@ -14,7 +14,10 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagE
 
 use crate::icons::{IconName, icon};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
-use crate::ui::dynamic_ui::{DynamicUiContext, parse_gestu_ui, render_gestu_ui_card_with_source};
+use crate::ui::dynamic_ui::{
+    DynamicUiContext, parse_gestu_ui, parse_repaired_json_value, parse_ui_with_diagnostics,
+    parse_ui_with_diagnostics_streaming, render_gestu_ui_card_with_source,
+};
 use crate::ui::file_paths::{
     detect_local_paths_in_text, extract_context_dirs_from_text, normalize_windows_path,
     parse_file_url, resolve_candidate_path,
@@ -154,9 +157,339 @@ pub struct MarkdownRenderOptions {
     pub doc_order_start: u64,
 }
 
+/// Recognized Gestu UI fenced code block kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiFenceKind {
+    GestuUi,
+    GestuWidget,
+    GestuArt,
+}
+
+/// Classifies a markdown code-fence info string (`lang`) into a [`UiFenceKind`].
+/// Uses the first whitespace-separated token (lowercased) and accepts common LLM aliases.
+pub fn classify_ui_fence(lang: &str) -> Option<UiFenceKind> {
+    let token = lang
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| matches!(c, '`' | '~' | ',' | ';'))
+        .to_ascii_lowercase();
+    match token.as_str() {
+        "gestu-ui" | "gestu_ui" | "gestuui" | "interactive-ui" | "interactive_ui" => {
+            Some(UiFenceKind::GestuUi)
+        }
+        "gestu-widget" | "gestu_widget" | "live-widget" | "live_widget" => {
+            Some(UiFenceKind::GestuWidget)
+        }
+        "gestu-art" | "gestu_art" => Some(UiFenceKind::GestuArt),
+        _ => None,
+    }
+}
+
+fn looks_like_widget_spec_value(val: &serde_json::Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    // Widget specs never declare a Gestu-UI root `"type"`.
+    if obj.contains_key("type")
+        || obj.contains_key("component")
+        || obj.contains_key("kind")
+        || obj.contains_key("node")
+    {
+        return false;
+    }
+    let has_inputs = obj
+        .get("inputs")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty() && arr.iter().any(serde_json::Value::is_object));
+    let has_outputs = obj
+        .get("outputs")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let has_chart = obj.get("chart").is_some_and(serde_json::Value::is_object);
+    let has_ask = obj
+        .get("ask")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    (has_inputs && (has_outputs || has_chart || has_ask)) || (has_outputs && has_chart)
+}
+
+fn looks_like_gestu_ui_value(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Array(arr) => {
+            !arr.is_empty() && arr.iter().all(looks_like_gestu_ui_value)
+        }
+        serde_json::Value::Object(obj) => {
+            if let Some(raw_ty) = obj
+                .get("type")
+                .or_else(|| obj.get("component"))
+                .or_else(|| obj.get("kind"))
+                .or_else(|| obj.get("node"))
+                .and_then(serde_json::Value::as_str)
+            {
+                let ty = raw_ty.trim().to_ascii_lowercase();
+                let is_layout = matches!(
+                    ty.as_str(),
+                    "card"
+                        | "column"
+                        | "row"
+                        | "grid"
+                        | "box"
+                        | "vstack"
+                        | "hstack"
+                        | "rows"
+                        | "columns"
+                        | "stack"
+                        | "container"
+                        | "section"
+                        | "panel"
+                        | "group"
+                        | "wrapper"
+                        | "tabs"
+                        | "accordion"
+                );
+                if is_layout {
+                    let has_structure = ["children", "tabs", "components", "items", "title", "action"]
+                        .iter()
+                        .any(|k| obj.contains_key(*k));
+                    if !has_structure {
+                        return false;
+                    }
+                    if let Some(children) = obj.get("children").and_then(serde_json::Value::as_array)
+                        && !children.is_empty()
+                    {
+                        return children.iter().any(|c| {
+                            c.is_string()
+                                || c.as_object().is_some_and(|co| {
+                                    co.contains_key("type")
+                                        || co.contains_key("component")
+                                        || co.contains_key("kind")
+                                        || co.contains_key("node")
+                                })
+                        });
+                    }
+                    return true;
+                }
+                let is_widget_node = matches!(
+                    ty.as_str(),
+                    "choice"
+                        | "text_input"
+                        | "input"
+                        | "text_field"
+                        | "slider"
+                        | "checkbox"
+                        | "switch"
+                        | "toggle"
+                        | "select"
+                        | "radio_group"
+                        | "dropdown"
+                        | "chip_group"
+                        | "chips"
+                        | "stat"
+                        | "metric"
+                        | "table"
+                        | "chart"
+                        | "progress"
+                        | "alert"
+                        | "callout"
+                        | "banner"
+                        | "key_value"
+                        | "kv"
+                        | "countdown"
+                        | "timer"
+                        | "button"
+                        | "list"
+                        | "heading"
+                        | "header"
+                        | "badge"
+                        | "tag"
+                        | "pill"
+                        | "quote"
+                        | "blockquote"
+                        | "text"
+                        | "image"
+                        | "illustration"
+                        | "icon"
+                        | "avatar"
+                        | "code"
+                        | "divider"
+                );
+                if is_widget_node {
+                    if ty == "divider" {
+                        return true;
+                    }
+                    return [
+                        "options",
+                        "headers",
+                        "columns",
+                        "rows",
+                        "items",
+                        "values",
+                        "labels",
+                        "data",
+                        "chips",
+                        "action",
+                        "confirmLabel",
+                        "confirm_label",
+                        "checked",
+                        "min",
+                        "max",
+                        "severity",
+                        "message",
+                        "label",
+                        "value",
+                        "text",
+                        "title",
+                        "seconds",
+                        "svg",
+                        "key",
+                        "code",
+                        "ordered",
+                        "style",
+                    ]
+                    .iter()
+                    .any(|k| obj.contains_key(*k));
+                }
+                return false;
+            }
+
+            // Explicit wrapper shapes without root `"type"`
+            for wrapper_key in ["ui", "card", "root", "layout"] {
+                if let Some(inner) = obj.get(wrapper_key)
+                    && looks_like_gestu_ui_value(inner)
+                {
+                    return true;
+                }
+            }
+            for list_key in ["components", "children", "elements"] {
+                if let Some(arr) = obj.get(list_key).and_then(serde_json::Value::as_array)
+                    && !arr.is_empty()
+                    && arr.iter().any(|item| item.is_object() && looks_like_gestu_ui_value(item))
+                    && arr
+                        .iter()
+                        .all(|item| item.is_string() || looks_like_gestu_ui_value(item))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Auto-detects an unlabeled or mislabeled (`json`, `html`, or empty-lang) UI block once streaming
+/// has finished so regular code blocks never flicker mid-stream.
+pub fn detect_unlabeled_ui_block(
+    lang: &str,
+    body: &str,
+    is_streaming: bool,
+) -> Option<UiFenceKind> {
+    if is_streaming {
+        return None;
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = lang
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if token.is_empty() || matches!(token.as_str(), "json" | "jsonc" | "json5" | "ndjson") {
+        if let Some(val) = parse_repaired_json_value(trimmed) {
+            if looks_like_gestu_ui_value(&val) && parse_gestu_ui(trimmed).is_some() {
+                return Some(UiFenceKind::GestuUi);
+            }
+            if looks_like_widget_spec_value(&val)
+                && (crate::widget_spec::is_spec(trimmed) || !trimmed.contains("<script"))
+            {
+                return Some(UiFenceKind::GestuWidget);
+            }
+        }
+        // NDJSON Gestu-UI inside ```json
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() > 1
+            && lines.iter().all(|l| l.starts_with('{'))
+            && lines
+                .first()
+                .and_then(|l| parse_repaired_json_value(l))
+                .is_some_and(|v| looks_like_gestu_ui_value(&v))
+            && parse_gestu_ui(trimmed).is_some()
+        {
+            return Some(UiFenceKind::GestuUi);
+        }
+        return None;
+    }
+
+    if matches!(token.as_str(), "html" | "htm" | "xhtml")
+        && (body.contains("Gestu.state(")
+            || body.contains("gestu.state(")
+            || body.contains("Gestu.send(")
+            || body.contains("gestu.send(")
+            || body.contains("Gestu.ask(")
+            || body.contains("gestu.ask(")
+            || body.contains("data-bind="))
+    {
+        return Some(UiFenceKind::GestuWidget);
+    }
+
+    None
+}
+
+/// Resolves the final [`UiFenceKind`] for a code block, combining explicit fence classification,
+/// unlabeled `json`/`html` auto-detection, and cross-fence recovery (`gestu-ui` <-> `gestu-widget`).
+pub fn resolve_ui_fence(lang: &str, body: &str, is_streaming: bool) -> Option<UiFenceKind> {
+    match classify_ui_fence(lang) {
+        Some(UiFenceKind::GestuUi) => {
+            if !is_streaming
+                && let Some(val) = parse_repaired_json_value(body)
+                && looks_like_widget_spec_value(&val)
+                && !looks_like_gestu_ui_value(&val)
+            {
+                return Some(UiFenceKind::GestuWidget);
+            }
+            Some(UiFenceKind::GestuUi)
+        }
+        Some(UiFenceKind::GestuWidget) => {
+            if !is_streaming
+                && !body.contains("<script")
+                && let Some(val) = parse_repaired_json_value(body)
+                && looks_like_gestu_ui_value(&val)
+                && !looks_like_widget_spec_value(&val)
+                && parse_gestu_ui(body).is_some()
+            {
+                return Some(UiFenceKind::GestuUi);
+            }
+            Some(UiFenceKind::GestuWidget)
+        }
+        Some(UiFenceKind::GestuArt) => Some(UiFenceKind::GestuArt),
+        None => detect_unlabeled_ui_block(lang, body, is_streaming),
+    }
+}
+
+fn is_streaming_prefix(prefix: &str) -> bool {
+    prefix == "streaming" || prefix.ends_with("-streaming")
+}
+
+fn failed_ui_card_header(is_streaming: bool) -> &'static str {
+    if is_streaming {
+        "UI Card (streaming...)"
+    } else {
+        "UI Card (could not parse)"
+    }
+}
+
 struct RenderCtx<'a, 'b> {
     palette: &'a GestuPalette,
     prefix: &'a str,
+    is_streaming: bool,
     next_id: usize,
     next_doc_order: u64,
     base_dirs: Vec<PathBuf>,
@@ -264,7 +597,7 @@ pub fn render_markdown_with_options<'a>(
     // Extract directory context from the whole message once so bullet lists / tables underneath
     // a heading like "Files in C:\Users\...\Desktop:" automatically resolve bare filenames.
     // Skip re-scanning giant streaming widget/code payloads on every token frame.
-    let mut base_dirs = if block_prefix == "streaming" && markdown.len() > 8_192 {
+    let mut base_dirs = if is_streaming_prefix(block_prefix) && markdown.len() > 8_192 {
         Vec::new()
     } else {
         cached_context_dirs_from_text(markdown)
@@ -283,9 +616,11 @@ pub fn render_markdown_with_options<'a>(
     // Finished messages reuse the full-document Arc cache (zero deep clones per frame); the
     // actively streaming reply caches its immutable completed-paragraph prefix so 3,000-word
     // essays only re-parse the trailing active block on each tick.
+    let streaming_now = is_streaming_prefix(block_prefix);
     let mut ctx = RenderCtx {
         palette,
         prefix: block_prefix,
+        is_streaming: streaming_now,
         next_id: 0,
         next_doc_order: opts.doc_order_start.max(1),
         base_dirs,
@@ -309,7 +644,14 @@ fn render_blocks_split(
     list_depth: usize,
 ) -> gpui_kit::Div {
     let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
-    for block in prefix.iter().chain(tail.iter()) {
+    let saved_streaming = ctx.is_streaming;
+    // Blocks in the stable prefix are already completed top-level blocks.
+    ctx.is_streaming = false;
+    for block in prefix {
+        container = container.child(render_block(block, ctx, list_depth));
+    }
+    ctx.is_streaming = saved_streaming;
+    for block in tail {
         container = container.child(render_block(block, ctx, list_depth));
     }
     container
@@ -426,37 +768,50 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
                 .into_any_element()
         }
         Block::Code { lang, code } => {
-            let is_gestu_ui = lang.trim().eq_ignore_ascii_case("gestu-ui");
-            if is_gestu_ui && let Some(ui_node) = parse_gestu_ui(&code) {
-                let card_key = ctx.alloc_id("card");
-                return render_gestu_ui_card_with_source(
-                    &ui_node,
-                    Some(&code),
-                    palette,
-                    card_key.as_ref(),
-                    ctx.ui_ctx.as_deref_mut(),
-                );
+            let resolved_ui = resolve_ui_fence(lang, code, ctx.is_streaming);
+            let mut ui_parse_error: Option<String> = None;
+            let is_gestu_ui = resolved_ui == Some(UiFenceKind::GestuUi);
+            if is_gestu_ui {
+                let diag = if ctx.is_streaming {
+                    parse_ui_with_diagnostics_streaming(code)
+                } else {
+                    parse_ui_with_diagnostics(code)
+                };
+                if let Some(ui_node) = diag.node {
+                    let card_key = ctx.alloc_id("card");
+                    return render_gestu_ui_card_with_source(
+                        &ui_node,
+                        Some(code),
+                        palette,
+                        card_key.as_ref(),
+                        ctx.ui_ctx.as_deref_mut(),
+                    );
+                }
+                if !ctx.is_streaming {
+                    ui_parse_error = diag.error;
+                }
             }
 
-            if lang.trim().eq_ignore_ascii_case("gestu-art") {
-                return render_art_card(&code, palette, line);
+            if resolved_ui == Some(UiFenceKind::GestuArt) {
+                return render_art_card(code, palette, line, ctx.is_streaming);
             }
-            if lang.trim().eq_ignore_ascii_case("gestu-widget") {
+            if resolved_ui == Some(UiFenceKind::GestuWidget) {
                 let id = ctx.alloc_id("widget");
-                return render_widget_card(&code, palette, line, id, ctx.prefix == "streaming");
+                return render_widget_card(code, palette, line, id, ctx.is_streaming);
             }
 
             let code_to_copy = code.clone();
             let copy_id = ctx.alloc_id("copy");
             let lang_trimmed = lang.trim();
             let header_label = if is_gestu_ui {
-                "UI Card (streaming...)".to_string()
+                failed_ui_card_header(ctx.is_streaming).to_string()
             } else if lang_trimmed.is_empty() {
                 "code".to_string()
             } else {
                 lang_trimmed.to_string()
             };
-            let code_el = render_highlighted_code(&code, lang_trimmed, ctx);
+            let highlight_lang = if is_gestu_ui { "json" } else { lang_trimmed };
+            let code_el = render_highlighted_code(code, highlight_lang, ctx);
             div()
                 .w_full()
                 .min_w_0()
@@ -464,7 +819,11 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
                 .flex_col()
                 .rounded(px(12.0))
                 .border_1()
-                .border_color(line)
+                .border_color(if ui_parse_error.is_some() {
+                    argb_alpha(palette.error, 0.45)
+                } else {
+                    line
+                })
                 .bg(argb_to_hsla(palette.surface_container_low))
                 .overflow_hidden()
                 .my(px(2.0))
@@ -484,14 +843,22 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
                                 .px(px(8.0))
                                 .py(px(2.0))
                                 .rounded(px(6.0))
-                                .bg(argb_alpha(
-                                    palette.on_background,
-                                    if palette.dark { 0.08 } else { 0.06 },
-                                ))
+                                .bg(if ui_parse_error.is_some() {
+                                    argb_to_hsla(palette.error_container)
+                                } else {
+                                    argb_alpha(
+                                        palette.on_background,
+                                        if palette.dark { 0.08 } else { 0.06 },
+                                    )
+                                })
                                 .text_size(px(11.0))
                                 .font_family("JetBrains Mono")
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .text_color(if ui_parse_error.is_some() {
+                                    argb_to_hsla(palette.on_error_container)
+                                } else {
+                                    argb_to_hsla(palette.on_surface_variant)
+                                })
                                 .child(header_label),
                         )
                         .child(
@@ -514,6 +881,20 @@ fn render_block(block: &Block, ctx: &mut RenderCtx<'_, '_>, list_depth: usize) -
                                 .child("Copy"),
                         ),
                 )
+                .when_some(ui_parse_error, |el, reason| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .border_b_1()
+                            .border_color(line)
+                            .bg(argb_alpha(palette.error_container, 0.55))
+                            .text_size(px(11.5))
+                            .text_color(argb_to_hsla(palette.on_error_container))
+                            .child(reason),
+                    )
+                })
                 .child(
                     div()
                         .w_full()
@@ -1888,7 +2269,12 @@ fn render_widget_card(
 /// A ```gestu-art drawing: the sanitised SVG edge to edge, its title and a quiet "drawn by Gestu"
 /// line beneath (Android `ArtCard`). While the fence is still arriving the card shows its
 /// sketching state; a drawing that cannot be made safe shows a one-line note instead of vanishing.
-fn render_art_card(code: &str, palette: &GestuPalette, line: gpui_kit::Hsla) -> AnyElement {
+fn render_art_card(
+    code: &str,
+    palette: &GestuPalette,
+    line: gpui_kit::Hsla,
+    is_streaming: bool,
+) -> AnyElement {
     let closed = code.to_ascii_lowercase().contains("</svg>");
     let frame = div()
         .w_full()
@@ -1901,7 +2287,7 @@ fn render_art_card(code: &str, palette: &GestuPalette, line: gpui_kit::Hsla) -> 
         .my(px(4.0))
         .flex()
         .flex_col();
-    if !closed {
+    if !closed && is_streaming {
         return frame
             .child(
                 div()
@@ -2633,7 +3019,9 @@ fn cached_blocks(md: &str) -> Arc<[Block]> {
 /// continuation). Everything before this offset is immutable while tokens append at the end.
 fn split_stable_markdown_prefix(md: &str) -> usize {
     let bytes = md.as_bytes();
-    let mut in_fence: Option<u8> = None; // b'`' or b'~'
+    // Tracks opening fence character (b'`' or b'~') and exact fence length (>= 3) so a 4+
+    // backtick/tilde fence containing inner triple-backtick fences never splits mid-stream.
+    let mut in_fence: Option<(u8, usize)> = None;
     let mut in_math = false;
     let mut last_safe_split = 0usize;
     let mut i = 0usize;
@@ -2651,8 +3039,8 @@ fn split_stable_markdown_prefix(md: &str) -> usize {
         let raw_line = &md[line_start..line_end];
         let trimmed = raw_line.trim();
 
-        if let Some(fence_ch) = in_fence {
-            if trimmed.len() >= 3 && trimmed.as_bytes().iter().all(|&b| b == fence_ch) {
+        if let Some((fence_ch, fence_len)) = in_fence {
+            if trimmed.len() >= fence_len && trimmed.as_bytes().iter().all(|&b| b == fence_ch) {
                 in_fence = None;
             }
             prev_was_blank = false;
@@ -2666,15 +3054,15 @@ fn split_stable_markdown_prefix(md: &str) -> usize {
             continue;
         }
 
-        if trimmed.starts_with("```") {
-            in_fence = Some(b'`');
-            prev_was_blank = false;
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
-            in_fence = Some(b'~');
-            prev_was_blank = false;
-            continue;
+        if let Some(&first_b) = trimmed.as_bytes().first()
+            && (first_b == b'`' || first_b == b'~')
+        {
+            let run = trimmed.bytes().take_while(|&b| b == first_b).count();
+            if run >= 3 && (first_b == b'~' || !trimmed[run..].contains('`')) {
+                in_fence = Some((first_b, run));
+                prev_was_blank = false;
+                continue;
+            }
         }
         if trimmed == "$$" {
             in_math = true;
@@ -3397,5 +3785,125 @@ mod tests {
                 "ranges must be sorted & disjoint"
             );
         }
+    }
+
+    #[test]
+    fn classifies_ui_fence_aliases_and_auto_detects_finished_blocks() {
+        // Explicit fence aliases + trailing tokens
+        assert_eq!(classify_ui_fence("gestu-ui"), Some(UiFenceKind::GestuUi));
+        assert_eq!(classify_ui_fence("gestu-ui json"), Some(UiFenceKind::GestuUi));
+        assert_eq!(classify_ui_fence("gestu-ui,"), Some(UiFenceKind::GestuUi));
+        assert_eq!(classify_ui_fence("`gestu_ui`;"), Some(UiFenceKind::GestuUi));
+        assert_eq!(classify_ui_fence("  GESTU_UI  "), Some(UiFenceKind::GestuUi));
+        assert_eq!(classify_ui_fence("gestuui"), Some(UiFenceKind::GestuUi));
+        assert_eq!(classify_ui_fence("interactive-ui"), Some(UiFenceKind::GestuUi));
+        assert_eq!(classify_ui_fence("interactive_ui"), Some(UiFenceKind::GestuUi));
+        assert_eq!(classify_ui_fence("gestu-widget html"), Some(UiFenceKind::GestuWidget));
+        assert_eq!(classify_ui_fence("gestu_widget"), Some(UiFenceKind::GestuWidget));
+        assert_eq!(classify_ui_fence("live-widget"), Some(UiFenceKind::GestuWidget));
+        assert_eq!(classify_ui_fence("live_widget"), Some(UiFenceKind::GestuWidget));
+        assert_eq!(classify_ui_fence("gestu-art svg"), Some(UiFenceKind::GestuArt));
+        assert_eq!(classify_ui_fence("gestu_art"), Some(UiFenceKind::GestuArt));
+        assert_eq!(classify_ui_fence("json"), None);
+        assert_eq!(classify_ui_fence("rust"), None);
+
+        // Finished ```json containing a Gestu-UI card (live trace 12-23 L101)
+        let ui_json = r#"{"type":"column","children":[{"type":"card","children":[{"type":"choice","id":"focus","label":"Pick one","options":[{"label":"A","value":"a"}]}]}]}"#;
+        assert_eq!(
+            detect_unlabeled_ui_block("json", ui_json, true),
+            None,
+            "must not auto-detect while streaming"
+        );
+        assert_eq!(
+            detect_unlabeled_ui_block("json", ui_json, false),
+            Some(UiFenceKind::GestuUi)
+        );
+        assert_eq!(
+            detect_unlabeled_ui_block("", ui_json, false),
+            Some(UiFenceKind::GestuUi)
+        );
+
+        // Finished ```json containing a widget spec
+        let widget_json = r#"{"title":"Loan","inputs":[{"id":"rate","label":"Rate","min":1,"max":10,"value":5}],"outputs":[{"label":"Out","formula":"rate*2"}]}"#;
+        assert_eq!(
+            detect_unlabeled_ui_block("json", widget_json, false),
+            Some(UiFenceKind::GestuWidget)
+        );
+
+        // Ordinary JSON & JSON Schema must NOT falsely trigger UI detection
+        assert_eq!(
+            detect_unlabeled_ui_block("json", r#"{"name":"Alice","age":30}"#, false),
+            None
+        );
+        assert_eq!(
+            detect_unlabeled_ui_block("json", r#"{"type":"object","properties":{"id":{"type":"string"}}}"#, false),
+            None
+        );
+
+        // Finished ```html with Gestu runtime markers -> GestuWidget; ordinary HTML -> None
+        assert_eq!(
+            detect_unlabeled_ui_block("html", "<div><input data-bind=\"x\"><script>Gestu.state({x:1})</script></div>", false),
+            Some(UiFenceKind::GestuWidget)
+        );
+        assert_eq!(
+            detect_unlabeled_ui_block("html", "<button onclick=\"Gestu.send('hi')\">Go</button>", false),
+            Some(UiFenceKind::GestuWidget)
+        );
+        assert_eq!(
+            detect_unlabeled_ui_block("html", "<button onclick=\"Gestu.ask('why?')\">Ask</button>", false),
+            Some(UiFenceKind::GestuWidget)
+        );
+        assert_eq!(
+            detect_unlabeled_ui_block("html", "<button onclick=\"gestu.ask('why?')\">Ask</button>", false),
+            Some(UiFenceKind::GestuWidget)
+        );
+        assert_eq!(
+            detect_unlabeled_ui_block("html", "<div><p>Hello world</p></div>", false),
+            None
+        );
+
+        // Cross-fence mistake recovery
+        assert_eq!(
+            resolve_ui_fence("gestu-ui", widget_json, false),
+            Some(UiFenceKind::GestuWidget)
+        );
+        assert_eq!(
+            resolve_ui_fence("gestu-widget", ui_json, false),
+            Some(UiFenceKind::GestuUi)
+        );
+
+        // Finished unparseable card header never stays stuck on "(streaming...)"
+        assert_eq!(failed_ui_card_header(true), "UI Card (streaming...)");
+        assert_eq!(failed_ui_card_header(false), "UI Card (could not parse)");
+        assert!(is_streaming_prefix("streaming"));
+        assert!(is_streaming_prefix("side-chat-streaming"));
+        assert!(!is_streaming_prefix("msg-42"));
+    }
+
+    #[test]
+    fn split_stable_markdown_prefix_respects_four_backtick_and_tilde_fences() {
+        let open_four = "Intro paragraph.\n\n````markdown\nOuter start\n\n```rust\nfn main() {}\n```\n\nStill inside outer 4-backtick fence";
+        let split = split_stable_markdown_prefix(open_four);
+        assert!(
+            split <= "Intro paragraph.\n\n".len(),
+            "4-backtick fence must NOT close on inner triple-backtick fence; split={split}"
+        );
+        assert_eq!(cached_streaming_blocks(open_four), parse_blocks(open_four));
+
+        let closed_four = "Intro.\n\n````markdown\n```rust\nfn a() {}\n```\n````\n\nAfter paragraph";
+        let closed_split = split_stable_markdown_prefix(closed_four);
+        assert!(
+            closed_split > "Intro.\n\n".len(),
+            "closed 4-backtick fence should allow splitting before trailing paragraph"
+        );
+        assert_eq!(
+            cached_streaming_blocks(closed_four),
+            parse_blocks(closed_four)
+        );
+
+        let open_tilde = "Intro.\n\n~~~~text\n~~~\n\nStill inside 4-tilde fence";
+        let t_split = split_stable_markdown_prefix(open_tilde);
+        assert!(t_split <= "Intro.\n\n".len());
+        assert_eq!(cached_streaming_blocks(open_tilde), parse_blocks(open_tilde));
     }
 }

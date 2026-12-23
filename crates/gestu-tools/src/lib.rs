@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod agenda;
+pub mod background_input;
 pub mod browser;
 pub mod common;
 pub mod control;
@@ -14,6 +15,7 @@ pub mod git;
 pub mod git_tools;
 pub mod harness;
 pub mod hooks;
+pub mod input_watch;
 pub mod lsp;
 pub mod mcp;
 pub mod patch_tool;

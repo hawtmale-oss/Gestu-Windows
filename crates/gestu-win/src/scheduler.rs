@@ -561,7 +561,7 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
     let user_msg = ChatMessage {
         id: Uuid::new_v4().to_string(),
         role: ChatRole::User,
-        parts: vec![MessagePart::Text(prompt_text)],
+        parts: vec![MessagePart::Text(prompt_text.clone())],
         attachments: vec![],
         ui_submission: None,
         pending: false,
@@ -573,7 +573,7 @@ async fn execute_scheduled_task(deps: &SchedulerDeps, task: &ScheduledTask) {
         created_files: vec![],
     };
 
-    let sys = build_unattended_system_prompt(deps, &candidates[0]);
+    let sys = build_unattended_system_prompt(deps, &candidates[0], false, Some(&prompt_text));
     let policy = UnattendedToolPolicy::new(deps.registry.clone(), deps.settings.clone());
     let options = TurnOptions {
         total_privacy: Some(deps.settings.total_privacy_mode()),
@@ -695,7 +695,12 @@ async fn execute_heartbeat(deps: &SchedulerDeps, conversations_db: Option<&Conve
         created_files: vec![],
     };
 
-    let sys = build_unattended_system_prompt(deps, &candidates[0]);
+    let sys = build_unattended_system_prompt(
+        deps,
+        &candidates[0],
+        conversations_db.is_some(),
+        Some(&hb_prompt),
+    );
     let policy = UnattendedToolPolicy::new(deps.registry.clone(), deps.settings.clone());
     let options = TurnOptions {
         total_privacy: Some(deps.settings.total_privacy_mode()),
@@ -1265,7 +1270,29 @@ pub fn build_unattended_candidates_from_settings(
     out
 }
 
-fn build_unattended_system_prompt(deps: &SchedulerDeps, active: &ProviderCandidate) -> String {
+fn prompt_requests_gestu_ui(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    [
+        "gestu-ui",
+        "gestu_ui",
+        "gestu ui",
+        "gestu-widget",
+        "gestu_widget",
+        "gestu-art",
+        "gestu_art",
+        "interactive card",
+        "live widget",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn build_unattended_system_prompt(
+    deps: &SchedulerDeps,
+    active: &ProviderCandidate,
+    targets_chat: bool,
+    user_prompt: Option<&str>,
+) -> String {
     let memory_enabled = deps.settings.is_memory_enabled();
     let memory_writes_paused = !deps.settings.is_memory_writes_enabled();
     let all_mem = if memory_enabled {
@@ -1289,16 +1316,22 @@ fn build_unattended_system_prompt(deps: &SchedulerDeps, active: &ProviderCandida
         .into_iter()
         .map(|f| f.path)
         .collect();
-    let (cat, loaded) = deps
-        .registry
-        .catalog_sections_for(active.service.is_on_device);
+    let is_local = gestu_llm::catalog::is_local_endpoint(&active.service, &active.credentials);
+    let variant = if is_local {
+        SystemPromptVariant::ChatLocal
+    } else {
+        SystemPromptVariant::ChatRemote
+    };
+    let (cat, loaded) = deps.registry.catalog_sections_for(is_local);
+    let dynamic_ui = targets_chat || user_prompt.is_some_and(prompt_requests_gestu_ui);
+    let vector_art = dynamic_ui && deps.settings.vector_art_enabled();
     let rt = ChatPromptRuntimeContext {
         platform: "Windows".into(),
         model_id: active.credentials.model_id.clone(),
         provider_name: active.service.display_name.to_string(),
     };
     build_chat_system_prompt(&ChatSystemPromptParams {
-        variant: Some(SystemPromptVariant::ChatRemote),
+        variant: Some(variant),
         soul: &deps.settings.soul_text(),
         has_tools: true,
         memory_enabled,
@@ -1316,8 +1349,9 @@ fn build_unattended_system_prompt(deps: &SchedulerDeps, active: &ProviderCandida
         loaded_tools_section: loaded.as_deref(),
         pinned_notes: None,
         runtime: Some(&rt),
-        dynamic_ui: false,
-        vector_art: false,
+        dynamic_ui,
+        vector_art,
+        user_prompt,
         ..Default::default()
     })
 }
@@ -1705,5 +1739,83 @@ mod tests {
                 .summary
                 .contains("That project is no longer available.")
         );
+    }
+
+    #[test]
+    fn unattended_prompt_enables_dynamic_ui_for_chat_and_explicit_ui_requests_and_detects_local() {
+        let (deps, _, _) = test_deps(None);
+        let remote = ProviderCandidate {
+            instance_id: "openai".into(),
+            service: service_by_id("openai"),
+            credentials: ServiceCredentials {
+                api_key: "sk-test".into(),
+                model_id: "gpt-4o".into(),
+                base_url: String::new(),
+                thinking_effort: "medium".into(),
+                is_managed_route: false,
+                is_free_managed_route: false,
+            },
+            fallback_display_name: None,
+        };
+        let on_device = ProviderCandidate {
+            instance_id: "litert".into(),
+            service: service_by_id("litert"),
+            credentials: ServiceCredentials {
+                api_key: String::new(),
+                model_id: "local-gguf".into(),
+                base_url: String::new(),
+                thinking_effort: "none".into(),
+                is_managed_route: false,
+                is_free_managed_route: false,
+            },
+            fallback_display_name: None,
+        };
+        let loopback = ProviderCandidate {
+            instance_id: "ollama".into(),
+            service: service_by_id("openai-compatible"),
+            credentials: ServiceCredentials {
+                api_key: String::new(),
+                model_id: "qwen2.5".into(),
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                thinking_effort: "none".into(),
+                is_managed_route: false,
+                is_free_managed_route: false,
+            },
+            fallback_display_name: None,
+        };
+
+        // Heartbeat targeting chat enables Dynamic UI on remote models.
+        let hb_chat =
+            build_unattended_system_prompt(&deps, &remote, true, Some("Morning briefing"));
+        assert!(hb_chat.contains("## Dynamic UI"));
+        assert!(hb_chat.contains("```gestu-ui"));
+
+        // Plain non-chat scheduled task omits all Gestu-UI instructions.
+        let plain_sched =
+            build_unattended_system_prompt(&deps, &remote, false, Some("Check disk space"));
+        assert!(!plain_sched.contains("## Dynamic UI"));
+        assert!(!plain_sched.contains("gestu-ui"));
+        assert!(!plain_sched.contains("gestu-widget"));
+
+        // Non-chat scheduled prompt explicitly requesting Gestu-UI enables Dynamic UI.
+        let ui_sched = build_unattended_system_prompt(
+            &deps,
+            &remote,
+            false,
+            Some("Check inbox and present information with Gestu-UI"),
+        );
+        assert!(ui_sched.contains("## Dynamic UI"));
+
+        // On-device model uses compact ChatLocal UI section when targeting chat.
+        let local_hb = build_unattended_system_prompt(&deps, &on_device, true, Some("Heartbeat"));
+        assert!(local_hb.contains("## Interactive UI & Widgets"));
+        assert!(!local_hb.contains("## Dynamic UI\n"));
+
+        // Loopback OpenAI-compatible model uses ChatLocal without UI when not targeting chat.
+        let local_sched =
+            build_unattended_system_prompt(&deps, &loopback, false, Some("Check build status"));
+        assert!(local_sched.contains("Only call `web_search` or `web_fetch`"));
+        assert!(!local_sched.contains("gestu-ui"));
+        assert!(!local_sched.contains("gestu-widget"));
     }
 }

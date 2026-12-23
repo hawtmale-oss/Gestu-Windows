@@ -13,7 +13,10 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, POINT, RECT, WPARAM},
+        Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, POINT, PROPERTYKEY, RECT,
+            WPARAM,
+        },
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::{
@@ -24,8 +27,9 @@ use windows::{
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         System::{
             Com::{
-                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                CoTaskMemFree, CoUninitialize,
+                CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+                COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+                CoUninitialize,
             },
             Registry::{
                 HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
@@ -46,14 +50,15 @@ use windows::{
             },
             HiDpi::GetDpiForWindow,
             Shell::{
-                BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
-                SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
-                ShellExecuteW,
+                AO_NONE, ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder,
+                IApplicationActivationManager, IEnumShellItems, IShellItem, IShellItem2,
+                KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+                SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
             },
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, PCWSTR, PWSTR, w},
+    core::{BOOL, GUID, Interface, PCWSTR, PWSTR, w},
 };
 
 const WINDOW_CACHE_LIMIT: usize = 256;
@@ -640,6 +645,10 @@ fn verify_revealed_hidden_window(hwnd: HWND) -> Result<(), String> {
 impl Window {
     pub fn handle(&self) -> HWND {
         HWND(self.raw as *mut _)
+    }
+
+    pub fn hwnd_u64(&self) -> u64 {
+        self.raw as u64
     }
     pub(crate) fn identify_any(hwnd: HWND, id: String) -> Result<Self, String> {
         unsafe {
@@ -1891,6 +1900,22 @@ async fn try_relaunch_hidden_tray_app(
     Ok(Some((exe_path, None)))
 }
 
+pub fn normalize_window_action(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "focus" => Ok("focus"),
+        "restore" => Ok("restore"),
+        "show_background" | "restore_background" => Ok("show_background"),
+        "minimize" => Ok("minimize"),
+        "maximize" => Ok("maximize"),
+        "move_resize" => Ok("move_resize"),
+        "snap" => Ok("snap"),
+        "close" => Ok("close"),
+        other => Err(format!(
+            "Unknown desktop_window action '{other}'. Expected focus, restore, show_background, minimize, maximize, move_resize, snap, or close."
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_window_action_local(
     hwnd: HWND,
@@ -1922,6 +1947,27 @@ pub(crate) fn execute_window_action_local(
                 }
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 activate_window(hwnd)?;
+                if was_hidden_tray {
+                    verify_revealed_hidden_window(hwnd)?;
+                }
+            }
+            "show_background" | "restore_background" => {
+                let was_iconic = IsIconic(hwnd).as_bool();
+                let was_visible = IsWindowVisible(hwnd).as_bool();
+                if was_iconic || !was_visible {
+                    let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                    for _ in 0..6 {
+                        if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                }
+                if elevated_blocked
+                    && (!IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool())
+                {
+                    return Err(uipi_blocked_error());
+                }
                 if was_hidden_tray {
                     verify_revealed_hidden_window(hwnd)?;
                 }
@@ -2021,20 +2067,12 @@ pub(crate) async fn manage_window_confirmed(
     ctx: &ToolContext,
     require_confirm: bool,
 ) -> Result<Value, String> {
-    let action = a["action"]
+    let raw_action = a["action"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("Missing action")?
-        .to_ascii_lowercase();
-    if !matches!(
-        action.as_str(),
-        "focus" | "restore" | "minimize" | "maximize" | "move_resize" | "snap" | "close"
-    ) {
-        return Err(format!(
-            "Unknown desktop_window action '{action}'. Expected focus, restore, minimize, maximize, move_resize, snap, or close."
-        ));
-    }
+        .ok_or("Missing action")?;
+    let action = normalize_window_action(raw_action)?.to_string();
 
     let win = select_any(&a, ctx)?;
     let snap_arg = a["snap"].as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -2069,6 +2107,24 @@ pub(crate) async fn manage_window_confirmed(
         if !confirm_desktop(ctx, &format!("desktop_window:{action}"), &detail).await {
             return Err("Desktop action declined".into());
         }
+    }
+
+    // Foreground-activating window actions yield cleanly if the user is actively typing/clicking.
+    // Level 3 `show_background` and non-activating actions bypass InputGap.
+    if matches!(action.as_str(), "focus" | "restore" | "maximize")
+        && !crate::input_watch::is_broker_process()
+    {
+        if let Err(busy) = crate::input_watch::wait_for_input_gap_async(
+            crate::input_watch::InputGapKind::Activate,
+        )
+        .await
+        {
+            control::check()?;
+            return Err(busy.to_string());
+        }
+    }
+
+    if require_confirm {
         control::claim(
             "desktop",
             None,
@@ -2077,8 +2133,10 @@ pub(crate) async fn manage_window_confirmed(
     } else {
         control::check()?;
     }
-    let _control_active = ControlActiveGuard::arm();
-    let _activity = crate::activity::input();
+    let is_bg_action = action == "show_background";
+    let _control_active = (!is_bg_action).then(ControlActiveGuard::arm);
+    let _activity = (!is_bg_action).then(crate::activity::input);
+    crate::input_watch::record_agent_window_action(win.hwnd_u64());
 
     // For hidden_tray apps on focus/restore, prefer safe single-instance exe relaunch BEFORE
     // falling back to raw ShowWindow(SW_SHOW) (which can expose a blank MFC/Afx frame).
@@ -2115,13 +2173,16 @@ pub(crate) async fn manage_window_confirmed(
             }
             capture::invalidate();
             let reg = register_hwnd(revealed.hwnd(), ctx)?;
+            let revealed_title = window_title(reg.handle());
+            crate::input_watch::record_agent_window_action(reg.hwnd_u64());
+            crate::input_watch::watch_window(reg.hwnd_u64(), &revealed_title);
             return Ok(json!({
                 "success": true,
                 "action": action,
                 "restored_via": "single_instance_relaunch",
                 "target": exe,
                 "window_id": reg.id,
-                "title": window_title(reg.handle()),
+                "title": revealed_title,
                 "process_name": revealed.process_name,
                 "pid": revealed.pid,
                 "elevated": is_pid_elevated(revealed.pid),
@@ -2131,6 +2192,9 @@ pub(crate) async fn manage_window_confirmed(
             }));
         }
     }
+
+    let fg_before_raw = unsafe { GetForegroundWindow().0 as usize };
+    let was_minimized = unsafe { IsIconic(win.handle()).as_bool() };
 
     let hwnd_raw = win.handle().0 as usize;
     let action_clone = action.clone();
@@ -2180,6 +2244,17 @@ pub(crate) async fn manage_window_confirmed(
 
     capture::invalidate();
     let still_exists = unsafe { IsWindow(Some(win.handle())).as_bool() };
+    let final_title = if still_exists {
+        window_title(win.handle())
+    } else {
+        title
+    };
+    crate::input_watch::record_agent_window_action(win.hwnd_u64());
+    if still_exists && action != "close" {
+        crate::input_watch::watch_window(win.hwnd_u64(), &final_title);
+    } else {
+        native::clear_uia_diff_cache_for_hwnd(win.hwnd_u64());
+    }
     let rect = if still_exists {
         window_rect(win.handle())
     } else {
@@ -2190,18 +2265,24 @@ pub(crate) async fn manage_window_confirmed(
     } else {
         "closed"
     };
-    Ok(json!({
+    let mut out = json!({
         "success": true,
         "action": action,
         "window_id": win.id,
-        "title": if still_exists { window_title(win.handle()) } else { title },
+        "title": final_title,
         "process_name": proc_name,
         "pid": win.pid,
         "elevated": is_pid_elevated(win.pid),
         "state": state,
         "rect": rect,
         "active_window": read_active_window_for(ctx),
-    }))
+    });
+    if action == "show_background" {
+        let fg_after_raw = unsafe { GetForegroundWindow().0 as usize };
+        out["was_minimized"] = json!(was_minimized);
+        out["foreground_changed"] = json!(fg_after_raw != fg_before_raw);
+    }
+    Ok(out)
 }
 
 // --- desktop_launch_app helpers ---------------------------------------------
@@ -2768,6 +2849,71 @@ fn lookup_on_path(query: &str, aliases: &[&str]) -> Option<PathBuf> {
     None
 }
 
+// --- Native Win32 COM StartApps (`AppsFolder`) Discovery & Activation --------
+
+/// Entry discovered natively from Windows `FOLDERID_AppsFolder` (both Store/UWP/MSIX
+/// and registered Win32 Start Menu apps) without invoking PowerShell.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StartAppEntry {
+    pub name: String,
+    pub aumid: String,
+    pub exe_path: Option<String>,
+    pub is_running: bool,
+}
+
+const MAX_START_APPS_SCAN: usize = 2000;
+const START_APPS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// `PKEY_AppUserModel_ID` = `{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}`, pid `5`.
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+
+/// `PKEY_Link_TargetParsingPath` = `{B9B4B3FC-2B51-4A42-B5D8-324146AFCF25}`, pid `2`.
+const PKEY_LINK_TARGET_PARSING_PATH: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
+    pid: 2,
+};
+
+static START_APPS_CACHE: Mutex<Option<(Instant, Vec<StartAppEntry>)>> = Mutex::new(None);
+
+struct ComStaGuard(bool);
+
+impl ComStaGuard {
+    fn init() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self(true))
+        } else {
+            Err(format!("CoInitializeEx(STA) failed: 0x{:08X}", hr.0 as u32))
+        }
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn run_on_sta_thread<T: Send + 'static>(
+    thread_name: &str,
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let _com = ComStaGuard::init()?;
+            f()
+        })
+        .map_err(|e| format!("Failed spawning STA COM helper '{thread_name}': {e}"))?
+        .join()
+        .map_err(|_| format!("STA COM helper '{thread_name}' panicked"))?
+}
+
 unsafe fn pwstr_to_string_and_free(pwstr: PWSTR) -> String {
     if pwstr.0.is_null() {
         return String::new();
@@ -2777,59 +2923,420 @@ unsafe fn pwstr_to_string_and_free(pwstr: PWSTR) -> String {
     s
 }
 
-fn lookup_uwp_apps_folder(query_lower: &str) -> Option<(String, String)> {
-    unsafe {
-        let did_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let found = (|| -> Option<(String, String)> {
-            let folder: IShellItem =
-                SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None).ok()?;
-            let enumerator: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems).ok()?;
-            let mut best: Option<(i32, usize, String, String)> = None;
-            let mut items: [Option<IShellItem>; 1] = [None];
-            let mut fetched = 0u32;
-            let mut scanned = 0usize;
-            while scanned < 1024
-                && enumerator.Next(&mut items, Some(&mut fetched)).is_ok()
-                && fetched == 1
-            {
-                scanned += 1;
-                let Some(item) = items[0].take() else {
-                    break;
-                };
-                let Ok(disp_raw) = item.GetDisplayName(SIGDN_NORMALDISPLAY) else {
-                    continue;
-                };
-                let display = pwstr_to_string_and_free(disp_raw);
-                let mut score = score_name_match(&display, query_lower);
-                let Ok(parse_raw) = item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) else {
-                    continue;
-                };
-                let parsing = pwstr_to_string_and_free(parse_raw);
-                if parsing.is_empty() {
-                    continue;
-                }
-                if score < 60 {
-                    score = score.max(score_name_match(&parsing, query_lower));
-                }
-                if score < 60 {
-                    continue;
-                }
-                let len = display.len();
-                match &best {
-                    Some((bs, bl, _, _)) if *bs > score || (*bs == score && *bl <= len) => {}
-                    _ => best = Some((score, len, display, parsing)),
-                }
-                if score == 100 {
-                    break;
-                }
-            }
-            best.map(|(_, _, display, aumid)| (display, format!(r"shell:AppsFolder\{aumid}")))
-        })();
-        if did_init {
-            CoUninitialize();
-        }
-        found
+fn is_valid_drive_path(s: &str) -> bool {
+    s.len() >= 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && matches!(s.as_bytes()[2], b'\\' | b'/')
+        && !s[2..].contains(':')
+}
+
+/// Validates a Windows Application User Model ID (AUMID) for safe native COM activation.
+/// Rejects empty/oversized inputs, control characters/null bytes, shell metacharacters,
+/// quotes, UNC/network paths, `..` traversal, NTFS ADS / non-drive URI schemes, and scripts.
+pub fn validate_aumid(aumid: &str) -> Result<String, String> {
+    let trimmed = aumid.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err("Invalid AUMID (expected 1..512 characters).".into());
     }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || SHELL_METACHARS.contains(&c) || c == '"' || c == '\'')
+    {
+        return Err("AUMID contains disallowed control characters, quotes, or shell metacharacters.".into());
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("UNC / network paths are not allowed as an AUMID.".into());
+    }
+    if trimmed.contains("..") {
+        return Err("Path traversal ('..') is not allowed in an AUMID.".into());
+    }
+    if trimmed.contains(':') && !is_valid_drive_path(trimmed) {
+        return Err(
+            "AUMID contains disallowed ':' (URI scheme or NTFS alternate data stream).".into(),
+        );
+    }
+    if is_disallowed_script_extension(trimmed) {
+        return Err("Script/batch targets are not allowed in launch_start_app_by_aumid.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn enumerate_start_apps_com() -> Result<Vec<StartAppEntry>, String> {
+    run_on_sta_thread("gestu-appsfolder-enum", || unsafe {
+        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
+            .map_err(|e| format!("SHGetKnownFolderItem(AppsFolder) failed: {e}"))?;
+        let enumerator: IEnumShellItems = folder
+            .BindToHandler(None, &BHID_EnumItems)
+            .map_err(|e| format!("BindToHandler(BHID_EnumItems) failed: {e}"))?;
+
+        let mut entries: Vec<StartAppEntry> = Vec::with_capacity(128);
+        let mut seen_aumids: HashMap<String, usize> = HashMap::new();
+        let mut items: [Option<IShellItem>; 1] = [None];
+        let mut scanned = 0usize;
+
+        while scanned < MAX_START_APPS_SCAN {
+            let mut fetched = 0u32;
+            if enumerator.Next(&mut items, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            scanned += 1;
+            let Some(item) = items[0].take() else {
+                break;
+            };
+
+            let name = match item.GetDisplayName(SIGDN_NORMALDISPLAY) {
+                Ok(raw) => pwstr_to_string_and_free(raw).trim().to_string(),
+                Err(_) => continue,
+            };
+            if name.is_empty() {
+                continue;
+            }
+
+            let item2 = item.cast::<IShellItem2>().ok();
+
+            let mut aumid = item2
+                .as_ref()
+                .and_then(|i2| i2.GetString(&PKEY_APP_USER_MODEL_ID).ok())
+                .map(|raw| pwstr_to_string_and_free(raw).trim().to_string())
+                .unwrap_or_default();
+            if aumid.is_empty() {
+                aumid = item
+                    .GetDisplayName(SIGDN_PARENTRELATIVEPARSING)
+                    .ok()
+                    .map(|raw| pwstr_to_string_and_free(raw).trim().to_string())
+                    .unwrap_or_default();
+            }
+            if aumid.is_empty() {
+                continue;
+            }
+
+            let exe_path = item2
+                .as_ref()
+                .and_then(|i2| i2.GetString(&PKEY_LINK_TARGET_PARSING_PATH).ok())
+                .map(|raw| pwstr_to_string_and_free(raw).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    if s.contains('%') {
+                        expand_env_vars(&s)
+                    } else {
+                        s
+                    }
+                })
+                .or_else(|| {
+                    item.GetDisplayName(SIGDN_FILESYSPATH)
+                        .ok()
+                        .map(|raw| pwstr_to_string_and_free(raw).trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    if is_valid_drive_path(&aumid) && aumid.to_ascii_lowercase().ends_with(".exe") {
+                        Some(aumid.clone())
+                    } else {
+                        None
+                    }
+                });
+
+            let key = aumid.to_ascii_lowercase();
+            if let Some(&existing_idx) = seen_aumids.get(&key) {
+                if entries[existing_idx].exe_path.is_none() && exe_path.is_some() {
+                    entries[existing_idx].exe_path = exe_path;
+                }
+                continue;
+            }
+            seen_aumids.insert(key, entries.len());
+            entries.push(StartAppEntry {
+                name,
+                aumid,
+                exe_path,
+                is_running: false,
+            });
+        }
+        Ok(entries)
+    })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RunningWindowSnapshot {
+    pub title: String,
+    pub process_name: String,
+    pub exe_path: Option<String>,
+}
+
+fn is_generic_host_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "applicationframehost.exe"
+            | "rundll32.exe"
+            | "mmc.exe"
+            | "dllhost.exe"
+            | "svchost.exe"
+            | "conhost.exe"
+            | "werfault.exe"
+    )
+}
+
+fn is_start_app_running(entry: &StartAppEntry, running: &[RunningWindowSnapshot]) -> bool {
+    if running.is_empty() {
+        return false;
+    }
+    let name_lower = entry.name.trim().to_ascii_lowercase();
+    let name_compact: String = name_lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let (aliases, _) = known_app_aliases(&name_lower);
+
+    let entry_exe_lower = entry
+        .exe_path
+        .as_deref()
+        .map(|p| p.trim().to_ascii_lowercase());
+    let entry_exe_file = entry
+        .exe_path
+        .as_deref()
+        .and_then(|p| Path::new(p.trim()).file_name())
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let aumid_exe_file = {
+        let lower = entry.aumid.trim().to_ascii_lowercase();
+        if lower.ends_with(".exe") {
+            Path::new(&lower)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        } else {
+            None
+        }
+    };
+
+    for win in running {
+        let win_proc = win.process_name.trim().to_ascii_lowercase();
+        let win_stem = win_proc.strip_suffix(".exe").unwrap_or(&win_proc);
+        let win_title = win.title.trim().to_ascii_lowercase();
+
+        if let (Some(ep), Some(wp)) = (&entry_exe_lower, win.exe_path.as_deref())
+            && wp.trim().eq_ignore_ascii_case(ep)
+        {
+            return true;
+        }
+        if let Some(ref ef) = entry_exe_file
+            && !is_generic_host_exe(ef)
+            && win_proc == *ef
+        {
+            return true;
+        }
+        if let Some(ref af) = aumid_exe_file
+            && !is_generic_host_exe(af)
+            && win_proc == *af
+        {
+            return true;
+        }
+        if !aliases.is_empty() && aliases.iter().any(|a| win_proc == *a) {
+            return true;
+        }
+        if !name_lower.is_empty() {
+            if win_title == name_lower
+                || win_title.ends_with(&format!(" - {name_lower}"))
+                || win_title.ends_with(&format!(" — {name_lower}"))
+                || win_title.ends_with(&format!(" | {name_lower}"))
+            {
+                return true;
+            }
+            if name_compact.len() >= 4
+                && !is_generic_host_exe(&win_proc)
+                && win_stem == name_compact
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn start_app_match_tier(entry: &StartAppEntry, needle: &str) -> Option<u8> {
+    let name_lower = entry.name.trim().to_ascii_lowercase();
+    let aumid_lower = entry.aumid.trim().to_ascii_lowercase();
+    let exe_lower = entry
+        .exe_path
+        .as_deref()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let name_hit = name_lower.contains(needle);
+    let aumid_hit = aumid_lower.contains(needle);
+    let exe_hit = !exe_lower.is_empty() && exe_lower.contains(needle);
+    if !name_hit && !aumid_hit && !exe_hit {
+        return None;
+    }
+
+    let tier = if name_lower == needle {
+        0
+    } else if name_lower.starts_with(needle) {
+        1
+    } else if name_lower.split_whitespace().any(|w| w == needle) {
+        2
+    } else if name_hit {
+        3
+    } else {
+        4
+    };
+    Some(tier)
+}
+
+pub(crate) fn filter_and_rank_start_apps(
+    entries: &[StartAppEntry],
+    running_windows: &[RunningWindowSnapshot],
+    query: Option<&str>,
+    max_matches: usize,
+) -> Vec<StartAppEntry> {
+    if max_matches == 0 {
+        return Vec::new();
+    }
+    let needle = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut ranked: Vec<(u8, u8, usize, String, StartAppEntry)> = Vec::new();
+    for raw in entries {
+        let tier = match needle.as_deref() {
+            Some(q) => match start_app_match_tier(raw, q) {
+                Some(t) => t,
+                None => continue,
+            },
+            None => 0,
+        };
+        let mut item = raw.clone();
+        item.is_running = is_start_app_running(&item, running_windows);
+        let running_bucket = if item.is_running { 0u8 } else { 1u8 };
+        let name_lower = item.name.to_ascii_lowercase();
+        let name_len = item.name.len();
+        ranked.push((running_bucket, tier, name_len, name_lower, item));
+    }
+
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| if needle.is_some() { a.2.cmp(&b.2) } else { std::cmp::Ordering::Equal })
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.aumid.cmp(&b.4.aumid))
+    });
+
+    ranked
+        .into_iter()
+        .take(max_matches)
+        .map(|(_, _, _, _, item)| item)
+        .collect()
+}
+
+fn pick_best_start_app_match<'a>(
+    entries: &'a [StartAppEntry],
+    query_lower: &str,
+) -> Option<&'a StartAppEntry> {
+    let mut best: Option<(i32, usize, &'a StartAppEntry)> = None;
+    for entry in entries {
+        let mut score = score_name_match(&entry.name, query_lower);
+        score = score.max(score_name_match(&entry.aumid, query_lower));
+        if let Some(exe) = entry.exe_path.as_deref()
+            && let Some(stem) = Path::new(exe).file_stem().and_then(|s| s.to_str())
+        {
+            score = score.max(score_name_match(stem, query_lower));
+        }
+        if entry.name.to_ascii_lowercase().contains("uninstall") {
+            score -= 40;
+        }
+        if score < 60 {
+            continue;
+        }
+        let len = entry.name.len();
+        match &best {
+            Some((bs, bl, _)) if *bs > score || (*bs == score && *bl <= len) => {}
+            _ => best = Some((score, len, entry)),
+        }
+    }
+    best.map(|(_, _, e)| e)
+}
+
+fn live_running_window_snapshots() -> Vec<RunningWindowSnapshot> {
+    let (windows, _) = enumerate_windows_raw(None, true, false);
+    let mut path_cache: HashMap<u32, Option<String>> = HashMap::new();
+    windows
+        .into_iter()
+        .map(|w| {
+            let exe_path = path_cache
+                .entry(w.pid)
+                .or_insert_with(|| process_path_for_pid(w.pid))
+                .clone();
+            RunningWindowSnapshot {
+                title: w.title,
+                process_name: w.process_name,
+                exe_path,
+            }
+        })
+        .collect()
+}
+
+/// Discovers installed Start Menu & Store/UWP/MSIX apps natively via Win32 Shell COM
+/// (`FOLDERID_AppsFolder`), caches the raw catalog for 60 seconds (`force_refresh` bypasses),
+/// cross-references live visible windows to populate `is_running`, filters by optional
+/// case-insensitive literal substring on `name`, `aumid`, or `exe_path`, and sorts with
+/// running apps + exact/prefix matches first.
+pub fn discover_start_apps(
+    query: Option<&str>,
+    max_matches: usize,
+    force_refresh: bool,
+) -> Result<Vec<StartAppEntry>, String> {
+    let catalog = {
+        let cached = if !force_refresh {
+            let guard = START_APPS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < START_APPS_CACHE_TTL)
+                .map(|(_, list)| list.clone())
+        } else {
+            None
+        };
+        if let Some(list) = cached {
+            list
+        } else {
+            let fresh = enumerate_start_apps_com()?;
+            let mut guard = START_APPS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((Instant::now(), fresh.clone()));
+            fresh
+        }
+    };
+
+    let running = live_running_window_snapshots();
+    Ok(filter_and_rank_start_apps(
+        &catalog,
+        &running,
+        query,
+        max_matches,
+    ))
+}
+
+fn activate_start_app_pid(aumid: &str) -> Result<u32, String> {
+    let clean = validate_aumid(aumid)?;
+    run_on_sta_thread("gestu-aumid-activate", move || unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let mgr: IApplicationActivationManager = CoCreateInstance(
+            &ApplicationActivationManager,
+            None,
+            CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+        )
+        .map_err(|e| format!("CoCreateInstance(ApplicationActivationManager) failed: {e}"))?;
+        let aumid_w = wide_null(&clean);
+        mgr.ActivateApplication(PCWSTR(aumid_w.as_ptr()), PCWSTR::null(), AO_NONE)
+            .map_err(|e| format!("ActivateApplication('{clean}') failed: {e}"))
+    })
+}
+
+/// Validates `aumid` and launches the application natively via Win32 COM
+/// `IApplicationActivationManager::ActivateApplication` (zero PowerShell, zero `cmd.exe`).
+pub fn launch_start_app_by_aumid(aumid: &str) -> Result<String, String> {
+    let clean = validate_aumid(aumid)?;
+    let pid = activate_start_app_pid(&clean)?;
+    Ok(format!("Activated '{clean}' (pid={pid})"))
 }
 
 fn match_running_window(
@@ -2895,6 +3402,21 @@ pub(crate) async fn launch_app_confirmed(
         if !confirm_desktop(ctx, "desktop_launch_app", &detail).await {
             return Err("Desktop action declined".into());
         }
+    }
+
+    // Launching/revealing an app can foreground a window; wait for a brief user-input gap.
+    if !crate::input_watch::is_broker_process() {
+        if let Err(busy) = crate::input_watch::wait_for_input_gap_async(
+            crate::input_watch::InputGapKind::Activate,
+        )
+        .await
+        {
+            control::check()?;
+            return Err(busy.to_string());
+        }
+    }
+
+    if require_confirm {
         control::claim("desktop", None, &format!("desktop_launch_app:{app_raw}"))?;
     } else {
         control::check()?;
@@ -2984,6 +3506,9 @@ pub(crate) async fn launch_app_confirmed(
                     }
                     capture::invalidate();
                     let win = register_hwnd(found.hwnd(), ctx)?;
+                    let launched_title = window_title(win.handle());
+                    crate::input_watch::record_agent_window_action(win.hwnd_u64());
+                    crate::input_watch::watch_window(win.hwnd_u64(), &launched_title);
                     return Ok(json!({
                         "success": true,
                         "app": app_raw,
@@ -2992,7 +3517,7 @@ pub(crate) async fn launch_app_confirmed(
                         "launched_via": "single_instance_relaunch",
                         "target": exe,
                         "window_id": win.id,
-                        "title": window_title(win.handle()),
+                        "title": launched_title,
                         "process_name": found.process_name,
                         "pid": found.pid,
                         "state": window_state(win.handle()),
@@ -3015,6 +3540,9 @@ pub(crate) async fn launch_app_confirmed(
                 if reveal_ok {
                     capture::invalidate();
                     let win = register_hwnd(running.hwnd(), ctx)?;
+                    let revealed_title = window_title(win.handle());
+                    crate::input_watch::record_agent_window_action(win.hwnd_u64());
+                    crate::input_watch::watch_window(win.hwnd_u64(), &revealed_title);
                     return Ok(json!({
                         "success": true,
                         "app": app_raw,
@@ -3022,7 +3550,7 @@ pub(crate) async fn launch_app_confirmed(
                         "window_found": true,
                         "launched_via": "revealed_tray_window",
                         "window_id": win.id,
-                        "title": window_title(win.handle()),
+                        "title": revealed_title,
                         "process_name": running.process_name,
                         "pid": running.pid,
                         "state": window_state(win.handle()),
@@ -3106,6 +3634,9 @@ pub(crate) async fn launch_app_confirmed(
                 if act_res.is_ok() {
                     capture::invalidate();
                     let win = register_hwnd(running.hwnd(), ctx)?;
+                    let focused_title = window_title(win.handle());
+                    crate::input_watch::record_agent_window_action(win.hwnd_u64());
+                    crate::input_watch::watch_window(win.hwnd_u64(), &focused_title);
                     return Ok(json!({
                         "success": true,
                         "app": app_raw,
@@ -3113,7 +3644,7 @@ pub(crate) async fn launch_app_confirmed(
                         "window_found": true,
                         "launched_via": "focused_running_window",
                         "window_id": win.id,
-                        "title": window_title(win.handle()),
+                        "title": focused_title,
                         "process_name": running.process_name,
                         "pid": running.pid,
                         "state": window_state(win.handle()),
@@ -3192,14 +3723,46 @@ pub(crate) async fn launch_app_confirmed(
             shell_execute_open(&s, args_for_launch.as_deref())?;
             return Ok(("path_lookup", s));
         }
-        // (f) Built-in UWP URI hint or shell:AppsFolder lookup
-        if let Some(uri) = uwp_uri_hint {
-            shell_execute_open(uri, None)?;
+        // (f) Built-in UWP URI hint or native COM StartApps (`FOLDERID_AppsFolder`) activation
+        if args_for_launch.is_none()
+            && let Some(uri) = uwp_uri_hint
+            && shell_execute_open(uri, None).is_ok()
+        {
             return Ok(("uwp_uri", uri.to_string()));
         }
-        if let Some((_display, apps_target)) = lookup_uwp_apps_folder(&query_for_launch) {
-            shell_execute_open(&apps_target, None)?;
-            return Ok(("uwp_apps_folder", apps_target));
+        if let Ok(candidates) = discover_start_apps(Some(&query_for_launch), 50, false)
+            && let Some(entry) = pick_best_start_app_match(&candidates, &query_for_launch)
+        {
+            validate_resolved_launch_target(&entry.name, args_for_launch.as_deref())?;
+            validate_resolved_launch_target(&entry.aumid, args_for_launch.as_deref())?;
+            if let Some(exe) = entry.exe_path.as_deref() {
+                validate_resolved_launch_target(exe, args_for_launch.as_deref())?;
+            }
+            if let Some(ar) = args_for_launch.as_deref() {
+                if let Some(exe) = entry.exe_path.as_deref()
+                    && Path::new(exe).is_file()
+                {
+                    shell_execute_open(exe, Some(ar))?;
+                    return Ok(("start_apps_exe", exe.to_string()));
+                }
+                return Err(format!(
+                    "Application '{}' (AUMID '{}') is a Windows StartApp that does not support command-line arguments.",
+                    entry.name, entry.aumid
+                ));
+            }
+            match launch_start_app_by_aumid(&entry.aumid) {
+                Ok(_) => return Ok(("start_apps_aumid", entry.aumid.clone())),
+                Err(aumid_err) => {
+                    if let Some(exe) = entry.exe_path.as_deref()
+                        && Path::new(exe).is_file()
+                    {
+                        validate_resolved_launch_target(exe, None)?;
+                        shell_execute_open(exe, None)?;
+                        return Ok(("start_apps_exe", exe.to_string()));
+                    }
+                    return Err(aumid_err);
+                }
+            }
         }
         Err(format!(
             "Could not find application '{app_name_owned}' in running windows, Start Menu, App Paths, PATH, or AppsFolder."
@@ -3251,6 +3814,8 @@ pub(crate) async fn launch_app_confirmed(
     capture::invalidate();
     if let Some(found) = appeared {
         let win = register_hwnd(found.hwnd(), ctx)?;
+        crate::input_watch::record_agent_window_action(win.hwnd_u64());
+        crate::input_watch::watch_window(win.hwnd_u64(), &found.title);
         Ok(json!({
             "success": true,
             "app": app_raw,
@@ -3312,10 +3877,20 @@ impl Drop for CancelOnDrop {
 
 pub(crate) fn inspect_ui_tree_local(hwnd: HWND, opts: &UiTreeOptions) -> Value {
     let cancel = AtomicBool::new(false);
-    inspect_ui_tree(hwnd, opts, &cancel)
+    native::inspect_ui_tree_enhanced(hwnd, opts, &cancel)
 }
 
 pub async fn read(win: &Window, a: &Value, remember: bool) -> Result<Value, String> {
+    let show_diff = a["show_diff"].as_bool().unwrap_or(false);
+    read_with_diff(win, a, remember, show_diff).await
+}
+
+pub(crate) async fn read_with_diff(
+    win: &Window,
+    a: &Value,
+    remember: bool,
+    show_diff: bool,
+) -> Result<Value, String> {
     let opts = UiTreeOptions::from_args(a);
     let filter_sig = opts.filter_signature();
     let depth = opts.max_depth;
@@ -3339,7 +3914,7 @@ pub async fn read(win: &Window, a: &Value, remember: bool) -> Result<Value, Stri
         let cancel_worker = cancel.clone();
         let opts_worker = opts.clone();
         let job = tokio::task::spawn_blocking(move || {
-            inspect_ui_tree(w.handle(), &opts_worker, &cancel_worker)
+            native::inspect_ui_tree_enhanced(w.handle(), &opts_worker, &cancel_worker)
         });
         tokio::time::timeout(Duration::from_secs(4), job)
             .await
@@ -3386,26 +3961,57 @@ pub async fn read(win: &Window, a: &Value, remember: bool) -> Result<Value, Stri
             );
         }
     }
-    if remember {
-        let next = Snapshot {
-            id: token(),
-            controls: result["controls"].as_array().unwrap().clone(),
-            depth,
-            limit,
-            filter_sig,
-            truncated: result["truncated"] == true,
-        };
-        let mut entries = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = entries.iter_mut().find(|e| e.window == *win) {
-            if let Some(prev) = &e.snapshot
-                && a["since"] == prev.id
-                && let Some(diff) = delta(prev, &next)
-            {
-                result.as_object_mut().unwrap().remove("controls");
-                result["delta"] = diff;
+
+    let hwnd_u64 = win.handle().0 as usize as u64;
+    let options_fingerprint = format!("d={depth}|l={limit}|{filter_sig}");
+
+    if show_diff {
+        result =
+            native::compute_or_cache_uia_diff(hwnd_u64, &options_fingerprint, result, true);
+        if remember
+            && let Some(controls) = result.get("controls").and_then(Value::as_array)
+        {
+            let next = Snapshot {
+                id: token(),
+                controls: controls.clone(),
+                depth,
+                limit,
+                filter_sig,
+                truncated: result["truncated"] == true,
+            };
+            let mut entries = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = entries.iter_mut().find(|e| e.window == *win) {
+                result["snapshot_id"] = json!(next.id);
+                e.snapshot = Some(next);
             }
-            result["snapshot_id"] = json!(next.id);
-            e.snapshot = Some(next);
+        }
+        return Ok(result);
+    }
+
+    if remember {
+        result =
+            native::compute_or_cache_uia_diff(hwnd_u64, &options_fingerprint, result, false);
+        if let Some(controls) = result.get("controls").and_then(Value::as_array) {
+            let next = Snapshot {
+                id: token(),
+                controls: controls.clone(),
+                depth,
+                limit,
+                filter_sig,
+                truncated: result["truncated"] == true,
+            };
+            let mut entries = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = entries.iter_mut().find(|e| e.window == *win) {
+                if let Some(prev) = &e.snapshot
+                    && a["since"] == prev.id
+                    && let Some(diff) = delta(prev, &next)
+                {
+                    result.as_object_mut().unwrap().remove("controls");
+                    result["delta"] = diff;
+                }
+                result["snapshot_id"] = json!(next.id);
+                e.snapshot = Some(next);
+            }
         }
     }
     Ok(result)
@@ -3526,11 +4132,12 @@ pub async fn click(mut a: Value, ctx: &ToolContext) -> Result<Value, String> {
     {
         return Err("UI inspection disabled".into());
     }
+    let is_bg = a["background"] == true;
     let explicit_window = a.get("window_id").is_some()
         || a.get("window_title").is_some()
         || a.get("process_name").is_some();
-    let reveal = a["reveal"].as_bool().unwrap_or(explicit_window);
-    let win = if reveal {
+    let reveal = a["reveal"].as_bool().unwrap_or(explicit_window && !is_bg);
+    let win = if is_bg || reveal {
         select_any(&a, ctx)?
     } else {
         select(&a, ctx)?
@@ -4004,6 +4611,169 @@ mod tests {
         assert!(parse_window_query_terms(None).is_empty());
         assert!(parse_window_query_terms(Some(" | , ")).is_empty());
         assert!(matches_window_query("Anything", "app.exe", &[]));
+    }
+
+    #[test]
+    fn show_background_and_restore_background_action_parsing_works() {
+        assert_eq!(normalize_window_action("show_background").unwrap(), "show_background");
+        assert_eq!(
+            normalize_window_action("RESTORE_BACKGROUND").unwrap(),
+            "show_background"
+        );
+        assert_eq!(normalize_window_action("  focus ").unwrap(), "focus");
+        assert_eq!(normalize_window_action("restore").unwrap(), "restore");
+        assert_eq!(normalize_window_action("minimize").unwrap(), "minimize");
+        assert_eq!(normalize_window_action("maximize").unwrap(), "maximize");
+        assert_eq!(normalize_window_action("move_resize").unwrap(), "move_resize");
+        assert_eq!(normalize_window_action("snap").unwrap(), "snap");
+        assert_eq!(normalize_window_action("close").unwrap(), "close");
+
+        let err = normalize_window_action("teleport").unwrap_err();
+        assert!(err.contains("Unknown desktop_window action"));
+    }
+
+    #[test]
+    fn aumid_safety_validation_allows_real_aumids_and_blocks_injection() {
+        for ok in [
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+            r"C:\Program Files\App\tool.exe",
+            "Chrome",
+            "com.squirrel.Discord.Discord",
+        ] {
+            assert!(
+                validate_aumid(ok).is_ok(),
+                "expected valid AUMID '{ok}' to pass"
+            );
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "App\0Evil",
+            "App\nwhoami",
+            "App;whoami",
+            "App & calc",
+            "App | more",
+            "$(whoami)",
+            "`calc`",
+            "App\"quote",
+            "App'quote",
+            r"\\server\share\evil.exe",
+            "//server/share/evil.exe",
+            r"..\evil.exe",
+            r"C:\Apps\..\evil.exe",
+            "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            "http://example.com",
+            r"C:\Windows\notepad.exe:evil_ads",
+            r"C:\Temp\run.ps1",
+            r"C:\Temp\run.bat",
+            r"C:\Temp\run.cmd",
+        ] {
+            assert!(
+                validate_aumid(bad).is_err(),
+                "expected malicious/invalid AUMID '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn start_apps_filtering_running_crossref_and_sorting_work() {
+        let catalog = vec![
+            StartAppEntry {
+                name: "Calculator Plus".into(),
+                aumid: "Vendor.CalcPlus_123!App".into(),
+                exe_path: Some(r"C:\Apps\CalcPlus\calcplus.exe".into()),
+                is_running: false,
+            },
+            StartAppEntry {
+                name: "Calculator".into(),
+                aumid: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
+                exe_path: None,
+                is_running: false,
+            },
+            StartAppEntry {
+                name: "Spotify".into(),
+                aumid: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into(),
+                exe_path: Some(r"C:\Users\me\AppData\Roaming\Spotify\Spotify.exe".into()),
+                is_running: false,
+            },
+            StartAppEntry {
+                name: "Uninstall Spotify".into(),
+                aumid: "Spotify.Uninstaller".into(),
+                exe_path: Some(r"C:\Users\me\AppData\Roaming\Spotify\unins000.exe".into()),
+                is_running: false,
+            },
+            StartAppEntry {
+                name: "Notepad".into(),
+                aumid: r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe".into(),
+                exe_path: Some(r"C:\Windows\System32\notepad.exe".into()),
+                is_running: false,
+            },
+        ];
+
+        let running = vec![
+            RunningWindowSnapshot {
+                title: "Spotify Free".into(),
+                process_name: "Spotify.exe".into(),
+                exe_path: Some(r"C:\Users\me\AppData\Roaming\Spotify\Spotify.exe".into()),
+            },
+            RunningWindowSnapshot {
+                title: "Calculator".into(),
+                process_name: "CalculatorApp.exe".into(),
+                exe_path: None,
+            },
+        ];
+
+        // Empty query returns all apps with running apps sorted first.
+        let all = filter_and_rank_start_apps(&catalog, &running, None, 10);
+        assert_eq!(all.len(), 5);
+        assert!(all[0].is_running);
+        assert!(all[1].is_running);
+        assert!(!all[2].is_running);
+        assert_eq!(all[0].name, "Calculator");
+        assert_eq!(all[1].name, "Spotify");
+
+        // Substring query matches name/aumid/exe_path, ranks running + exact/prefix first.
+        let calc = filter_and_rank_start_apps(&catalog, &running, Some("calc"), 10);
+        assert_eq!(calc.len(), 2);
+        assert_eq!(calc[0].name, "Calculator");
+        assert!(calc[0].is_running);
+        assert_eq!(calc[1].name, "Calculator Plus");
+        assert!(!calc[1].is_running);
+
+        // Matching by AUMID substring works too.
+        let by_aumid = filter_and_rank_start_apps(&catalog, &running, Some("8wekyb3d8bbwe"), 10);
+        assert_eq!(by_aumid.len(), 1);
+        assert_eq!(by_aumid[0].name, "Calculator");
+
+        // max_matches cap is honored.
+        let capped = filter_and_rank_start_apps(&catalog, &running, None, 2);
+        assert_eq!(capped.len(), 2);
+
+        // Launch fallback picker deprioritizes Uninstall entries.
+        let best_spotify = pick_best_start_app_match(&catalog, "spotify").unwrap();
+        assert_eq!(best_spotify.name, "Spotify");
+    }
+
+    #[test]
+    fn discover_start_apps_live_com_smoke_test() {
+        let first = discover_start_apps(None, 25, true).expect("native COM AppsFolder enum");
+        assert!(
+            !first.is_empty(),
+            "expected at least one app from FOLDERID_AppsFolder"
+        );
+        assert!(first.len() <= 25);
+        for entry in &first {
+            assert!(!entry.name.is_empty());
+            assert!(!entry.aumid.is_empty());
+        }
+        // Second call exercises the 60s TTL cache cleanly.
+        let cached = discover_start_apps(None, 10, false).expect("cached StartApps");
+        assert!(!cached.is_empty());
+        assert!(cached.len() <= 10);
     }
 
     #[tokio::test]

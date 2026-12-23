@@ -1677,6 +1677,7 @@ async fn shot_inner(
         "_inline_image_path": path,
     });
     if let Some((win, b)) = &window {
+        crate::input_watch::watch_window(win.hwnd_u64(), target::window_title(win.handle()));
         out["window_id"] = json!(win.id);
         out["window_bounds"] = json!(b.rect);
         out["dpi"] = json!(b.dpi);

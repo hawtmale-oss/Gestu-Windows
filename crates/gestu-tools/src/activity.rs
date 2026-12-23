@@ -312,6 +312,16 @@ pub fn cursor_visual_snapshot() -> CursorVisualSnapshot {
     visual().clone()
 }
 
+/// Non-blocking bridge invoked from low-level `WH_MOUSE_LL` pointer hooks when genuine
+/// non-injected physical user mouse click, wheel, or pointer movement occurs at `(x, y)`.
+///
+/// Delegates to [`crate::input_watch::notify_external_input_at_point`], which short-circuits
+/// atomically when no windows are watched and uses `try_lock()` + an atomic fallback slot so
+/// a low-level Windows hook never blocks or stalls system pointer input.
+pub fn notify_physical_mouse_input(x: i32, y: i32) {
+    crate::input_watch::notify_external_input_at_point(x, y);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,5 +459,12 @@ mod tests {
         assert!(!takeover_enabled());
 
         reset_visual_for_test();
+    }
+
+    #[test]
+    fn notify_physical_mouse_input_returns_immediately() {
+        let started = Instant::now();
+        notify_physical_mouse_input(100, 100);
+        assert!(started.elapsed() < Duration::from_millis(250));
     }
 }

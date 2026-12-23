@@ -1138,7 +1138,7 @@ mod tests {
         // are desktop tools.
         assert_eq!(
             builtins.len(),
-            113,
+            114,
             "builtin count changed — reclassify f4 matrix: {builtins:?}"
         );
         let effect_of: std::collections::HashMap<&str, ToolEffect> =
@@ -1150,6 +1150,10 @@ mod tests {
         );
         assert_eq!(effect_of.get("desktop_act"), Some(&ToolEffect::World));
         assert_eq!(effect_of.get("desktop_ui_action"), Some(&ToolEffect::World));
+        assert_eq!(
+            effect_of.get("desktop_list_apps"),
+            Some(&ToolEffect::ReadOnly)
+        );
         assert_eq!(
             effect_of.get("desktop_list_windows"),
             Some(&ToolEffect::ReadOnly)
@@ -1302,6 +1306,7 @@ mod tests {
             "desktop_act",
             "desktop_screenshot",
             "desktop_active_window",
+            "desktop_list_apps",
             "desktop_list_windows",
             "desktop_window",
             "desktop_launch_app",

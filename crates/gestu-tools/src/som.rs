@@ -960,6 +960,9 @@ pub async fn observe(
         (None, String::new(), String::new(), false)
     };
 
+    if let Some(win) = &uia_win {
+        crate::input_watch::watch_window(win.hwnd_u64(), &win_title_str);
+    }
     if let Some(wid) = &win_id_str {
         out["window_id"] = json!(wid);
     }

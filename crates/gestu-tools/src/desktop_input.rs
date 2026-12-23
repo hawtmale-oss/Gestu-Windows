@@ -16,6 +16,18 @@ use windows::Win32::{
     },
 };
 
+/// Maximum click-and-hold duration in milliseconds (`0..=5000`).
+pub const MAX_CLICK_HOLD_MS: u64 = 5000;
+
+/// Clamps mouse click-and-hold duration to `0..=5000` milliseconds.
+pub const fn clamp_click_hold_ms(hold_ms: u64) -> u64 {
+    if hold_ms > MAX_CLICK_HOLD_MS {
+        MAX_CLICK_HOLD_MS
+    } else {
+        hold_ms
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct InputOptions {
     pub require_confirm: bool,
@@ -147,7 +159,9 @@ fn place(p: (i32, i32), target_hwnd_raw: usize) -> Result<(), String> {
                 },
             },
         };
+        crate::input_watch::record_agent_input_now();
         let n = unsafe { SendInput(&[ev], std::mem::size_of::<INPUT>() as i32) };
+        crate::input_watch::record_agent_input_now();
         if n == 1 {
             sent_via_sendinput = true;
         }
@@ -194,7 +208,9 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
 
 fn insert(events: &[INPUT], target_hwnd_raw: usize) -> Result<(), String> {
     let target_hwnd = HWND(target_hwnd_raw as *mut _);
+    crate::input_watch::record_agent_input_now();
     let n = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) } as usize;
+    crate::input_watch::record_agent_input_now();
     if n != events.len() {
         let base = format!(
             "Windows accepted {n}/{} events. Outcome unknown. Inspect before retrying.",
@@ -413,7 +429,9 @@ impl BrokerHeld {
     }
 
     fn send_raw(events: &[INPUT]) -> Result<(), String> {
+        crate::input_watch::record_agent_input_now();
         let n = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) } as usize;
+        crate::input_watch::record_agent_input_now();
         if n != events.len() {
             return Err(format!(
                 "Windows accepted {n}/{} elevated broker input events.",
@@ -468,7 +486,9 @@ fn place_direct_broker(p: (i32, i32)) -> Result<(), String> {
                 },
             },
         };
+        crate::input_watch::record_agent_input_now();
         let n = unsafe { SendInput(&[ev], std::mem::size_of::<INPUT>() as i32) };
+        crate::input_watch::record_agent_input_now();
         if n == 1 {
             sent_via_sendinput = true;
         }
@@ -495,12 +515,24 @@ pub(crate) fn broker_move(x: i32, y: i32) -> Result<(), String> {
     place_direct_broker((x, y))
 }
 
+#[allow(dead_code)]
 pub(crate) fn broker_click(
     x: Option<i32>,
     y: Option<i32>,
     button: &str,
     double: bool,
     modifiers: Option<&str>,
+) -> Result<(), String> {
+    broker_click_with_hold(x, y, button, double, modifiers, 0)
+}
+
+pub(crate) fn broker_click_with_hold(
+    x: Option<i32>,
+    y: Option<i32>,
+    button: &str,
+    double: bool,
+    modifiers: Option<&str>,
+    hold_ms: u64,
 ) -> Result<(), String> {
     let btn = match button {
         "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -513,6 +545,7 @@ pub(crate) fn broker_click(
     } else {
         vec![]
     };
+    let hold_ms = clamp_click_hold_ms(hold_ms);
     if let (Some(px), Some(py)) = (x, y) {
         place_direct_broker((px, py))?;
     }
@@ -521,12 +554,107 @@ pub(crate) fn broker_click(
         held.down(vk_input(m, false), vk_input(m, true))?;
     }
     let pair = [mouse(btn.0, 0), mouse(btn.1, 0)];
-    let events = if double { pair.repeat(2) } else { pair.to_vec() };
-    if let Err(e) = BrokerHeld::send_raw(&events) {
-        let _ = BrokerHeld::send_raw(&[pair[1]]);
-        return Err(e);
+    if hold_ms == 0 {
+        let events = if double { pair.repeat(2) } else { pair.to_vec() };
+        if let Err(e) = BrokerHeld::send_raw(&events) {
+            let _ = BrokerHeld::send_raw(&[pair[1]]);
+            return Err(e);
+        }
+    } else {
+        let clicks = if double { 2 } else { 1 };
+        for i in 0..clicks {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            let mut btn_held = BrokerHeld::new();
+            btn_held.down(pair[0], pair[1])?;
+            std::thread::sleep(Duration::from_millis(hold_ms));
+            btn_held.release()?;
+        }
     }
     held.release()
+}
+
+/// Synchronous physical mouse click with optional click-and-hold (`hold_ms` clamped to `0..=5000`).
+/// Respects the quiet-interval input gap when not inside the elevated broker process and leaves
+/// the physical pointer where it finishes (never saving/restoring cursor position).
+#[allow(dead_code)]
+pub fn click_at_with_hold(
+    x: Option<i32>,
+    y: Option<i32>,
+    button: &str,
+    clicks: u32,
+    modifiers: Option<&str>,
+    hold_ms: u64,
+    target_hwnd_raw: usize,
+) -> Result<(), String> {
+    let btn = match button {
+        "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => return Err("Unknown mouse button".into()),
+    };
+    let mods = if let Some(m) = modifiers.map(str::trim).filter(|s| !s.is_empty()) {
+        parse_combo(&format!("{m}+a")).ok_or("Unknown modifier")?.0
+    } else {
+        vec![]
+    };
+    let clicks = clicks.clamp(1, 3);
+    let hold_ms = clamp_click_hold_ms(hold_ms);
+
+    if !crate::input_watch::is_broker_process() {
+        if let Err(busy) =
+            crate::input_watch::wait_for_input_gap(crate::input_watch::InputGapKind::SystemInput)
+        {
+            control::check()?;
+            return Err(busy.to_string());
+        }
+    }
+
+    if let (Some(px), Some(py)) = (x, y) {
+        place((px, py), target_hwnd_raw)?;
+    }
+
+    let mut held = Held::new(target_hwnd_raw);
+    for m in mods {
+        held.down(vk_input(m, false), vk_input(m, true))?;
+    }
+
+    let pair = [mouse(btn.0, 0), mouse(btn.1, 0)];
+    if hold_ms == 0 {
+        let events = pair.repeat(clicks as usize);
+        if let Err(e) = insert(&events, target_hwnd_raw) {
+            let _ = insert(&[pair[1]], target_hwnd_raw);
+            return Err(e);
+        }
+    } else {
+        for i in 0..clicks {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(16));
+                control::check()?;
+            }
+            let mut btn_held = Held::new(target_hwnd_raw);
+            btn_held.down(pair[0], pair[1])?;
+            let mut remaining = hold_ms;
+            while remaining > 0 {
+                let slice = remaining.min(16);
+                std::thread::sleep(Duration::from_millis(slice));
+                control::check()?;
+                remaining -= slice;
+            }
+            btn_held.release()?;
+        }
+    }
+
+    held.release()?;
+    if target_hwnd_raw != 0 {
+        crate::input_watch::record_agent_window_action(target_hwnd_raw as u64);
+        crate::input_watch::watch_window(
+            target_hwnd_raw as u64,
+            target::window_title(HWND(target_hwnd_raw as *mut _)),
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn broker_drag(
@@ -649,8 +777,9 @@ pub async fn run(id: &str, a: Value, ctx: &ToolContext) -> Result<Value, String>
         || a.get("window_title").is_some()
         || a.get("process_name").is_some();
     if has_window_selector {
-        let reveal = a["reveal"].as_bool().unwrap_or(true);
-        let win = if reveal {
+        let is_bg = a["background"] == true;
+        let reveal = a["reveal"].as_bool().unwrap_or(!is_bg);
+        let win = if is_bg || reveal {
             target::select_any(&a, ctx)?
         } else {
             target::select(&a, ctx)?
@@ -660,6 +789,404 @@ pub async fn run(id: &str, a: Value, ctx: &ToolContext) -> Result<Value, String>
         return Ok(out);
     }
     run_bound(id, a, ctx, None).await
+}
+
+fn parse_background_keys_arg(a: &Value) -> Result<Vec<String>, String> {
+    let items: Vec<String> = if let Some(s) = a["keys"].as_str() {
+        s.split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else if let Some(arr) = a["keys"].as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for v in arr {
+            let s = v
+                .as_str()
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .ok_or("Invalid key entry in 'keys' array")?;
+            out.push(s.to_string());
+        }
+        out
+    } else {
+        return Err("Missing keys".into());
+    };
+    if items.is_empty() || items.len() > 32 {
+        return Err("Expected 1 to 32 keys".into());
+    }
+    for k in &items {
+        let is_mod = matches!(
+            k.to_ascii_lowercase().as_str(),
+            "ctrl"
+                | "control"
+                | "lctrl"
+                | "rctrl"
+                | "alt"
+                | "lalt"
+                | "ralt"
+                | "shift"
+                | "lshift"
+                | "rshift"
+                | "win"
+                | "windows"
+                | "super"
+                | "meta"
+                | "lwin"
+                | "rwin"
+        );
+        if !is_mod && parse_combo(k).is_none() {
+            return Err(format!("Unknown key in {k}"));
+        }
+    }
+    Ok(items)
+}
+
+async fn run_background_input(
+    id: &str,
+    a: Value,
+    ctx: &ToolContext,
+    bound: Option<&target::Window>,
+    opts: InputOptions,
+) -> Result<Value, String> {
+    if !matches!(
+        id,
+        "desktop_click" | "desktop_move_mouse" | "desktop_type_text" | "desktop_press_keys"
+    ) {
+        return Err(format!("{id} does not support background=true."));
+    }
+    crate::elevated_broker::set_default_data_dir(&ctx.data_dir);
+    let original = capture::stamp();
+    let observe = a["observe"] == true;
+    if observe && !ctx.settings.is_tool_enabled("desktop_screenshot", true) {
+        return Err("Desktop screenshots disabled".into());
+    }
+
+    let keyboard = is_keyboard_tool(id);
+    if !keyboard
+        && !matches!(
+            a.get("coord_space").and_then(Value::as_str),
+            None | Some("screen" | "screenshot" | "normalized")
+        )
+    {
+        return Err("Unknown coordinate space".into());
+    }
+
+    let has_mark_arg = !keyboard && a.get("mark").is_some();
+    if has_mark_arg && (a.get("x").is_some() || a.get("y").is_some()) {
+        return Err("Specify mark or x/y coordinates separately".into());
+    }
+
+    let uses_coords = match id {
+        "desktop_move_mouse" => !has_mark_arg,
+        "desktop_click" => a.get("x").is_some() || a.get("y").is_some(),
+        _ => false,
+    };
+    let needs_frame = !keyboard
+        && (matches!(
+            a.get("coord_space").and_then(Value::as_str),
+            Some("screenshot" | "normalized")
+        ) || has_mark_arg
+            || (uses_coords && control::explicit().is_some()));
+    let frame = if needs_frame {
+        if let Some(f) = opts.frame_override.clone() {
+            Some(f)
+        } else {
+            Some(Frame::latest("desktop", &original)?)
+        }
+    } else {
+        None
+    };
+
+    let resolved_mark: Option<MarkTarget> = if let Some(hint) = opts.mark_hint.clone() {
+        Some(hint)
+    } else if has_mark_arg {
+        let mark_id = a["mark"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .ok_or("Invalid mark id (expected integer >= 1).")?;
+        let f = frame
+            .as_ref()
+            .ok_or("No current frame for mark resolution. Run desktop_observe first.")?;
+        Some(
+            f.resolve_mark(mark_id)
+                .ok_or_else(|| {
+                    format!(
+                        "Unknown mark [{mark_id}] on current frame ({} marks available). Run desktop_observe to refresh marks.",
+                        f.marks_len()
+                    )
+                })?
+                .clone(),
+        )
+    } else {
+        None
+    };
+
+    let window_frame = frame.as_ref().and_then(|f| f.window.as_ref());
+    let bound = bound.or_else(|| window_frame.map(|(w, _)| w));
+
+    let button_name = a["button"].as_str().unwrap_or("left").to_string();
+    if id == "desktop_click" && !matches!(button_name.as_str(), "left" | "right" | "middle") {
+        return Err("Unknown mouse button".into());
+    }
+    let has_click_modifiers = if let Some(m) = a["modifiers"].as_str() {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() {
+            if parse_combo(&format!("{trimmed}+a")).is_none() {
+                return Err("Unknown modifier".into());
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let click_hold_ms = if id == "desktop_click" {
+        crate::background_input::clamp_hold_ms(a["hold_ms"].as_u64().unwrap_or(0))
+    } else {
+        0
+    };
+    let clicks = if id == "desktop_click" {
+        a.get("clicks")
+            .and_then(Value::as_u64)
+            .map(|c| c.clamp(1, 3) as u32)
+            .unwrap_or(if a["double"] == true { 2 } else { 1 })
+    } else {
+        1
+    };
+
+    let text_owned = if id == "desktop_type_text" {
+        let text = a["text"].as_str().unwrap_or_default();
+        if text.is_empty() || text.chars().count() > MAX_TYPED_CHARS {
+            return Err("Expected 1 to 4000 characters".into());
+        }
+        text.to_string()
+    } else {
+        String::new()
+    };
+
+    let keys_vec = if id == "desktop_press_keys" {
+        parse_background_keys_arg(&a)?
+    } else {
+        Vec::new()
+    };
+
+    let target_pt: Option<(i32, i32)> = if keyboard {
+        None
+    } else if id == "desktop_click"
+        && a["target"].is_string()
+        && bound.is_some()
+        && a.get("x").is_none()
+        && a.get("y").is_none()
+        && resolved_mark.is_none()
+    {
+        Some(target::refresh_point(bound.unwrap(), &a).await?)
+    } else if let Some(mt) = &resolved_mark
+        && a.get("x").is_none()
+        && a.get("y").is_none()
+    {
+        Some((mt.center[0], mt.center[1]))
+    } else if id == "desktop_click"
+        && a.get("x").is_none()
+        && a.get("y").is_none()
+        && a["current_position"] == true
+    {
+        Some(cursor()?)
+    } else {
+        Some(point(&a, "x", "y", frame.as_ref())?)
+    };
+
+    // Resolve target window HWND (required for Level 4 PostMessage background input).
+    let target_hwnd = if let Some(w) = bound {
+        w.check_exists()?;
+        w.handle()
+    } else if let Some(mt) = &resolved_mark
+        && mt.hwnd != 0
+    {
+        HWND(mt.hwnd as *mut _)
+    } else if let Some(pt) = target_pt {
+        let h = target_hwnd_at(pt);
+        if !h.0.is_null() && !target::is_own_process_window(h) {
+            h
+        } else {
+            return Err("Background input requires a target window (pass window_id, window_title, process_name, or a point over a non-Gestu window).".into());
+        }
+    } else {
+        return Err("Background input requires a target window (pass window_id, window_title, or process_name).".into());
+    };
+
+    if target_hwnd.0.is_null()
+        || !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(target_hwnd)).as_bool() }
+    {
+        return Err("Target window closed or no longer exists.".into());
+    }
+    let target_hwnd_u64 = target_hwnd.0 as usize as u64;
+    let target_title = target::window_title(target_hwnd);
+
+    // Enforce Gestu's built-in confirmation/safety gate before dispatching background input.
+    if opts.require_confirm {
+        let detail = if id == "desktop_type_text" {
+            format!(
+                "{} characters (background) into '{}' (hwnd=0x{:x})",
+                text_owned.chars().count(),
+                target_title,
+                target_hwnd_u64
+            )
+        } else {
+            format!(
+                "{} (background) in '{}' (hwnd=0x{:x})",
+                a, target_title, target_hwnd_u64
+            )
+        };
+        let label = match target_pt {
+            Some((px, py)) if id == "desktop_click" => format!("{id} (background) at ({px}, {py})"),
+            _ => format!("{id} (background)"),
+        };
+        if !confirm_desktop(ctx, &label, &detail).await {
+            return Err("Desktop action declined".into());
+        }
+    }
+
+    // Background input bypasses InputGap and NEVER activates/focuses the window or moves the
+    // physical mouse cursor.
+    if opts.claim_action {
+        control::claim(
+            "desktop",
+            frame.as_ref(),
+            &format!("{id}:bg:0x{target_hwnd_u64:x}:{target_pt:?}:{click_hold_ms}"),
+        )?;
+    } else {
+        control::check()?;
+    }
+
+    if id == "desktop_click" && has_click_modifiers {
+        let note = "Modifier-key clicks cannot be reliably delivered via background PostMessage because Windows applications query live modifier state via GetKeyState/GetAsyncKeyState. Escalate to desktop_ui_action (UIA) or foreground/system input (background=false).";
+        let mut out = json!({
+            "success": false,
+            "background": true,
+            "hwnd": target_hwnd_u64,
+            "foreground_changed": false,
+            "unsupported_framework": "modifier_chord",
+            "note": note,
+        });
+        if let Some(w) = bound {
+            out["window_id"] = json!(w.id);
+        }
+        return Ok(out);
+    }
+
+    // Record self-action before AND after dispatch so external-activity watch never false-fires.
+    crate::input_watch::record_agent_window_action(target_hwnd_u64);
+    let elevated = crate::elevated_broker::hwnd_requires_elevation(target_hwnd_u64);
+    let data_dir = ctx.data_dir.clone();
+    let id_owned = id.to_string();
+    let button_worker = button_name.clone();
+    let text_worker = text_owned.clone();
+    let keys_worker = keys_vec.clone();
+
+    let outcome = tokio::task::spawn_blocking(move || match id_owned.as_str() {
+        "desktop_click" => {
+            let (px, py) = target_pt.ok_or_else(|| "Missing click coordinates".to_string())?;
+            if elevated {
+                crate::elevated_broker::bg_click(
+                    &data_dir,
+                    target_hwnd_u64,
+                    px,
+                    py,
+                    &button_worker,
+                    clicks,
+                    click_hold_ms,
+                )
+            } else {
+                crate::background_input::bg_click(
+                    target_hwnd_u64,
+                    px,
+                    py,
+                    &button_worker,
+                    clicks,
+                    click_hold_ms,
+                )
+            }
+        }
+        "desktop_move_mouse" => {
+            let (px, py) = target_pt.ok_or_else(|| "Missing move coordinates".to_string())?;
+            if elevated {
+                crate::elevated_broker::bg_move(&data_dir, target_hwnd_u64, px, py)
+            } else {
+                crate::background_input::bg_move(target_hwnd_u64, px, py)
+            }
+        }
+        "desktop_type_text" => {
+            if elevated {
+                crate::elevated_broker::bg_type_text(&data_dir, target_hwnd_u64, &text_worker)
+            } else {
+                crate::background_input::bg_type_text(target_hwnd_u64, &text_worker)
+            }
+        }
+        "desktop_press_keys" => {
+            if elevated {
+                crate::elevated_broker::bg_press_keys(&data_dir, target_hwnd_u64, keys_worker)
+            } else {
+                crate::background_input::bg_press_keys(target_hwnd_u64, &keys_worker)
+            }
+        }
+        _ => Err(format!("{id_owned} does not support background=true.")),
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    crate::input_watch::record_agent_window_action(target_hwnd_u64);
+    crate::input_watch::watch_window(target_hwnd_u64, &target_title);
+
+    let note = outcome.note.clone().or_else(|| {
+        outcome.unsupported_framework.as_ref().map(|fw| {
+            format!(
+                "Background PostMessage input is unsupported for '{fw}'. Escalate to desktop_ui_action (UIA) or foreground/system input (background=false)."
+            )
+        })
+    });
+
+    let mut out = json!({
+        "success": outcome.dispatched,
+        "background": true,
+        "delivery": if elevated { "elevated_broker_background" } else { "background_post_message" },
+        "hwnd": outcome.hwnd,
+        "foreground_changed": outcome.foreground_changed,
+        "unsupported_framework": outcome.unsupported_framework,
+        "note": note,
+    });
+    if let Some(w) = bound {
+        out["window_id"] = json!(w.id);
+    }
+    if id == "desktop_click" && click_hold_ms > 0 {
+        out["hold_ms"] = json!(click_hold_ms);
+    }
+    if let Some((px, py)) = target_pt {
+        out["x"] = json!(px);
+        out["y"] = json!(py);
+    }
+    if let Some(mt) = &resolved_mark {
+        out["mark"] = json!(mt.id);
+        out["control_name"] = json!(mt.name);
+        out["control_type"] = json!(mt.control_type);
+    }
+    if observe && outcome.dispatched {
+        let mut view = json!({"fresh": true});
+        if let Some(w) = bound {
+            view["window_id"] = json!(w.id);
+        }
+        match capture::shot(&view, ctx).await {
+            Ok(view) => out
+                .as_object_mut()
+                .unwrap()
+                .extend(view.as_object().unwrap().clone()),
+            Err(e) => out["observation_error"] = json!(e),
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) async fn run_bound(
@@ -678,6 +1205,9 @@ pub(crate) async fn run_bound_with_options(
     bound: Option<&target::Window>,
     opts: InputOptions,
 ) -> Result<Value, String> {
+    if a["background"] == true {
+        return run_background_input(id, a, ctx, bound, opts).await;
+    }
     crate::elevated_broker::set_default_data_dir(&ctx.data_dir);
     let mut sig = capture::focus();
     let original = capture::stamp();
@@ -859,12 +1389,18 @@ pub(crate) async fn run_bound_with_options(
     // Elevated targets are routed through the persistent Elevated Desktop Broker after approval
     // and Agent Cursor telemetry rather than failing early under UIPI.
 
+    let click_hold_ms = if id == "desktop_click" {
+        clamp_click_hold_ms(a["hold_ms"].as_u64().unwrap_or(0))
+    } else {
+        0
+    };
     let mut p = start.unwrap_or(here);
     let named = id == "desktop_click" && a["target"].is_string() && bound.is_some();
     let tracked = id == "desktop_click" && control::tracking() && !named;
     let lock = if tracked {
         if !mods.is_empty()
             || a["double"] == true
+            || click_hold_ms > 0
             || a["button"].as_str().is_some_and(|s| s != "left")
             || start.is_none()
         {
@@ -1169,12 +1705,23 @@ pub(crate) async fn run_bound_with_options(
         return Err("Target appearance changed during approval. Observe again.".into());
     }
 
+    if !crate::input_watch::is_broker_process() {
+        if let Err(busy) = crate::input_watch::wait_for_input_gap_async(
+            crate::input_watch::InputGapKind::SystemInput,
+        )
+        .await
+        {
+            control::check()?;
+            return Err(busy.to_string());
+        }
+    }
+
     if opts.claim_action {
         control::claim(
             "desktop",
             frame.as_ref(),
             &format!(
-                "{id}:{start:?}:{end:?}:{button:?}:{}:{delta}:{}",
+                "{id}:{start:?}:{end:?}:{button:?}:{}:{delta}:{}:{click_hold_ms}",
                 scroll_flag.0, a["keys"]
             ),
         )?;
@@ -1322,12 +1869,16 @@ pub(crate) async fn run_bound_with_options(
                     button: button_name,
                     double: is_double,
                     modifiers: modifiers_opt,
+                    hold_ms: (click_hold_ms > 0).then_some(click_hold_ms),
                 };
-                tokio::task::spawn_blocking(move || {
+                crate::input_watch::record_agent_input_now();
+                let res = tokio::task::spawn_blocking(move || {
                     crate::elevated_broker::execute_input(&data_dir, req)
                 })
                 .await
-                .map_err(|e| e.to_string())??;
+                .map_err(|e| e.to_string())?;
+                crate::input_watch::record_agent_input_now();
+                res?;
             }
             "desktop_drag" => {
                 let dest = end.ok_or("Missing drag destination")?;
@@ -1342,21 +1893,26 @@ pub(crate) async fn run_bound_with_options(
                     button: button_name,
                     modifiers: modifiers_opt,
                 };
+                crate::input_watch::record_agent_input_now();
                 let res = tokio::task::spawn_blocking(move || {
                     crate::elevated_broker::execute_input(&data_dir, req)
                 })
                 .await
                 .map_err(|e| e.to_string())?;
+                crate::input_watch::record_agent_input_now();
                 trail.finish();
                 res?;
             }
             "desktop_move_mouse" => {
                 let req = crate::elevated_broker::BrokerRequest::Move { x: p.0, y: p.1 };
-                tokio::task::spawn_blocking(move || {
+                crate::input_watch::record_agent_input_now();
+                let res = tokio::task::spawn_blocking(move || {
                     crate::elevated_broker::execute_input(&data_dir, req)
                 })
                 .await
-                .map_err(|e| e.to_string())??;
+                .map_err(|e| e.to_string())?;
+                crate::input_watch::record_agent_input_now();
+                res?;
             }
             "desktop_scroll" => {
                 let ticks = a["amount"]
@@ -1370,21 +1926,27 @@ pub(crate) async fn run_bound_with_options(
                     direction,
                     ticks,
                 };
-                tokio::task::spawn_blocking(move || {
+                crate::input_watch::record_agent_input_now();
+                let res = tokio::task::spawn_blocking(move || {
                     crate::elevated_broker::execute_input(&data_dir, req)
                 })
                 .await
-                .map_err(|e| e.to_string())??;
+                .map_err(|e| e.to_string())?;
+                crate::input_watch::record_agent_input_now();
+                res?;
             }
             "desktop_type_text" => {
                 let req = crate::elevated_broker::BrokerRequest::TypeText {
                     text: text.to_string(),
                 };
-                tokio::task::spawn_blocking(move || {
+                crate::input_watch::record_agent_input_now();
+                let res = tokio::task::spawn_blocking(move || {
                     crate::elevated_broker::execute_input(&data_dir, req)
                 })
                 .await
-                .map_err(|e| e.to_string())??;
+                .map_err(|e| e.to_string())?;
+                crate::input_watch::record_agent_input_now();
+                res?;
             }
             "desktop_press_keys" => {
                 let keys_str = a["keys"].as_str().ok_or("Missing keys")?.to_string();
@@ -1393,11 +1955,14 @@ pub(crate) async fn run_bound_with_options(
                     keys: keys_str,
                     hold_ms,
                 };
-                tokio::task::spawn_blocking(move || {
+                crate::input_watch::record_agent_input_now();
+                let res = tokio::task::spawn_blocking(move || {
                     crate::elevated_broker::execute_input(&data_dir, req)
                 })
                 .await
-                .map_err(|e| e.to_string())??;
+                .map_err(|e| e.to_string())?;
+                crate::input_watch::record_agent_input_now();
+                res?;
             }
             _ => return Err("Unsupported input".into()),
         }
@@ -1481,23 +2046,36 @@ pub(crate) async fn run_bound_with_options(
                     trail.finish();
                 } else {
                     let is_double = a["double"] == true;
+                    let clicks = a
+                        .get("clicks")
+                        .and_then(Value::as_u64)
+                        .map(|c| c.clamp(1, 3) as u32)
+                        .unwrap_or(if is_double { 2 } else { 1 });
                     let is_right = a["button"] == "right";
                     crate::activity::emit_click_ripple(
                         p.0,
                         p.1,
-                        is_double,
+                        clicks >= 2,
                         is_right,
                         CursorMode::Physical,
                     );
                     let pair = [mouse(button.0, 0), mouse(button.1, 0)];
-                    let events = if is_double {
-                        pair.repeat(2)
+                    if click_hold_ms == 0 {
+                        let events = pair.repeat(clicks as usize);
+                        if let Err(e) = insert(&events, target_hwnd_raw) {
+                            let _ = insert(&[pair[1]], target_hwnd_raw);
+                            return Err(e);
+                        }
                     } else {
-                        pair.to_vec()
-                    };
-                    if let Err(e) = insert(&events, target_hwnd_raw) {
-                        let _ = insert(&[pair[1]], target_hwnd_raw);
-                        return Err(e);
+                        for click_idx in 0..clicks {
+                            if click_idx > 0 {
+                                hold(16, &sig, false).await?;
+                            }
+                            let mut btn_held = Held::new(target_hwnd_raw);
+                            btn_held.down(pair[0], pair[1])?;
+                            hold(click_hold_ms, &sig, false).await?;
+                            btn_held.release()?;
+                        }
                     }
                 }
             }
@@ -1528,6 +2106,13 @@ pub(crate) async fn run_bound_with_options(
             _ => return Err("Unsupported input".into()),
         }
         held.release()?;
+    }
+    if target_hwnd_raw != 0 {
+        crate::input_watch::record_agent_window_action(target_hwnd_raw as u64);
+        crate::input_watch::watch_window(
+            target_hwnd_raw as u64,
+            target::window_title(HWND(target_hwnd_raw as *mut _)),
+        );
     }
     drop(input_activity);
     drop(_control_active);
@@ -1585,6 +2170,9 @@ pub(crate) async fn run_bound_with_options(
     }
     if tracked {
         out["tracked"] = json!(true);
+    }
+    if id == "desktop_click" && click_hold_ms > 0 {
+        out["hold_ms"] = json!(click_hold_ms);
     }
     if let Some(mt) = &resolved_mark {
         out["mark"] = json!(mt.id);
@@ -1839,6 +2427,19 @@ mod tests {
         assert!(is_keyboard_tool("desktop_press_keys"));
         assert!(!is_keyboard_tool("desktop_click"));
         assert!(!is_keyboard_tool("desktop_scroll"));
+    }
+
+    #[test]
+    fn click_hold_ms_clamps_to_zero_through_five_seconds() {
+        assert_eq!(clamp_click_hold_ms(0), 0);
+        assert_eq!(clamp_click_hold_ms(350), 350);
+        assert_eq!(clamp_click_hold_ms(5000), 5000);
+        assert_eq!(clamp_click_hold_ms(5001), 5000);
+        assert_eq!(clamp_click_hold_ms(u64::MAX), 5000);
+        assert!(click_at_with_hold(None, None, "invalid_btn", 1, None, 100, 0).is_err());
+        assert!(click_at_with_hold(None, None, "left", 1, Some("bogusmod"), 100, 0).is_err());
+        assert!(broker_click_with_hold(None, None, "invalid_btn", false, None, 100).is_err());
+        assert!(broker_click_with_hold(None, None, "left", false, Some("bogusmod"), 100).is_err());
     }
 
     #[tokio::test]

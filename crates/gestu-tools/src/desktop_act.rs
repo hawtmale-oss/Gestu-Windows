@@ -17,8 +17,9 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use crate::control::{self, Frame};
 use crate::desktop_control::{
-    ControlActiveGuard, MAX_TYPED_CHARS, capture, confirm_desktop, execute_mark_click, input,
-    native, parse_combo, read_active_window, read_active_window_for, target,
+    ControlActiveGuard, MAX_TYPED_CHARS, capture, confirm_desktop, desktop_error_json,
+    execute_mark_click, input, native, parse_combo, read_active_window, read_active_window_for,
+    target,
 };
 use crate::registry::{Tool, ToolContext, ToolEffect};
 
@@ -33,6 +34,7 @@ pub enum MacroOp {
     LaunchApp,
     Click,
     MarkClick,
+    MoveMouse,
     UiAction,
     TypeText,
     PressKeys,
@@ -48,6 +50,7 @@ impl MacroOp {
             Self::LaunchApp => "launch_app",
             Self::Click => "click",
             Self::MarkClick => "mark_click",
+            Self::MoveMouse => "move_mouse",
             Self::UiAction => "ui_action",
             Self::TypeText => "type_text",
             Self::PressKeys => "press_keys",
@@ -63,14 +66,15 @@ impl MacroOp {
             "launch_app" => Ok(Self::LaunchApp),
             "click" => Ok(Self::Click),
             "mark_click" => Ok(Self::MarkClick),
+            "move_mouse" | "move" => Ok(Self::MoveMouse),
             "ui_action" => Ok(Self::UiAction),
-            "type_text" => Ok(Self::TypeText),
-            "press_keys" => Ok(Self::PressKeys),
+            "type_text" | "type" => Ok(Self::TypeText),
+            "press_keys" | "keys" => Ok(Self::PressKeys),
             "scroll" => Ok(Self::Scroll),
             "drag" => Ok(Self::Drag),
             "wait_settle" => Ok(Self::WaitSettle),
             other => Err(format!(
-                "Unknown step op '{other}'. Expected focus_window, launch_app, click, mark_click, ui_action, type_text, press_keys, scroll, drag, or wait_settle."
+                "Unknown step op '{other}'. Expected focus_window, launch_app, click, mark_click, move_mouse, ui_action, type_text, press_keys, scroll, drag, or wait_settle."
             )),
         }
     }
@@ -177,6 +181,24 @@ fn validate_mark_id(v: &Value, step_idx: usize) -> Result<u32, String> {
         .ok_or_else(|| format!("Step {step_idx}: missing or invalid mark (expected integer >= 1)."))
 }
 
+fn validate_background_opt(v: &Value, step_idx: usize) -> Result<bool, String> {
+    match v.get("background") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("Step {step_idx}: 'background' must be a boolean.")),
+    }
+}
+
+fn validate_hold_ms_opt(v: &Value, step_idx: usize) -> Result<Option<u64>, String> {
+    match v.get("hold_ms") {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("Step {step_idx}: 'hold_ms' must be a non-negative integer.")),
+    }
+}
+
 /// Pure upfront validator for all `desktop_act` steps, executed BEFORE requesting confirmation
 /// or mutating any desktop state.
 pub fn validate_macro_args(args: &Value) -> Result<ValidatedMacro, String> {
@@ -223,26 +245,13 @@ pub fn validate_macro_args(args: &Value) -> Result<ValidatedMacro, String> {
 
         let summary = match op {
             MacroOp::FocusWindow => {
-                let action = step["action"]
+                let raw_action = step["action"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("focus")
-                    .to_ascii_lowercase();
-                if !matches!(
-                    action.as_str(),
-                    "focus"
-                        | "restore"
-                        | "minimize"
-                        | "maximize"
-                        | "move_resize"
-                        | "snap"
-                        | "close"
-                ) {
-                    return Err(format!(
-                        "Step {idx}: unknown focus_window action '{action}'."
-                    ));
-                }
+                    .unwrap_or("focus");
+                let action = target::normalize_window_action(raw_action)
+                    .map_err(|e| format!("Step {idx}: {e}"))?;
                 if action == "snap" {
                     let s = step["snap"]
                         .as_str()
@@ -299,12 +308,21 @@ pub fn validate_macro_args(args: &Value) -> Result<ValidatedMacro, String> {
                 }
                 validate_button(step, idx, true)?;
                 validate_modifiers(step, idx)?;
-                format!("mark_click [{mark_id}]")
+                let is_bg = validate_background_opt(step, idx)?;
+                let _ = validate_hold_ms_opt(step, idx)?;
+                if is_bg {
+                    format!("mark_click [{mark_id}] (background)")
+                } else {
+                    format!("mark_click [{mark_id}]")
+                }
             }
             MacroOp::Click => {
                 validate_coord_space(step, idx)?;
                 validate_button(step, idx, true)?;
                 validate_modifiers(step, idx)?;
+                let is_bg = validate_background_opt(step, idx)?;
+                let _ = validate_hold_ms_opt(step, idx)?;
+                let bg_suffix = if is_bg { " (background)" } else { "" };
                 if step.get("mark").is_some() {
                     let mark_id = validate_mark_id(step, idx)?;
                     if step.get("x").is_some()
@@ -315,7 +333,7 @@ pub fn validate_macro_args(args: &Value) -> Result<ValidatedMacro, String> {
                             "Step {idx}: click cannot mix 'mark' with x/y/target."
                         ));
                     }
-                    format!("mark_click [{mark_id}]")
+                    format!("mark_click [{mark_id}]{bg_suffix}")
                 } else if let Some(tgt) = step["target"]
                     .as_str()
                     .map(str::trim)
@@ -326,54 +344,47 @@ pub fn validate_macro_args(args: &Value) -> Result<ValidatedMacro, String> {
                             "Step {idx}: click cannot mix 'target' with x/y coordinates."
                         ));
                     }
-                    format!("click '{tgt}'")
+                    format!("click '{tgt}'{bg_suffix}")
                 } else if step["current_position"] == true {
-                    "click (current_position)".to_string()
+                    format!("click (current_position){bg_suffix}")
                 } else {
                     validate_number_coord(step, "x", idx)?;
                     validate_number_coord(step, "y", idx)?;
-                    format!("click ({}, {})", step["x"], step["y"])
+                    format!("click ({}, {}){bg_suffix}", step["x"], step["y"])
+                }
+            }
+            MacroOp::MoveMouse => {
+                validate_coord_space(step, idx)?;
+                let is_bg = validate_background_opt(step, idx)?;
+                let bg_suffix = if is_bg { " (background)" } else { "" };
+                if step.get("mark").is_some() {
+                    let mark_id = validate_mark_id(step, idx)?;
+                    if step.get("x").is_some() || step.get("y").is_some() {
+                        return Err(format!(
+                            "Step {idx}: move_mouse cannot mix 'mark' with x/y coordinates."
+                        ));
+                    }
+                    format!("move_mouse [{mark_id}]{bg_suffix}")
+                } else {
+                    validate_number_coord(step, "x", idx)?;
+                    validate_number_coord(step, "y", idx)?;
+                    format!("move_mouse ({}, {}){bg_suffix}", step["x"], step["y"])
                 }
             }
             MacroOp::UiAction => {
-                let action = step["action"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("Step {idx}: ui_action requires 'action'."))?
-                    .to_ascii_lowercase();
-                if !matches!(
-                    action.as_str(),
-                    "invoke"
-                        | "focus"
-                        | "select"
-                        | "toggle"
-                        | "set_value"
-                        | "get_value"
-                        | "expand"
-                        | "collapse"
-                        | "scroll_into_view"
-                ) {
-                    return Err(format!("Step {idx}: unknown ui_action '{action}'."));
-                }
-                validate_coord_space(step, idx)?;
+                let action = native::validate_ui_action_args(step)
+                    .map_err(|e| format!("Step {idx}: {e}"))?;
                 if step.get("mark").is_some() {
                     let _ = validate_mark_id(step, idx)?;
                 }
-                if step.get("x").is_some() || step.get("y").is_some() {
+                if action != "move_element" && (step.get("x").is_some() || step.get("y").is_some()) {
                     validate_number_coord(step, "x", idx)?;
                     validate_number_coord(step, "y", idx)?;
                 }
-                if action == "set_value" {
-                    let v = step["value"].as_str().ok_or_else(|| {
-                        format!("Step {idx}: ui_action 'set_value' requires string 'value'.")
-                    })?;
-                    if v.chars().count() > MAX_TYPED_CHARS {
-                        return Err(format!(
-                            "Step {idx}: value exceeds {MAX_TYPED_CHARS} characters."
-                        ));
-                    }
-                }
+                let allows_window_root = matches!(
+                    action,
+                    "focus" | "window_state" | "resize" | "move_element"
+                );
                 let has_selector = step.get("mark").is_some()
                     || step["name"]
                         .as_str()
@@ -385,9 +396,10 @@ pub fn validate_macro_args(args: &Value) -> Result<ValidatedMacro, String> {
                         .as_str()
                         .or_else(|| step["role"].as_str())
                         .is_some_and(|s| !s.trim().is_empty())
-                    || (step.get("x").is_some() && step.get("y").is_some())
-                    || (action == "focus"
-                        && (step_win.is_some() || default_window.is_some()));
+                    || (action != "move_element"
+                        && step.get("x").is_some()
+                        && step.get("y").is_some())
+                    || allows_window_root;
                 if !has_selector {
                     return Err(format!(
                         "Step {idx}: ui_action requires mark, name, automation_id, control_type/role, or x/y."
@@ -402,6 +414,7 @@ pub fn validate_macro_args(args: &Value) -> Result<ValidatedMacro, String> {
                 }
             }
             MacroOp::TypeText => {
+                let is_bg = validate_background_opt(step, idx)?;
                 let text = step["text"]
                     .as_str()
                     .ok_or_else(|| format!("Step {idx}: type_text requires 'text'."))?;
@@ -411,9 +424,15 @@ pub fn validate_macro_args(args: &Value) -> Result<ValidatedMacro, String> {
                         "Step {idx}: type_text expects 1 to {MAX_TYPED_CHARS} characters."
                     ));
                 }
-                format!("type_text ({count} chars)")
+                if is_bg {
+                    format!("type_text ({count} chars, background)")
+                } else {
+                    format!("type_text ({count} chars)")
+                }
             }
             MacroOp::PressKeys => {
+                let is_bg = validate_background_opt(step, idx)?;
+                let _ = validate_hold_ms_opt(step, idx)?;
                 let keys = step["keys"]
                     .as_str()
                     .map(str::trim)
@@ -428,7 +447,11 @@ pub fn validate_macro_args(args: &Value) -> Result<ValidatedMacro, String> {
                         return Err(format!("Step {idx}: unknown key in '{chord}'."));
                     }
                 }
-                format!("press_keys '{keys}'")
+                if is_bg {
+                    format!("press_keys '{keys}' (background)")
+                } else {
+                    format!("press_keys '{keys}'")
+                }
             }
             MacroOp::Scroll => {
                 validate_coord_space(step, idx)?;
@@ -557,6 +580,15 @@ where
                     "action",
                     "mark",
                     "zero_hijack",
+                    "background",
+                    "foreground_changed",
+                    "hold_ms",
+                    "unsupported_framework",
+                    "note",
+                    "was_minimized",
+                    "toggle_state",
+                    "expand_collapse_state",
+                    "window_visual_state",
                     "window_id",
                     "x",
                     "y",
@@ -667,6 +699,7 @@ impl Tool for DesktopActTool {
                     "launch_app",
                     "click",
                     "mark_click",
+                    "move_mouse",
                     "ui_action",
                     "type_text",
                     "press_keys",
@@ -687,7 +720,7 @@ impl Tool for DesktopActTool {
             ("args", json!({ "type": "string" })),
             ("focus_if_running", json!({ "type": "boolean" })),
             ("wait_ms", json!({ "type": "integer", "minimum": 0, "maximum": 8000 })),
-            ("action", json!({ "type": "string" })),
+            ("action", json!({ "type": "string", "description": "Window action (focus, restore, show_background, minimize, maximize, move_resize, snap, close) or UIA action (invoke, toggle, expand, collapse, set_value, get_value, select, focus, scroll_into_view, window_state, resize, move_element)" })),
             ("snap", json!({ "type": "string" })),
             ("monitor_index", json!({ "type": "integer", "minimum": 0 })),
             ("target", json!({ "type": "string" })),
@@ -696,7 +729,7 @@ impl Tool for DesktopActTool {
             ("name", json!({ "type": "string" })),
             ("automation_id", json!({ "type": "string" })),
             ("index", json!({ "type": "integer", "minimum": 0 })),
-            ("value", json!({ "type": "string" })),
+            ("value", json!({ "type": "string", "description": "Value for ui_action='set_value' or 'normal'/'maximized'/'minimized' for ui_action='window_state'" })),
             ("expect_text", json!({ "type": "string" })),
             ("x", json!({ "type": "number" })),
             ("y", json!({ "type": "number" })),
@@ -704,17 +737,21 @@ impl Tool for DesktopActTool {
             ("from_y", json!({ "type": "number" })),
             ("to_x", json!({ "type": "number" })),
             ("to_y", json!({ "type": "number" })),
-            ("width", json!({ "type": "integer", "minimum": 1 })),
-            ("height", json!({ "type": "integer", "minimum": 1 })),
+            ("width", json!({ "type": "number", "minimum": 1, "description": "Target width for focus_window move_resize or ui_action resize" })),
+            ("height", json!({ "type": "number", "minimum": 1, "description": "Target height for focus_window move_resize or ui_action resize" })),
+            ("move_x", json!({ "type": "number", "description": "Target X for ui_action='move_element'" })),
+            ("move_y", json!({ "type": "number", "description": "Target Y for ui_action='move_element'" })),
             ("coord_space", json!({ "type": "string", "enum": ["screen", "screenshot", "normalized"] })),
             ("button", json!({ "type": "string", "enum": ["left", "right", "middle"] })),
             ("double", json!({ "type": "boolean" })),
+            ("clicks", json!({ "type": "integer", "minimum": 1, "maximum": 3 })),
             ("modifiers", json!({ "type": "string" })),
             ("current_position", json!({ "type": "boolean" })),
             ("reveal", json!({ "type": "boolean" })),
+            ("background", json!({ "type": "boolean", "description": "Level 4 background PostMessage input without stealing focus or moving the physical mouse (supported on click, mark_click, move_mouse, type_text, press_keys)" })),
             ("text", json!({ "type": "string" })),
             ("keys", json!({ "type": "string" })),
-            ("hold_ms", json!({ "type": "integer", "minimum": 0, "maximum": 2000 })),
+            ("hold_ms", json!({ "type": "integer", "minimum": 0, "maximum": 5000, "description": "Hold duration in ms (0..=5000 for click/mark_click, 0..=2000 for press_keys)" })),
             ("amount", json!({ "type": "integer" })),
             ("direction", json!({ "type": "string", "enum": ["up", "down", "left", "right"] })),
             ("settle_ms", json!({ "type": "integer", "minimum": 0, "maximum": 3000 })),
@@ -725,7 +762,7 @@ impl Tool for DesktopActTool {
 
         ToolSchema {
             name: self.id().into(),
-            description: "Execute a compound multi-step Windows GUI macro (1..=12 steps) under ONE approval gate with active 60fps Agent Cursor + user-takeover safety, zero-hijack UIA auto-promotion on mark_click, per-step UIPI/target validation, and an automatic settled Set-of-Mark post-action screenshot with visual_diff_pct and no_visible_change telemetry.".into(),
+            description: "Execute a compound multi-step Windows GUI macro (1..=12 steps) under ONE approval gate with Level 4 background PostMessage input (background=true), Level 3 non-activating restore (show_background), expanded UIA actions (toggle/expand/collapse/scroll_into_view/window_state/resize/move_element), click-and-hold (hold_ms 0..=5000), zero-hijack UIA auto-promotion on mark_click, active 60fps Agent Cursor + user-takeover safety on foreground steps, and an automatic settled Set-of-Mark post-action screenshot.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -763,7 +800,7 @@ impl Tool for DesktopActTool {
         Box::pin(async move {
             execute_desktop_act(args, ctx)
                 .await
-                .unwrap_or_else(|e| json!({ "success": false, "error": e }))
+                .unwrap_or_else(desktop_error_json)
         })
     }
 }
@@ -777,8 +814,10 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
     let initial_frame = Frame::latest("desktop", &initial_sig).ok();
     for step in &validated.steps {
         let needs_mark_now = matches!(step.op, MacroOp::MarkClick)
-            || (matches!(step.op, MacroOp::Click | MacroOp::UiAction | MacroOp::Scroll)
-                && step.raw.get("mark").is_some());
+            || (matches!(
+                step.op,
+                MacroOp::Click | MacroOp::MoveMouse | MacroOp::UiAction | MacroOp::Scroll
+            ) && step.raw.get("mark").is_some());
         // If step 0 requires a mark (before any launch/focus/wait_settle), pre-verify it exists.
         if needs_mark_now && step.index == 0 {
             let mark_id = step.raw["mark"].as_u64().unwrap_or(0) as u32;
@@ -800,9 +839,27 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
     }
     control::claim("desktop", initial_frame.as_ref(), &format!("desktop_act:{}", validated.summary))?;
 
-    // 3. Arm 60fps Agent Cursor + WH_MOUSE_LL/WH_KEYBOARD_LL user-takeover hook for the entire macro!
-    let _control_active = ControlActiveGuard::arm();
-    let _input_activity = crate::activity::input();
+    // 3. Arm 60fps Agent Cursor + WH_MOUSE_LL/WH_KEYBOARD_LL user-takeover hook for foreground
+    //    macros; pure background macros (all steps `background: true` / `show_background`) stay
+    //    non-disruptive so normal user mouse/keyboard use in other windows does not abort them.
+    let is_pure_background_macro = validated.steps.iter().all(|s| match s.op {
+        MacroOp::Click
+        | MacroOp::MarkClick
+        | MacroOp::MoveMouse
+        | MacroOp::TypeText
+        | MacroOp::PressKeys => s.raw["background"] == true,
+        MacroOp::FocusWindow => {
+            let act = s.raw["action"]
+                .as_str()
+                .unwrap_or("focus")
+                .trim()
+                .to_ascii_lowercase();
+            matches!(act.as_str(), "show_background" | "restore_background")
+        }
+        _ => false,
+    });
+    let _control_active = (!is_pure_background_macro).then(ControlActiveGuard::arm);
+    let _input_activity = (!is_pure_background_macro).then(crate::activity::input);
 
     // 4. Snapshot pre-action foreground state & baseline thumbnail for post-action diff telemetry.
     let before_fg_hwnd = unsafe { GetForegroundWindow().0 as usize };
@@ -853,12 +910,22 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
                         if step_args.get("action").is_none() {
                             step_args["action"] = json!("focus");
                         }
+                        let is_bg_show = step_args["action"]
+                            .as_str()
+                            .is_some_and(|a| {
+                                matches!(
+                                    a.trim().to_ascii_lowercase().as_str(),
+                                    "show_background" | "restore_background"
+                                )
+                            });
                         let res = target::manage_window_confirmed(step_args, ctx, false).await?;
                         if let Some(wid) = res["window_id"].as_str() {
                             *active_win_ref.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(("window_id".into(), wid.to_string()));
                             *frame_ref.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            switched_ref.store(true, std::sync::atomic::Ordering::Release);
+                            if !is_bg_show {
+                                switched_ref.store(true, std::sync::atomic::Ordering::Release);
+                            }
                         }
                         Ok(res)
                     }
@@ -874,19 +941,26 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
                     }
                     MacroOp::MarkClick => {
                         apply_default_window(&mut step_args, &cur_default_win);
-                        execute_mark_click(step_args, ctx, false, false, true, cur_frame).await
+                        let out =
+                            execute_mark_click(step_args, ctx, false, false, true, cur_frame)
+                                .await?;
+                        check_background_step_outcome(out)
                     }
                     MacroOp::Click => {
                         apply_default_window(&mut step_args, &cur_default_win);
                         if step_args.get("mark").is_some() {
-                            execute_mark_click(step_args, ctx, false, false, true, cur_frame).await
+                            let out =
+                                execute_mark_click(step_args, ctx, false, false, true, cur_frame)
+                                    .await?;
+                            check_background_step_outcome(out)
                         } else {
                             let has_win = step_args.get("window_id").is_some()
                                 || step_args.get("window_title").is_some()
                                 || step_args.get("process_name").is_some();
+                            let is_bg = step_args["background"] == true;
                             let bound = if has_win {
-                                let reveal = step_args["reveal"].as_bool().unwrap_or(true);
-                                Some(if reveal {
+                                let reveal = step_args["reveal"].as_bool().unwrap_or(!is_bg);
+                                Some(if is_bg || reveal {
                                     target::select_any(&step_args, ctx)?
                                 } else {
                                     target::select(&step_args, ctx)?
@@ -911,6 +985,7 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
                                 opts,
                             )
                             .await?;
+                            out = check_background_step_outcome(out)?;
                             if let Some(w) = &bound {
                                 out["window_id"] = json!(w.id);
                                 if let Some(txt) = step_args["expect_text"]
@@ -933,6 +1008,20 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
                             Ok(out)
                         }
                     }
+                    MacroOp::MoveMouse => {
+                        apply_default_window(&mut step_args, &cur_default_win);
+                        let bound = resolve_optional_window(&step_args, ctx)?;
+                        let opts = input::InputOptions::macro_step(None, cur_frame);
+                        let out = input::run_bound_with_options(
+                            "desktop_move_mouse",
+                            step_args,
+                            ctx,
+                            bound.as_ref(),
+                            opts,
+                        )
+                        .await?;
+                        check_background_step_outcome(out)
+                    }
                     MacroOp::UiAction => {
                         apply_default_window(&mut step_args, &cur_default_win);
                         native::run_with_options(step_args, ctx, false, false, cur_frame)
@@ -948,27 +1037,29 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
                         apply_default_window(&mut step_args, &cur_default_win);
                         let bound = resolve_optional_window(&step_args, ctx)?;
                         let opts = input::InputOptions::macro_step(None, None);
-                        input::run_bound_with_options(
+                        let out = input::run_bound_with_options(
                             "desktop_type_text",
                             step_args,
                             ctx,
                             bound.as_ref(),
                             opts,
                         )
-                        .await
+                        .await?;
+                        check_background_step_outcome(out)
                     }
                     MacroOp::PressKeys => {
                         apply_default_window(&mut step_args, &cur_default_win);
                         let bound = resolve_optional_window(&step_args, ctx)?;
                         let opts = input::InputOptions::macro_step(None, None);
-                        input::run_bound_with_options(
+                        let out = input::run_bound_with_options(
                             "desktop_press_keys",
                             step_args,
                             ctx,
                             bound.as_ref(),
                             opts,
                         )
-                        .await
+                        .await?;
+                        check_background_step_outcome(out)
                     }
                     MacroOp::Scroll => {
                         apply_default_window(&mut step_args, &cur_default_win);
@@ -1123,6 +1214,19 @@ async fn execute_desktop_act(args: Value, ctx: &ToolContext) -> Result<Value, St
     Ok(final_out)
 }
 
+fn check_background_step_outcome(out: Value) -> Result<Value, String> {
+    if out["background"] == true && out["success"] == false {
+        let fw = out["unsupported_framework"]
+            .as_str()
+            .unwrap_or("unsupported_background_target");
+        let note = out["note"]
+            .as_str()
+            .unwrap_or("Background PostMessage input was not supported for this window; escalate to UIA or foreground/system input.");
+        return Err(format!("unsupported_framework={fw}: {note}"));
+    }
+    Ok(out)
+}
+
 fn resolve_optional_window(
     step_args: &Value,
     ctx: &ToolContext,
@@ -1133,8 +1237,9 @@ fn resolve_optional_window(
     if !has_win {
         return Ok(None);
     }
-    let reveal = step_args["reveal"].as_bool().unwrap_or(true);
-    let win = if reveal {
+    let is_bg = step_args["background"] == true;
+    let reveal = step_args["reveal"].as_bool().unwrap_or(!is_bg);
+    let win = if is_bg || reveal {
         target::select_any(step_args, ctx)?
     } else {
         target::select(step_args, ctx)?
@@ -1441,5 +1546,72 @@ mod tests {
             !crate::activity::takeover_enabled(),
             "ControlActiveGuard must disarm takeover hooks after macro finishes"
         );
+    }
+
+    #[test]
+    fn desktop_act_supports_background_hold_ms_show_background_and_expanded_uia_steps() {
+        let valid = validate_macro_args(&json!({
+            "window_title": "Notepad",
+            "steps": [
+                {"op": "focus_window", "action": "show_background"},
+                {"op": "move_mouse", "x": 200, "y": 300, "background": true},
+                {"op": "click", "x": 200, "y": 300, "hold_ms": 650, "background": true},
+                {"op": "type_text", "text": "hello bg", "background": true},
+                {"op": "press_keys", "keys": "enter", "background": true},
+                {"op": "ui_action", "action": "toggle", "name": "Word Wrap"},
+                {"op": "ui_action", "action": "expand", "name": "File"},
+                {"op": "ui_action", "action": "collapse", "name": "File"},
+                {"op": "ui_action", "action": "scroll_into_view", "name": "Item 50"},
+                {"op": "ui_action", "action": "window_state", "value": "normal"},
+                {"op": "ui_action", "action": "resize", "width": 900.0, "height": 640.0},
+                {"op": "ui_action", "action": "move_element", "move_x": 120.0, "move_y": 80.0}
+            ]
+        }))
+        .expect("all Wave 2 CUA macro steps must validate cleanly");
+        assert_eq!(valid.steps.len(), 12);
+        assert!(valid.summary.contains("show_background_window"));
+        assert!(valid.summary.contains("move_mouse (200, 300) (background)"));
+        assert!(valid.summary.contains("click (200, 300) (background)"));
+        assert!(valid.summary.contains("ui_action:window_state"));
+        assert!(valid.summary.contains("ui_action:resize"));
+        assert!(valid.summary.contains("ui_action:move_element"));
+
+        // Alias `op: "move"` maps cleanly to MoveMouse.
+        let alias = validate_macro_args(&json!({
+            "steps": [{"op": "move", "x": 10, "y": 20, "background": true}]
+        }))
+        .expect("op='move' alias should parse");
+        assert_eq!(alias.steps[0].op, MacroOp::MoveMouse);
+
+        // Reject non-boolean background and missing resize/window_state params upfront.
+        assert!(
+            validate_macro_args(&json!({
+                "steps": [{"op": "click", "x": 10, "y": 20, "background": "yes"}]
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_macro_args(&json!({
+                "steps": [{"op": "ui_action", "action": "window_state", "value": "invalid"}]
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_macro_args(&json!({
+                "steps": [{"op": "ui_action", "action": "resize", "width": 800}]
+            }))
+            .is_err()
+        );
+
+        // Verify schema exposes all new step properties.
+        let schema = DesktopActTool.schema();
+        let step_props = &schema.parameters["properties"]["steps"]["items"]["properties"];
+        assert!(step_props["background"].is_object());
+        assert_eq!(step_props["hold_ms"]["maximum"], json!(5000));
+        assert!(step_props["move_x"].is_object());
+        assert!(step_props["move_y"].is_object());
+        assert!(step_props["clicks"].is_object());
+        let ops = step_props["op"]["enum"].as_array().unwrap();
+        assert!(ops.iter().any(|v| v == "move_mouse"));
     }
 }

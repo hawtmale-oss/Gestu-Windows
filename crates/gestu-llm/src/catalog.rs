@@ -345,6 +345,21 @@ macro_rules! service_row {
     }};
 }
 
+static DEEPSEEK_DEFAULTS: &[ModelDefinition] = &[
+    ModelDefinition {
+        id: "deepseek-flash",
+        subtitle: "DeepSeek-V4.1-Flash-1214 (Computer Use ready)",
+    },
+    ModelDefinition {
+        id: "deepseek-chat",
+        subtitle: "DeepSeek Chat",
+    },
+    ModelDefinition {
+        id: "deepseek-reasoner",
+        subtitle: "DeepSeek Reasoner",
+    },
+];
+
 static LONGCAT_DEFAULTS: &[ModelDefinition] = &[ModelDefinition {
     id: "LongCat-2.5",
     subtitle: "LongCat",
@@ -354,6 +369,8 @@ static TOGETHER_RESPONSES_MODELS: &[&str] = &[
     "zai-org/GLM-5.2",
     "zai-org/GLM-5.3",
     "zai-org/GLM-5.3-Flash",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214-fast",
     "deepseek-ai/DeepSeek-V4.1-Flash-1017",
 ];
 
@@ -404,8 +421,8 @@ static MINIMAX_DEFAULTS: &[ModelDefinition] = &[
 
 static FIREWORKS_DEFAULTS: &[ModelDefinition] = &[
     ModelDefinition {
-        id: "accounts/fireworks/models/deepseek-v4p1-flash-1017",
-        subtitle: "DeepSeek V4.1 Flash",
+        id: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        subtitle: "DeepSeek-V4.1-Flash-1214 (Computer Use ready)",
     },
     ModelDefinition {
         id: "accounts/fireworks/models/muse-spark-open",
@@ -433,6 +450,10 @@ static OPENROUTER_DEFAULTS: &[ModelDefinition] = &[
     ModelDefinition {
         id: "google/gemma-4-31b-it:free",
         subtitle: "Google Gemma 4 31B (Free)",
+    },
+    ModelDefinition {
+        id: "deepseek/deepseek-v4.1-flash-1214",
+        subtitle: "DeepSeek-V4.1-Flash-1214 (Computer Use ready)",
     },
     ModelDefinition {
         id: "meta/muse-ember-1.1",
@@ -640,6 +661,7 @@ pub fn all_services() -> Vec<ServiceDef> {
             responses_url: Some("https://api.deepseek.com/responses"),
             models_url: Some("https://api.deepseek.com/models"),
             default_model: Some("deepseek-flash"),
+            default_models: DEEPSEEK_DEFAULTS,
             reasoning_request_mode: ReasoningRequestMode::ReasoningContent,
             reasoning_summaries: false,
             reasoning_off_effort: true,
@@ -879,7 +901,7 @@ pub fn all_services() -> Vec<ServiceDef> {
             chat_url: "https://api.fireworks.ai/inference/v1/chat/completions",
             responses_url: Some("https://api.fireworks.ai/inference/v1/responses"),
             models_url: Some("https://api.fireworks.ai/inference/v1/models"),
-            default_model: Some("accounts/fireworks/models/deepseek-v4p1-flash-1017"),
+            default_model: Some("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
             default_models: FIREWORKS_DEFAULTS,
             reasoning_request_mode: ReasoningRequestMode::ReasoningContent,
             responses_store: true,
@@ -1380,7 +1402,12 @@ mod tests {
             "deepseek-flash",
             "deepseek-v4",
             "deepseek-v4-pro-0813",
+            "deepseek/deepseek-v4.1-flash-1214",
+            "deepseek/deepseek-v4.1-flash-1017",
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214",
             "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214-fast",
             "deepseek-ai/DeepSeek-V4.1-Flash-1017",
             "muse-ember-1.1",
             "meta/muse-glimmer-1.5",
@@ -1406,6 +1433,83 @@ mod tests {
                 "expected legacy text-only rejection for '{text_only}'"
             );
         }
+    }
+
+    #[test]
+    fn deepseek_v4_1_flash_1214_catalog_entries_and_1017_backward_compat() {
+        // DeepSeek Platform: `deepseek-flash` serves DeepSeek-V4.1-Flash-1214 (Computer Use ready).
+        let ds = service_by_id("deepseek");
+        assert_eq!(ds.default_model, Some("deepseek-flash"));
+        assert_eq!(ds.default_models[0].id, "deepseek-flash");
+        assert!(ds.default_models[0].subtitle.contains("DeepSeek-V4.1-Flash-1214"));
+        assert!(ds.default_models[0].subtitle.contains("Computer Use"));
+
+        // OpenRouter: exposes `deepseek/deepseek-v4.1-flash-1214`.
+        let or = service_by_id("openrouter");
+        let or_ds = or
+            .default_models
+            .iter()
+            .find(|m| m.id == "deepseek/deepseek-v4.1-flash-1214")
+            .expect("OpenRouter defaults must include deepseek/deepseek-v4.1-flash-1214");
+        assert!(or_ds.subtitle.contains("DeepSeek-V4.1-Flash-1214"));
+
+        // Fireworks AI: defaults to `accounts/fireworks/models/deepseek-v4p1-flash-1214`.
+        let fw = service_by_id("fireworksai");
+        assert_eq!(
+            fw.default_model,
+            Some("accounts/fireworks/models/deepseek-v4p1-flash-1214")
+        );
+        assert_eq!(
+            fw.default_models[0].id,
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+        );
+        assert!(
+            !fw.default_models
+                .iter()
+                .any(|m| m.id.ends_with("-1017")),
+            "Fireworks defaults must promote 1214 over stale 1017"
+        );
+
+        // Together AI: enables Responses API for 1214, 1214-fast, and keeps 1017 backward-compatible.
+        let together = service_by_id("together");
+        for model in [
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214-fast",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        ] {
+            let creds = ServiceCredentials {
+                model_id: model.to_string(),
+                ..Default::default()
+            };
+            assert!(
+                should_use_responses(&together, &creds),
+                "Together must route '{model}' through Responses API"
+            );
+        }
+
+        // Effort remapping, scale, and vision stay backward-compatible for 1214, 1017, and deepseek-flash.
+        for (svc, model) in [
+            ("deepseek", "deepseek-flash"),
+            ("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
+            ("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+            ("fireworksai", "accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+            ("fireworksai", "accounts/fireworks/models/deepseek-v4p1-flash-1017"),
+            ("together", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+            ("together", "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+        ] {
+            assert!(remaps_thinking_effort(model), "{svc}/{model}");
+            assert!(model_supports_images(model), "{svc}/{model}");
+            assert_eq!(
+                ReasoningEffortScale::for_service_and_model(svc, model),
+                ReasoningEffortScale::DeepSeekV4,
+                "{svc}/{model}"
+            );
+        }
+        assert!(accepts_thinking_disable_toggle("deepseek", "deepseek-flash"));
+        assert!(!accepts_thinking_disable_toggle(
+            "openrouter",
+            "deepseek/deepseek-v4.1-flash-1214"
+        ));
     }
 
     #[test]

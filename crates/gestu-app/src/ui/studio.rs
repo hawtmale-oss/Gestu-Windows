@@ -317,7 +317,7 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
       {"type": "checkbox", "id": "focus_2", "label": "Lock 90-minute afternoon focus block", "checked": true},
       {"type": "checkbox", "id": "focus_3", "label": "Save today's key decisions to Memory Store", "checked": false},
       {"type": "text_input", "id": "quick_reminder", "label": "Quick Task or Memory Note", "placeholder": "e.g. Remind me at 5 PM to send release notes"},
-      {"type": "choice", "id": "command_action", "label": "Execute Connected Action", "confirmLabel": "Run Command Action", "action": {"type": "callback", "event": "run_daily_command", "collectFrom": ["focus_1", "focus_2", "focus_3", "quick_reminder"]}, "options": [
+      {"type": "choice", "id": "command_action", "label": "Execute Connected Action", "confirmLabel": "Run Command Action", "action": {"type": "callback", "event": "run_daily_command", "collectFrom": ["focus_1", "focus_2", "focus_3", "quick_reminder", "command_action"]}, "options": [
         {"label": "Refresh Live Tasks & Memory State", "value": "refresh_all"},
         {"label": "Schedule Focus Block & Save Priorities", "value": "commit_schedule"},
         {"label": "Create Reminder from Quick Note", "value": "schedule_note"}
@@ -372,7 +372,7 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
     {"type": "card", "title": "Create Automation", "children": [
       {"type": "text_input", "id": "new_task_prompt", "label": "Automation Instruction", "value": "Summarize unread priority emails and today's commitments"},
       {"type": "slider", "id": "task_hour", "label": "Run Hour (24h Clock)", "value": 8, "min": 0, "max": 23, "step": 1},
-      {"type": "choice", "id": "task_cadence", "label": "Select Cadence", "confirmLabel": "Schedule Automation", "action": {"type": "callback", "event": "create_automation", "collectFrom": ["new_task_prompt", "task_hour"]}, "options": [
+      {"type": "choice", "id": "task_cadence", "label": "Select Cadence", "confirmLabel": "Schedule Automation", "action": {"type": "callback", "event": "create_automation", "collectFrom": ["new_task_prompt", "task_hour", "task_cadence"]}, "options": [
         {"label": "Schedule Daily Recurring Task", "value": "daily"},
         {"label": "Schedule Weekday Routine (Mon–Fri)", "value": "weekdays"},
         {"label": "Refresh Active Task List", "value": "refresh_tasks"}
@@ -426,7 +426,7 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
     {"type": "card", "title": "Store or Reinforce Memory", "children": [
       {"type": "text_input", "id": "mem_key", "label": "Memory Key", "placeholder": "e.g. project_milestone"},
       {"type": "text_input", "id": "mem_val", "label": "Fact, Preference, or Learning", "placeholder": "e.g. Ship Interactive Studio v2 this week"},
-      {"type": "choice", "id": "mem_category", "label": "Memory Operation", "confirmLabel": "Commit to Memory Store", "action": {"type": "callback", "event": "update_memory_hub", "collectFrom": ["mem_key", "mem_val"]}, "options": [
+      {"type": "choice", "id": "mem_category", "label": "Memory Operation", "confirmLabel": "Commit to Memory Store", "action": {"type": "callback", "event": "update_memory_hub", "collectFrom": ["mem_key", "mem_val", "mem_category"]}, "options": [
         {"label": "Store as New Persistent Memory", "value": "store"},
         {"label": "Record as Categorized Learning", "value": "learn"},
         {"label": "Reinforce High-Value Memory", "value": "reinforce"}
@@ -477,7 +477,7 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
     {"type": "card", "title": "Quick Expense Entry", "children": [
       {"type": "text_input", "id": "exp_desc", "label": "Description", "placeholder": "e.g. Groceries"},
       {"type": "text_input", "id": "exp_amount", "label": "Amount ($)", "placeholder": "0.00"},
-      {"type": "choice", "id": "exp_category", "label": "Category", "confirmLabel": "Add Transaction", "action": {"type": "callback", "event": "add_expense", "collectFrom": ["exp_desc", "exp_amount"]}, "options": [
+      {"type": "choice", "id": "exp_category", "label": "Category", "confirmLabel": "Add Transaction", "action": {"type": "callback", "event": "add_expense", "collectFrom": ["exp_desc", "exp_amount", "exp_category"]}, "options": [
         {"label": "Food", "value": "food"},
         {"label": "Transport", "value": "transport"},
         {"label": "Utilities", "value": "utilities"},
@@ -667,7 +667,7 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
         {"label": "Iguazu Falls (Argentina/Brazil)", "value": "iguazu"}
       ]},
       {"type": "button", "label": "Toggle Answer Explanation", "variant": "outlined", "action": {"type": "toggle", "targetId": "answer_reveal"}},
-      {"type": "column", "id": "answer_reveal", "children": [
+      {"type": "column", "id": "answer_reveal", "hidden": true, "children": [
         {"type": "alert", "title": "Angel Falls, Venezuela — 979 m (3,212 ft)", "message": "The world's highest uninterrupted waterfall, dropping off Auyán-tepui in Canaima National Park.", "severity": "info"}
       ]}
     ]}
@@ -721,7 +721,7 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
         {"label": "Repeating a phrase until it sticks", "value": "repeat"}
       ]},
       {"type": "button", "label": "Toggle Meaning", "variant": "tonal", "action": {"type": "toggle", "targetId": "meaning_reveal"}},
-      {"type": "column", "id": "meaning_reveal", "children": [
+      {"type": "column", "id": "meaning_reveal", "hidden": true, "children": [
         {"type": "alert", "title": "Literal & Figurative Meaning", "message": "Thinking of the perfect witty retort only after the conversation has already ended (literally: 'staircase wit').", "severity": "info"}
       ]}
     ]}
@@ -880,7 +880,7 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
       {"label": "Military Compass", "value": "compass"},
       {"label": "Thermal Parka", "value": "parka"}
     ]},
-    {"type": "choice", "id": "survival_decision", "label": "What is your survival decision?", "confirmLabel": "Commit to this action", "action": {"type": "callback", "event": "survival_decision", "collectFrom": ["inventory"]}, "options": [
+    {"type": "choice", "id": "survival_decision", "label": "What is your survival decision?", "confirmLabel": "Commit to this action", "action": {"type": "callback", "event": "survival_decision", "collectFrom": ["inventory", "survival_decision"]}, "options": [
       {"label": "Dig snow trench & spark fire with matches", "value": "fire", "detail": "Shelter within the hour"},
       {"label": "Scavenge plane cockpit for emergency radio", "value": "scavenge", "detail": "A signal, if the radio survived"},
       {"label": "Trek down ridge toward pine forest tree line", "value": "trek", "detail": "Warmer air, longer exposure"}
@@ -1007,7 +1007,7 @@ pub const STUDIO_TEMPLATES: &[InteractiveTemplate] = &[
       {"label": "Ward-Stone of Valdris", "value": "wardstone"},
       {"label": "Elixir of Starlight", "value": "elixir"}
     ]},
-    {"type": "choice", "id": "citadel_action", "label": "How do you confront the awakening guardian?", "confirmLabel": "Channel Action", "action": {"type": "callback", "event": "citadel_decision", "collectFrom": ["arcane_gear"]}, "options": [
+    {"type": "choice", "id": "citadel_action", "label": "How do you confront the awakening guardian?", "confirmLabel": "Channel Action", "action": {"type": "callback", "event": "citadel_decision", "collectFrom": ["arcane_gear", "citadel_action"]}, "options": [
       {"label": "Channel Mana into the fractured Obsidian Seal", "value": "restore_seal", "detail": "Costs 30 Mana to bind the colossus"},
       {"label": "Draw the Aether Runeblade and strike its core", "value": "strike_core", "detail": "High-risk melee ambush"},
       {"label": "Slip through the flooded reliquary arch", "value": "bypass_arch", "detail": "Evade combat and claim the sanctum"}
@@ -3851,7 +3851,7 @@ fn render_preview_pane(
                                             .line_height(px(18.0))
                                             .text_color(argb_to_hsla(palette.on_surface_variant))
                                             .child(format!(
-                                                "Sandboxed HTML Live Widget ({} lines). Launches offline in a dedicated WebView2 window.",
+                                                "Sandboxed HTML Live Widget ({} lines) — running live inline, or pop out in a dedicated WebView2 window.",
                                                 html.lines().count()
                                             )),
                                     )
@@ -3865,6 +3865,11 @@ fn render_preview_pane(
                                                 .child(notes.join(" ")),
                                         )
                                     })
+                                    .child(crate::inline_widget::inline_area(
+                                        &format!("studio-preview-{}", p.key),
+                                        html,
+                                        palette,
+                                    ))
                                     .child(
                                         div().pt(px(4.0)).child(
                                             div()
@@ -3897,35 +3902,41 @@ fn render_preview_pane(
                                         ),
                                     ),
                             );
-                        } else if let Some(node) = parse_gestu_ui(&p.node_json) {
-                            let on_cb: UiCallbackFn = Arc::new(|event, fields| {
-                                let mut pairs: Vec<String> = fields
-                                    .into_iter()
-                                    .map(|(k, v)| format!("{k}={v}"))
-                                    .collect();
-                                pairs.sort();
-                                let msg = if pairs.is_empty() {
-                                    format!("[UI Action: {event}]")
-                                } else {
-                                    format!("[UI Action: {event}] {}", pairs.join(", "))
-                                };
-                                lock_recover(&studio_state()).last_callback = Some(msg);
-                            });
-                            container = container.child(render_gestu_ui_preview(
-                                &node,
-                                palette,
-                                &p.key,
-                                preview_store,
-                                on_cb,
-                            ));
                         } else {
-                            container = container.child(
-                                card_plate(palette)
-                                    .p(px(GestuSpacing::MD))
-                                    .text_size(px(12.5))
-                                    .text_color(argb_to_hsla(palette.error))
-                                    .child("Could not parse gestu-ui JSON for preview."),
-                            );
+                            let diag = crate::ui::dynamic_ui::parse_ui_with_diagnostics(&p.node_json);
+                            if let Some(node) = diag.node {
+                                let on_cb: UiCallbackFn = Arc::new(|event, fields| {
+                                    let mut pairs: Vec<String> = fields
+                                        .into_iter()
+                                        .map(|(k, v)| format!("{k}={v}"))
+                                        .collect();
+                                    pairs.sort();
+                                    let msg = if pairs.is_empty() {
+                                        format!("[UI Action: {event}]")
+                                    } else {
+                                        format!("[UI Action: {event}] {}", pairs.join(", "))
+                                    };
+                                    lock_recover(&studio_state()).last_callback = Some(msg);
+                                });
+                                container = container.child(render_gestu_ui_preview(
+                                    &node,
+                                    palette,
+                                    &p.key,
+                                    preview_store,
+                                    on_cb,
+                                ));
+                            } else {
+                                let err_msg = diag
+                                    .error
+                                    .unwrap_or_else(|| "Could not parse gestu-ui JSON for preview.".to_string());
+                                container = container.child(
+                                    card_plate(palette)
+                                        .p(px(GestuSpacing::MD))
+                                        .text_size(px(12.5))
+                                        .text_color(argb_to_hsla(palette.error))
+                                        .child(err_msg),
+                                );
+                            }
                         }
 
                         if show_source {
@@ -4081,5 +4092,117 @@ mod tests {
         let seeded = build_adaptive_whiteboard_prompt(Some("Budget Hub"), Some("Track spending"));
         assert!(seeded.contains("Budget Hub"));
         assert!(seeded.contains("Track spending"));
+    }
+
+    #[test]
+    fn studio_demos_have_hidden_quiz_reveals_and_seeded_local_calc() {
+        use crate::ui::dynamic_ui::{
+            GestuUiNode, UiAction, eval_formula, resolve_choice_action, seed_card_defaults,
+        };
+
+        fn find_by_id<'a>(node: &'a GestuUiNode, target: &str) -> Option<&'a GestuUiNode> {
+            if node.node_id() == Some(target) {
+                return Some(node);
+            }
+            match node {
+                GestuUiNode::Column { children, .. }
+                | GestuUiNode::Row { children, .. }
+                | GestuUiNode::Card { children, .. }
+                | GestuUiNode::Grid { children, .. }
+                | GestuUiNode::Accordion { children, .. } => {
+                    children.iter().find_map(|c| find_by_id(c, target))
+                }
+                GestuUiNode::Tabs { tabs, .. } => tabs
+                    .iter()
+                    .find_map(|t| t.children.iter().find_map(|c| find_by_id(c, target))),
+                _ => None,
+            }
+        }
+
+        // Quiz answers start hidden until toggled
+        let trivia = STUDIO_TEMPLATES.iter().find(|t| t.id == "trivia_quiz").unwrap();
+        let trivia_node = parse_gestu_ui(trivia.offline_demo_json).unwrap();
+        let answer = find_by_id(&trivia_node, "answer_reveal").expect("answer_reveal");
+        assert!(answer.is_initially_hidden());
+
+        let vocab = STUDIO_TEMPLATES.iter().find(|t| t.id == "vocab_drill").unwrap();
+        let vocab_node = parse_gestu_ui(vocab.offline_demo_json).unwrap();
+        let meaning = find_by_id(&vocab_node, "meaning_reveal").expect("meaning_reveal");
+        assert!(meaning.is_initially_hidden());
+
+        // Calculator demos evaluate local_calc immediately on seeded defaults
+        let check_calcs = |name: &str, json: &str| {
+            let node = parse_gestu_ui(json).expect(name);
+            let mut store = DynamicUiStore::default();
+            seed_card_defaults(&node, &mut store, name);
+            let vars = &store.card(name).unwrap().values;
+            fn collect_formulas<'a>(n: &'a GestuUiNode, out: &mut Vec<&'a str>) {
+                match n {
+                    GestuUiNode::Button {
+                        action: Some(UiAction::LocalCalc { formula, .. }),
+                        ..
+                    } => out.push(formula.as_str()),
+                    GestuUiNode::Column { children, .. }
+                    | GestuUiNode::Row { children, .. }
+                    | GestuUiNode::Card { children, .. }
+                    | GestuUiNode::Grid { children, .. }
+                    | GestuUiNode::Accordion { children, .. } => {
+                        for c in children {
+                            collect_formulas(c, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut formulas = Vec::new();
+            collect_formulas(&node, &mut formulas);
+            assert!(!formulas.is_empty(), "{name} should have local_calc formulas");
+            for f in formulas {
+                assert!(
+                    eval_formula(f, vars).is_some(),
+                    "{name} formula `{f}` failed with seeded defaults: {vars:?}"
+                );
+            }
+        };
+        check_calcs("playground", REACTIVE_PLAYGROUND_DEMO_JSON);
+        check_calcs(
+            "mortgage_calc",
+            STUDIO_TEMPLATES.iter().find(|t| t.id == "mortgage_calc").unwrap().offline_demo_json,
+        );
+        check_calcs(
+            "bill_split",
+            STUDIO_TEMPLATES.iter().find(|t| t.id == "bill_split").unwrap().offline_demo_json,
+        );
+
+        // Choice demos with custom collectFrom always retain their own choice id
+        for tpl in STUDIO_TEMPLATES {
+            let node = parse_gestu_ui(tpl.offline_demo_json).unwrap();
+            fn verify_choices(n: &GestuUiNode, tpl_id: &str) {
+                match n {
+                    GestuUiNode::Choice { id, action, .. } => {
+                        let resolved = resolve_choice_action(id, action.as_ref());
+                        if let UiAction::Callback { collect_from, .. } = resolved
+                            && !collect_from.is_empty()
+                        {
+                            assert!(
+                                collect_from.contains(id),
+                                "template `{tpl_id}` choice `{id}` missing from collectFrom: {collect_from:?}"
+                            );
+                        }
+                    }
+                    GestuUiNode::Column { children, .. }
+                    | GestuUiNode::Row { children, .. }
+                    | GestuUiNode::Card { children, .. }
+                    | GestuUiNode::Grid { children, .. }
+                    | GestuUiNode::Accordion { children, .. } => {
+                        for c in children {
+                            verify_choices(c, tpl_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            verify_choices(&node, tpl.id);
+        }
     }
 }

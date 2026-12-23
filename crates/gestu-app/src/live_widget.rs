@@ -101,8 +101,105 @@ const DROPPED_ATTRS: &[&str] = &[
 ];
 
 fn is_local_url(v: &str) -> bool {
-    let t = v.trim().to_ascii_lowercase();
+    let t = v
+        .trim_matches(|c: char| c.is_whitespace() || c.is_control())
+        .to_ascii_lowercase();
     t.is_empty() || t.starts_with("data:") || t.starts_with("blob:") || t.starts_with('#')
+}
+
+/// Decodes standard HTML character references in a single pass so attribute values are inspected
+/// and re-escaped cleanly without double-escaping `&quot;` / `&#39;` / `&amp;` into `&amp;quot;`.
+fn decode_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'&' {
+            let max_end = (i + 16).min(len);
+            if let Some(rel_semi) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
+                let semi = i + 1 + rel_semi;
+                let entity = &s[i + 1..semi];
+                if let Some(decoded) = decode_single_entity(entity) {
+                    out.push(decoded);
+                    i = semi + 1;
+                    continue;
+                }
+            }
+            out.push('&');
+            i += 1;
+        } else {
+            let ch = s[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn decode_single_entity(entity: &str) -> Option<char> {
+    if let Some(num) = entity.strip_prefix('#') {
+        let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+            if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            if num.is_empty() || num.len() > 7 || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            num.parse::<u32>().ok()?
+        };
+        return Some(if code == 0 {
+            '\u{FFFD}'
+        } else {
+            char::from_u32(code).unwrap_or('\u{FFFD}')
+        });
+    }
+    Some(match entity {
+        "quot" | "QUOT" => '"',
+        "apos" => '\'',
+        "amp" | "AMP" => '&',
+        "lt" | "LT" => '<',
+        "gt" | "GT" => '>',
+        "nbsp" => '\u{00A0}',
+        "colon" => ':',
+        "sol" => '/',
+        "lpar" => '(',
+        "rpar" => ')',
+        "semi" => ';',
+        "tab" => '\t',
+        "newline" => '\n',
+        "ndash" => '\u{2013}',
+        "mdash" => '\u{2014}',
+        "hellip" => '\u{2026}',
+        "times" => '\u{00D7}',
+        "divide" => '\u{00F7}',
+        "minus" => '\u{2212}',
+        "plusmn" => '\u{00B1}',
+        "deg" => '\u{00B0}',
+        "copy" => '\u{00A9}',
+        "reg" => '\u{00AE}',
+        "trade" => '\u{2122}',
+        "euro" => '\u{20AC}',
+        "pound" => '\u{00A3}',
+        "yen" => '\u{00A5}',
+        "cent" => '\u{00A2}',
+        "rarr" => '\u{2192}',
+        "larr" => '\u{2190}',
+        "uarr" => '\u{2191}',
+        "darr" => '\u{2193}',
+        "bull" => '\u{2022}',
+        "middot" => '\u{00B7}',
+        "lsquo" => '\u{2018}',
+        "rsquo" => '\u{2019}',
+        "ldquo" => '\u{201C}',
+        "rdquo" => '\u{201D}',
+        _ => return None,
+    })
 }
 
 /// Removes `@import` and `url(...)` pointing anywhere but `data:`, `blob:` or `#id`.
@@ -187,7 +284,7 @@ fn parse_attrs(text: &str) -> Vec<(String, Option<String>)> {
                 while i < len && bytes[i] != q {
                     i += 1;
                 }
-                value = Some(text[vs..i.min(len)].to_string());
+                value = Some(decode_html_entities(&text[vs..i.min(len)]));
                 if i < len {
                     i += 1;
                 }
@@ -196,7 +293,7 @@ fn parse_attrs(text: &str) -> Vec<(String, Option<String>)> {
                 while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
                     i += 1;
                 }
-                value = Some(text[vs..i].to_string());
+                value = Some(decode_html_entities(&text[vs..i]));
             }
         }
         out.push((name, value));
@@ -321,14 +418,460 @@ pub fn sanitize_cached(source: &str) -> Arc<SanitizedWidget> {
     result
 }
 
-/// Strips an outer ```html / ```gestu-widget fence the model wrapped inside its own fence.
-fn strip_wrapping_fence(s: &str) -> &str {
+/// Strips an outer ```html / ````gestu-widget / ~~~html fence the model wrapped inside its own
+/// fence (supporting 3+ backticks, 3+ tildes, and `\r\n` line endings).
+pub(crate) fn strip_wrapping_fence(s: &str) -> &str {
     let t = s.trim();
-    if let Some(rest) = t.strip_prefix("```") {
-        let body = rest.split_once('\n').map(|(_, b)| b).unwrap_or("");
-        return body.trim_end().strip_suffix("```").unwrap_or(body);
+    let first = match t.as_bytes().first().copied() {
+        Some(b'`') => b'`',
+        Some(b'~') => b'~',
+        _ => return t,
+    };
+    let fence_len = t.bytes().take_while(|&b| b == first).count();
+    if fence_len < 3 {
+        return t;
     }
-    t
+    let after_fence = &t[fence_len..];
+    let Some(nl) = after_fence.find('\n') else {
+        return "";
+    };
+    let info = after_fence[..nl].trim();
+    if first == b'`' && info.contains('`') {
+        return t;
+    }
+    let body = &after_fence[nl + 1..];
+    let trimmed_end = body.trim_end_matches([' ', '\t', '\r', '\n']);
+    let last_line_start = trimmed_end.rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let last_line = trimmed_end[last_line_start..].trim();
+    if last_line.len() >= fence_len && last_line.bytes().all(|b| b == first) {
+        return trimmed_end[..last_line_start].trim_end_matches(['\r', '\n']);
+    }
+    body
+}
+
+fn is_js_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_regex_preceding_keyword(kw: &str) -> bool {
+    matches!(
+        kw,
+        "return"
+            | "case"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "of"
+            | "throw"
+            | "yield"
+            | "await"
+            | "else"
+            | "do"
+    )
+}
+
+fn next_escaped_pos(input: &str, backslash_pos: usize) -> usize {
+    let after = backslash_pos + 1;
+    if after >= input.len() {
+        return input.len();
+    }
+    let ch_len = input[after..].chars().next().map_or(0, char::len_utf8);
+    after + ch_len
+}
+
+/// Finds the real closing `</script` tag inside `<script>` content, ignoring `</script>` inside
+/// single-quoted strings, double-quoted strings, template literals, comments, and regex literals.
+fn find_script_close(input: &str, from: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut i = from;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Code,
+        LineComment,
+        BlockComment,
+        SingleQuote,
+        DoubleQuote,
+        TemplateText,
+        Regex { in_class: bool },
+    }
+
+    let mut state = State::Code;
+    let mut tmpl_braces: Vec<usize> = Vec::new();
+    let mut regex_allowed = true;
+
+    while i < n {
+        let b = bytes[i];
+        match state {
+            State::Code => {
+                if b == b'<'
+                    && i + 8 <= n
+                    && bytes[i..i + 8].eq_ignore_ascii_case(b"</script")
+                    && bytes
+                        .get(i + 8)
+                        .is_none_or(|&c| c.is_ascii_whitespace() || c == b'>' || c == b'/')
+                {
+                    return Some(i);
+                }
+                if b == b'/' && i + 1 < n {
+                    if bytes[i + 1] == b'/' {
+                        state = State::LineComment;
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i + 1] == b'*' {
+                        state = State::BlockComment;
+                        i += 2;
+                        continue;
+                    }
+                    if regex_allowed {
+                        state = State::Regex { in_class: false };
+                        i += 1;
+                        continue;
+                    }
+                    regex_allowed = true;
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'\'' => {
+                        state = State::SingleQuote;
+                        regex_allowed = false;
+                        i += 1;
+                    }
+                    b'"' => {
+                        state = State::DoubleQuote;
+                        regex_allowed = false;
+                        i += 1;
+                    }
+                    b'`' => {
+                        state = State::TemplateText;
+                        regex_allowed = false;
+                        i += 1;
+                    }
+                    b'{' => {
+                        if let Some(top) = tmpl_braces.last_mut() {
+                            *top += 1;
+                        }
+                        regex_allowed = true;
+                        i += 1;
+                    }
+                    b'}' => {
+                        if let Some(top) = tmpl_braces.last_mut() {
+                            if *top == 0 {
+                                tmpl_braces.pop();
+                                state = State::TemplateText;
+                                i += 1;
+                                continue;
+                            }
+                            *top -= 1;
+                        }
+                        regex_allowed = true;
+                        i += 1;
+                    }
+                    b'(' | b'[' | b',' | b';' | b':' | b'=' | b'!' | b'&' | b'|' | b'?'
+                    | b'+' | b'-' | b'*' | b'%' | b'~' | b'^' | b'<' | b'>' => {
+                        regex_allowed = true;
+                        i += 1;
+                    }
+                    b')' | b']' => {
+                        regex_allowed = false;
+                        i += 1;
+                    }
+                    c if c.is_ascii_whitespace() => {
+                        i += 1;
+                    }
+                    c if is_js_ident_char(c) => {
+                        let st = i;
+                        while i < n && is_js_ident_char(bytes[i]) {
+                            i += 1;
+                        }
+                        regex_allowed = is_regex_preceding_keyword(&input[st..i]);
+                    }
+                    _ => {
+                        let ch_len = input[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                }
+            }
+            State::LineComment => {
+                if b == b'\n' || b == b'\r' {
+                    state = State::Code;
+                }
+                i += 1;
+            }
+            State::BlockComment => {
+                if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    state = State::Code;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            State::SingleQuote => {
+                if b == b'\\' {
+                    i = next_escaped_pos(input, i);
+                } else if b == b'\'' || b == b'\n' || b == b'\r' {
+                    state = State::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            State::DoubleQuote => {
+                if b == b'\\' {
+                    i = next_escaped_pos(input, i);
+                } else if b == b'"' || b == b'\n' || b == b'\r' {
+                    state = State::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            State::TemplateText => {
+                if b == b'\\' {
+                    i = next_escaped_pos(input, i);
+                } else if b == b'`' {
+                    state = State::Code;
+                    regex_allowed = false;
+                    i += 1;
+                } else if b == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
+                    tmpl_braces.push(0);
+                    state = State::Code;
+                    regex_allowed = true;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Regex { in_class } => {
+                if b == b'\\' {
+                    i = next_escaped_pos(input, i);
+                } else if b == b'\n' || b == b'\r' {
+                    state = State::Code;
+                    i += 1;
+                } else if in_class {
+                    if b == b']' {
+                        state = State::Regex { in_class: false };
+                    }
+                    i += 1;
+                } else if b == b'[' {
+                    state = State::Regex { in_class: true };
+                    i += 1;
+                } else if b == b'/' {
+                    state = State::Code;
+                    regex_allowed = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Escapes any embedded `</script` inside a script body (e.g. inside JS strings or comments)
+/// as `<\/script` so the browser's HTML5 parser never terminates `<script>` prematurely.
+fn escape_embedded_script_close(js: &str) -> String {
+    if find_ci(js, "</script", 0).is_none() {
+        return js.to_string();
+    }
+    let mut out = String::with_capacity(js.len() + 8);
+    let mut from = 0;
+    while let Some(pos) = find_ci(js, "</script", from) {
+        out.push_str(&js[from..pos]);
+        out.push_str("<\\/");
+        out.push_str(&js[pos + 2..pos + 8]);
+        from = pos + 8;
+    }
+    out.push_str(&js[from..]);
+    out
+}
+
+/// Returns true when a JS script uses static ES module `import` or `export` statements (ignoring
+/// comments, strings, template literals, and dynamic `import(...)` / `import.meta`).
+fn has_esm_import_or_export(js: &str) -> bool {
+    let bytes = js.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut prev_non_ws: Option<u8> = None;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Code,
+        LineComment,
+        BlockComment,
+        SingleQuote,
+        DoubleQuote,
+        Template,
+    }
+    let mut state = State::Code;
+    while i < n {
+        let b = bytes[i];
+        match state {
+            State::Code => {
+                if b == b'/' && i + 1 < n {
+                    if bytes[i + 1] == b'/' {
+                        state = State::LineComment;
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i + 1] == b'*' {
+                        state = State::BlockComment;
+                        i += 2;
+                        continue;
+                    }
+                }
+                match b {
+                    b'\'' => {
+                        state = State::SingleQuote;
+                        prev_non_ws = Some(b);
+                        i += 1;
+                    }
+                    b'"' => {
+                        state = State::DoubleQuote;
+                        prev_non_ws = Some(b);
+                        i += 1;
+                    }
+                    b'`' => {
+                        state = State::Template;
+                        prev_non_ws = Some(b);
+                        i += 1;
+                    }
+                    c if c.is_ascii_whitespace() => {
+                        i += 1;
+                    }
+                    c if is_js_ident_char(c) => {
+                        let st = i;
+                        while i < n && is_js_ident_char(bytes[i]) {
+                            i += 1;
+                        }
+                        let tok = &js[st..i];
+                        if prev_non_ws != Some(b'.') {
+                            let mut j = i;
+                            while j < n && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            let next = bytes.get(j).copied();
+                            if tok == "export"
+                                && matches!(
+                                    next,
+                                    Some(b'{')
+                                        | Some(b'*')
+                                        | Some(b'a'..=b'z')
+                                        | Some(b'A'..=b'Z')
+                                        | Some(b'_')
+                                        | Some(b'$')
+                                )
+                            {
+                                return true;
+                            }
+                            if tok == "import"
+                                && matches!(
+                                    next,
+                                    Some(b'{')
+                                        | Some(b'*')
+                                        | Some(b'\'')
+                                        | Some(b'"')
+                                        | Some(b'a'..=b'z')
+                                        | Some(b'A'..=b'Z')
+                                        | Some(b'_')
+                                        | Some(b'$')
+                                )
+                            {
+                                return true;
+                            }
+                        }
+                        prev_non_ws = Some(b'a');
+                    }
+                    _ => {
+                        prev_non_ws = Some(b);
+                        let ch_len = js[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                }
+            }
+            State::LineComment => {
+                if b == b'\n' || b == b'\r' {
+                    state = State::Code;
+                }
+                i += 1;
+            }
+            State::BlockComment => {
+                if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    state = State::Code;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            State::SingleQuote => {
+                if b == b'\\' {
+                    i = next_escaped_pos(js, i);
+                } else if b == b'\'' || b == b'\n' || b == b'\r' {
+                    state = State::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            State::DoubleQuote => {
+                if b == b'\\' {
+                    i = next_escaped_pos(js, i);
+                } else if b == b'"' || b == b'\n' || b == b'\r' {
+                    state = State::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Template => {
+                if b == b'\\' {
+                    i = next_escaped_pos(js, i);
+                } else if b == b'`' {
+                    state = State::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Emits sanitised HTML attributes onto an opening tag string.
+fn append_sanitized_attrs(
+    tag: &mut String,
+    attrs: &[(String, Option<String>)],
+    findings: &mut BTreeSet<WidgetFinding>,
+) {
+    for (k, v) in attrs {
+        let kl = k.to_ascii_lowercase();
+        if DROPPED_ATTRS.contains(&kl.as_str()) {
+            continue;
+        }
+        if URL_ATTRS.contains(&kl.as_str()) && !v.as_deref().is_none_or(is_local_url) {
+            findings.insert(WidgetFinding::StrippedExternal);
+            continue;
+        }
+        match v {
+            Some(v) => {
+                let v = if kl == "style" {
+                    clean_css(v, findings)
+                } else {
+                    v.clone()
+                };
+                tag.push_str(&format!(" {k}=\"{}\"", escape_attr(&v)));
+            }
+            None => tag.push_str(&format!(" {k}")),
+        }
+    }
 }
 
 /// Sanitises the body of a ```gestu-widget fence. Never fails: what cannot be made safe is
@@ -473,7 +1016,12 @@ fn sanitize_html(source: &str) -> SanitizedWidget {
             continue;
         }
 
-        let attrs = parse_attrs(attr_text.trim_end_matches('/'));
+        let trimmed_attr_text = attr_text.trim_end();
+        let (attrs_src, self_closing) = match trimmed_attr_text.strip_suffix('/') {
+            Some(before_slash) => (before_slash, true),
+            None => (trimmed_attr_text, false),
+        };
+        let attrs = parse_attrs(attrs_src);
         let attr = |k: &str| {
             attrs
                 .iter()
@@ -483,15 +1031,24 @@ fn sanitize_html(source: &str) -> SanitizedWidget {
 
         // Raw-text elements: take their body verbatim up to the matching close.
         if RAW_TEXT.contains(&lower.as_str()) {
-            let close = format!("</{lower}");
-            let (content, next) = match find_ci(&input, &close, i) {
-                Some(e) => (
-                    input[i..e].to_string(),
-                    input[e..].find('>').map(|g| e + g + 1).unwrap_or(n),
-                ),
-                None => {
-                    findings.insert(WidgetFinding::Repaired);
-                    (input[i..].to_string(), n)
+            let (content, next) = if self_closing && lower == "textarea" {
+                (String::new(), i)
+            } else {
+                let close_pos = if lower == "script" {
+                    find_script_close(&input, i)
+                } else {
+                    let close = format!("</{lower}");
+                    find_ci(&input, &close, i)
+                };
+                match close_pos {
+                    Some(e) => (
+                        input[i..e].to_string(),
+                        input[e..].find('>').map(|g| e + g + 1).unwrap_or(n),
+                    ),
+                    None => {
+                        findings.insert(WidgetFinding::Repaired);
+                        (input[i..].to_string(), n)
+                    }
                 }
             };
             i = next;
@@ -512,17 +1069,43 @@ fn sanitize_html(source: &str) -> SanitizedWidget {
                         findings.insert(WidgetFinding::StrippedExternal);
                         continue;
                     }
+                    let raw_ty = attr("type").map(|t| t.trim().to_string());
+                    let ty_lower = raw_ty.as_deref().map(|t| t.to_ascii_lowercase());
+                    if matches!(
+                        ty_lower.as_deref(),
+                        Some("text/babel" | "text/jsx" | "text/tsx")
+                    ) {
+                        body.push_str(
+                            "<div class=\"gestu-error\">JSX / Babel scripts (type=\"text/babel\") are not supported in offline widgets. Use plain HTML and JavaScript instead.</div>",
+                        );
+                        continue;
+                    }
                     scripts.push_str(&content);
-                    let ty = attr("type")
-                        .map(|t| format!(" type=\"{}\"", escape_attr(&t)))
-                        .unwrap_or_default();
-                    body.push_str(&format!("<script{ty}>{content}</script>"));
+                    let keep_type = match (raw_ty.as_deref(), ty_lower.as_deref()) {
+                        (Some(_), Some("module")) if !has_esm_import_or_export(&content) => None,
+                        (Some(t), _) if !t.is_empty() => Some(t),
+                        _ => None,
+                    };
+                    let mut script_open = String::from("<script");
+                    if let Some(id_val) = attr("id") {
+                        script_open.push_str(&format!(" id=\"{}\"", escape_attr(&id_val)));
+                    }
+                    if let Some(t) = keep_type {
+                        script_open.push_str(&format!(" type=\"{}\"", escape_attr(t)));
+                    }
+                    script_open.push('>');
+                    let safe_content = escape_embedded_script_close(&content);
+                    body.push_str(&script_open);
+                    body.push_str(&safe_content);
+                    body.push_str("</script>");
                 }
                 _ => {
-                    body.push_str(&format!(
-                        "<{lower}>{}</{lower}>",
-                        content.replace('<', "&lt;")
-                    ));
+                    let mut open_tag = format!("<{lower}");
+                    append_sanitized_attrs(&mut open_tag, &attrs, &mut findings);
+                    open_tag.push('>');
+                    body.push_str(&open_tag);
+                    body.push_str(&content.replace('<', "&lt;"));
+                    body.push_str(&format!("</{lower}>"));
                 }
             }
             continue;
@@ -536,30 +1119,17 @@ fn sanitize_html(source: &str) -> SanitizedWidget {
         }
 
         let mut tag = format!("<{lower}");
-        for (k, v) in &attrs {
-            let kl = k.to_ascii_lowercase();
-            if DROPPED_ATTRS.contains(&kl.as_str()) {
-                continue;
+        append_sanitized_attrs(&mut tag, &attrs, &mut findings);
+        if self_closing && !VOID.contains(&lower.as_str()) {
+            if attrs.last().is_some_and(|(_, v)| v.is_none()) {
+                tag.push(' ');
             }
-            if URL_ATTRS.contains(&kl.as_str()) && !v.as_deref().is_none_or(is_local_url) {
-                findings.insert(WidgetFinding::StrippedExternal);
-                continue;
-            }
-            match v {
-                Some(v) => {
-                    let v = if kl == "style" {
-                        clean_css(v, &mut findings)
-                    } else {
-                        v.clone()
-                    };
-                    tag.push_str(&format!(" {k}=\"{}\"", escape_attr(&v)));
-                }
-                None => tag.push_str(&format!(" {k}")),
-            }
+            tag.push_str("/>");
+        } else {
+            tag.push('>');
         }
-        tag.push('>');
         body.push_str(&tag);
-        if !VOID.contains(&lower.as_str()) && !attr_text.trim_end().ends_with('/') {
+        if !VOID.contains(&lower.as_str()) && !self_closing {
             open.push(lower);
         }
     }
@@ -730,6 +1300,8 @@ pub fn document(widget: &SanitizedWidget, theme: &WidgetTheme) -> String {
     d.push_str(&RUNTIME_JS.replace("__GESTU_THEME__", &theme.json()));
     d.push_str("</script>");
     d.push_str(&widget.head);
+    // Keep auto-height invariant even if model CSS declares `body { min-height: 100vh !important }`.
+    d.push_str("<style>html,body{height:auto!important;min-height:0!important}</style>");
     d.push_str("</head><body>");
     d.push_str(&widget.body);
     d.push_str("</body></html>");
@@ -745,7 +1317,7 @@ pub fn host_shell(widget_document: &str, token: &str, background: &str) -> Strin
         .replace("__MAXP__", &MAX_PROMPT_CHARS.to_string())
         .replace("__WIDGET__", &js_string(widget_document));
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{SHELL_CONTENT_SECURITY_POLICY}\"><style>html,body{{margin:0;padding:0;background:{background};height:100%}}iframe{{display:block;width:100%;height:100%!important;border:0;background:transparent}}</style></head><body><iframe id=\"w\" sandbox=\"allow-scripts allow-forms\" title=\"widget\"></iframe><script>{js}</script></body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{SHELL_CONTENT_SECURITY_POLICY}\"><style>html,body{{margin:0;padding:0;background:{background};height:100%;overflow:hidden}}iframe{{display:block;width:100%;height:100%;max-height:100vh;border:0;background:transparent}}</style></head><body><iframe id=\"w\" sandbox=\"allow-scripts allow-forms\" title=\"widget\"></iframe><script>{js}</script></body></html>"
     )
 }
 
@@ -1068,5 +1640,150 @@ mod tests {
         // Second call returns the cached Arc immediately.
         let cached = sanitize_cached(&big);
         assert!(Arc::ptr_eq(&sanitized, &cached));
+    }
+
+    #[test]
+    fn preserves_entity_encoded_attributes_without_double_escaping_and_blocks_entity_xss() {
+        // Ask button pattern emitted by widget_spec.rs and model-authored attributes.
+        let html = r#"<button onclick="Gestu.send(&quot;Why does it curve?&quot;)">Ask</button><button onclick="if (a &amp;&amp; b &lt; 5) Gestu.send(&#39;ok&#39;)">Check</button>"#;
+        let w = sanitize(html);
+        assert!(
+            w.body
+                .contains(r#"onclick="Gestu.send(&quot;Why does it curve?&quot;)""#),
+            "body: {}",
+            w.body
+        );
+        assert!(!w.body.contains("&amp;quot;"), "must not double-escape &quot;");
+        assert!(
+            w.body
+                .contains(r#"onclick="if (a &amp;&amp; b &lt; 5) Gestu.send('ok')""#),
+            "body: {}",
+            w.body
+        );
+
+        // Full widget_spec -> sanitize pipeline must keep ask buttons valid JS!
+        let spec = r#"{"title":"T","inputs":[{"id":"a","max":10,"value":2}],"outputs":[{"formula":"a*2"}],"ask":[{"label":"Why?","prompt":"Explain \"A & B\""}]}"#;
+        let sw = sanitize(spec);
+        assert!(
+            sw.body
+                .contains(r#"onclick="Gestu.send(&quot;Explain \&quot;A &amp; B\&quot;&quot;)""#),
+            "spec body: {}",
+            sw.body
+        );
+        assert!(!sw.body.contains("&amp;quot;"));
+
+        // Entity-obfuscated external URLs and javascript: URLs must still be stripped!
+        let evil = r#"<a href="&#104;&#116;&#116;&#112;&#115;://evil.test/x">x</a><a href="javascript&colon;alert(1)">j</a><div style="background:url(&#104;ttps://evil.test/a.png)">s</div>"#;
+        let ew = sanitize(evil);
+        assert!(ew.findings.contains(&WidgetFinding::StrippedExternal));
+        assert!(!ew.body.contains("evil.test"), "body: {}", ew.body);
+        assert!(!ew.body.contains("javascript:"), "body: {}", ew.body);
+    }
+
+    #[test]
+    fn preserves_self_closing_svg_elements() {
+        let svg = r#"<svg viewBox="0 0 100 100"><defs><linearGradient id="g"><stop offset="0%" stop-color="gold"/><stop offset="100%" stop-color="blue"/></linearGradient></defs><rect x="0" y="0" width="100" height="100" fill="url(#g)" /><circle cx="50" cy="50" r="30"/><path d="M0 0 L10 10"/><line x1="0" y1="0" x2="10" y2="10"/></svg>"#;
+        let w = sanitize(svg);
+        assert!(w.body.contains(r#"<rect x="0" y="0" width="100" height="100" fill="url(#g)"/>"#), "body: {}", w.body);
+        assert!(w.body.contains(r#"<circle cx="50" cy="50" r="30"/>"#), "body: {}", w.body);
+        assert!(w.body.contains(r#"<path d="M0 0 L10 10"/>"#), "body: {}", w.body);
+        assert!(w.body.contains(r#"<line x1="0" y1="0" x2="10" y2="10"/>"#), "body: {}", w.body);
+        assert!(w.body.contains(r#"<stop offset="0%" stop-color="gold"/>"#), "body: {}", w.body);
+        assert!(!w.findings.contains(&WidgetFinding::Repaired), "findings: {:?}", w.findings);
+    }
+
+    #[test]
+    fn preserves_textarea_attributes_and_escapes_body() {
+        let html = r#"<textarea id="notes" name="notes" data-bind="notes" rows="4" cols="40" placeholder="Type here..." oninput="update()">hello <world></textarea><p>after</p>"#;
+        let w = sanitize(html);
+        assert!(
+            w.body.contains(
+                r#"<textarea id="notes" name="notes" data-bind="notes" rows="4" cols="40" placeholder="Type here..." oninput="update()">hello &lt;world></textarea>"#
+            ),
+            "body: {}",
+            w.body
+        );
+        assert!(w.body.contains("<p>after</p>"));
+
+        // Self-closing textarea does not eat following content.
+        let self_close = r#"<textarea id="t" rows="2" /><p>next</p>"#;
+        let sw = sanitize(self_close);
+        assert!(sw.body.contains(r#"<textarea id="t" rows="2"></textarea><p>next</p>"#), "body: {}", sw.body);
+    }
+
+    #[test]
+    fn script_close_scanner_ignores_strings_comments_and_templates() {
+        let html = r#"<script>
+const a = "</script>";
+const b = '</script>';
+const c = `<div>${"</script>"}</div></script>`;
+// </script>
+/* </script> */
+const re = /<\/script>/i;
+const ok = 42;
+</script><p>still here</p>"#;
+        let w = sanitize(html);
+        assert!(w.body.contains("const ok = 42;"), "body: {}", w.body);
+        assert!(w.body.contains("<p>still here</p>"), "body: {}", w.body);
+        assert_eq!(w.body.matches("</script>").count(), 1, "only one real close tag: {}", w.body);
+        assert!(!w.findings.contains(&WidgetFinding::Repaired));
+    }
+
+    #[test]
+    fn script_type_module_without_imports_and_babel_handling() {
+        let mod_no_imports = r#"<button onclick="go()">Go</button><script type="module">function go(){ Gestu.send("hi"); }</script>"#;
+        let w1 = sanitize(mod_no_imports);
+        assert!(!w1.body.contains("type=\"module\""), "body: {}", w1.body);
+        assert!(w1.body.contains("<script>function go()"), "body: {}", w1.body);
+
+        let mod_with_export = r#"<script type="module">export const x = 1;</script>"#;
+        let w2 = sanitize(mod_with_export);
+        assert!(w2.body.contains("type=\"module\""), "body: {}", w2.body);
+
+        let babel = r#"<div id="root"></div><script type="text/babel">const App = () => <div/>;</script>"#;
+        let w3 = sanitize(babel);
+        assert!(w3.body.contains("gestu-error"), "body: {}", w3.body);
+        assert!(!w3.body.contains("<script"), "body: {}", w3.body);
+    }
+
+    #[test]
+    fn strip_wrapping_fence_handles_four_backticks_tildes_and_crlf() {
+        assert_eq!(
+            strip_wrapping_fence("````html\r\n<p>```inner```</p>\r\n````"),
+            "<p>```inner```</p>"
+        );
+        assert_eq!(
+            strip_wrapping_fence("~~~gestu-widget\r\n<p>hi</p>\r\n~~~"),
+            "<p>hi</p>"
+        );
+        assert_eq!(
+            strip_wrapping_fence("```json\r\n{\"a\":1}\r\n```"),
+            "{\"a\":1}"
+        );
+    }
+
+    #[test]
+    fn host_shell_and_document_guard_auto_height() {
+        let w = sanitize("<style>body{min-height:100vh!important}</style><p>hi</p>");
+        let theme = WidgetTheme {
+            dark: true,
+            surface: "#000000".into(),
+            surface2: "#111111".into(),
+            ink: "#ffffff".into(),
+            ink2: "#cccccc".into(),
+            ink3: "#999999".into(),
+            line: "#333333".into(),
+            gold: "#d4a94a".into(),
+            on_gold: "#000000".into(),
+            frost: "#88aaff".into(),
+            sage: "#88cc99".into(),
+            coral: "#ff7766".into(),
+            violet: "#aa88ff".into(),
+        };
+        let d = document(&w, &theme);
+        assert!(d.contains("html,body{height:auto!important;min-height:0!important}"));
+        let shell = host_shell(&d, "tok", "#000000");
+        assert!(!shell.contains("height:100%!important"));
+        assert!(shell.contains("max-height:100vh"));
     }
 }

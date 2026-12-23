@@ -76,18 +76,20 @@ pub fn render_side_chat(
         );
     }
     let ws_dirs = vec![ctrl.harness.workspace_root()];
+    let mut next_order = 100_000_u64;
     for (msg_idx, (is_user, text)) in messages.iter().enumerate() {
-        let order = 100_000_u64.saturating_add(msg_idx as u64);
-        let txt_el = crate::ui::markdown::render_selectable_text(
-            format!("side-chat-msg-{msg_idx}"),
-            text.clone(),
-            palette,
-            &ws_dirs,
-            false,
-            order,
-            None,
-        );
         if *is_user {
+            let order = next_order;
+            next_order = next_order.saturating_add(1);
+            let txt_el = crate::ui::markdown::render_selectable_text(
+                format!("side-chat-msg-{msg_idx}"),
+                text.clone(),
+                palette,
+                &ws_dirs,
+                false,
+                order,
+                None,
+            );
             list = list.child(
                 div().w_full().flex().justify_end().child(
                     div()
@@ -102,28 +104,46 @@ pub fn render_side_chat(
                 ),
             );
         } else {
+            let md_opts = crate::ui::markdown::MarkdownRenderOptions {
+                base_dirs: ws_dirs.clone(),
+                on_file_context_menu: None,
+                doc_order_start: next_order,
+            };
+            let (md_el, end_order) = crate::ui::markdown::render_markdown_with_options(
+                text,
+                palette,
+                &format!("side-chat-msg-{msg_idx}"),
+                None,
+                &md_opts,
+            );
+            next_order = end_order.max(next_order.saturating_add(1));
             list = list.child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .text_size(px(GestuTypeScale::BODY))
                     .text_color(argb_to_hsla(palette.on_background))
-                    .child(txt_el),
+                    .child(md_el),
             );
         }
     }
     if !streaming.is_empty() {
-        let stream_el = crate::ui::markdown::render_selectable_text(
-            "side-chat-streaming",
-            streaming,
+        let md_opts = crate::ui::markdown::MarkdownRenderOptions {
+            base_dirs: ws_dirs.clone(),
+            on_file_context_menu: None,
+            doc_order_start: next_order.max(199_000),
+        };
+        let (stream_el, _) = crate::ui::markdown::render_markdown_with_options(
+            &streaming,
             palette,
-            &ws_dirs,
-            false,
-            199_999,
+            "side-chat-streaming",
             None,
+            &md_opts,
         );
         list = list.child(
             div()
                 .w_full()
+                .min_w_0()
                 .text_size(px(GestuTypeScale::BODY))
                 .text_color(argb_to_hsla(palette.on_background))
                 .child(stream_el),

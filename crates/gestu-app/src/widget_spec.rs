@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 const MAX_INPUTS: usize = 8;
 const MAX_OUTPUTS: usize = 6;
@@ -35,6 +35,99 @@ const MATH_FUNCS: &[&str] = &[
 ];
 const MATH_CONSTS: &[&str] = &["PI", "E"];
 
+fn parse_lenient_f64(v: &serde_json::Value) -> Option<f64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(x) = trimmed.parse::<f64>()
+                && x.is_finite()
+            {
+                return Some(x);
+            }
+            let cleaned = trimmed
+                .trim_start_matches(['$', '€', '£', '¥'])
+                .trim_end_matches('%')
+                .trim()
+                .replace(',', "");
+            cleaned.parse::<f64>().ok().filter(|x| x.is_finite())
+        }
+        _ => None,
+    }
+}
+
+fn de_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val.as_ref().and_then(parse_lenient_f64))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawAsk {
+    Text(String),
+    Obj {
+        #[serde(default, alias = "text", alias = "title", alias = "question")]
+        label: Option<String>,
+        #[serde(default, alias = "message", alias = "query")]
+        prompt: Option<String>,
+    },
+}
+
+fn de_asks<'de, D>(deserializer: D) -> Result<Vec<Ask>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<RawAsk>),
+        One(RawAsk),
+    }
+
+    let raw = match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => return Ok(Vec::new()),
+        Some(OneOrMany::Many(v)) => v,
+        Some(OneOrMany::One(x)) => vec![x],
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        match item {
+            RawAsk::Text(s) => {
+                let t = s.trim().to_string();
+                if !t.is_empty() {
+                    out.push(Ask {
+                        label: t,
+                        prompt: None,
+                    });
+                }
+            }
+            RawAsk::Obj { label, prompt } => {
+                let l = label
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let p = prompt
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match (l, p) {
+                    (Some(label), prompt) => out.push(Ask { label, prompt }),
+                    (None, Some(prompt)) => out.push(Ask {
+                        label: prompt.clone(),
+                        prompt: Some(prompt),
+                    }),
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Deserialize)]
 struct Spec {
     #[serde(default)]
@@ -47,22 +140,23 @@ struct Spec {
     outputs: Vec<Output>,
     #[serde(default)]
     chart: Option<Chart>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_asks")]
     ask: Vec<Ask>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Input {
+    #[serde(alias = "name", alias = "key")]
     id: String,
     #[serde(default)]
     label: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_f64")]
     min: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_f64")]
     max: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_f64")]
     step: Option<f64>,
-    #[serde(default, alias = "default")]
+    #[serde(default, alias = "default", deserialize_with = "de_opt_f64")]
     value: Option<f64>,
     #[serde(default)]
     prefix: Option<String>,
@@ -89,17 +183,17 @@ struct Output {
 
 #[derive(Debug, Deserialize)]
 struct Chart {
-    #[serde(default, rename = "type")]
+    #[serde(default, rename = "type", alias = "chartType", alias = "chart_type")]
     kind: Option<String>,
     #[serde(default)]
     title: Option<String>,
     /// First x value (default 0).
-    #[serde(default)]
+    #[serde(default, alias = "xFrom")]
     x_from: Option<serde_json::Value>,
     /// Last x value: a number or an input id (default 10).
-    #[serde(default)]
+    #[serde(default, alias = "xTo")]
     x_to: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, alias = "xStep", deserialize_with = "de_opt_f64")]
     x_step: Option<f64>,
     #[serde(default)]
     series: Vec<Series>,
@@ -108,27 +202,47 @@ struct Chart {
     y: Option<String>,
     #[serde(default)]
     label: Option<String>,
+    /// Static (or per-bar formula) labels and values alongside formula curves.
+    #[serde(default)]
+    labels: Vec<serde_json::Value>,
+    #[serde(default, alias = "data")]
+    values: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Series {
     #[serde(default)]
     label: Option<String>,
-    #[serde(alias = "formula", alias = "expr")]
-    y: String,
+    #[serde(default, alias = "formula", alias = "expr")]
+    y: Option<String>,
+    #[serde(default, alias = "data")]
+    values: Vec<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct Ask {
     label: String,
-    #[serde(default)]
     prompt: Option<String>,
 }
 
 /// True when a widget fence holds the JSON short form rather than HTML.
 pub fn is_spec(source: &str) -> bool {
-    let t = source.trim_start();
+    let unwrapped = crate::live_widget::strip_wrapping_fence(source);
+    let t = skip_leading_json_comments(unwrapped);
     t.starts_with('{') && !t.contains("<script")
+}
+
+fn skip_leading_json_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("//") {
+            s = rest.split_once('\n').map(|(_, b)| b).unwrap_or("");
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/").map(|(_, b)| b).unwrap_or("");
+        } else {
+            return s;
+        }
+    }
 }
 
 fn html_escape(s: &str) -> String {
@@ -145,8 +259,67 @@ fn valid_id(id: &str) -> bool {
         && id.len() <= 32
         && !MATH_FUNCS.contains(&id)
         && !MATH_CONSTS.contains(&id)
-        && id != "x"
-        && id != "s"
+        && !matches!(id, "x" | "s" | "__proto__" | "constructor" | "prototype")
+}
+
+/// Normalizes a hyphenated (or space-separated) id like `"interest-rate"` into `"interest_rate"`
+/// when the raw id consists solely of identifier characters, hyphens, or spaces.
+fn sanitize_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if valid_id(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
+    {
+        return None;
+    }
+    let candidate: String = trimmed
+        .chars()
+        .map(|c| if c == '-' || c == ' ' { '_' } else { c })
+        .collect();
+    valid_id(&candidate).then_some(candidate)
+}
+
+fn is_ident_or_hyphen(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Rewrites declared hyphenated/spaced identifier references (e.g. `interest-rate` -> `interest_rate`)
+/// only on identifier boundaries so unrelated arithmetic is untouched.
+fn rewrite_id_refs(text: &str, rewrites: &[(String, String)]) -> String {
+    if rewrites.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        let mut matched = false;
+        for (old, new) in rewrites {
+            let ob = old.as_bytes();
+            let olen = ob.len();
+            if olen > 0 && i + olen <= len && &bytes[i..i + olen] == ob {
+                let prev_ok = i == 0 || !is_ident_or_hyphen(bytes[i - 1]);
+                let next_ok = i + olen == len || !is_ident_or_hyphen(bytes[i + olen]);
+                if prev_ok && next_ok {
+                    out.push_str(new);
+                    i += olen;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 /// Turns a spec formula into a JavaScript expression over `s.<id>` and `x`, or explains why it
@@ -269,12 +442,43 @@ fn compile_formula_with(
                     i += 1;
                 }
                 let member: String = chars[mst..i].iter().collect();
-                if MATH_FUNCS.contains(&member.as_str()) || MATH_CONSTS.contains(&member.as_str()) {
+                if member == "ln" {
+                    out.push_str("Math.log");
+                    continue;
+                } else if member == "pi" {
+                    out.push_str("Math.PI");
+                    continue;
+                } else if member == "e" {
+                    out.push_str("Math.E");
+                    continue;
+                } else if MATH_FUNCS.contains(&member.as_str())
+                    || MATH_CONSTS.contains(&member.as_str())
+                {
                     out.push_str("Math.");
                     out.push_str(&member);
                     continue;
                 }
                 return Err(format!("unknown Math member `Math.{member}` in formula"));
+            }
+            // Accept optional `s.<id>` prefix when models write JS-style state references.
+            if word == "s" && chars.get(i) == Some(&'.') {
+                i += 1;
+                let mst = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let member: String = chars[mst..i].iter().collect();
+                if percent_ids.contains(&member) {
+                    out.push_str("(s.");
+                    out.push_str(&member);
+                    out.push_str("/100)");
+                    continue;
+                } else if ids.contains(&member) {
+                    out.push_str("s.");
+                    out.push_str(&member);
+                    continue;
+                }
+                return Err(format!("unknown name `s.{member}` in formula"));
             }
             if percent_ids.contains(&word) {
                 out.push_str("(s.");
@@ -285,6 +489,12 @@ fn compile_formula_with(
                 out.push_str(&word);
             } else if word == "x" && allow_x {
                 out.push('x');
+            } else if word == "ln" {
+                out.push_str("Math.log");
+            } else if word == "pi" {
+                out.push_str("Math.PI");
+            } else if word == "e" {
+                out.push_str("Math.E");
             } else if MATH_FUNCS.contains(&word.as_str()) || MATH_CONSTS.contains(&word.as_str()) {
                 out.push_str("Math.");
                 out.push_str(&word);
@@ -319,8 +529,15 @@ fn compile_formula_with(
             continue;
         }
         match c {
-            ' ' | '\t' => out.push(' '),
+            ' ' | '\t' | '\n' | '\r' | '\u{00A0}' => out.push(' '),
             '^' => out.push_str("**"),
+            '−' | '–' => out.push('-'),
+            '×' | '·' | '⋅' => out.push('*'),
+            '÷' => out.push('/'),
+            '≤' => out.push_str("<="),
+            '≥' => out.push_str(">="),
+            '≠' => out.push_str("!=="),
+            'π' => out.push_str("Math.PI"),
             '+' | '-' | '*' | '/' | '%' | ',' | '?' | ':' => out.push(c),
             '(' => {
                 depth += 1;
@@ -457,6 +674,148 @@ fn num(v: f64) -> String {
     }
 }
 
+/// Repairs common LLM JSON hiccups: wrapping fences, smart/curly quotes, `//` and `/* */`
+/// comments outside strings, raw control chars inside strings, trailing commas, and missing or
+/// extra trailing `}` / `]` delimiters.
+fn repair_json(src: &str) -> String {
+    let unwrapped = crate::live_widget::strip_wrapping_fence(src);
+    let chars: Vec<char> = unwrapped.chars().collect();
+    let len = chars.len();
+
+    // Pass 1: normalize smart quotes outside strings, strip comments outside strings, and escape
+    // raw newlines/tabs inside JSON strings.
+    let mut cleaned = String::with_capacity(unwrapped.len());
+    let mut in_str = false;
+    let mut opened_curly = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < len {
+        let c = chars[i];
+        if in_str {
+            if escaped {
+                cleaned.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                cleaned.push(c);
+                escaped = true;
+            } else if c == '"' || (opened_curly && matches!(c, '\u{201D}' | '\u{201C}')) {
+                cleaned.push('"');
+                in_str = false;
+                opened_curly = false;
+            } else if c == '\n' {
+                cleaned.push_str("\\n");
+            } else if c == '\r' {
+                cleaned.push_str("\\r");
+            } else if c == '\t' {
+                cleaned.push_str("\\t");
+            } else {
+                cleaned.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            opened_curly = false;
+            cleaned.push('"');
+            i += 1;
+            continue;
+        }
+        if matches!(c, '\u{201C}' | '\u{201D}' | '\u{201E}') {
+            in_str = true;
+            opened_curly = true;
+            cleaned.push('"');
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < len {
+            if chars[i + 1] == '/' {
+                i += 2;
+                while i < len && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if chars[i + 1] == '*' {
+                i += 2;
+                while i + 1 < len && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+                continue;
+            }
+        }
+        cleaned.push(c);
+        i += 1;
+    }
+
+    // Pass 2: strip trailing commas before `}` or `]` outside strings.
+    let no_trailing = strip_trailing_commas(&cleaned);
+
+    // Pass 3: balance missing or extra trailing `}` / `]` outside strings.
+    let mut balanced = String::with_capacity(no_trailing.len() + 8);
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_str = false;
+    let mut escaped = false;
+    for c in no_trailing.chars() {
+        if in_str {
+            balanced.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                balanced.push(c);
+            }
+            '{' => {
+                stack.push('}');
+                balanced.push(c);
+            }
+            '[' => {
+                stack.push(']');
+                balanced.push(c);
+            }
+            '}' | ']' => {
+                if stack.last() == Some(&c) {
+                    stack.pop();
+                    balanced.push(c);
+                } else if let Some(pos) = stack.iter().rposition(|&e| e == c) {
+                    while stack.len() > pos + 1 {
+                        if let Some(missing) = stack.pop() {
+                            balanced.push(missing);
+                        }
+                    }
+                    stack.pop();
+                    balanced.push(c);
+                }
+                // Otherwise ignore stray extra closing bracket/brace.
+            }
+            _ => balanced.push(c),
+        }
+    }
+    if in_str {
+        balanced.push('"');
+    }
+    // Strip any trailing comma before appending missing closers.
+    if !stack.is_empty() {
+        let trimmed_end = balanced.trim_end();
+        if let Some(stripped) = trimmed_end.strip_suffix(',') {
+            balanced.truncate(stripped.len());
+        }
+        while let Some(missing) = stack.pop() {
+            balanced.push(missing);
+        }
+    }
+    strip_trailing_commas(&balanced)
+}
+
 /// Removes trailing commas before `}` or `]` outside JSON strings so minor local-model JSON
 /// hiccups still parse cleanly.
 fn strip_trailing_commas(src: &str) -> String {
@@ -501,27 +860,93 @@ fn strip_trailing_commas(src: &str) -> String {
     out
 }
 
+fn json_label_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
 /// Expands a JSON widget description into widget HTML for the normal widget pipeline.
 pub fn expand(source: &str) -> Result<String, String> {
     let trimmed = source.trim();
-    let spec: Spec = serde_json::from_str(trimmed)
-        .or_else(|_| serde_json::from_str(&strip_trailing_commas(trimmed)))
+    let mut spec: Spec = serde_json::from_str(trimmed)
+        .or_else(|_| serde_json::from_str(&repair_json(trimmed)))
         .map_err(|e| format!("the widget description is not valid JSON ({e})"))?;
     if spec.inputs.is_empty() && spec.outputs.is_empty() && spec.chart.is_none() {
         return Err("the widget description has no inputs, outputs or chart".into());
     }
 
-    let inputs: Vec<&Input> = spec.inputs.iter().take(MAX_INPUTS).collect();
+    // Sanitize hyphenated/spaced input & output IDs and collect identifier rewrites.
+    let mut rewrites: Vec<(String, String)> = Vec::new();
     let mut ids = HashSet::new();
-    for inp in &inputs {
-        if !valid_id(&inp.id) {
+    for inp in spec.inputs.iter_mut().take(MAX_INPUTS) {
+        let raw = inp.id.trim().to_string();
+        let Some(clean) = sanitize_id(&raw) else {
             return Err(format!("`{}` is not a usable input id", inp.id));
+        };
+        if clean != raw {
+            rewrites.push((raw, clean.clone()));
         }
-        ids.insert(inp.id.clone());
+        inp.id = clean.clone();
+        ids.insert(clean);
     }
+    for out in spec.outputs.iter_mut().take(MAX_OUTPUTS) {
+        if let Some(raw_oid) = out.id.as_deref() {
+            let raw = raw_oid.trim().to_string();
+            if let Some(clean) = sanitize_id(&raw) {
+                if clean != raw {
+                    rewrites.push((raw, clean.clone()));
+                }
+                out.id = Some(clean);
+            }
+        }
+    }
+    // Longest raw ID first so e.g. `annual-interest-rate` rewrites before `interest-rate`.
+    rewrites.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    rewrites.dedup_by(|a, b| a.0 == b.0);
+
+    if !rewrites.is_empty() {
+        for out in spec.outputs.iter_mut().take(MAX_OUTPUTS) {
+            out.formula = rewrite_id_refs(&out.formula, &rewrites);
+            if let Some(l) = &mut out.label {
+                *l = rewrite_id_refs(l, &rewrites);
+            }
+        }
+        if let Some(ch) = &mut spec.chart {
+            for se in &mut ch.series {
+                if let Some(y) = &mut se.y {
+                    *y = rewrite_id_refs(y, &rewrites);
+                }
+                for val in &mut se.values {
+                    if let serde_json::Value::String(s) = val {
+                        *s = rewrite_id_refs(s, &rewrites);
+                    }
+                }
+            }
+            if let Some(y) = &mut ch.y {
+                *y = rewrite_id_refs(y, &rewrites);
+            }
+            if let Some(serde_json::Value::String(s)) = &mut ch.x_from {
+                *s = rewrite_id_refs(s, &rewrites);
+            }
+            if let Some(serde_json::Value::String(s)) = &mut ch.x_to {
+                *s = rewrite_id_refs(s, &rewrites);
+            }
+            for val in &mut ch.values {
+                if let serde_json::Value::String(s) = val {
+                    *s = rewrite_id_refs(s, &rewrites);
+                }
+            }
+        }
+    }
+
+    let inputs: Vec<&Input> = spec.inputs.iter().take(MAX_INPUTS).collect();
     let mut all_formulas: Vec<&str> = spec.outputs.iter().map(|o| o.formula.as_str()).collect();
     if let Some(ch) = &spec.chart {
-        all_formulas.extend(ch.series.iter().map(|se| se.y.as_str()));
+        all_formulas.extend(ch.series.iter().filter_map(|se| se.y.as_deref()));
         all_formulas.extend(ch.y.as_deref());
     }
     let pct = unconverted_percent_ids(&inputs, &all_formulas);
@@ -585,23 +1010,34 @@ pub fn expand(source: &str) -> Result<String, String> {
         ));
     }
 
-    // Chart: x runs from x_from to x_to (a number or an input id), each series is y(x).
+    // Chart: formula curves (x from x_from to x_to) OR static/formula `labels` + `values` arrays.
     let mut chart_js = String::new();
+    let mut chart_needs_plot = false;
     if let Some(ch) = &spec.chart {
-        let mut series: Vec<(String, String)> = Vec::new();
+        let kind = match ch.kind.as_deref() {
+            Some("bar") => "bar",
+            Some("pie") => "pie",
+            Some("doughnut") => "doughnut",
+            Some("area") => "area",
+            _ => "line",
+        };
+        let mut formula_series: Vec<(String, String)> = Vec::new();
         for (i, se) in ch.series.iter().take(MAX_SERIES).enumerate() {
-            let expr = compile_formula_with(&se.y, &ids, true, &pct)
-                .map_err(|e| format!("chart series {}: {e}", i + 1))?;
-            series.push((se.label.clone().unwrap_or_default(), expr));
+            if let Some(y) = &se.y {
+                let expr = compile_formula_with(y, &ids, true, &pct)
+                    .map_err(|e| format!("chart series {}: {e}", i + 1))?;
+                formula_series.push((se.label.clone().unwrap_or_default(), expr));
+            }
         }
-        if series.is_empty()
+        if formula_series.is_empty()
             && let Some(y) = &ch.y
         {
             let expr =
                 compile_formula_with(y, &ids, true, &pct).map_err(|e| format!("chart: {e}"))?;
-            series.push((ch.label.clone().unwrap_or_default(), expr));
+            formula_series.push((ch.label.clone().unwrap_or_default(), expr));
         }
-        if !series.is_empty() {
+
+        if !formula_series.is_empty() {
             let bound = |v: Option<&serde_json::Value>, default: f64| -> Result<String, String> {
                 match v {
                     None => Ok(num(default)),
@@ -609,7 +1045,13 @@ pub fn expand(source: &str) -> Result<String, String> {
                     Some(serde_json::Value::String(s)) if ids.contains(s.as_str()) => {
                         Ok(format!("s.{s}"))
                     }
-                    Some(serde_json::Value::String(s)) => compile_formula(s, &ids, false),
+                    Some(serde_json::Value::String(s)) => {
+                        if let Some(n) = parse_lenient_f64(&serde_json::Value::String(s.clone())) {
+                            Ok(num(n))
+                        } else {
+                            compile_formula_with(s, &ids, false, &pct)
+                        }
+                    }
                     Some(other) => Err(format!("chart range `{other}` is not a number or input")),
                 }
             };
@@ -620,25 +1062,21 @@ pub fn expand(source: &str) -> Result<String, String> {
                 .filter(|v| *v > 0.0)
                 .map(num)
                 .unwrap_or_else(|| "0".into());
-            let kind = match ch.kind.as_deref() {
-                Some("bar") => "bar",
-                _ => "line",
-            };
             if let Some(t) = &ch.title {
                 html.push_str(&format!("<div class=\"muted\">{}</div>\n", html_escape(t)));
             }
             html.push_str("<canvas id=\"gestu-chart\"></canvas>\n");
-            let datasets: Vec<String> = series
+            let datasets: Vec<String> = formula_series
                 .iter()
                 .map(|(label, _)| {
                     format!(
                         "{{label: {}, data: [], fill: {}}}",
                         serde_json::to_string(label).unwrap_or_default(),
-                        series.len() == 1
+                        formula_series.len() == 1
                     )
                 })
                 .collect();
-            let fns: Vec<String> = series
+            let fns: Vec<String> = formula_series
                 .iter()
                 .map(|(_, expr)| format!("function(s, x){{ return Number({expr}); }}"))
                 .collect();
@@ -647,6 +1085,85 @@ pub fn expand(source: &str) -> Result<String, String> {
                 datasets.join(", "),
                 fns.join(", ")
             );
+            chart_needs_plot = true;
+        } else {
+            // Static or per-item formula `labels` + `values` arrays.
+            let mut raw_datasets: Vec<(String, &[serde_json::Value])> = ch
+                .series
+                .iter()
+                .take(MAX_SERIES)
+                .filter(|se| !se.values.is_empty())
+                .map(|se| (se.label.clone().unwrap_or_default(), se.values.as_slice()))
+                .collect();
+            if raw_datasets.is_empty() && !ch.values.is_empty() {
+                raw_datasets.push((ch.label.clone().unwrap_or_default(), ch.values.as_slice()));
+            }
+            if !raw_datasets.is_empty() {
+                let max_len = raw_datasets
+                    .iter()
+                    .map(|(_, vals)| vals.len())
+                    .max()
+                    .unwrap_or(0)
+                    .min(MAX_POINTS);
+                let labels: Vec<String> = if !ch.labels.is_empty() {
+                    ch.labels
+                        .iter()
+                        .take(MAX_POINTS)
+                        .map(json_label_string)
+                        .collect()
+                } else {
+                    (1..=max_len).map(|idx| idx.to_string()).collect()
+                };
+                let mut any_dynamic = false;
+                let mut static_ds = Vec::with_capacity(raw_datasets.len());
+                let mut dynamic_ds = Vec::with_capacity(raw_datasets.len());
+                for (di, (label, vals)) in raw_datasets.iter().enumerate() {
+                    let mut js_items = Vec::with_capacity(vals.len().min(MAX_POINTS));
+                    for v in vals.iter().take(MAX_POINTS) {
+                        if v.is_null() {
+                            js_items.push("null".to_string());
+                        } else if let Some(n) = parse_lenient_f64(v) {
+                            js_items.push(num(n));
+                        } else if let Some(s) = v.as_str() {
+                            let expr = compile_formula_with(s, &ids, false, &pct)
+                                .map_err(|e| format!("chart values {}: {e}", di + 1))?;
+                            any_dynamic = true;
+                            js_items.push(format!("__num({expr})"));
+                        } else {
+                            js_items.push("null".to_string());
+                        }
+                    }
+                    let label_json = serde_json::to_string(label).unwrap_or_default();
+                    let fill = kind == "line" && raw_datasets.len() == 1;
+                    if any_dynamic {
+                        static_ds.push(format!("{{label: {label_json}, data: [], fill: {fill}}}"));
+                    } else {
+                        static_ds.push(format!(
+                            "{{label: {label_json}, data: [{}], fill: {fill}}}",
+                            js_items.join(", ")
+                        ));
+                    }
+                    dynamic_ds.push(format!("function(s){{ return [{}]; }}", js_items.join(", ")));
+                }
+                if let Some(t) = &ch.title {
+                    html.push_str(&format!("<div class=\"muted\">{}</div>\n", html_escape(t)));
+                }
+                html.push_str("<canvas id=\"gestu-chart\"></canvas>\n");
+                let labels_json = serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into());
+                if any_dynamic {
+                    chart_js = format!(
+                        "const __chart = new Chart(document.getElementById('gestu-chart'), {{type: '{kind}', data: {{labels: {labels_json}, datasets: [{}]}}}});\nconst __dsFns = [{}];\nfunction __plot(s){{\n  __dsFns.forEach(function(f, i){{ __chart.data.datasets[i].data = f(s); }});\n  __chart.update();\n}}\n",
+                        static_ds.join(", "),
+                        dynamic_ds.join(", ")
+                    );
+                    chart_needs_plot = true;
+                } else {
+                    chart_js = format!(
+                        "const __chart = new Chart(document.getElementById('gestu-chart'), {{type: '{kind}', data: {{labels: {labels_json}, datasets: [{}]}}}});\n",
+                        static_ds.join(", ")
+                    );
+                }
+            }
         }
     }
 
@@ -685,11 +1202,7 @@ pub fn expand(source: &str) -> Result<String, String> {
         "Gestu.state({{{}}}, function(s){{\n  {}\n  {}\n}});\n",
         initial.join(", "),
         output_js.join("\n  "),
-        if chart_js.is_empty() {
-            ""
-        } else {
-            "__plot(s);"
-        }
+        if chart_needs_plot { "__plot(s);" } else { "" }
     ));
     html.push_str("</script>\n");
     Ok(html)
@@ -827,5 +1340,115 @@ mod tests {
         assert!(html.contains("s.yearly * x"));
         assert!(html.contains("loan: 10000, years: 5, yearly: 0, __o1: 0"));
         assert!(compile_formula("Math.constructor()", &HashSet::new(), false).is_err());
+    }
+
+    #[test]
+    fn supports_quoted_numbers_hyphenated_ids_camelcase_chart_and_ask_variants() {
+        let spec = r#"{
+            "title": "Mortgage",
+            "inputs": [
+                {"name": "interest-rate", "label": "Rate", "min": "0", "max": "15", "step": "0.5", "value": "6", "suffix": "%"},
+                {"key": "term-years", "label": "Years", "min": "1", "max": "30", "value": "15"}
+            ],
+            "outputs": [
+                {"label": "At {interest-rate}% for {term-years}y", "formula": "100000 * (1 + interest-rate / 100)^term-years", "format": "currency"}
+            ],
+            "chart": {
+                "type": "line",
+                "xFrom": "0",
+                "xTo": "term-years",
+                "xStep": "1",
+                "series": [{"label": "Balance", "y": "100000 * (1 + interest-rate / 100)^x"}]
+            },
+            "ask": [
+                "Why does rate matter?",
+                {"text": "Compare 15 vs 30 years"},
+                {"label": "Fees", "prompt": "Explain closing costs"}
+            ]
+        }"#;
+        let html = expand(spec).expect("expands hyphenated & quoted spec");
+        assert!(html.contains(r#"data-bind="interest_rate" min="0" max="15" step="0.5""#), "{html}");
+        assert!(html.contains(r#"data-bind="term_years" min="1" max="30" step="1""#), "{html}");
+        assert!(html.contains("s.__o0 = __num(100000 * (1 + s.interest_rate / 100)**s.term_years);"), "{html}");
+        assert!(html.contains("At <span data-text=\"interest_rate\"></span>% for <span data-text=\"term_years\"></span>y"), "{html}");
+        assert!(html.contains("const a = Number(0), b = Number(s.term_years);"), "{html}");
+        assert!(html.contains("let st = 1;"), "{html}");
+        assert!(html.contains("Gestu.send(&quot;Why does rate matter?&quot;)"), "{html}");
+        assert!(html.contains("Gestu.send(&quot;Compare 15 vs 30 years&quot;)"), "{html}");
+        assert!(html.contains("Gestu.send(&quot;Explain closing costs&quot;)"), "{html}");
+    }
+
+    #[test]
+    fn supports_static_chart_labels_and_values() {
+        let spec = r#"{
+            "title": "Quarterly Sales",
+            "chart": {
+                "type": "bar",
+                "labels": ["Q1", "Q2", "Q3", "Q4"],
+                "values": [120, "180", 240, 310]
+            }
+        }"#;
+        let html = expand(spec).expect("expands static bar chart");
+        assert!(html.contains("<canvas id=\"gestu-chart\"></canvas>"), "{html}");
+        assert!(html.contains("type: 'bar'"), "{html}");
+        assert!(html.contains(r#"labels: ["Q1","Q2","Q3","Q4"]"#), "{html}");
+        assert!(html.contains("data: [120, 180, 240, 310]"), "{html}");
+    }
+
+    #[test]
+    fn formulas_support_ln_pi_e_unicode_ops_newlines_and_state_prefix() {
+        let ids: HashSet<String> = ["rate".to_string(), "t".to_string()].into_iter().collect();
+        assert_eq!(
+            compile_formula("ln(e^t) + pi * 2", &ids, false).unwrap(),
+            "Math.log(Math.E**s.t) + Math.PI * 2"
+        );
+        assert_eq!(
+            compile_formula("s.rate × 10 ÷ 2 − 1\n+ s.t\r", &ids, false).unwrap(),
+            "s.rate * 10 / 2 - 1 + s.t "
+        );
+        // Security: s.<unknown> and s.constructor must still be rejected!
+        assert!(compile_formula("s.constructor", &ids, false).is_err());
+        assert!(compile_formula("s.unknown", &ids, false).is_err());
+        // If an input is named `e`, it shadows the Euler constant cleanly.
+        let ids_with_e: HashSet<String> = ["e".to_string()].into_iter().collect();
+        assert_eq!(compile_formula("e * 2", &ids_with_e, false).unwrap(), "s.e * 2");
+    }
+
+    #[test]
+    fn repairs_comments_curly_quotes_fences_and_unbalanced_brackets() {
+        let fenced_and_commented = "```json\r\n// widget comment\r\n{\r\n  /* block comment */\r\n  \u{201C}title\u{201D}: \u{201C}Repaired\u{201D},\r\n  \"inputs\": [{\"id\": \"x_val\", \"min\": 0, \"max\": 10, \"value\": 5,}],\r\n  \"outputs\": [{\"label\": \"Double\", \"formula\": \"x_val * 2\",}]\r\n}}}\r\n```";
+        assert!(is_spec(fenced_and_commented));
+        let html = expand(fenced_and_commented).expect("repairs comments, curly quotes, fence, extra braces");
+        assert!(html.contains("<title>Repaired</title>"), "{html}");
+        assert!(html.contains("s.__o0 = __num(s.x_val * 2);"), "{html}");
+
+        // Missing closing `]` before outer `}` and truncated EOF closing delimiters.
+        let missing_bracket = r#"{"title":"Trunc","inputs":[{"id":"n","max":10,"value":3}}"#;
+        let html_bracket = expand(missing_bracket).expect("balances missing closing bracket");
+        assert!(html_bracket.contains("data-bind=\"n\""), "{html_bracket}");
+
+        let missing_outer = r#"{"title":"Trunc","inputs":[{"id":"n","max":10,"value":3}]"#;
+        let html2 = expand(missing_outer).expect("balances missing closing brace");
+        assert!(html2.contains("data-bind=\"n\""), "{html2}");
+    }
+
+    #[test]
+    fn rewrite_id_refs_handles_multibyte_utf8_without_panicking() {
+        let rewrites = vec![("a-b".to_string(), "a_b".to_string())];
+        assert_eq!(rewrite_id_refs("ab×2 − a-b ÷ π", &rewrites), "ab×2 − a_b ÷ π");
+        assert_eq!(rewrite_id_refs("€a-b—{a-b}", &rewrites), "€a_b—{a_b}");
+
+        let spec = r#"{
+            "title": "Unicode — Hyphen",
+            "inputs": [
+                {"id": "a-b", "label": "€ Value", "min": "1", "max": "10", "value": "5"}
+            ],
+            "outputs": [
+                {"label": "Result — €{a-b}", "formula": "a-b × π − 1 ÷ 2"}
+            ]
+        }"#;
+        let html = expand(spec).expect("expands hyphenated ID with multibyte Unicode operators/labels");
+        assert!(html.contains("s.__o0 = __num(s.a_b * Math.PI - 1 / 2);"), "{html}");
+        assert!(html.contains("Result — €<span data-text=\"a_b\"></span>"), "{html}");
     }
 }

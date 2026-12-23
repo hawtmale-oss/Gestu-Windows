@@ -30,6 +30,7 @@ pub fn humanize_tool_name(name: &str) -> String {
         "desktop_screenshot" => "checking the screen",
         "desktop_ui_tree" => "inspecting the window",
         "desktop_ui_action" => "interacting with a control",
+        "desktop_list_apps" => "listing installed apps",
         "desktop_list_windows" => "checking open windows",
         "desktop_active_window" => "checking the active window",
         "desktop_window" => "managing a window",

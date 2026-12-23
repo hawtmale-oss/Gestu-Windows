@@ -11,8 +11,10 @@
     if (!d || typeof d !== 'object' || d.gestu !== 1) return;
     if (d.t === 'h') {
       var h = Math.max(0, Math.min(maxH, Math.round(Number(d.v) || 0)));
-      f.style.height = h + 'px';
-      send({ t: 'h', v: h });
+      if (h > 0) {
+        f.style.height = h + 'px';
+        send({ t: 'h', v: h });
+      }
     } else if (d.t === 'p') {
       var now = Date.now();
       var hasActivation = d.u === 1 || !!(navigator.userActivation && navigator.userActivation.isActive);
