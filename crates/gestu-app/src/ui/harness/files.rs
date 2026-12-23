@@ -134,7 +134,13 @@ fn flatten(dir: &Path, depth: usize, branches: &HashMap<PathBuf, Branch>, out: &
         });
     }
 }
-fn tree(st: &Arc<HarnessWorkspaceState>, p: GestuPalette, width: f32, dirty: bool) -> AnyElement {
+fn tree(
+    st: &Arc<HarnessWorkspaceState>,
+    p: GestuPalette,
+    width: f32,
+    dirty: bool,
+    on_file_context_menu: FileContextMenuCallback,
+) -> AnyElement {
     let root = st.workspace_root();
     if !read_recover(&st.files.branches).contains_key(&root) {
         st.read_branch(root.clone());
@@ -143,6 +149,7 @@ fn tree(st: &Arc<HarnessWorkspaceState>, p: GestuPalette, width: f32, dirty: boo
     flatten(&root, 0, &read_recover(&st.files.branches), &mut rows);
     let selected = read_recover(&st.preview_path).clone();
     let state = st.clone();
+    let on_ctx_list = on_file_context_menu.clone();
     let list = gpui_kit::uniform_list(
         SharedString::from(format!("file-tree-{}", root.display())),
         rows.len(),
@@ -164,6 +171,8 @@ fn tree(st: &Arc<HarnessWorkspaceState>, p: GestuPalette, width: f32, dirty: boo
                     if let Some(e) = &row.entry {
                         let state = state.clone();
                         let path = e.path.clone();
+                        let ctx_path = e.path.clone();
+                        let on_ctx = on_ctx_list.clone();
                         let folder = e.is_dir;
                         let highlight = selected.as_ref() == Some(&path);
                         el = el
@@ -188,6 +197,10 @@ fn tree(st: &Arc<HarnessWorkspaceState>, p: GestuPalette, width: f32, dirty: boo
                                     state.open_file_preview(&path);
                                 }
                                 cx.refresh_windows();
+                            })
+                            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                cx.stop_propagation();
+                                on_ctx(ev.position, ctx_path.clone(), window, cx);
                             });
                         if folder {
                             el = el.child(icon(
@@ -230,6 +243,8 @@ fn tree(st: &Arc<HarnessWorkspaceState>, p: GestuPalette, width: f32, dirty: boo
     let refresh = st.clone();
     let resume = st.clone();
     let can_resume = read_recover(&st.preview_path).is_some() && !st.showing_preview();
+    let on_ctx_root = on_file_context_menu;
+    let root_ctx_path = root.clone();
     div()
         .h_full()
         .min_h_0()
@@ -248,11 +263,21 @@ fn tree(st: &Arc<HarnessWorkspaceState>, p: GestuPalette, width: f32, dirty: boo
                 .gap(px(5.))
                 .child(
                     div()
+                        .id("files-root-header")
                         .flex_1()
                         .min_w_0()
+                        .cursor_pointer()
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .hover(|s| s.bg(argb_to_hsla(p.surface_container_high)))
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(13.))
+                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                            cx.stop_propagation();
+                            on_ctx_root(ev.position, root_ctx_path.clone(), window, cx);
+                        })
                         .child(
                             root.file_name()
                                 .unwrap_or(root.as_os_str())
@@ -301,6 +326,7 @@ pub(super) fn render(
     editor: &Entity<TextareaState>,
     dirty: bool,
     save: HarnessSavePreviewCallback,
+    on_file_context_menu: FileContextMenuCallback,
 ) -> AnyElement {
     let preview = st.showing_preview();
     let focus = st.file_focus();
@@ -372,11 +398,12 @@ pub(super) fn render(
                     editor,
                     dirty,
                     save,
+                    on_file_context_menu.clone(),
                 )),
         );
     }
     if show_tree {
-        body = body.child(tree(st, *p, tree_width, dirty));
+        body = body.child(tree(st, *p, tree_width, dirty, on_file_context_menu));
     }
     div()
         .size_full()

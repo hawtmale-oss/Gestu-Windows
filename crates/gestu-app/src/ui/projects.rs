@@ -696,6 +696,8 @@ pub struct ProjectsCallbacks {
     pub on_edit_scheduled: Arc<dyn Fn(String, &mut Window, &mut App) + 'static>,
     /// S31: exit edit mode, clearing the editing id and the form.
     pub on_cancel_scheduled_edit: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
+    /// Opens the local file context menu (e.g. diff review file headers).
+    pub on_open_file_context_menu: crate::ui::selectable_text::FileContextMenuCallback,
 }
 
 /// Short chip label for a preset (chip row, left to right in
@@ -2785,12 +2787,11 @@ fn review_view(
 
             for file in &diff.files {
                 let mut section = div().w_full().flex().flex_col().gap(px(2.0));
-                // Right-click reveals the file in Explorer (absolute
-                // path in the job worktree; deleted files simply have
-                // nothing to select and Explorer still opens).
-                let reveal_path = worktree_root
-                    .as_ref()
-                    .map(|root| root.join(&file.path).to_string_lossy().into_owned());
+                // Right-click opens the local file context menu (absolute
+                // path in the job worktree; deleted files resolve to the
+                // nearest existing parent directory on open/reveal).
+                let ctx_path = worktree_root.as_ref().map(|root| root.join(&file.path));
+                let on_file_ctx = callbacks.on_open_file_context_menu.clone();
                 // File row: name + counts / New chip / Binary file.
                 let mut file_row = div()
                     .id(SharedString::from(format!(
@@ -2803,9 +2804,11 @@ fn review_view(
                     .flex_row()
                     .items_center()
                     .gap(px(GestuSpacing::SM))
-                    .on_mouse_down(MouseButton::Right, move |_, _, _| {
-                        if let Some(p) = &reveal_path {
-                            let _ = crate::ui::chat::reveal_in_explorer(p);
+                    .when(ctx_path.is_some(), |el| el.cursor_pointer())
+                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                        if let Some(p) = &ctx_path {
+                            cx.stop_propagation();
+                            on_file_ctx(ev.position, p.clone(), window, cx);
                         }
                     })
                     .child(

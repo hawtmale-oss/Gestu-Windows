@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::icons::{IconName, icon};
 use crate::theme::{GestuPalette, argb_alpha, argb_to_hsla, hairline};
 use crate::ui::markdown::{SyntaxTokenKind, highlight_code, render_markdown};
+use crate::ui::selectable_text::FileContextMenuCallback;
 use crate::ui::tokens::{
     CalloutTone, EmbossedVariant, GestuRadius, GestuSemantics, GestuSpacing, accent_rule,
     bar_hairline, callout_shell, card_plate, embossed_button, embossed_chip, embossed_icon_button,
@@ -1348,6 +1349,7 @@ pub fn render_harness(
     terminal_input: &Entity<InputState>,
     preview_editor: &Entity<TextareaState>,
     on_save_preview: HarnessSavePreviewCallback,
+    on_file_context_menu: FileContextMenuCallback,
     win_width_px: f32,
     window: &mut Window,
     cx_app: &mut App,
@@ -1408,6 +1410,7 @@ pub fn render_harness(
             preview_editor,
             preview_dirty,
             on_save_preview,
+            on_file_context_menu,
         );
     }
     let st_key = state.clone();
@@ -1471,6 +1474,7 @@ pub fn render_harness(
                         palette,
                         line,
                         explorer_width,
+                        on_file_context_menu.clone(),
                     ))
                 })
                 // Center Pane: Tabbed Agent / PowerShell / File Preview
@@ -1485,6 +1489,7 @@ pub fn render_harness(
                     preview_editor,
                     preview_dirty,
                     on_save_preview,
+                    on_file_context_menu,
                     prompt_has_text,
                     term_has_text,
                 ))
@@ -1784,6 +1789,7 @@ fn render_left_explorer_pane(
     palette: &GestuPalette,
     line: gpui_kit::Hsla,
     width_px: f32,
+    on_file_context_menu: FileContextMenuCallback,
 ) -> impl IntoElement {
     let root = state.workspace_root();
     let browse = state.current_browse_dir();
@@ -1892,6 +1898,7 @@ fn render_left_explorer_pane(
                     let p_click = entry.path.clone();
                     let p_reveal = entry.path.clone();
                     let p_ctx = entry.path.clone();
+                    let on_ctx_file = on_file_context_menu.clone();
                     let is_dir = entry.is_dir;
                     let is_code = !is_dir && !detect_lang_for_path(&entry.path).is_empty();
                     let file_icon = if is_dir {
@@ -1942,14 +1949,9 @@ fn render_left_explorer_pane(
                                     }
                                     cx.refresh_windows();
                                 })
-                                .on_mouse_down(MouseButton::Right, move |_, _, _| {
-                                    if is_dir {
-                                        let _ = crate::ui::chat::open_path_default(
-                                            &p_ctx.to_string_lossy(),
-                                        );
-                                    } else {
-                                        reveal_in_explorer(&p_ctx);
-                                    }
+                                .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                    cx.stop_propagation();
+                                    on_ctx_file(ev.position, p_ctx.clone(), window, cx);
                                 })
                                 .child(icon(file_icon, px(13.5), argb_to_hsla(icon_tint)))
                                 .child(
@@ -2015,6 +2017,8 @@ fn render_left_explorer_pane(
                             .children(instructions.into_iter().enumerate().map(|(i, doc)| {
                                 let st_doc = state.clone();
                                 let doc_path = doc.path.clone();
+                                let doc_ctx_path = doc.path.clone();
+                                let on_ctx_inst = on_file_context_menu.clone();
                                 div()
                                     .id(SharedString::from(format!("harness-inst-{i}")))
                                     .cursor_pointer()
@@ -2032,6 +2036,10 @@ fn render_left_explorer_pane(
                                     .on_click(move |_, _, cx| {
                                         st_doc.open_file_preview(&doc_path);
                                         cx.refresh_windows();
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                        cx.stop_propagation();
+                                        on_ctx_inst(ev.position, doc_ctx_path.clone(), window, cx);
                                     })
                                     .child(icon(
                                         IconName::BookOpen,
@@ -2067,6 +2075,8 @@ fn render_left_explorer_pane(
                                     "Skill **{}** (`/{}`): {}",
                                     sk.display_name, sk.id, sk.description
                                 );
+                                let sk_ctx_path = sk.path.clone();
+                                let on_ctx_skill = on_file_context_menu.clone();
                                 div()
                                     .id(SharedString::from(format!("harness-skill-{i}")))
                                     .cursor_pointer()
@@ -2084,6 +2094,20 @@ fn render_left_explorer_pane(
                                         );
                                         st_sk.set_active_tab(HarnessTab::Agent);
                                         cx.refresh_windows();
+                                    })
+                                    .when_some(sk_ctx_path, |el, sk_path| {
+                                        el.on_mouse_down(
+                                            MouseButton::Right,
+                                            move |ev, window, cx| {
+                                                cx.stop_propagation();
+                                                on_ctx_skill(
+                                                    ev.position,
+                                                    sk_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )
                                     })
                                     .child(
                                         div()
@@ -2122,6 +2146,7 @@ fn render_center_pane(
     preview_editor: &Entity<TextareaState>,
     preview_dirty: bool,
     on_save_preview: HarnessSavePreviewCallback,
+    on_file_context_menu: FileContextMenuCallback,
     prompt_has_text: bool,
     term_has_text: bool,
 ) -> impl IntoElement {
@@ -2226,6 +2251,7 @@ fn render_center_pane(
                                         preview_editor,
                                         preview_dirty,
                                         on_save_preview.clone(),
+                                        on_file_context_menu.clone(),
                                     )
                                     .into_any_element(),
                                 ),
@@ -2247,6 +2273,7 @@ fn render_center_pane(
                 preview_editor,
                 preview_dirty,
                 on_save_preview,
+                on_file_context_menu,
             )
             .into_any_element(),
         })
@@ -3069,6 +3096,7 @@ fn render_powershell_tab(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_file_preview_tab(
     state: &Arc<HarnessWorkspaceState>,
     palette: &GestuPalette,
@@ -3077,6 +3105,7 @@ fn render_file_preview_tab(
     preview_editor: &Entity<TextareaState>,
     preview_dirty: bool,
     on_save_preview: HarnessSavePreviewCallback,
+    on_file_context_menu: FileContextMenuCallback,
 ) -> impl IntoElement {
     let (preview_path, content, truncated) = state.preview_snapshot();
 
@@ -3113,6 +3142,7 @@ fn render_file_preview_tab(
     let path_str = path.display().to_string();
     let copy_path = path_str.clone();
     let reveal_path = path.clone();
+    let ctx_path = path.clone();
     // S16-editor: Save is enabled only with unsaved edits in a
     // non-truncated file (a truncated preview holds only the first
     // 256KB — saving it would destroy the rest of the file).
@@ -3151,14 +3181,24 @@ fn render_file_preview_tab(
                 .gap(px(if stacked { 6. } else { 10. }))
                 .child(
                     div()
+                        .id("harness-preview-path-header")
+                        .cursor_pointer()
                         .when(!stacked, |el| el.flex_1())
                         .when(stacked, |el| el.w_full())
                         .min_w_0()
                         .overflow_hidden()
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(GestuRadius::SNUG))
+                        .hover(|s| s.bg(argb_to_hsla(palette.surface_container_high)))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                            cx.stop_propagation();
+                            on_file_context_menu(ev.position, ctx_path.clone(), window, cx);
+                        })
                         .child(icon(
                             IconName::FileCode,
                             px(13.5),

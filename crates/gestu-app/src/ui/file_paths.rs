@@ -93,7 +93,7 @@ pub fn normalize_windows_path(path: &Path) -> String {
 }
 
 /// Returns `true` if `s` is a Windows drive root such as `C:\`.
-fn is_drive_root(s: &str) -> bool {
+pub fn is_drive_root(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
@@ -154,13 +154,58 @@ pub fn open_path_default(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::PCWSTR;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const SE_ERR_ASSOCINCOMPLETE: isize = 27;
+        const SE_ERR_NOASSOC: isize = 31;
 
-        let (target, _) = resolve_reveal_target(path);
+        let (target, exact_exists) = resolve_reveal_target(path);
         let clean = normalize_windows_path(&target);
         if clean.is_empty() {
             return Ok(());
         }
+
+        let wide_path: Vec<u16> = clean.encode_utf16().chain(Some(0)).collect();
+        let verb_open: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb_open.as_ptr()),
+                PCWSTR(wide_path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = result.0 as isize;
+        if code > 32 {
+            return Ok(());
+        }
+
+        // If Windows has no registered file association for an existing file, invoke the
+        // native "How do you want to open this file?" dialog instead of doing nothing.
+        if (code == SE_ERR_NOASSOC || code == SE_ERR_ASSOCINCOMPLETE)
+            && exact_exists
+            && target.is_file()
+        {
+            let verb_openas: Vec<u16> = "openas".encode_utf16().chain(Some(0)).collect();
+            let openas_result = unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR(verb_openas.as_ptr()),
+                    PCWSTR(wide_path.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if openas_result.0 as isize > 32 {
+                return Ok(());
+            }
+        }
+
         std::process::Command::new("explorer.exe")
             .arg(&clean)
             .creation_flags(CREATE_NO_WINDOW)
@@ -989,10 +1034,35 @@ mod tests {
             r"C:\Users\Test\My Docs\file.txt"
         );
         assert_eq!(
+            normalize_windows_path(Path::new(r"\\?\UNC\server\share\dir\file.txt")),
+            r"\\server\share\dir\file.txt"
+        );
+        assert_eq!(
+            normalize_windows_path(Path::new(r"\\?\UNC\server\share\dir\")),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
             normalize_windows_path(Path::new("C:/Users/Test/folder/")),
             r"C:\Users\Test\folder"
         );
+        assert_eq!(
+            normalize_windows_path(Path::new(r"C:\Users\Test\folder\\\")),
+            r"C:\Users\Test\folder"
+        );
         assert_eq!(normalize_windows_path(Path::new("C:/")), r"C:\");
+        assert_eq!(normalize_windows_path(Path::new("C:")), r"C:\");
+    }
+
+    #[test]
+    fn is_drive_root_recognizes_drive_roots_only() {
+        assert!(is_drive_root(r"C:\"));
+        assert!(is_drive_root("D:/"));
+        assert!(is_drive_root(r"z:\"));
+        assert!(!is_drive_root(r"C:\Users"));
+        assert!(!is_drive_root(r"\\server\share"));
+        assert!(!is_drive_root("C:"));
+        assert!(!is_drive_root(""));
+        assert!(!is_drive_root(r"1:\"));
     }
 
     #[test]
@@ -1100,14 +1170,33 @@ mod tests {
     }
 
     #[test]
-    fn resolve_reveal_target_falls_back_to_existing_parent_dir() {
+    fn resolve_reveal_target_handles_existing_file_dir_and_missing_parent() {
         let tmp =
             std::env::temp_dir().join(format!("gestu_reveal_fallback_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&tmp);
-        let missing = tmp.join("deleted_file.txt");
-        let (target, exact) = resolve_reveal_target(&missing);
-        assert!(!exact);
-        assert_eq!(target, tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sub_dir = tmp.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let existing_file = sub_dir.join("notes.txt");
+        std::fs::write(&existing_file, b"hello").unwrap();
+
+        let (file_target, file_exact) = resolve_reveal_target(&existing_file);
+        assert!(file_exact);
+        assert_eq!(file_target, existing_file);
+
+        let (dir_target, dir_exact) = resolve_reveal_target(&sub_dir);
+        assert!(dir_exact);
+        assert_eq!(dir_target, sub_dir);
+
+        let missing = sub_dir.join("deleted_file.txt");
+        let (missing_target, missing_exact) = resolve_reveal_target(&missing);
+        assert!(!missing_exact);
+        assert_eq!(missing_target, sub_dir);
+
+        let deeply_missing = sub_dir.join("no_such_dir").join("gone.txt");
+        let (deep_target, deep_exact) = resolve_reveal_target(&deeply_missing);
+        assert!(!deep_exact);
+        assert_eq!(deep_target, sub_dir);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

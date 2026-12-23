@@ -1226,6 +1226,22 @@ impl Render for GestuShell {
             plan_editor: self.plan_editor.clone(),
         };
 
+        // Tree / explorer / review file context menu: clears `selected_text` so
+        // stale chat text selections never leak into Files tree right-click menus.
+        let on_tree_file_context_menu: crate::ui::selectable_text::FileContextMenuCallback = {
+            let ctx_slot_tree = self.context_menu.clone();
+            Arc::new(move |pos, path, _window, app| {
+                *lock_recover(&ctx_slot_tree) = Some(ActiveContextMenu {
+                    position: pos,
+                    kind: ContextMenuKind::LocalFile {
+                        path,
+                        selected_text: None,
+                    },
+                });
+                app.refresh_windows();
+            })
+        };
+
         // Projects callbacks: state-mutating actions against the shell-owned
         // ProjectsUiState slot (sidebar rename-slot precedent).
         let pj_slot_select = self.projects_state.clone();
@@ -1254,6 +1270,7 @@ impl Render for GestuShell {
 
         let pj_slot_filter = pj_slot_finished.clone();
         let projects_callbacks = ProjectsCallbacks {
+            on_open_file_context_menu: on_tree_file_context_menu.clone(),
             on_select_project: Arc::new(move |pid, app| {
                 let (browser_open, was_popped) = {
                     let mut g = lock_recover(&pj_slot_select);
@@ -2100,6 +2117,7 @@ impl Render for GestuShell {
                     &self.harness_terminal,
                     &self.preview_editor,
                     on_save_preview,
+                    on_tree_file_context_menu.clone(),
                     panel_width,
                     window,
                     cx,
@@ -3398,6 +3416,20 @@ fn render_quota_lockout_modal(
         )
 }
 
+fn compute_context_menu_origin(
+    pos: Point<Pixels>,
+    win_size: gpui_kit::Size<Pixels>,
+    menu_w: f32,
+    menu_h: f32,
+) -> (f32, f32) {
+    let max_x = (f32::from(win_size.width) - menu_w - 8.0).max(8.0);
+    let max_y = (f32::from(win_size.height) - menu_h - 8.0).max(8.0);
+    (
+        f32::from(pos.x).clamp(8.0, max_x),
+        f32::from(pos.y).clamp(8.0, max_y),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_context_menu_overlay(
     menu: ActiveContextMenu,
@@ -3409,10 +3441,58 @@ fn render_context_menu_overlay(
     on_start_edit: StartEditFn,
 ) -> impl IntoElement {
     let line = hairline(palette);
-    let max_x = (f32::from(win_size.width) - 220.0).max(8.0);
-    let max_y = (f32::from(win_size.height) - 260.0).max(8.0);
-    let left_px = f32::from(menu.position.x).clamp(8.0, max_x);
-    let top_px = f32::from(menu.position.y).clamp(8.0, max_y);
+    let sidebar_folders = match &menu.kind {
+        ContextMenuKind::SidebarConversation { .. } => Some(ctrl.folders()),
+        _ => None,
+    };
+    let local_file_meta = match &menu.kind {
+        ContextMenuKind::LocalFile { path, .. } => {
+            let is_dir = path.is_dir();
+            let norm_path = crate::ui::file_paths::normalize_windows_path(path);
+            Some((is_dir, norm_path))
+        }
+        _ => None,
+    };
+
+    let (menu_w, menu_h) = match &menu.kind {
+        ContextMenuKind::LocalFile { selected_text, .. } => {
+            let (is_dir, norm_path) = local_file_meta
+                .as_ref()
+                .expect("local_file_meta initialized for LocalFile");
+            let show_folder_location = *is_dir && !crate::ui::file_paths::is_drive_root(norm_path);
+            let items = if !*is_dir || show_folder_location {
+                3usize
+            } else {
+                2usize
+            } + usize::from(selected_text.is_some());
+            let dividers = 2usize + usize::from(selected_text.is_some());
+            (
+                244.0,
+                16.0 + 28.0 + (items as f32) * 32.0 + (dividers as f32) * 9.0,
+            )
+        }
+        ContextMenuKind::SidebarConversation { folder_id, .. } => {
+            let folder_count = sidebar_folders.as_ref().map_or(0, |fs| fs.len().min(6));
+            let has_folder_section = folder_count > 0 || folder_id.is_some();
+            let items = 4usize + usize::from(folder_id.is_some()) + folder_count;
+            let dividers = if has_folder_section { 2usize } else { 0usize };
+            (
+                210.0,
+                16.0 + (items as f32) * 32.0 + (dividers as f32) * 9.0,
+            )
+        }
+        ContextMenuKind::ChatMessage {
+            role,
+            selected_text,
+            ..
+        } => {
+            let items = 2usize
+                + usize::from(selected_text.is_some())
+                + usize::from(matches!(role, ChatRole::User | ChatRole::Assistant));
+            (210.0, 16.0 + (items as f32) * 32.0)
+        }
+    };
+    let (left_px, top_px) = compute_context_menu_origin(menu.position, win_size, menu_w, menu_h);
 
     let dismiss_bg = menu_slot.clone();
     let dismiss_right = menu_slot.clone();
@@ -3422,13 +3502,14 @@ fn render_context_menu_overlay(
         .absolute()
         .left(px(left_px))
         .top(px(top_px))
-        .w(px(210.0))
+        .w(px(menu_w))
         .p(px(5.0))
         .rounded(px(GestuRadius::CONTROL))
         .flex()
         .flex_col()
         .gap(px(2.0))
-        .on_click(|_, _, app| app.stop_propagation());
+        .on_click(|_, _, app| app.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, app| app.stop_propagation());
 
     match menu.kind {
         ContextMenuKind::SidebarConversation {
@@ -3442,6 +3523,7 @@ fn render_context_menu_overlay(
             let t1 = title.clone();
             card = card.child(ctx_menu_item(
                 SharedString::from("ctx-ren"),
+                Some(IconName::Pencil),
                 "Rename",
                 false,
                 palette,
@@ -3456,6 +3538,11 @@ fn render_context_menu_overlay(
             let id2 = id.clone();
             card = card.child(ctx_menu_item(
                 SharedString::from("ctx-pin"),
+                Some(if is_pinned {
+                    IconName::PinOff
+                } else {
+                    IconName::Pin
+                }),
                 if is_pinned { "Unpin" } else { "Pin to top" },
                 false,
                 palette,
@@ -3466,7 +3553,7 @@ fn render_context_menu_overlay(
                 },
             ));
 
-            let folders = ctrl.folders();
+            let folders = sidebar_folders.unwrap_or_default();
             if !folders.is_empty() || folder_id.is_some() {
                 card = card.child(div().w_full().h(px(1.0)).my(px(2.0)).bg(line));
                 if folder_id.is_some() {
@@ -3475,6 +3562,7 @@ fn render_context_menu_overlay(
                     let idf = id.clone();
                     card = card.child(ctx_menu_item(
                         SharedString::from("ctx-folder-clear"),
+                        Some(IconName::Folder),
                         "Remove from folder",
                         false,
                         palette,
@@ -3498,6 +3586,7 @@ fn render_context_menu_overlay(
                     };
                     card = card.child(ctx_menu_item_owned(
                         SharedString::from(format!("ctx-folder-{}", f.id)),
+                        Some(IconName::Folder),
                         label,
                         false,
                         palette,
@@ -3517,6 +3606,7 @@ fn render_context_menu_overlay(
             let t3 = title.clone();
             card = card.child(ctx_menu_item(
                 SharedString::from("ctx-exp"),
+                Some(IconName::Download),
                 "Export Markdown...",
                 false,
                 palette,
@@ -3531,6 +3621,7 @@ fn render_context_menu_overlay(
             let c4 = ctrl.clone();
             card = card.child(ctx_menu_item(
                 SharedString::from("ctx-del"),
+                Some(IconName::Trash),
                 "Delete",
                 true,
                 palette,
@@ -3545,69 +3636,136 @@ fn render_context_menu_overlay(
             path,
             selected_text,
         } => {
+            let (is_dir, norm_path) = local_file_meta
+                .expect("local_file_meta initialized for LocalFile");
             let file_label = path
                 .file_name()
                 .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| crate::ui::file_paths::normalize_windows_path(&path));
-            let is_dir = path.is_dir();
+                .unwrap_or_else(|| norm_path.clone());
 
             card = card
-                .w(px(236.0))
                 .child(
                     div()
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .truncate()
-                        .font_family("JetBrains Mono")
-                        .text_size(px(11.0))
-                        .text_color(argb_to_hsla(palette.on_surface_variant))
-                        .child(file_label),
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(icon(
+                                    if is_dir {
+                                        IconName::Folder
+                                    } else {
+                                        IconName::FileText
+                                    },
+                                    px(13.5),
+                                    argb_to_hsla(if is_dir {
+                                        palette.primary
+                                    } else {
+                                        palette.on_surface_variant
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(11.0))
+                                .text_color(argb_to_hsla(palette.on_surface_variant))
+                                .child(file_label),
+                        ),
                 )
                 .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(line));
 
-            let m_rev = menu_slot.clone();
-            let p_rev = path.clone();
-            card = card.child(ctx_menu_item(
-                SharedString::from("ctx-file-reveal"),
-                "Reveal in File Explorer",
-                false,
-                palette,
-                move |_, app| {
-                    *lock_recover(&m_rev) = None;
-                    let _ = crate::ui::file_paths::reveal_in_explorer(&p_rev);
-                    app.refresh_windows();
-                },
-            ));
+            if !is_dir {
+                let m_open = menu_slot.clone();
+                let p_open = path.clone();
+                card = card.child(ctx_menu_item(
+                    SharedString::from("ctx-file-open"),
+                    Some(IconName::ExternalLink),
+                    "Open file",
+                    false,
+                    palette,
+                    move |_, app| {
+                        *lock_recover(&m_open) = None;
+                        let _ = crate::ui::file_paths::open_path_default(&p_open);
+                        app.refresh_windows();
+                    },
+                ));
 
-            let m_open = menu_slot.clone();
-            let p_open = path.clone();
-            card = card.child(ctx_menu_item(
-                SharedString::from("ctx-file-open"),
-                if is_dir { "Open folder" } else { "Open file" },
-                false,
-                palette,
-                move |_, app| {
-                    *lock_recover(&m_open) = None;
-                    let _ = crate::ui::file_paths::open_path_default(&p_open);
-                    app.refresh_windows();
-                },
-            ));
+                let m_rev = menu_slot.clone();
+                let p_rev = path.clone();
+                card = card.child(ctx_menu_item(
+                    SharedString::from("ctx-file-reveal"),
+                    Some(IconName::FolderOpen),
+                    "Open file location",
+                    false,
+                    palette,
+                    move |_, app| {
+                        *lock_recover(&m_rev) = None;
+                        let _ = crate::ui::file_paths::reveal_in_explorer(&p_rev);
+                        app.refresh_windows();
+                    },
+                ));
+            } else {
+                let m_open = menu_slot.clone();
+                let p_open = path.clone();
+                card = card.child(ctx_menu_item(
+                    SharedString::from("ctx-file-open"),
+                    Some(IconName::FolderOpen),
+                    "Open folder",
+                    false,
+                    palette,
+                    move |_, app| {
+                        *lock_recover(&m_open) = None;
+                        let _ = crate::ui::file_paths::open_path_default(&p_open);
+                        app.refresh_windows();
+                    },
+                ));
+
+                if !crate::ui::file_paths::is_drive_root(&norm_path) {
+                    let m_rev = menu_slot.clone();
+                    let p_rev = path.clone();
+                    card = card.child(ctx_menu_item(
+                        SharedString::from("ctx-file-reveal"),
+                        Some(IconName::ExternalLink),
+                        "Open folder location",
+                        false,
+                        palette,
+                        move |_, app| {
+                            *lock_recover(&m_rev) = None;
+                            let _ = crate::ui::file_paths::reveal_in_explorer(&p_rev);
+                            app.refresh_windows();
+                        },
+                    ));
+                }
+            }
 
             let m_copy_path = menu_slot.clone();
-            let norm_path = crate::ui::file_paths::normalize_windows_path(&path);
-            card = card.child(ctx_menu_item(
-                SharedString::from("ctx-file-copy-path"),
-                "Copy path",
-                false,
-                palette,
-                move |_, app| {
-                    *lock_recover(&m_copy_path) = None;
-                    app.write_to_clipboard(ClipboardItem::new_string(norm_path.clone()));
-                    app.refresh_windows();
-                },
-            ));
+            card = card
+                .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(line))
+                .child(ctx_menu_item(
+                    SharedString::from("ctx-file-copy-path"),
+                    Some(IconName::Copy),
+                    "Copy path",
+                    false,
+                    palette,
+                    move |_, app| {
+                        *lock_recover(&m_copy_path) = None;
+                        app.write_to_clipboard(ClipboardItem::new_string(norm_path.clone()));
+                        app.refresh_windows();
+                    },
+                ));
 
             if let Some(sel) = selected_text {
                 let m_sel = menu_slot.clone();
@@ -3615,6 +3773,7 @@ fn render_context_menu_overlay(
                     .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(line))
                     .child(ctx_menu_item(
                         SharedString::from("ctx-file-copy-sel"),
+                        Some(IconName::Copy),
                         "Copy selection",
                         false,
                         palette,
@@ -3637,6 +3796,7 @@ fn render_context_menu_overlay(
                 let m_sel = menu_slot.clone();
                 card = card.child(ctx_menu_item(
                     SharedString::from("ctx-msg-copy-sel"),
+                    Some(IconName::Copy),
                     "Copy selection",
                     false,
                     palette,
@@ -3652,6 +3812,7 @@ fn render_context_menu_overlay(
             let copy_txt = text.clone();
             card = card.child(ctx_menu_item(
                 SharedString::from("ctx-msg-copy"),
+                Some(IconName::Copy),
                 "Copy message",
                 false,
                 palette,
@@ -3667,6 +3828,7 @@ fn render_context_menu_overlay(
                 let edit_txt = text.clone();
                 card = card.child(ctx_menu_item(
                     SharedString::from("ctx-msg-edit"),
+                    Some(IconName::Pencil),
                     "Edit & Resend",
                     false,
                     palette,
@@ -3680,6 +3842,7 @@ fn render_context_menu_overlay(
                 let c2 = ctrl.clone();
                 card = card.child(ctx_menu_item(
                     SharedString::from("ctx-msg-regen"),
+                    Some(IconName::RotateCcw),
                     if is_error { "Retry turn" } else { "Regenerate" },
                     false,
                     palette,
@@ -3699,6 +3862,7 @@ fn render_context_menu_overlay(
             let c3 = ctrl.clone();
             card = card.child(ctx_menu_item(
                 SharedString::from("ctx-msg-branch"),
+                Some(IconName::GitBranch),
                 "Branch from here",
                 false,
                 palette,
@@ -3728,16 +3892,18 @@ fn render_context_menu_overlay(
 
 fn ctx_menu_item(
     id: SharedString,
+    icon_name: Option<IconName>,
     label: &'static str,
     danger: bool,
     palette: &GestuPalette,
     on_click: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
-    ctx_menu_item_owned(id, label.to_string(), danger, palette, on_click)
+    ctx_menu_item_owned(id, icon_name, label.to_string(), danger, palette, on_click)
 }
 
 fn ctx_menu_item_owned(
     id: SharedString,
+    icon_name: Option<IconName>,
     label: String,
     danger: bool,
     palette: &GestuPalette,
@@ -3748,23 +3914,48 @@ fn ctx_menu_item_owned(
     } else {
         argb_to_hsla(palette.on_background)
     };
+    let icon_fg = if danger {
+        argb_to_hsla(palette.error)
+    } else {
+        argb_to_hsla(palette.on_surface_variant)
+    };
     let hover_bg = if danger {
         argb_alpha(palette.error_container, 0.7)
     } else {
         argb_alpha(palette.on_background, 0.08)
     };
+    let active_bg = if danger {
+        argb_alpha(palette.error_container, 0.92)
+    } else {
+        argb_alpha(palette.on_background, 0.14)
+    };
     div()
         .id(id)
         .cursor_pointer()
         .w_full()
-        .px(px(10.0))
+        .px(px(9.0))
         .py(px(6.0))
-        .rounded(px(7.0))
+        .rounded(px(GestuRadius::SMALL))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
         .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
         .text_size(px(12.5))
         .text_color(fg)
         .on_click(move |_, window, app| on_click(window, app))
-        .child(label)
+        .when_some(icon_name, |el, ic| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(ic, px(13.5), icon_fg)),
+            )
+        })
+        .child(div().flex_1().min_w_0().truncate().child(label))
 }
 
 fn settings_topbar_link(
@@ -3805,5 +3996,41 @@ mod auto_scroll_tests {
         // Speed is capped cleanly at 3600 px/s.
         let max_step = auto_scroll_axis_delta(10_000.0, dt);
         assert!((max_step - (-3_600.0 * dt)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn context_menu_origin_clamps_to_viewport_edges() {
+        let win = gpui_kit::size(px(1200.0), px(800.0));
+
+        // Interior click stays at exact cursor position.
+        assert_eq!(
+            compute_context_menu_origin(point(px(300.0), px(250.0)), win, 244.0, 180.0),
+            (300.0, 250.0)
+        );
+
+        // Right-docked Files drawer click clamps so a 244 px menu stays 8 px inside right edge.
+        assert_eq!(
+            compute_context_menu_origin(point(px(1150.0), px(200.0)), win, 244.0, 180.0),
+            (1200.0 - 244.0 - 8.0, 200.0)
+        );
+
+        // Bottom-right corner clamps both X and Y with 8 px margin.
+        assert_eq!(
+            compute_context_menu_origin(point(px(1195.0), px(790.0)), win, 244.0, 180.0),
+            (1200.0 - 244.0 - 8.0, 800.0 - 180.0 - 8.0)
+        );
+
+        // Top-left edge clamps up to 8 px padding.
+        assert_eq!(
+            compute_context_menu_origin(point(px(0.0), px(3.0)), win, 210.0, 150.0),
+            (8.0, 8.0)
+        );
+
+        // Tiny window smaller than menu never panics and pins safely to (8, 8).
+        let tiny = gpui_kit::size(px(160.0), px(100.0));
+        assert_eq!(
+            compute_context_menu_origin(point(px(120.0), px(80.0)), tiny, 244.0, 180.0),
+            (8.0, 8.0)
+        );
     }
 }
